@@ -61,6 +61,8 @@ pub(crate) struct UsageState {
     show_cost_drawer: bool,
     /// Whether the legacy per-pool account cards at the foot are expanded.
     show_pool_details: bool,
+    /// Whether the per-model input/cache/output breakdown is expanded.
+    show_model_details: bool,
     /// The chart's plot, where it was last drawn, for the pointer.
     plot: Rc<Cell<Option<Bounds<Pixels>>>>,
     scroll: ScrollHandle,
@@ -112,6 +114,7 @@ impl UsageState {
             selected_slot: None,
             show_cost_drawer: false,
             show_pool_details: false,
+            show_model_details: false,
             plot: Rc::new(Cell::new(None)),
             scroll: ScrollHandle::new(),
             width: Rc::new(Cell::new(0.)),
@@ -189,6 +192,11 @@ impl Threadbear {
 
     pub(crate) fn toggle_usage_pool_details(&mut self, cx: &mut Context<Self>) {
         self.usage.show_pool_details = !self.usage.show_pool_details;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_usage_model_details(&mut self, cx: &mut Context<Self>) {
+        self.usage.show_model_details = !self.usage.show_model_details;
         cx.notify();
     }
 
@@ -287,7 +295,7 @@ impl Threadbear {
                     None => rules::range_bounds(self.usage.range, now, &zone),
                 };
                 let breakdowns = rules::model_breakdowns(stats, accounts, from, to);
-                spend = spend.child(model_explorer_card(&mchart, &breakdowns, self.usage.hovered, selected, self.usage.plot.clone(), self.usage.range, now, dark, &p, cx));
+                spend = spend.child(model_explorer_card(&mchart, &breakdowns, self.usage.hovered, selected, self.usage.show_model_details, self.usage.plot.clone(), self.usage.range, now, dark, &p, cx));
             } else {
                 let chart = rules::chart(stats, accounts, self.usage.range, now, &zone);
                 spend = spend.child(tokens_chart(&chart, accounts, self.usage.hovered, self.usage.plot.clone(), self.usage.range, now, &p, cx));
@@ -1383,6 +1391,7 @@ fn model_explorer_card(
     breakdowns: &[ModelBreakdown],
     hovered: Option<i64>,
     selected: Option<i64>,
+    show_model_details: bool,
     plot: Rc<Cell<Option<Bounds<Pixels>>>>,
     range: Range,
     now: i64,
@@ -1444,7 +1453,6 @@ fn model_explorer_card(
         .w_full()
         .h(px(138.))
         .cursor_pointer()
-        .tip("Hover a bar to inspect models, click a bar to filter the model breakdown below")
         .child(picture)
         .on_mouse_move(cx.listener({
             let chart = chart.clone();
@@ -1476,22 +1484,12 @@ fn model_explorer_card(
                 cx.notify();
             }
         }));
-    if let Some(slot) = hovered {
-        area = area.child(model_hover_note(chart, slot, dark, now, p));
-    }
     if let Some(empty) = chart.empty {
         area = area.child(div().absolute().inset_0().flex().items_center().justify_center().text_size(px(11.)).text_color(p.tertiary).child(empty));
     }
-
-    let key = (!chart.models.is_empty()).then(|| {
-        div().flex().flex_wrap().gap_x(px(12.)).gap_y(px(4.)).children(chart.models.iter().enumerate().map(|(i, series)| {
-            h_flex()
-                .flex_none()
-                .gap(px(5.))
-                .child(dot(model_colour(i, dark), p))
-                .child(div().text_size(px(11.)).line_height(px(14.)).text_color(p.secondary).whitespace_nowrap().child(format!("{} · {} ({})", series.provider, series.model, rules::tokens(series.tokens))))
-        }))
-    });
+    // Keeping hover details below the plot leaves every bar visible. The
+    // selected period's full model list is available below on click.
+    let hover_note = hovered.map(|slot| model_hover_note(chart, slot, dark, now, p));
 
     // Per-Model Token Anatomy (Fresh input / Cache read / Output).
     let scope_title = match selected {
@@ -1518,10 +1516,9 @@ fn model_explorer_card(
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_usage_slot(None, cx)))
             .child("Show all")
     });
-    let max_tot = breakdowns.iter().map(|b| b.total).max().unwrap_or(1).max(1) as f32;
     let mut anatomy = v_flex()
         .pt(px(10.))
-        .gap(px(9.))
+        .gap(px(7.))
         .child(div().w_full().h(gpui_kit::px(1.)).bg(p.divider))
         .child(
             h_flex()
@@ -1529,15 +1526,35 @@ fn model_explorer_card(
                 .gap(px(8.))
                 .child(div().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(p.fg).child(scope_title))
                 .child(div().flex_1())
-                .children(clear_btn)
-                .when(selected.is_none(), |row| {
-                    row.child(div().text_size(px(10.5)).line_height(px(14.)).text_color(p.tertiary).child("Click a bar to filter"))
-                }),
+                .children(clear_btn),
         );
 
     if breakdowns.is_empty() {
         anatomy = anatomy.child(div().text_size(px(11.)).text_color(p.tertiary).child("No token usage recorded for this selection."));
+    } else if !show_model_details {
+        for b in breakdowns.iter().take(3) {
+            anatomy = anatomy.child(
+                h_flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(dot(model_colour(chart.model_index(&b.provider, &b.model), dark), p))
+                    .child(div().id(SharedString::from(format!("usage-summary-{}-{}", b.provider, b.model))).min_w_0().flex_1().text_size(px(11.5)).line_height(px(15.)).text_color(p.fg).truncate().tip(format!("{} · {}", b.provider, b.model)).child(b.model.clone()))
+                    .child(div().flex_none().text_size(px(10.5)).line_height(px(14.)).text_color(p.tertiary).font_features(tabular()).child(format!("{}%", b.share_pct.round() as i64)))
+                    .child(div().flex_none().text_size(px(11.5)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).font_features(tabular()).text_color(p.fg).child(rules::tokens(b.total))),
+            );
+        }
+        if breakdowns.len() > 3 {
+            let remaining = breakdowns[3..].iter().fold(0i64, |sum, b| sum.saturating_add(b.total));
+            anatomy = anatomy.child(
+                h_flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().flex_1().text_size(px(11.)).line_height(px(14.)).text_color(p.secondary).child(format!("{} other models", breakdowns.len() - 3)))
+                    .child(div().flex_none().text_size(px(11.)).line_height(px(14.)).font_features(tabular()).text_color(p.secondary).child(rules::tokens(remaining))),
+            );
+        }
     } else {
+        let max_tot = breakdowns.iter().map(|b| b.total).max().unwrap_or(1).max(1) as f32;
         for b in breakdowns {
             let color_idx = chart.model_index(&b.provider, &b.model);
             let colour = model_colour(color_idx, dark);
@@ -1599,7 +1616,30 @@ fn model_explorer_card(
         }
     }
 
-    card_box(v_flex().gap(px(8.)).p(px(12.)), p).child(header).child(area).children(key).child(anatomy).into_any_element()
+    if !breakdowns.is_empty() {
+        let label = if show_model_details {
+            "▾ Hide model details".to_owned()
+        } else {
+            format!("▸ Model details ({}) · Input, cache & output", breakdowns.len())
+        };
+        anatomy = anatomy.child(
+            div()
+                .id("usage-model-details-toggle")
+                .role(Role::Button)
+                .aria_expanded(show_model_details)
+                .aria_label("Toggle detailed per-model token usage")
+                .cursor_pointer()
+                .py(px(3.))
+                .text_size(px(11.))
+                .line_height(px(14.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.secondary)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_usage_model_details(cx)))
+                .child(label),
+        );
+    }
+
+    card_box(v_flex().gap(px(8.)).p(px(12.)), p).child(header).child(area).children(hover_note).child(anatomy).into_any_element()
 }
 
 /// Stacked token bar chart coloured by model, with optional clicked-day highlight.
@@ -1685,15 +1725,12 @@ fn paint_model_tokens(
     }
 }
 
-/// Hover note for the model-stacked token chart: slot total + each model's share.
+/// Short per-period hover summary. Click the period for its full model list.
 fn model_hover_note(chart: &ModelChart, slot: i64, dark: bool, now: i64, p: &Palette) -> AnyElement {
     let mut bars: Vec<&rules::ModelBar> = chart.bars_at(slot);
     bars.sort_by(|a, b| b.tokens.cmp(&a.tokens));
     let total = bars.iter().fold(0i64, |sum, b| sum.saturating_add(b.tokens));
-    v_flex()
-        .absolute()
-        .top_0()
-        .left_0()
+    let mut note = v_flex()
         .gap(px(3.))
         .px(px(8.))
         .py(px(6.))
@@ -1701,20 +1738,30 @@ fn model_hover_note(chart: &ModelChart, slot: i64, dark: bool, now: i64, p: &Pal
         .bg(p.note)
         .border_1()
         .border_color(p.note_edge)
-        .shadow_sm()
-        .child(div().text_size(px(11.)).line_height(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(p.fg).whitespace_nowrap().child(format!("{}  {}", chart.slot_words(slot, now, &Local), rules::tokens(total))))
-        .children(bars.into_iter().map(|bar| {
-            h_flex()
-                .gap(px(5.))
-                .text_size(px(11.))
-                .line_height(px(14.))
-                .text_color(p.secondary)
-                .child(dot(model_colour(chart.model_index(&bar.provider, &bar.model), dark), p))
-                .child(div().whitespace_nowrap().child(format!("{} · {}", bar.provider, bar.model)))
-                .child(div().flex_1().min_w(px(8.)))
-                .child(div().font_features(tabular()).whitespace_nowrap().child(rules::tokens(bar.tokens)))
-        }))
-        .into_any_element()
+        .child(h_flex().gap(px(8.))
+            .child(div().min_w_0().flex_1().text_size(px(11.)).line_height(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(p.fg).truncate().child(chart.slot_words(slot, now, &Local)))
+            .child(div().flex_none().text_size(px(11.)).line_height(px(14.)).font_weight(FontWeight::SEMIBOLD).font_features(tabular()).text_color(p.fg).child(format!("{} tokens", rules::tokens(total)))));
+    for bar in bars.iter().take(2) {
+        note = note.child(h_flex()
+            .gap(px(5.))
+            .items_center()
+            .text_size(px(11.))
+            .line_height(px(14.))
+            .text_color(p.secondary)
+            .child(dot(model_colour(chart.model_index(&bar.provider, &bar.model), dark), p))
+            .child(div().id(SharedString::from(format!("usage-hover-{}-{}", bar.provider, bar.model))).min_w_0().flex_1().truncate().tip(format!("{} · {}", bar.provider, bar.model)).child(bar.model.clone()))
+            .child(div().flex_none().font_features(tabular()).child(rules::tokens(bar.tokens))));
+    }
+    if bars.len() > 2 {
+        let rest = bars[2..].iter().fold(0i64, |sum, b| sum.saturating_add(b.tokens));
+        note = note.child(h_flex()
+            .text_size(px(10.5))
+            .line_height(px(14.))
+            .text_color(p.tertiary)
+            .child(div().flex_1().child(format!("{} other models", bars.len() - 2)))
+            .child(div().font_features(tabular()).child(rules::tokens(rest))));
+    }
+    note.into_any_element()
 }
 
 fn px_point(p: Point<f32>) -> Point<Pixels> {
