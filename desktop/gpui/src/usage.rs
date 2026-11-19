@@ -877,16 +877,24 @@ fn window_meter(key: &str, meter: &Meter, colour: Hsla, now: i64, p: &Palette) -
         .child(div().text_size(px(11.)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).text_color(p.secondary).truncate().child(meter.title.clone()))
         .child(div().flex_1().min_w(px(6.)))
         .child(div().flex_none().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).font_features(tabular()).text_color(if meter.short { fill } else { p.fg }).child(meter.left.clone()));
-    // Weekly windows and active 5-hour windows (e.g. Antigravity's 5h quotas)
-    // draw burn-down prediction curves; flat untouched 5h bars stay compact.
+    // Weekly and 5-hour windows (Codex, Claude, and Antigravity) draw burn-down
+    // prediction curves; other window kinds (allowances, credits) keep a compact bar.
     let picture: AnyElement = if meter.is_week() {
         let chart = meter.week_chart(now, &Local);
         let (grid, plot, labels, orange) = (p.grid, p.plot, p.secondary, p.orange);
         canvas(|_, _, _| (), move |bounds, _, window, cx| paint_week(&chart, colour, grid, plot, labels, orange, bounds, window, cx)).w_full().h(px(58.)).into_any_element()
-    } else if meter.kind == "model_five_hour" {
+    } else if meter.is_five_hour() {
         let chart = meter.burn_chart(now, &Local);
         let (grid, plot, labels, orange, green, red, rule) = (p.grid, p.plot, p.secondary, p.orange, p.green, p.red, p.now_rule);
-        let line_colour = if meter.short { orange } else { p.teal };
+        let line_colour = if meter.remaining < 1. {
+            red
+        } else if meter.short || chart.short {
+            orange
+        } else if meter.kind == "model_five_hour" {
+            p.teal
+        } else {
+            colour
+        };
         canvas(|_, _, _| (), move |bounds, _, window, cx| paint_burn_chart(&chart, line_colour, grid, plot, labels, orange, green, red, rule, bounds, window, cx)).w_full().h(px(58.)).into_any_element()
     } else {
         let share = (meter.remaining / 100.).clamp(0., 1.) as f32;

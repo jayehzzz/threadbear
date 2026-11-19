@@ -2717,6 +2717,16 @@ mod tests {
         assert_eq!(b5.ahead.len(), 2);
         assert!((b5.left_at_reset.unwrap() - 77.5).abs() < 0.5);
 
+        // Codex / Claude five_hour window at 40% with fast burn predicts run-out before reset.
+        let codex_five = window("five_hour", "5-hour", 40., Some(now + 3 * HOUR));
+        let codex_samples = [Sample { at: now - 2 * HOUR, remaining: 100. }, Sample { at: now - HOUR, remaining: 70. }];
+        let mf = Meter::new(&codex_five, &codex_samples, false, now, &z);
+        assert!(mf.is_five_hour() && mf.has_burn_chart());
+        assert_eq!(mf.verdict.as_ref().map(|v| v.tone), Some(Tone::Short));
+        let bf = mf.burn_chart(now, &z);
+        assert!(bf.is_five_hour && bf.short && bf.runs_out.is_some());
+        assert_eq!(bf.ahead.len(), 2);
+
         // Antigravity Gemini weekly: 97% left 2 days in, resets in 5 days -> ~90% goes unused.
         let ww = window("model_weekly", "Gemini Models · week", 97., Some(now + 5 * DAY));
         let mw = Meter::new(&ww, &[], false, now, &z);
