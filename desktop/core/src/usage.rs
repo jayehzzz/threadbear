@@ -1237,9 +1237,17 @@ impl Meter {
     }
 
     /// Both 5-hour and weekly quota windows (including Antigravity's) can draw
-    /// a burn-down prediction curve.
+    /// a burn-down prediction curve. Untouched 100% 5-hour windows with no
+    /// burn history or forecast stay as a compact percentage bar instead of an
+    /// empty plot with a lone point.
     pub fn has_burn_chart(&self) -> bool {
-        self.is_week() || self.is_five_hour()
+        self.is_week() || self.show_five_hour_burn_chart()
+    }
+
+    /// Whether a 5-hour meter has active burn, historical burn, or a pace
+    /// forecast that warrants a burn-down prediction chart over a compact bar.
+    pub fn show_five_hour_burn_chart(&self) -> bool {
+        self.is_five_hour() && (self.remaining < 99.5 || self.pace.is_some() || self.samples.iter().any(|s| s.remaining < 99.5))
     }
 
     /// Burn-down curve for either a 5-hour or weekly quota window: recorded
@@ -2726,6 +2734,12 @@ mod tests {
         let bf = mf.burn_chart(now, &z);
         assert!(bf.is_five_hour && bf.short && bf.runs_out.is_some());
         assert_eq!(bf.ahead.len(), 2);
+
+        // Fresh untouched 100% five_hour window with no samples or forecast stays a compact bar.
+        let fresh_five = window("five_hour", "5-hour", 100., None);
+        let m_fresh = Meter::new(&fresh_five, &[], false, now, &z);
+        assert!(m_fresh.is_five_hour());
+        assert!(!m_fresh.show_five_hour_burn_chart() && !m_fresh.has_burn_chart());
 
         // Antigravity Gemini weekly: 97% left 2 days in, resets in 5 days -> ~90% goes unused.
         let ww = window("model_weekly", "Gemini Models · week", 97., Some(now + 5 * DAY));

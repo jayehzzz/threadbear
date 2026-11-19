@@ -877,13 +877,14 @@ fn window_meter(key: &str, meter: &Meter, colour: Hsla, now: i64, p: &Palette) -
         .child(div().text_size(px(11.)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).text_color(p.secondary).truncate().child(meter.title.clone()))
         .child(div().flex_1().min_w(px(6.)))
         .child(div().flex_none().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).font_features(tabular()).text_color(if meter.short { fill } else { p.fg }).child(meter.left.clone()));
-    // Weekly and 5-hour windows (Codex, Claude, and Antigravity) draw burn-down
-    // prediction curves; other window kinds (allowances, credits) keep a compact bar.
+    // Weekly windows and 5-hour windows with burn history or a forecast draw
+    // burn-down prediction curves; untouched 100% 5h windows and other kinds
+    // stay as a compact percentage bar.
     let picture: AnyElement = if meter.is_week() {
         let chart = meter.week_chart(now, &Local);
         let (grid, plot, labels, orange) = (p.grid, p.plot, p.secondary, p.orange);
         canvas(|_, _, _| (), move |bounds, _, window, cx| paint_week(&chart, colour, grid, plot, labels, orange, bounds, window, cx)).w_full().h(px(58.)).into_any_element()
-    } else if meter.is_five_hour() {
+    } else if meter.show_five_hour_burn_chart() {
         let chart = meter.burn_chart(now, &Local);
         let (grid, plot, labels, orange, green, red, rule) = (p.grid, p.plot, p.secondary, p.orange, p.green, p.red, p.now_rule);
         let line_colour = if meter.remaining < 1. {
