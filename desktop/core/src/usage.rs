@@ -137,6 +137,14 @@ pub struct AccountTokens {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelTokens {
+    pub account_id: String,
+    pub model: String,
+    /// Oldest first.
+    pub hours: Vec<Hour>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LimitHistory {
     pub account_id: String,
     pub kind: String,
@@ -153,6 +161,8 @@ pub struct Stats {
     /// False until the runner's first read of the transcripts is done.
     pub ready: bool,
     pub tokens: Vec<AccountTokens>,
+    /// Optional per-model hourly token breakdown (empty on older runners).
+    pub models: Vec<ModelTokens>,
     pub limits: Vec<LimitHistory>,
 }
 
@@ -169,6 +179,21 @@ impl Stats {
                 let mut hours: Vec<Hour> = t["hours"].as_array().into_iter().flatten().filter_map(hour_row).collect();
                 hours.sort_by_key(|h| h.start);
                 Some(AccountTokens { account_id, hours })
+            })
+            .collect();
+        let models = v["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| {
+                let account_id = m["accountId"].as_str()?.to_owned();
+                let model = m["model"].as_str()?.trim().to_owned();
+                if model.is_empty() {
+                    return None;
+                }
+                let mut hours: Vec<Hour> = m["hours"].as_array().into_iter().flatten().filter_map(hour_row).collect();
+                hours.sort_by_key(|h| h.start);
+                Some(ModelTokens { account_id, model, hours })
             })
             .collect();
         let limits = v["limits"]
@@ -192,7 +217,7 @@ impl Stats {
                 Some(LimitHistory { account_id, kind, title: l["title"].as_str().map(str::to_owned), samples })
             })
             .collect();
-        Stats { ready: v["ready"].as_bool().unwrap_or(true), tokens, limits }
+        Stats { ready: v["ready"].as_bool().unwrap_or(true), tokens, models, limits }
     }
 
     pub fn hours(&self, account: &str) -> &[Hour] {
@@ -473,6 +498,14 @@ impl Pace {
                     per_hour = Some((oldest.remaining - left).max(0.) / hours(now - oldest.at));
                 }
             }
+        } else {
+            // For 5-hour windows, prefer live readings inside this window when
+            // we have at least 15 minutes of history showing movement.
+            if let Some(oldest) = samples.iter().find(|s| s.at >= start && s.at < now) {
+                if now - oldest.at >= 15 * 60_000 && oldest.remaining > left + 0.1 {
+                    per_hour = Some((oldest.remaining - left).max(0.) / hours(now - oldest.at));
+                }
+            }
         }
         let per_hour = match per_hour {
             Some(p) => p,
@@ -545,13 +578,19 @@ pub fn verdict<Tz: TimeZone>(window: &Window, pace: Option<&Pace>, stale: bool, 
             }
             return Some(Verdict { text, tone: Tone::Short });
         }
-        // Only the week: a 5-hour window nearly always has room left over,
-        // so saying so would be on every row and mean nothing.
-        if let (true, Some(left), Some(reset)) = (window.kind == "weekly", pace.left_at_reset, &reset) {
+        // Weekly windows (including model-specific weekly quotas such as
+        // Antigravity's) say whether room will go spare or stay on track.
+        if let (true, Some(left), Some(reset)) = (matches!(window.kind.as_str(), "weekly" | "model_weekly"), pace.left_at_reset, &reset) {
             if left >= SPARE_WORTH_SAYING {
                 return Some(Verdict { text: format!("About {} will go unused, resets {reset}", percent(left)), tone: Tone::Spare });
             }
             return Some(Verdict { text: format!("On track, lasts till {reset}"), tone: Tone::Fine });
+        }
+        // Active model 5-hour windows (e.g. Antigravity Gemini 5h) show what's
+        // projected to remain at reset once burn starts.
+        if let (true, Some(left), Some(reset)) = (window.kind == "model_five_hour" && window.remaining < 99.5, pace.left_at_reset, &reset) {
+            let tone = if left >= 30. { Tone::Spare } else { Tone::Fine };
+            return Some(Verdict { text: format!("Lasts to {reset}, about {} left at reset", percent(left)), tone });
         }
     }
     reset.map(|reset| Verdict { text: format!("Resets {reset}"), tone: Tone::Fine })
@@ -962,13 +1001,14 @@ pub fn tiles<Tz: TimeZone>(stats: &Stats, accounts: &[Account], now: i64, zone: 
     ]
 }
 
-/// Which the chart shows: today by the hour, or the last 7 days by the day.
+/// Which the chart shows: today by the hour, the last 7 days, or the last 14 days.
 /// Remembered as the Swift app's `usage.chartRange` is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Range {
     #[default]
     Today,
     Week,
+    TwoWeeks,
 }
 
 impl Range {
@@ -976,6 +1016,7 @@ impl Range {
         match self {
             Range::Today => "today",
             Range::Week => "week",
+            Range::TwoWeeks => "two_weeks",
         }
     }
 
@@ -983,7 +1024,16 @@ impl Range {
         match name {
             "today" => Some(Range::Today),
             "week" => Some(Range::Week),
+            "two_weeks" | "14d" => Some(Range::TwoWeeks),
             _ => None,
+        }
+    }
+
+    pub fn days(self) -> i64 {
+        match self {
+            Range::Today => 1,
+            Range::Week => 7,
+            Range::TwoWeeks => 14,
         }
     }
 }
@@ -1042,6 +1092,7 @@ impl Chart {
         match self.range {
             Range::Today => clock_words(slot, zone),
             Range::Week => day_label(slot, now, zone),
+            Range::TwoWeeks => date_day_label(slot, now, zone),
         }
     }
 }
@@ -1055,12 +1106,22 @@ pub fn day_label<Tz: TimeZone>(at: i64, now: i64, zone: &Tz) -> String {
     }
 }
 
+/// "13 Nov", "Today".
+pub fn date_day_label<Tz: TimeZone>(at: i64, now: i64, zone: &Tz) -> String {
+    if same_day(at, now, zone) {
+        "Today".to_owned()
+    } else {
+        local(at, zone).map(|d| d.date_naive().format("%-d %b").to_string()).unwrap_or_default()
+    }
+}
+
 pub fn chart<Tz: TimeZone>(stats: &Stats, accounts: &[Account], range: Range, now: i64, zone: &Tz) -> Chart {
     let ids: Vec<&str> = accounts.iter().map(|a| a.id.as_str()).collect();
     let midnight = start_of_day(now, zone);
     let (title, bars, start, end) = match range {
         Range::Today => ("Tokens by hour", today_by_hour(stats, &ids, now, zone), midnight, day_start_after(midnight, 1, zone)),
         Range::Week => ("Tokens by day", by_day(stats, &ids, 7, now, zone), day_start_after(midnight, -6, zone), day_start_after(midnight, 1, zone)),
+        Range::TwoWeeks => ("Tokens by day", by_day(stats, &ids, 14, now, zone), day_start_after(midnight, -13, zone), day_start_after(midnight, 1, zone)),
     };
     let slots: Vec<(i64, i64)> = match range {
         Range::Today => (0..)
@@ -1077,11 +1138,18 @@ pub fn chart<Tz: TimeZone>(stats: &Stats, accounts: &[Account], range: Range, no
             .map(|s| (s, HOUR))
             .collect(),
         Range::Week => (0..7).map(|d| day_start_after(start, d, zone)).map(|s| (s, day_start_after(s, 1, zone) - s)).collect(),
+        Range::TwoWeeks => (0..14).map(|d| day_start_after(start, d, zone)).map(|s| (s, day_start_after(s, 1, zone) - s)).collect(),
     };
     let ticks = match range {
         // Every 6 hours on the clock, as `.stride(by: .hour, count: 6)`.
         Range::Today => slots.iter().map(|(s, _)| *s).filter(|s| local(*s, zone).is_some_and(|d| d.hour() % 6 == 0 && d.minute() == 0)).map(|s| (s, clock_words(s, zone))).collect(),
         Range::Week => slots.iter().map(|(s, _)| (*s, day_label(*s, now, zone))).collect(),
+        Range::TwoWeeks => slots
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 2 == 1 || *i == slots.len() - 1)
+            .map(|(_, (s, _))| (*s, date_day_label(*s, now, zone)))
+            .collect(),
     };
     let spending: Vec<String> = ids.iter().filter(|id| bars.iter().any(|b| b.account_id == **id)).map(|id| (*id).to_owned()).collect();
     let empty = bars.is_empty().then_some(if stats.ready { "Nothing spent yet" } else { "Reading the transcripts…" });
@@ -1164,6 +1232,82 @@ impl Meter {
         matches!(self.kind.as_str(), "weekly" | "weekly_model" | "model_weekly")
     }
 
+    pub fn is_five_hour(&self) -> bool {
+        matches!(self.kind.as_str(), "five_hour" | "model_five_hour")
+    }
+
+    /// Both 5-hour and weekly quota windows (including Antigravity's) can draw
+    /// a burn-down prediction curve.
+    pub fn has_burn_chart(&self) -> bool {
+        self.is_week() || self.is_five_hour()
+    }
+
+    /// Burn-down curve for either a 5-hour or weekly quota window: recorded
+    /// remaining% samples, dotted forecast line to run-out or reset, and axis
+    /// markers.
+    pub fn burn_chart<Tz: TimeZone>(&self, now: i64, zone: &Tz) -> BurnChart {
+        let five_hour = self.is_five_hour();
+        let span = if five_hour { 5 * HOUR } else { WEEK };
+        let reset = self.resets_at.filter(|r| *r > now);
+        let to = reset.unwrap_or(now);
+        let from = if five_hour {
+            reset.map(|r| r - span).unwrap_or(now - span).min(now - 30 * 60_000)
+        } else {
+            now - WEEK
+        };
+        let window_start = reset.map(|r| r - span);
+        let runs = runs_window(&self.samples, self.remaining, from, window_start, now);
+        let pace = self.pace.filter(|_| reset.is_some());
+        let ahead = pace
+            .map(|p| {
+                vec![
+                    Sample { at: now, remaining: self.remaining },
+                    p.runs_out_at.map_or(
+                        Sample { at: to, remaining: p.left_at_reset.unwrap_or(self.remaining) },
+                        |at| Sample { at, remaining: 0. },
+                    ),
+                ]
+            })
+            .unwrap_or_default();
+        let (grid_lines, labels) = if five_hour {
+            let mut h = hour_start(from, zone);
+            if h < from {
+                h += HOUR;
+            }
+            let mut lines = Vec::new();
+            let mut ticks = Vec::new();
+            while h <= to {
+                lines.push(h);
+                ticks.push((h, clock_words(h, zone)));
+                h += HOUR;
+            }
+            (lines, ticks)
+        } else {
+            let mids = midnights(from, to, zone);
+            let noons = midnights(start_of_day(from, zone), to, zone)
+                .into_iter()
+                .map(|m| m + 12 * HOUR)
+                .filter(|n| *n > from && *n < to)
+                .map(|n| (n, weekday(n, zone).to_owned()))
+                .collect();
+            (mids, noons)
+        };
+        BurnChart {
+            from,
+            to,
+            runs,
+            ahead,
+            short: self.pace.is_some_and(|p| p.runs_out_at.is_some()),
+            now: Sample { at: now, remaining: self.remaining },
+            runs_out: pace.and_then(|p| p.runs_out_at),
+            reset_at: reset,
+            left_at_reset: pace.and_then(|p| p.left_at_reset),
+            grid_lines,
+            labels,
+            is_five_hour: five_hour,
+        }
+    }
+
     /// The weekly chart's pieces (`WeekChart`).
     pub fn week_chart<Tz: TimeZone>(&self, now: i64, zone: &Tz) -> WeekChart {
         let from = now - WEEK;
@@ -1177,6 +1321,45 @@ impl Meter {
         let ahead = pace.map(|p| vec![Sample { at: now, remaining: self.remaining }, p.runs_out_at.map_or(Sample { at: to, remaining: p.left_at_reset.unwrap_or(self.remaining) }, |at| Sample { at, remaining: 0. })]).unwrap_or_default();
         WeekChart { from, to, runs, ahead, short: self.pace.is_some_and(|p| p.runs_out_at.is_some()), now: Sample { at: now, remaining: self.remaining }, runs_out: pace.and_then(|p| p.runs_out_at), midnights: midnights(from, to, zone), noons }
     }
+}
+
+/// Burn-down samples over an arbitrary `[from, now]` span, splitting at resets.
+fn runs_window(samples: &[Sample], current: f64, from: i64, window_start: Option<i64>, now: i64) -> Vec<Vec<Sample>> {
+    let mut points: Vec<Sample> = samples.iter().filter(|s| s.at >= from && s.at < now).copied().collect();
+    points.sort_by_key(|s| s.at);
+    let mut break_at = None;
+    if let Some(start) = window_start.filter(|s| *s >= from && *s < now) {
+        let before = points.iter().filter(|s| s.at < start).copied();
+        let after = points.iter().filter(|s| s.at > start).copied();
+        points = before.chain(std::iter::once(Sample { at: start, remaining: 100. })).chain(after).collect();
+        break_at = Some(start);
+    }
+    points.push(Sample { at: now, remaining: current });
+    let mut out: Vec<Vec<Sample>> = Vec::new();
+    for point in points {
+        match out.last_mut() {
+            Some(run) if Some(point.at) != break_at && run.last().is_some_and(|last| point.remaining - last.remaining < RESET_RISE) => run.push(point),
+            _ => out.push(vec![point]),
+        }
+    }
+    out
+}
+
+/// A 5-hour or weekly quota burn-down chart with predicted trajectory.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BurnChart {
+    pub from: i64,
+    pub to: i64,
+    pub runs: Vec<Vec<Sample>>,
+    pub ahead: Vec<Sample>,
+    pub short: bool,
+    pub now: Sample,
+    pub runs_out: Option<i64>,
+    pub reset_at: Option<i64>,
+    pub left_at_reset: Option<f64>,
+    pub grid_lines: Vec<i64>,
+    pub labels: Vec<(i64, String)>,
+    pub is_five_hour: bool,
 }
 
 /// The last seven days of a weekly window, rolling: what was left over time,
@@ -1432,6 +1615,401 @@ pub fn login_label(account: &str, accounts: &[Account]) -> String {
     login_name(account, accounts)
 }
 
+// ---- Runway Studio: quota predictions, per-model token anatomy & quiet cost ----
+
+/// Categorical model palette (dark / light) so each model stays visually
+/// consistent between the stacked daily chart and the anatomy bars below.
+const MODEL_DARK: [u32; 8] = [0x0A84FF, 0xBF5AF2, 0x30D158, 0x5AC8FA, 0xFF9F0A, 0xFF375F, 0x5E5CE6, 0xFFD60A];
+const MODEL_LIGHT: [u32; 8] = [0x007AFF, 0xAF52DE, 0x28A745, 0x32ADE6, 0xFF9500, 0xFF2D55, 0x5856D6, 0xD4A100];
+
+pub fn model_colour(slot: usize, dark: bool) -> u32 {
+    let palette = if dark { MODEL_DARK } else { MODEL_LIGHT };
+    palette[slot % palette.len()]
+}
+
+/// One active quota bucket drawn as a forecast card at the top of Runway Studio.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunwayCard {
+    pub id: String,
+    pub account_id: String,
+    pub provider_title: String,
+    pub account_name: String,
+    pub meter: Meter,
+    pub rate_text: Option<String>,
+    pub urgent: bool,
+    pub healthy: bool,
+}
+
+/// An untouched 100% bucket shown as a compact pill under the runway cards.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunwayPill {
+    pub id: String,
+    pub label: String,
+    pub remaining: String,
+    pub tip: String,
+}
+
+/// The top Runway Studio forecast strip: active burn-down cards + untouched pills.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Runways {
+    pub cards: Vec<RunwayCard>,
+    pub pills: Vec<RunwayPill>,
+}
+
+/// Partition every account's quota windows into forecast runway cards (burning,
+/// tight, or primary weekly windows) and compact pills (untouched 100% buckets).
+pub fn runways_named<Tz: TimeZone>(accounts: &[Account], stats: Option<&Stats>, show_model_weeks: bool, now: i64, zone: &Tz, name: impl Fn(&str) -> String) -> Runways {
+    let mut provider_counts: HashMap<&str, usize> = HashMap::new();
+    for account in accounts {
+        *provider_counts.entry(account.provider_id()).or_default() += 1;
+    }
+    let mut all_cards: Vec<(u8, RunwayCard)> = Vec::new();
+    let mut pills: Vec<RunwayPill> = Vec::new();
+    for account in accounts {
+        let Some(u) = usage(account) else { continue };
+        let prov_base = name(account.provider_id());
+        let acct_name = account.name();
+        let prov = if provider_counts.get(account.provider_id()).copied().unwrap_or(0) > 1 {
+            format!("{prov_base} · {}", login_name(&account.id, accounts))
+        } else {
+            prov_base
+        };
+        let extra = if show_model_weeks { model_weeks(&u) } else { Vec::new() };
+        for window in main_windows(&u).into_iter().chain(extra) {
+            let samples = stats.map_or(&[][..], |s| s.samples(&account.id, &window.kind, Some(&window.title)));
+            let meter = Meter::new(window, samples, u.stale, now, zone);
+            let urgent = meter.remaining < 1. || meter.short || meter.verdict.as_ref().is_some_and(|v| matches!(v.tone, Tone::Out | Tone::Short));
+            let active_burn = meter.remaining < 99.5;
+            let primary_weekly = matches!(meter.kind.as_str(), "weekly");
+            let rate_text = meter.pace.as_ref().filter(|p| p.rate >= 0.05).map(|p| format!("-{}", p.rate_text(&meter.kind)));
+            let id = format!("{}:{}:{}", account.id, meter.kind, meter.title);
+            if urgent || active_burn || primary_weekly {
+                let rank = if urgent {
+                    0
+                } else if active_burn && meter.is_five_hour() {
+                    1
+                } else if active_burn {
+                    2
+                } else {
+                    3
+                };
+                let healthy = !urgent && meter.verdict.as_ref().is_some_and(|v| v.tone == Tone::Spare);
+                all_cards.push((
+                    rank,
+                    RunwayCard {
+                        id,
+                        account_id: account.id.clone(),
+                        provider_title: prov.clone(),
+                        account_name: acct_name.clone(),
+                        meter,
+                        rate_text,
+                        urgent,
+                        healthy,
+                    },
+                ));
+            } else {
+                pills.push(RunwayPill {
+                    id,
+                    label: format!("{prov} · {}", meter.title),
+                    remaining: percent(meter.remaining),
+                    tip: meter.tip,
+                });
+            }
+        }
+    }
+    // If every single bucket is at 100% (none active yet), promote the first up
+    // to 3 untouched buckets so the top forecast section is never blank.
+    if all_cards.is_empty() && !pills.is_empty() {
+        for account in accounts {
+            let Some(u) = usage(account) else { continue };
+            let prov = name(account.provider_id());
+            let acct_name = account.name();
+            for window in main_windows(&u).into_iter().take(3) {
+                let samples = stats.map_or(&[][..], |s| s.samples(&account.id, &window.kind, Some(&window.title)));
+                let meter = Meter::new(window, samples, u.stale, now, zone);
+                let id = format!("{}:{}:{}", account.id, meter.kind, meter.title);
+                pills.retain(|p| p.id != id);
+                all_cards.push((
+                    4,
+                    RunwayCard {
+                        id,
+                        account_id: account.id.clone(),
+                        provider_title: prov.clone(),
+                        account_name: acct_name.clone(),
+                        meter,
+                        rate_text: None,
+                        urgent: false,
+                        healthy: true,
+                    },
+                ));
+                if all_cards.len() >= 3 {
+                    break;
+                }
+            }
+            if all_cards.len() >= 3 {
+                break;
+            }
+        }
+    }
+    all_cards.sort_by_key(|(rank, _)| *rank);
+    Runways { cards: all_cards.into_iter().map(|(_, c)| c).collect(), pills }
+}
+
+/// One stacked bar segment for a model in a given hour or day slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelBar {
+    pub start: i64,
+    pub model: String,
+    pub tokens: i64,
+}
+
+/// Token chart stacked by model (today by hour, or 7/14 days by day).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelChart {
+    pub range: Range,
+    pub title: &'static str,
+    pub bars: Vec<ModelBar>,
+    pub start: i64,
+    pub end: i64,
+    pub slots: Vec<(i64, i64)>,
+    pub ticks: Vec<(i64, String)>,
+    pub now: Option<i64>,
+    /// Models that spent tokens in this chart, ordered by total tokens descending.
+    pub models: Vec<(String, i64)>,
+    pub value_ticks: Vec<i64>,
+    pub empty: Option<&'static str>,
+}
+
+impl ModelChart {
+    pub fn slot_at(&self, at: i64) -> Option<i64> {
+        self.slots.iter().find(|(start, length)| at >= *start && at < start + length).map(|(start, _)| *start)
+    }
+
+    pub fn slot_len(&self, slot: i64) -> Option<i64> {
+        self.slots.iter().find(|(start, _)| *start == slot).map(|(_, len)| *len)
+    }
+
+    pub fn bars_at(&self, slot: i64) -> Vec<&ModelBar> {
+        self.bars.iter().filter(|b| b.start == slot).collect()
+    }
+
+    pub fn slot_total(&self, slot: i64) -> i64 {
+        self.bars_at(slot).into_iter().fold(0i64, |s, b| s.saturating_add(b.tokens))
+    }
+
+    pub fn tallest(&self) -> i64 {
+        let mut sums: HashMap<i64, i64> = HashMap::new();
+        for bar in &self.bars {
+            let sum = sums.entry(bar.start).or_default();
+            *sum = sum.saturating_add(bar.tokens);
+        }
+        sums.into_values().max().unwrap_or(0)
+    }
+
+    pub fn model_index(&self, model: &str) -> usize {
+        self.models.iter().position(|(m, _)| m == model).unwrap_or(0)
+    }
+
+    pub fn slot_words<Tz: TimeZone>(&self, slot: i64, now: i64, zone: &Tz) -> String {
+        match self.range {
+            Range::Today => clock_words(slot, zone),
+            Range::Week => day_label(slot, now, zone),
+            Range::TwoWeeks => date_day_label(slot, now, zone),
+        }
+    }
+}
+
+pub fn range_bounds<Tz: TimeZone>(range: Range, now: i64, zone: &Tz) -> (i64, i64) {
+    let midnight = start_of_day(now, zone);
+    match range {
+        Range::Today => (midnight, day_start_after(midnight, 1, zone)),
+        Range::Week => (day_start_after(midnight, -6, zone), day_start_after(midnight, 1, zone)),
+        Range::TwoWeeks => (day_start_after(midnight, -13, zone), day_start_after(midnight, 1, zone)),
+    }
+}
+
+pub fn model_chart<Tz: TimeZone>(stats: &Stats, accounts: &[Account], range: Range, now: i64, zone: &Tz) -> ModelChart {
+    let ids: Vec<&str> = accounts.iter().map(|a| a.id.as_str()).collect();
+    let (start, end) = range_bounds(range, now, zone);
+    let title = match range {
+        Range::Today => "Tokens by hour",
+        Range::Week | Range::TwoWeeks => "Tokens by day",
+    };
+    let slots: Vec<(i64, i64)> = match range {
+        Range::Today => (0..)
+            .map(|h| start + h * HOUR)
+            .take_while(|s| *s < end)
+            .map(|s| hour_start(s, zone))
+            .fold(Vec::new(), |mut out: Vec<i64>, s| {
+                if out.last() != Some(&s) {
+                    out.push(s);
+                }
+                out
+            })
+            .into_iter()
+            .map(|s| (s, HOUR))
+            .collect(),
+        Range::Week => (0..7).map(|d| day_start_after(start, d, zone)).map(|s| (s, day_start_after(s, 1, zone) - s)).collect(),
+        Range::TwoWeeks => (0..14).map(|d| day_start_after(start, d, zone)).map(|s| (s, day_start_after(s, 1, zone) - s)).collect(),
+    };
+    let ticks = match range {
+        Range::Today => slots.iter().map(|(s, _)| *s).filter(|s| local(*s, zone).is_some_and(|d| d.hour() % 6 == 0 && d.minute() == 0)).map(|s| (s, clock_words(s, zone))).collect(),
+        Range::Week => slots.iter().map(|(s, _)| (*s, day_label(*s, now, zone))).collect(),
+        Range::TwoWeeks => slots
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 2 == 1 || *i == slots.len() - 1)
+            .map(|(_, (s, _))| (*s, date_day_label(*s, now, zone)))
+            .collect(),
+    };
+
+    let mut per_slot: HashMap<(i64, String), i64> = HashMap::new();
+    let mut totals: HashMap<String, i64> = HashMap::new();
+    for mt in &stats.models {
+        if !ids.contains(&mt.account_id.as_str()) {
+            continue;
+        }
+        for hour in &mt.hours {
+            let t = hour.total();
+            if t <= 0 || hour.start < start || hour.start >= end || (range == Range::Today && hour.start > now) {
+                continue;
+            }
+            let bucket = match range {
+                Range::Today => hour_start(hour.start, zone),
+                Range::Week | Range::TwoWeeks => start_of_day(hour.start, zone),
+            };
+            let entry = per_slot.entry((bucket, mt.model.clone())).or_default();
+            *entry = entry.saturating_add(t);
+            let msum = totals.entry(mt.model.clone()).or_default();
+            *msum = msum.saturating_add(t);
+        }
+    }
+    let mut models: Vec<(String, i64)> = totals.into_iter().collect();
+    models.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let order: HashMap<&str, usize> = models.iter().enumerate().map(|(i, (m, _))| (m.as_str(), i)).collect();
+    let mut bars: Vec<ModelBar> = per_slot.into_iter().map(|((start, model), tokens)| ModelBar { start, model, tokens }).collect();
+    bars.sort_by(|a, b| (a.start, order.get(a.model.as_str()).copied().unwrap_or(usize::MAX)).cmp(&(b.start, order.get(b.model.as_str()).copied().unwrap_or(usize::MAX))));
+
+    let empty = bars.is_empty().then_some(if stats.ready { "Nothing spent yet" } else { "Reading the transcripts…" });
+    let mut out = ModelChart { range, title, bars, start, end, slots, ticks, now: (range == Range::Today).then_some(now), models, value_ticks: Vec::new(), empty };
+    out.value_ticks = value_ticks(out.tallest(), 3);
+    out
+}
+
+/// Reference API-equivalent pricing ($ per 1M tokens: input, output, cache_read, cache_write).
+/// Subscription plans (Codex / Claude Max / Antigravity) are flat-rate; this is
+/// shown only in the quiet collapsible total-value pill as an estimate.
+pub fn est_cost_usd(model: &str, input: i64, output: i64, cache_read: i64, cache_write: i64) -> f64 {
+    let lower = model.to_ascii_lowercase();
+    let (ri, ro, rcr, rcw) = if lower.contains("opus") {
+        (15.0, 75.0, 1.5, 18.75)
+    } else if lower.contains("haiku") || lower.contains("flash") || lower.contains("mini") || lower.contains("luna") {
+        (0.8, 4.0, 0.08, 1.0)
+    } else if lower.contains("gpt-6.2") {
+        (3.0, 12.0, 0.30, 3.75)
+    } else if lower.contains("sonnet") || lower.contains("claude") {
+        (3.0, 15.0, 0.30, 3.75)
+    } else {
+        // Default frontier tier (gpt-6.1-sol, chatgpt-web/gpt-6-sol, etc.)
+        (2.5, 10.0, 0.25, 3.125)
+    };
+    (input as f64 * ri + output as f64 * ro + cache_read as f64 * rcr + cache_write as f64 * rcw) / 1_000_000.
+}
+
+pub fn format_usd(amount: f64) -> String {
+    if amount >= 100. {
+        format!("${amount:.0}")
+    } else if amount >= 10. {
+        format!("${amount:.2}")
+    } else {
+        format!("${amount:.2}")
+    }
+}
+
+pub fn format_usd_exact(amount: f64) -> String {
+    format!("${amount:.2}")
+}
+
+/// One model's token anatomy row (Fresh input / Cache read / Output + share).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelBreakdown {
+    pub model: String,
+    pub input: i64,
+    pub output: i64,
+    pub cache_read: i64,
+    pub cache_write: i64,
+    pub total: i64,
+    pub share_pct: f64,
+    pub cache_pct: Option<f64>,
+    pub est_usd: f64,
+    pub zero_cache_bridge: bool,
+}
+
+/// Per-model token breakdown in `[from, to)`, sorted by total tokens descending.
+pub fn model_breakdowns(stats: &Stats, accounts: &[Account], from: i64, to: i64) -> Vec<ModelBreakdown> {
+    let ids: Vec<&str> = accounts.iter().map(|a| a.id.as_str()).collect();
+    let mut by_model: HashMap<String, Hour> = HashMap::new();
+    for mt in &stats.models {
+        if !ids.contains(&mt.account_id.as_str()) {
+            continue;
+        }
+        for hour in &mt.hours {
+            if hour.start >= from && hour.start < to && hour.total() > 0 {
+                let entry = by_model.entry(mt.model.clone()).or_default();
+                *entry = entry.plus(hour);
+            }
+        }
+    }
+    let grand: i64 = by_model.values().fold(0i64, |s, h| s.saturating_add(h.total()));
+    let mut out: Vec<ModelBreakdown> = by_model
+        .into_iter()
+        .map(|(model, h)| {
+            let total = h.total();
+            let denom = h.input.saturating_add(h.cache_read).saturating_add(h.cache_write);
+            let cache_pct = (denom > 0).then(|| h.cache_read as f64 / denom as f64 * 100.);
+            let zero_cache_bridge = model.starts_with("chatgpt-web/") && h.cache_read == 0 && h.input > 0;
+            ModelBreakdown {
+                est_usd: est_cost_usd(&model, h.input, h.output, h.cache_read, h.cache_write),
+                model,
+                input: h.input,
+                output: h.output,
+                cache_read: h.cache_read,
+                cache_write: h.cache_write,
+                total,
+                share_pct: if grand > 0 { total as f64 / grand as f64 * 100. } else { 0. },
+                cache_pct,
+                zero_cache_bridge,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.model.cmp(&b.model)));
+    out
+}
+
+/// Quiet collapsible API-equivalent spend summary for the Runway Studio header pill.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CostSummary {
+    pub range_usd: f64,
+    pub today_usd: f64,
+    pub daily_avg_usd: f64,
+    pub days: i64,
+    pub has_zero_cache_bridge: bool,
+    pub by_model: Vec<(String, f64)>,
+}
+
+pub fn cost_summary<Tz: TimeZone>(stats: &Stats, accounts: &[Account], range: Range, now: i64, zone: &Tz) -> CostSummary {
+    let (from, to) = range_bounds(range, now, zone);
+    let rows = model_breakdowns(stats, accounts, from, to);
+    let range_usd: f64 = rows.iter().map(|r| r.est_usd).sum();
+    let today_rows = model_breakdowns(stats, accounts, start_of_day(now, zone), now + 1000);
+    let today_usd: f64 = today_rows.iter().map(|r| r.est_usd).sum();
+    let days = range.days().max(1);
+    let has_zero_cache_bridge = rows.iter().any(|r| r.zero_cache_bridge);
+    let mut by_model: Vec<(String, f64)> = rows.into_iter().map(|r| (r.model, r.est_usd)).collect();
+    by_model.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    CostSummary { range_usd, today_usd, daily_avg_usd: range_usd / days as f64, days, has_zero_cache_bridge, by_model }
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -1460,7 +2038,7 @@ mod tests {
     }
 
     fn stats(tokens: Vec<(&str, Vec<Hour>)>) -> Stats {
-        Stats { ready: true, tokens: tokens.into_iter().map(|(id, hours)| AccountTokens { account_id: id.into(), hours }).collect(), limits: vec![] }
+        Stats { ready: true, tokens: tokens.into_iter().map(|(id, hours)| AccountTokens { account_id: id.into(), hours }).collect(), models: vec![], limits: vec![] }
     }
 
     fn window(kind: &str, title: &str, left: f64, resets_at: Option<i64>) -> Window {
@@ -2120,5 +2698,103 @@ mod tests {
         assert!(lines.contains(&"new@example.com: nothing known".to_string()));
         assert!(lines.contains(&"alex+4@example.com, limit reached: 5-hour 0%, Weekly 31%".to_string()));
         assert_eq!(lines.last().map(String::as_str), Some("Usage from Token Stats at 11:15 am"));
+    }
+
+    #[test]
+    fn antigravity_five_hour_and_weekly_burn_charts_predict_reset_and_run_out() {
+        let z = zone();
+        let now = at(10, 0);
+        // Antigravity Gemini 5-hour: started 2h ago at 100%, now 91%, resets in 3h (1 pm).
+        let w5 = window("model_five_hour", "Gemini Models · 5h", 91., Some(now + 3 * HOUR));
+        let samples5 = [Sample { at: now - 2 * HOUR, remaining: 100. }, Sample { at: now - HOUR, remaining: 95.5 }];
+        let m5 = Meter::new(&w5, &samples5, false, now, &z);
+        assert!(m5.has_burn_chart());
+        assert_eq!(m5.verdict.as_ref().map(|v| v.tone), Some(Tone::Spare));
+        assert!(m5.verdict.as_ref().unwrap().text.contains("Lasts to 1 pm"));
+        let b5 = m5.burn_chart(now, &z);
+        assert!(b5.is_five_hour);
+        assert!(!b5.short);
+        assert_eq!(b5.ahead.len(), 2);
+        assert!((b5.left_at_reset.unwrap() - 77.5).abs() < 0.5);
+
+        // Antigravity Gemini weekly: 97% left 2 days in, resets in 5 days -> ~90% goes unused.
+        let ww = window("model_weekly", "Gemini Models · week", 97., Some(now + 5 * DAY));
+        let mw = Meter::new(&ww, &[], false, now, &z);
+        assert!(mw.has_burn_chart());
+        assert_eq!(mw.verdict.as_ref().map(|v| v.tone), Some(Tone::Spare));
+        assert!(mw.verdict.as_ref().unwrap().text.contains("will go unused"));
+    }
+
+    #[test]
+    fn runways_separate_active_cards_from_untouched_pills() {
+        let z = zone();
+        let now = at(10, 0);
+        let accounts = vec![
+            Account {
+                id: "codex-main".into(),
+                provider: "codex".into(),
+                title: "Codex".into(),
+                usage: Some(json!({ "windows": [{ "kind": "weekly", "title": "Weekly", "remainingPercent": 9, "resetsAt": iso_time(now + DAY) }] })),
+                ..Default::default()
+            },
+            Account {
+                id: "antigravity-main".into(),
+                provider: "antigravity".into(),
+                title: "Antigravity".into(),
+                usage: Some(json!({ "windows": [
+                    { "kind": "model_five_hour", "title": "Gemini Models · 5h", "remainingPercent": 91, "resetsAt": iso_time(now + 3 * HOUR) },
+                    { "kind": "model_five_hour", "title": "Claude and GPT · 5h", "remainingPercent": 100 }
+                ] })),
+                ..Default::default()
+            },
+        ];
+        let r = runways_named(&accounts, None, true, now, &z, provider_title);
+        assert_eq!(r.cards.len(), 2);
+        assert_eq!(r.cards[0].account_id, "codex-main", "urgent window sorted first");
+        assert!(r.cards[0].urgent);
+        assert_eq!(r.cards[1].meter.title, "Gemini Models · 5h");
+        assert_eq!(r.pills.len(), 1);
+        assert!(r.pills[0].label.contains("Claude and GPT · 5h"));
+    }
+
+    #[test]
+    fn model_chart_breakdowns_and_quiet_cost_summary_decode_and_filter_by_day() {
+        let z = zone();
+        let now = at(14, 0);
+        let accounts = vec![Account { id: "codex-main".into(), provider: "codex".into(), title: "Codex".into(), ..Default::default() }];
+        let s = Stats::decode(&json!({
+            "ready": true,
+            "tokens": [{ "accountId": "codex-main", "hours": [
+                [at_on(28, 10, 0), 1_000_000, 100_000, 9_000_000, 0],
+                [at_on(29, 10, 0), 2_000_000, 50_000, 0, 0]
+            ] }],
+            "models": [
+                { "accountId": "codex-main", "model": "gpt-6.1-sol", "hours": [[at_on(28, 10, 0), 1_000_000, 100_000, 9_000_000, 0]] },
+                { "accountId": "codex-main", "model": "chatgpt-web/gpt-6-sol", "hours": [[at_on(29, 10, 0), 2_000_000, 50_000, 0, 0]] }
+            ],
+            "limits": []
+        }));
+        let mc = model_chart(&s, &accounts, Range::Week, now, &z);
+        assert_eq!(mc.models.len(), 2);
+        assert_eq!(mc.models[0].0, "gpt-6.1-sol", "sorted by total tokens descending");
+        assert_eq!(mc.bars.len(), 2);
+
+        // Full week breakdown
+        let (from, to) = range_bounds(Range::Week, now, &z);
+        let all = model_breakdowns(&s, &accounts, from, to);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].model, "gpt-6.1-sol");
+        assert!((all[0].cache_pct.unwrap() - 90.0).abs() < 0.1);
+        assert!(all[1].zero_cache_bridge);
+
+        // Single-day filter (today only -> only chatgpt-web/gpt-6-sol)
+        let today_start = start_of_day(now, &z);
+        let only_today = model_breakdowns(&s, &accounts, today_start, day_start_after(today_start, 1, &z));
+        assert_eq!(only_today.len(), 1);
+        assert_eq!(only_today[0].model, "chatgpt-web/gpt-6-sol");
+
+        let cost = cost_summary(&s, &accounts, Range::Week, now, &z);
+        assert!(cost.range_usd > cost.today_usd && cost.today_usd > 0.);
+        assert!(cost.has_zero_cache_bridge);
     }
 }

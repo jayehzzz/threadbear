@@ -275,18 +275,49 @@ test('usage.stats: the shape, days filtering both, and bad days', async () => {
   const history = new UsageHistory({ dataDir: s.data, clock: s.clock, log: nullLogger });
   history.observe('claude-a', usage(80, 50));
   const m = usageStatsMethods({ tally, history, clock: s.clock })['usage.stats'];
-  const all = m({}) as { generatedAt: string; ready: boolean; tokens: unknown; limits: unknown };
+  const all = m({}) as { generatedAt: string; ready: boolean; tokens: unknown; models: unknown; limits: unknown };
   assert.equal(all.generatedAt, new Date(NOW).toISOString());
   assert.equal(all.ready, true);
   assert.deepEqual(all.tokens, [{ accountId: 'claude-a', hours: [[H('2026-10-25T10:00:00Z'), 5, 0, 0, 0], [H('2026-10-29T10:00:00Z'), 1, 2, 0, 0]] }]);
+  assert.deepEqual(all.models, [{ accountId: 'claude-a', model: 'claude-x', hours: [[H('2026-10-25T10:00:00Z'), 5, 0, 0, 0], [H('2026-10-29T10:00:00Z'), 1, 2, 0, 0]] }]);
   assert.deepEqual(all.limits, [
     { accountId: 'claude-a', kind: 'five_hour', samples: [[NOW, 80]] },
     { accountId: 'claude-a', kind: 'weekly', samples: [[NOW, 50]] },
     { accountId: 'claude-a', kind: 'weekly_model', title: 'Weekly Fable', samples: [[NOW, 50]] },
   ]);
-  const one = m({ days: 1 }) as { tokens: { hours: unknown[] }[] };
+  const one = m({ days: 1 }) as { tokens: { hours: unknown[] }[]; models: { hours: unknown[] }[] };
   assert.equal(one.tokens[0].hours.length, 1);
+  assert.equal(one.models[0].hours.length, 1);
   for (const days of [0, 15, 2.5, '3']) {
     assert.throws(() => m({ days }), (e: unknown) => e instanceof RpcError && e.code === -32602);
   }
+});
+
+test('tally: Codex tracks model switches across turn_context and survives restart', async () => {
+  const s = setup();
+  const f = path.join(s.codexDir, 'sessions', '2026', '10', '29', 'rollout-models.jsonl');
+  fs.writeFileSync(
+    f,
+    [
+      JSON.stringify({ timestamp: '2026-10-29T09:00:00Z', type: 'turn_context', payload: { model: 'gpt-6.1-sol' } }),
+      tokenCount('2026-10-29T09:10:00Z', { input: 1000, cached: 600, output: 50 }),
+      JSON.stringify({ timestamp: '2026-10-29T10:00:00Z', type: 'turn_context', payload: { model: 'gpt-6.2-sol' } }),
+      tokenCount('2026-10-29T10:10:00Z', { input: 3000, cached: 2500, output: 80 }),
+    ].join('\n') + '\n',
+  );
+  const t1 = s.make();
+  await t1.pass();
+  await t1.flushed();
+  assert.deepEqual(t1.modelRows(0), [
+    { accountId: 'codex-a', model: 'gpt-6.1-sol', hours: [[H('2026-10-29T09:00:00Z'), 400, 50, 600, 0]] },
+    { accountId: 'codex-a', model: 'gpt-6.2-sol', hours: [[H('2026-10-29T10:00:00Z'), 100, 30, 1900, 0]] },
+  ]);
+  // After restart, an appended token_count keeps the remembered model.
+  fs.appendFileSync(f, tokenCount('2026-10-29T10:20:00Z', { input: 3200, cached: 2600, output: 90 }) + '\n');
+  const t2 = s.make();
+  await t2.pass();
+  assert.deepEqual(t2.modelRows(0), [
+    { accountId: 'codex-a', model: 'gpt-6.1-sol', hours: [[H('2026-10-29T09:00:00Z'), 400, 50, 600, 0]] },
+    { accountId: 'codex-a', model: 'gpt-6.2-sol', hours: [[H('2026-10-29T10:00:00Z'), 200, 40, 2000, 0]] },
+  ]);
 });

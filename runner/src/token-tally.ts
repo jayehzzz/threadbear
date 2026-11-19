@@ -38,24 +38,29 @@ const IDS_QUIET_MS = HOUR_MS;
 export type Counts = [number, number, number, number];
 // [startMs, input, output, cacheRead, cacheWrite]
 export type HourRow = [number, number, number, number, number];
+export type ModelTokens = { accountId: string; model: string; hours: HourRow[] };
 
 type Cursor = {
   account: string;
   size: number;
   mtimeMs: number;
   offset: number; // the end of the last whole line read
-  // Claude: the newest message ids, with what each has counted so far and
-  // the hour it went into.
-  ids?: [string, number, ...Counts][];
+  // Claude: the newest message ids, with what each has counted so far, the
+  // hour and model it went into.
+  ids?: [string, number, string, ...Counts][];
   // Codex: the last total_token_usage seen [input, cached, cacheWrite, output].
   prev?: Counts;
+  // Codex: the last model named in a turn_context event.
+  model?: string;
 };
 
 type TallyFile = {
-  version: 1;
+  version: 2;
   ready: boolean;
   // accountId -> [startMs, ...Counts][]
   hours: Record<string, HourRow[]>;
+  // accountId -> model -> [startMs, ...Counts][]
+  models: Record<string, Record<string, HourRow[]>>;
   files: Record<string, Cursor>;
 };
 
@@ -64,9 +69,10 @@ type TallyFile = {
 // each line are looked at. Claude Code writes `"type":"assistant"` after the
 // message, near the end of the line; Codex writes the payload's type near
 // the start. Both ends are checked, in case the order changes.
-const CLAUDE_MARKER = Buffer.from('"type":"assistant"');
-const CODEX_MARKER = Buffer.from('"token_count"');
+const CLAUDE_MARKERS = [Buffer.from('"type":"assistant"')];
+const CODEX_MARKERS = [Buffer.from('"token_count"'), Buffer.from('"turn_context"')];
 const LINE_END_BYTES = 1024;
+const UNKNOWN_MODEL = 'unknown';
 
 export type TallyAccount = Pick<Account, 'id' | 'provider' | 'configDir'>;
 
@@ -76,6 +82,7 @@ export class TokenTally {
   private log: Logger;
   private accounts: () => TallyAccount[];
   private hours = new Map<string, Map<number, Counts>>();
+  private modelHours = new Map<string, Map<string, Map<number, Counts>>>();
   private cursors = new Map<string, Cursor>();
   private ready = false;
   private timer?: TimerHandle;
@@ -94,13 +101,24 @@ export class TokenTally {
     this.log = o.log;
     this.accounts = o.accounts;
     const saved = readJsonSync<TallyFile>(this.file);
-    if (saved?.version === 1) {
+    if (saved?.version === 2) {
       this.ready = saved.ready === true;
       for (const [id, rows] of Object.entries(saved.hours ?? {})) {
         if (!Array.isArray(rows)) continue;
         const m = new Map<number, Counts>();
         for (const r of rows) if (Array.isArray(r) && r.length === 5) m.set(r[0], [r[1], r[2], r[3], r[4]]);
         this.hours.set(id, m);
+      }
+      for (const [id, byModel] of Object.entries(saved.models ?? {})) {
+        if (!byModel || typeof byModel !== 'object') continue;
+        const models = new Map<string, Map<number, Counts>>();
+        for (const [model, rows] of Object.entries(byModel)) {
+          if (!Array.isArray(rows)) continue;
+          const m = new Map<number, Counts>();
+          for (const r of rows) if (Array.isArray(r) && r.length === 5) m.set(r[0], [r[1], r[2], r[3], r[4]]);
+          if (m.size) models.set(model, m);
+        }
+        if (models.size) this.modelHours.set(id, models);
       }
       for (const [key, c] of Object.entries(saved.files ?? {})) {
         if (c && typeof c.offset === 'number' && typeof c.account === 'string') this.cursors.set(key, c);
@@ -142,6 +160,21 @@ export class TokenTally {
         .sort((a, b) => a[0] - b[0])
         .map(([start, c]) => [start, ...c] as HourRow);
       out.push({ accountId, hours });
+    }
+    return out;
+  }
+
+  // The hours since `since`, per account and model, oldest first.
+  modelRows(since: number): ModelTokens[] {
+    const out: ModelTokens[] = [];
+    for (const [accountId, byModel] of this.modelHours) {
+      for (const [model, m] of [...byModel.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+        const hours = [...m.entries()]
+          .filter(([start]) => start + HOUR_MS > since)
+          .sort((a, b) => a[0] - b[0])
+          .map(([start, c]) => [start, ...c] as HourRow);
+        if (hours.length) out.push({ accountId, model, hours });
+      }
     }
     return out;
   }
@@ -222,19 +255,19 @@ export class TokenTally {
       c = { account: account.id, size: 0, mtimeMs: 0, offset: 0 };
     }
     const cursor = c;
-    const add = (at: number, counts: Counts): number | undefined => {
+    const add = (at: number, counts: Counts, model: string): number | undefined => {
       if (!Number.isFinite(at) || at < keepFrom) return undefined;
       const hour = Math.floor(at / HOUR_MS) * HOUR_MS;
-      this.addTo(account.id, hour, counts);
+      this.addTo(account.id, hour, counts, model);
       return hour;
     };
     const onLine =
       account.provider === 'codex'
         ? (line: Buffer) => codexLine(line, cursor, add)
-        : (line: Buffer) => claudeLine(line, cursor, add, (hour, counts) => this.addTo(account.id, hour, counts));
-    const marker = account.provider === 'codex' ? CODEX_MARKER : CLAUDE_MARKER;
+        : (line: Buffer) => claudeLine(line, cursor, add, (hour, counts, model) => this.addTo(account.id, hour, counts, model));
+    const markers = account.provider === 'codex' ? CODEX_MARKERS : CLAUDE_MARKERS;
     try {
-      cursor.offset = await readLines(file.path, cursor.offset, file.size, marker, onLine);
+      cursor.offset = await readLines(file.path, cursor.offset, file.size, markers, onLine);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code !== 'ENOENT') this.log.warn('token tally: could not read a transcript', { file: file.path, error: String(err) });
@@ -246,11 +279,19 @@ export class TokenTally {
     this.dirty = true;
   }
 
-  private addTo(accountId: string, hour: number, counts: Counts): void {
+  private addTo(accountId: string, hour: number, counts: Counts, model: string): void {
     let m = this.hours.get(accountId);
     if (!m) this.hours.set(accountId, (m = new Map()));
     const have = m.get(hour) ?? [0, 0, 0, 0];
     m.set(hour, [have[0] + counts[0], have[1] + counts[1], have[2] + counts[2], have[3] + counts[3]]);
+
+    const cleanModel = model.trim() || UNKNOWN_MODEL;
+    let byModel = this.modelHours.get(accountId);
+    if (!byModel) this.modelHours.set(accountId, (byModel = new Map()));
+    let mh = byModel.get(cleanModel);
+    if (!mh) byModel.set(cleanModel, (mh = new Map()));
+    const mhave = mh.get(hour) ?? [0, 0, 0, 0];
+    mh.set(hour, [mhave[0] + counts[0], mhave[1] + counts[1], mhave[2] + counts[2], mhave[3] + counts[3]]);
   }
 
   private prune(keepFrom: number): void {
@@ -262,6 +303,18 @@ export class TokenTally {
         }
       }
       if (m.size === 0) this.hours.delete(id);
+    }
+    for (const [id, byModel] of this.modelHours) {
+      for (const [model, m] of byModel) {
+        for (const hour of m.keys()) {
+          if (hour + HOUR_MS <= keepFrom) {
+            m.delete(hour);
+            this.dirty = true;
+          }
+        }
+        if (m.size === 0) byModel.delete(model);
+      }
+      if (byModel.size === 0) this.modelHours.delete(id);
     }
   }
 
@@ -278,9 +331,15 @@ export class TokenTally {
     const wall = Date.now();
     for (const c of this.cursors.values()) if (c.ids && wall - c.mtimeMs > IDS_QUIET_MS) delete c.ids;
     const doc: TallyFile = {
-      version: 1,
+      version: 2,
       ready: this.ready,
       hours: Object.fromEntries([...this.hours].map(([id, m]) => [id, [...m].sort((a, b) => a[0] - b[0]).map(([h, c]) => [h, ...c] as HourRow)])),
+      models: Object.fromEntries(
+        [...this.modelHours].map(([id, byModel]) => [
+          id,
+          Object.fromEntries([...byModel].map(([model, m]) => [model, [...m].sort((a, b) => a[0] - b[0]).map(([h, c]) => [h, ...c] as HourRow)])),
+        ]),
+      ),
       files: Object.fromEntries(this.cursors),
     };
     const data = JSON.stringify(doc) + '\n';
@@ -348,9 +407,9 @@ async function* walkJsonl(dir: string, seen = new Set<string>()): AsyncGenerator
 }
 
 // Reads `file` from `offset` to `size`, calling `onLine` for each whole line
-// with `marker` in it. Returns the offset after the last whole line, so a
-// line still being written is read next time.
-export async function readLines(file: string, offset: number, size: number, marker: Buffer, onLine: (line: Buffer) => void): Promise<number> {
+// with any of `markers` in it. Returns the offset after the last whole line,
+// so a line still being written is read next time.
+export async function readLines(file: string, offset: number, size: number, markers: Buffer[], onLine: (line: Buffer) => void): Promise<number> {
   if (offset >= size) return offset;
   const fh = await fs.promises.open(file, 'r');
   try {
@@ -368,7 +427,7 @@ export async function readLines(file: string, offset: number, size: number, mark
         carry = Buffer.from(data);
         continue;
       }
-      scan(data, lastNl + 1, marker, onLine);
+      scan(data, lastNl + 1, markers, onLine);
       start += lastNl + 1;
       carry = lastNl + 1 < data.length ? Buffer.from(data.subarray(lastNl + 1)) : undefined;
       await new Promise((r) => setImmediate(r));
@@ -379,19 +438,24 @@ export async function readLines(file: string, offset: number, size: number, mark
   }
 }
 
-// Hands over each line with the marker near either end, so lines without
-// it (most of a transcript: tool results, user turns) are never parsed.
-function scan(data: Buffer, end: number, marker: Buffer, onLine: (line: Buffer) => void): void {
+// Hands over each line with any marker near either end, so lines without
+// them (most of a transcript: tool results, user turns) are never parsed.
+function scan(data: Buffer, end: number, markers: Buffer[], onLine: (line: Buffer) => void): void {
   let start = 0;
   while (start < end) {
     let lineEnd = data.indexOf(10, start);
     if (lineEnd < 0 || lineEnd > end) lineEnd = end;
     const len = lineEnd - start;
-    if (len >= marker.length) {
-      const head = data.subarray(start, start + Math.min(len, LINE_END_BYTES));
-      const tail = len > LINE_END_BYTES ? data.subarray(lineEnd - LINE_END_BYTES, lineEnd) : undefined;
-      if (head.indexOf(marker) >= 0 || (tail && tail.indexOf(marker) >= 0)) onLine(data.subarray(start, lineEnd));
+    const head = data.subarray(start, start + Math.min(len, LINE_END_BYTES));
+    const tail = len > LINE_END_BYTES ? data.subarray(lineEnd - LINE_END_BYTES, lineEnd) : undefined;
+    let hit = false;
+    for (const marker of markers) {
+      if (len >= marker.length && (head.indexOf(marker) >= 0 || (tail && tail.indexOf(marker) >= 0))) {
+        hit = true;
+        break;
+      }
     }
+    if (hit) onLine(data.subarray(start, lineEnd));
     start = lineEnd + 1;
   }
 }
@@ -411,38 +475,50 @@ function parse(line: Buffer): Record<string, unknown> | undefined {
 
 // An assistant line: counts its usage, or only its growth if the same
 // message was counted from an earlier line.
-function claudeLine(line: Buffer, c: Cursor, add: (at: number, counts: Counts) => number | undefined, addAt: (hour: number, counts: Counts) => void): void {
+function claudeLine(
+  line: Buffer,
+  c: Cursor,
+  add: (at: number, counts: Counts, model: string) => number | undefined,
+  addAt: (hour: number, counts: Counts, model: string) => void,
+): void {
   const entry = parse(line);
   if (!entry || entry.type !== 'assistant') return;
   const message = entry.message as Record<string, unknown> | undefined;
   const usage = message?.usage as Record<string, unknown> | undefined;
   if (!usage || typeof entry.timestamp !== 'string') return;
+  const model = typeof message?.model === 'string' && message.model.trim() ? message.model.trim() : UNKNOWN_MODEL;
   const counts: Counts = [num(usage.input_tokens), num(usage.output_tokens), num(usage.cache_read_input_tokens), num(usage.cache_creation_input_tokens)];
   const id = typeof message?.id === 'string' ? message.id : undefined;
   const ids = (c.ids ??= []);
   const i = id ? ids.findIndex((x) => x[0] === id) : -1;
   if (i >= 0) {
-    const [, hour, ...had] = ids[i];
+    const [, hour, prevModel, ...had] = ids[i];
+    const usedModel = prevModel || model;
     const growth: Counts = [Math.max(0, counts[0] - had[0]), Math.max(0, counts[1] - had[1]), Math.max(0, counts[2] - had[2]), Math.max(0, counts[3] - had[3])];
     if (growth.some((g) => g > 0)) {
-      addAt(hour, growth);
-      ids[i] = [id!, hour, Math.max(counts[0], had[0]), Math.max(counts[1], had[1]), Math.max(counts[2], had[2]), Math.max(counts[3], had[3])];
+      addAt(hour, growth, usedModel);
+      ids[i] = [id!, hour, usedModel, Math.max(counts[0], had[0]), Math.max(counts[1], had[1]), Math.max(counts[2], had[2]), Math.max(counts[3], had[3])];
     }
     return;
   }
-  const hour = add(Date.parse(entry.timestamp), counts);
+  const hour = add(Date.parse(entry.timestamp), counts, model);
   if (hour === undefined || !id) return;
-  ids.push([id, hour, ...counts]);
+  ids.push([id, hour, model, ...counts]);
   if (ids.length > KEEP_IDS) ids.splice(0, ids.length - KEEP_IDS);
 }
 
-// A token_count event: its total less the last one. Codex's input_tokens
-// includes the cached input, which is counted as cacheRead instead.
-function codexLine(line: Buffer, c: Cursor, add: (at: number, counts: Counts) => number | undefined): void {
+// A turn_context event records the active model; a token_count event counts
+// its total less the last one. Codex's input_tokens includes the cached input,
+// which is counted as cacheRead instead.
+function codexLine(line: Buffer, c: Cursor, add: (at: number, counts: Counts, model: string) => number | undefined): void {
   const root = parse(line);
-  if (!root || root.type !== 'event_msg') return;
+  if (!root) return;
   const payload = root.payload as Record<string, unknown> | undefined;
-  if (payload?.type !== 'token_count') return;
+  if (root.type === 'turn_context') {
+    if (typeof payload?.model === 'string' && payload.model.trim()) c.model = payload.model.trim();
+    return;
+  }
+  if (root.type !== 'event_msg' || payload?.type !== 'token_count') return;
   const total = (payload.info as Record<string, unknown> | null | undefined)?.total_token_usage as Record<string, unknown> | undefined;
   if (!total || typeof root.timestamp !== 'string') return;
   const now: Counts = [num(total.input_tokens), num(total.cached_input_tokens), num(total.cache_write_input_tokens), num(total.output_tokens)];
@@ -450,5 +526,5 @@ function codexLine(line: Buffer, c: Cursor, add: (at: number, counts: Counts) =>
   const d = now.map((v, i) => Math.max(0, v - prev[i])) as Counts;
   c.prev = now;
   if (d.every((v) => v === 0)) return;
-  add(Date.parse(root.timestamp), [Math.max(0, d[0] - d[1]), d[3], d[1], d[2]]);
+  add(Date.parse(root.timestamp), [Math.max(0, d[0] - d[1]), d[3], d[1], d[2]], c.model || UNKNOWN_MODEL);
 }

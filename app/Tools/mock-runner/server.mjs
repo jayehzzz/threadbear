@@ -172,30 +172,44 @@ function mockUsageStats(days) {
   const since = now - days * 24 * HOUR;
   const firstHour = Math.floor(since / HOUR) * HOUR;
   const tokens = [];
+  const models = [];
   const limits = [];
   for (const [i, a] of accounts.entries()) {
     const pace = tokenPace[a.id] ?? 0.2;
     const rand = seeded(17 + i * 101);
     const hours = [];
-    for (let h = firstHour; h <= now; h += HOUR) {
-      const local = new Date(h).getHours();
-      // A working day: nothing from 1am to 7am, building to mid-afternoon.
-      const shape = local < 7 && local >= 1 ? 0 : Math.max(0, Math.sin(((local - 7 + 24) % 24) / 18 * Math.PI));
-      const busy = shape * pace * (0.4 + rand() * 1.2);
-      if (busy < 0.02) continue;
-      const total = Math.round(busy * 28_000_000);
-      // Mostly cache reads, as real Claude and Codex turns are.
-      const cacheRead = Math.round(total * 0.94);
-      const cacheWrite = a.provider === 'codex' ? 0 : Math.round(total * 0.04);
-      const output = Math.round(total * 0.006);
-      hours.push([h, total - cacheRead - cacheWrite - output, output, cacheRead, cacheWrite]);
+    const byModel = new Map();
+    const modelNames = a.provider === 'codex'
+      ? ['gpt-6.1-sol', 'gpt-6.2-sol', 'chatgpt-web/gpt-6-sol']
+      : a.provider === 'claude'
+        ? ['claude-opus-5-5', 'claude-sonnet-5-5']
+        : [];
+    if (modelNames.length) {
+      for (let h = firstHour; h <= now; h += HOUR) {
+        const local = new Date(h).getHours();
+        // A working day: nothing from 1am to 7am, building to mid-afternoon.
+        const shape = local < 7 && local >= 1 ? 0 : Math.max(0, Math.sin(((local - 7 + 24) % 24) / 18 * Math.PI));
+        const busy = shape * pace * (0.4 + rand() * 1.2);
+        if (busy < 0.02) continue;
+        const total = Math.round(busy * 28_000_000);
+        // Mostly cache reads, as real Claude and Codex turns are.
+        const cacheRead = Math.round(total * 0.94);
+        const cacheWrite = a.provider === 'codex' ? 0 : Math.round(total * 0.04);
+        const output = Math.round(total * 0.006);
+        const row = [h, total - cacheRead - cacheWrite - output, output, cacheRead, cacheWrite];
+        hours.push(row);
+        const pick = modelNames[Math.floor(rand() * modelNames.length)];
+        if (!byModel.has(pick)) byModel.set(pick, []);
+        byModel.get(pick).push(row);
+      }
+      tokens.push({ accountId: a.id, hours });
+      for (const [model, mhours] of byModel) models.push({ accountId: a.id, model, hours: mhours });
     }
-    tokens.push({ accountId: a.id, hours });
-    // A model's own week ("Weekly Fable") is charted too, under its title.
-    const charted = (a.usage?.windows ?? []).filter((x) => ['weekly', 'five_hour', 'weekly_model'].includes(x.kind));
+    // A model's own week ("Weekly Fable") and Antigravity buckets are charted too.
+    const charted = (a.usage?.windows ?? []).filter((x) => ['weekly', 'five_hour', 'weekly_model', 'model_five_hour', 'model_weekly'].includes(x.kind));
     for (const w of charted) {
       const kind = w.kind;
-      const week = kind !== 'five_hour';
+      const week = kind !== 'five_hour' && kind !== 'model_five_hour';
       // A week with no reset time yet reset 20 hours ago and hasn't been used.
       if (!w?.resetsAt && !week) continue;
       const length = (week ? 168 : 5) * HOUR;
@@ -218,12 +232,13 @@ function mockUsageStats(days) {
         end = start - 1;
         endPct = week ? 20 + rand() * 40 : 10 + rand() * 60;
         // Only today's 5-hour windows: older ones say nothing more.
-        if (kind === 'five_hour' && end < now - 15 * HOUR) break;
+        if (!week && end < now - 15 * HOUR) break;
       }
-      limits.push({ accountId: a.id, kind, ...(kind === 'weekly_model' ? { title: w.title } : {}), samples });
+      const perModel = ['weekly_model', 'model_five_hour', 'model_weekly'].includes(kind);
+      limits.push({ accountId: a.id, kind, ...(perModel ? { title: w.title } : {}), samples });
     }
   }
-  return { generatedAt: iso(), ready: true, tokens, limits };
+  return { generatedAt: iso(), ready: true, tokens, models, limits };
 }
 // mock.accounts {old: true}: acts like a runner from before step 4, with
 // no Codex accounts, no usage, notes or plans on the rest, and no clis.*

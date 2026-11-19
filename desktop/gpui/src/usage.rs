@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use threadbear_core::chrono::Local;
 use threadbear_core::logins::Account;
-use threadbear_core::usage::{self as rules, Card, Chart, LoginRow, LoginStatus, Meter, Range, Stats, Tile, Tone};
+use threadbear_core::usage::{self as rules, BurnChart, Card, Chart, CostSummary, LoginRow, LoginStatus, Meter, ModelBreakdown, ModelChart, Range, RunwayCard, Runways, Stats, Tile, Tone};
 use crate::tips::Tip as _;
 
 /// How often the panel asks again while it's open, and how often it checks
@@ -55,6 +55,10 @@ pub(crate) struct UsageState {
     poll: Option<Task<()>>,
     /// The chart's slot under the pointer.
     hovered: Option<i64>,
+    /// A clicked day/hour slot isolating that slot's per-model breakdown.
+    selected_slot: Option<i64>,
+    /// Whether the quiet API-equivalent cost summary drawer is expanded.
+    show_cost_drawer: bool,
     /// The chart's plot, where it was last drawn, for the pointer.
     plot: Rc<Cell<Option<Bounds<Pixels>>>>,
     scroll: ScrollHandle,
@@ -103,6 +107,8 @@ impl UsageState {
             show_model_weeks: show_model_weeks.unwrap_or(true),
             poll: None,
             hovered: None,
+            selected_slot: None,
+            show_cost_drawer: false,
             plot: Rc::new(Cell::new(None)),
             scroll: ScrollHandle::new(),
             width: Rc::new(Cell::new(0.)),
@@ -126,7 +132,7 @@ impl Threadbear {
                 if asked.is_none_or(|at| at.elapsed() >= REFRESH) {
                     asked = Some(Instant::now());
                     let Ok(client) = this.read_with(cx, |t, _| t.client.clone()) else { break };
-                    let res = call(client, "usage.stats", json!({ "days": 8 })).await;
+                    let res = call(client, "usage.stats", json!({ "days": 14 })).await;
                     let more = this.update(cx, |t, cx| {
                         match res {
                             Ok(v) => {
@@ -155,15 +161,26 @@ impl Threadbear {
         }));
     }
 
-    /// The chart's Today and 7 days: shown at once, and remembered.
+    /// The chart's Today, 7 days, or 14 days: shown at once, and remembered.
     pub(crate) fn set_usage_range(&mut self, range: Range, cx: &mut Context<Self>) {
         if self.usage.range == range {
             return;
         }
         self.usage.range = range;
         self.usage.hovered = None;
+        self.usage.selected_slot = None;
         self.settings.saved.usage_chart_range = Some(range.name().to_owned());
         self.save_settings_soon(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_usage_slot(&mut self, slot: Option<i64>, cx: &mut Context<Self>) {
+        self.usage.selected_slot = if self.usage.selected_slot == slot { None } else { slot };
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_usage_cost_drawer(&mut self, cx: &mut Context<Self>) {
+        self.usage.show_cost_drawer = !self.usage.show_cost_drawer;
         cx.notify();
     }
 
@@ -209,7 +226,10 @@ impl Threadbear {
         AnyView::from(view).cached(StyleRefinement::default().size_full()).into_any_element()
     }
 
-    /// The panel (`UsagePanel`).
+    /// The panel (`UsagePanel`): Runway Studio layout — forecast burn-down
+    /// cards for Codex and Antigravity at the top, followed by the token-first
+    /// explorer (daily/hourly stacked chart + per-model token anatomy + quiet
+    /// collapsible total-value pill), then pool cards and settings.
     pub(crate) fn render_usage_panel(&mut self, ghost: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if !ghost {
             self.keep_usage_fresh(cx);
@@ -217,6 +237,7 @@ impl Threadbear {
         let now = now_ms();
         let zone = Local;
         let p = palette(cx);
+        let dark = cx.theme().is_dark();
         let accounts = &self.logins.accounts;
         let stats = self.usage.stats.as_ref();
         // Until it's been drawn once, about the width it docks at.
@@ -226,21 +247,56 @@ impl Threadbear {
         if rules::needs_newer_runner(accounts) {
             column = column.child(div().text_size(px(12.)).line_height(px(15.)).text_color(p.secondary).child(rules::NEWER_RUNNER));
         }
+
+        // 1. Forecast-first quota burn-down predictions (Codex + Antigravity 5h & weekly).
+        let runways = rules::runways_named(accounts, stats, self.usage.show_model_weeks, now, &zone, |prov| self.logins.provider_title(prov));
+        if !runways.cards.is_empty() || !runways.pills.is_empty() {
+            column = column.child(runway_section(&runways, content, now, &p));
+        }
+
+        // 2. Token-first explorer: summary tiles, daily/hourly stacked chart by
+        //    model (clickable day filter), per-model Input/Cache/Output anatomy,
+        //    and quiet collapsible API-equivalent cost summary.
         if let Some(stats) = stats {
             let tiles = rules::tiles(stats, accounts, now, &zone);
-            let chart = rules::chart(stats, accounts, self.usage.range, now, &zone);
+            let cost = rules::cost_summary(stats, accounts, self.usage.range, now, &zone);
             let measuring: &Window = window;
-            let mut spend = v_flex()
-                .gap(px(12.))
-                .child(h_flex().items_start().gap(px(10.)).children(tiles.iter().enumerate().map(|(i, t)| stat_tile(i, t, content, &p, measuring))))
-                .child(tokens_chart(&chart, accounts, self.usage.hovered, self.usage.plot.clone(), self.usage.range, now, &p, cx));
+            let mut spend = v_flex().gap(px(10.));
+
+            // Quiet collapsible API-equivalent total value pill (only when model spend exists).
+            if cost.range_usd > 0.005 {
+                spend = spend.child(cost_strip(&cost, self.usage.show_cost_drawer, &p, cx));
+            }
+
+            spend = spend.child(h_flex().items_start().gap(px(10.)).children(tiles.iter().enumerate().map(|(i, t)| stat_tile(i, t, content, &p, measuring))));
+
+            if !stats.models.is_empty() {
+                let mchart = rules::model_chart(stats, accounts, self.usage.range, now, &zone);
+                let selected = self.usage.selected_slot.filter(|s| mchart.slots.iter().any(|(slot, _)| slot == s));
+                let (from, to) = match selected {
+                    Some(slot) => (slot, slot + mchart.slot_len(slot).unwrap_or(24 * 3_600_000)),
+                    None => rules::range_bounds(self.usage.range, now, &zone),
+                };
+                let breakdowns = rules::model_breakdowns(stats, accounts, from, to);
+                let ag_active: Vec<(String, String)> = runways
+                    .cards
+                    .iter()
+                    .filter(|c| c.provider_title == "Antigravity" && c.meter.remaining < 99.5)
+                    .map(|c| (c.meter.title.clone(), c.meter.left.clone()))
+                    .collect();
+                spend = spend.child(model_explorer_card(&mchart, &breakdowns, &ag_active, self.usage.hovered, selected, self.usage.plot.clone(), self.usage.range, now, dark, &p, cx));
+            } else {
+                let chart = rules::chart(stats, accounts, self.usage.range, now, &zone);
+                spend = spend.child(tokens_chart(&chart, accounts, self.usage.hovered, self.usage.plot.clone(), self.usage.range, now, &p, cx));
+            }
             if !stats.ready {
                 spend = spend.child(div().text_size(px(11.)).line_height(px(14.)).text_color(p.tertiary).child(rules::PARTIAL));
             }
             column = column.child(spend);
         }
-        let dark = cx.theme().is_dark();
-        for card in rules::cards_named(&self.logins.pools, accounts, stats, self.usage.show_model_weeks, now, &zone, |p| self.logins.provider_title(p)) {
+
+        // 3. Per-pool account cards (multi-login details, credits, notices).
+        for card in rules::cards_named(&self.logins.pools, accounts, stats, self.usage.show_model_weeks, now, &zone, |prov| self.logins.provider_title(prov)) {
             column = column.child(pool_card(&card, accounts, content, dark, now, &p));
         }
         // Only when some login has a model's own week, or the switch would
@@ -348,14 +404,14 @@ fn tokens_chart(chart: &Chart, accounts: &[Account], hovered: Option<i64>, plot:
         .test_support()
         .role(Role::RadioGroup).aria_label("Show today by the hour, or the last 7 days by the day".to_owned())
         .tip("Show today by the hour, or the last 7 days by the day")
-        .children([(Range::Today, "Today"), (Range::Week, "7 days")].map(|(r, title)| {
+        .children([(Range::Today, "Today"), (Range::Week, "7 days"), (Range::TwoWeeks, "14 days")].map(|(r, title)| {
             let on = r == range;
             div()
                 .id(SharedString::from(format!("usage-range-{}", r.name())))
                 .role(Role::RadioButton)
                 .aria_toggled(if on { Toggled::True } else { Toggled::False })
                 .aria_label(title)
-                .w(px(53.))
+                .px(px(8.))
                 .h_full()
                 .flex()
                 .items_center()
@@ -365,6 +421,7 @@ fn tokens_chart(chart: &Chart, accounts: &[Account], hovered: Option<i64>, plot:
                 .text_size(px(11.))
                 .text_color(p.fg)
                 .cursor_pointer()
+                .tip(format!("Show {title}"))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_usage_range(r, cx)))
                 .child(title)
         }));
@@ -426,6 +483,8 @@ struct Palette {
     tertiary: Hsla,
     card: Hsla,
     card_edge: Hsla,
+    warn_card: Hsla,
+    warn_edge: Hsla,
     divider: Hsla,
     grid: Hsla,
     now_rule: Hsla,
@@ -437,6 +496,7 @@ struct Palette {
     red: Hsla,
     orange: Hsla,
     green: Hsla,
+    teal: Hsla,
     note: Hsla,
     note_edge: Hsla,
 }
@@ -445,6 +505,7 @@ fn palette(cx: &App) -> Palette {
     let dark = cx.theme().is_dark();
     let system = |dark_hex: u32, light_hex: u32| -> Hsla { rgb(if dark { dark_hex } else { light_hex }).into() };
     let primary = |alpha: f32| style::primary_opacity(cx, alpha);
+    let orange = system(0xFF9F0A, 0xFF9500);
     Palette {
         fg: style::label_text(cx),
         secondary: style::secondary_text(cx),
@@ -452,6 +513,8 @@ fn palette(cx: &App) -> Palette {
         // The cards' fill: a shade lighter than the panel, with a hairline.
         card: primary(0.035),
         card_edge: primary(0.07),
+        warn_card: orange.opacity(if dark { 0.08 } else { 0.09 }),
+        warn_edge: orange.opacity(if dark { 0.3 } else { 0.35 }),
         divider: style::hairline(cx).opacity(0.6),
         grid: primary(0.06),
         now_rule: primary(0.25),
@@ -462,13 +525,19 @@ fn palette(cx: &App) -> Palette {
         bar_track: primary(0.08),
         bar_fill: primary(0.45),
         plot: primary(0.025),
-        // Color.red, .orange and .green: the system's.
+        // Color.red, .orange, .green and .teal: the system's.
         red: system(0xFF453A, 0xFF3B30),
-        orange: system(0xFF9F0A, 0xFF9500),
+        orange,
         green: system(0x30D158, 0x34C759),
+        teal: system(0x5AC8FA, 0x32ADE6),
         note: cx.theme().popover,
         note_edge: style::hairline(cx),
     }
+}
+
+/// A model's colour in the stacked bar chart and anatomy bars.
+fn model_colour(slot: usize, dark: bool) -> Hsla {
+    rgb(rules::model_colour(slot, dark)).into()
 }
 
 /// A login's colour (`LoginColours`), grey past the palette's eight.
@@ -793,9 +862,8 @@ fn meters_layout(key: &str, meters: &[Meter], colour: Hsla, room: f32, now: i64,
     v_flex().gap(px(10.)).children((0..meters.len()).map(meter)).into_any_element()
 }
 
-/// `WindowMeter`: its name and what's left, a bar (the 5-hour) or a chart of
-/// the week, and what to do about it. Colour only where there's something to
-/// do: red used up, orange runs out early, green room going spare.
+/// `WindowMeter`: its name and what's left, a burn-down prediction chart (for
+/// weekly and active 5-hour windows) or a bar, and what to do about it.
 fn window_meter(key: &str, meter: &Meter, colour: Hsla, now: i64, p: &Palette) -> AnyElement {
     let fill = if meter.remaining < 1. {
         p.red
@@ -809,12 +877,17 @@ fn window_meter(key: &str, meter: &Meter, colour: Hsla, now: i64, p: &Palette) -
         .child(div().text_size(px(11.)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).text_color(p.secondary).truncate().child(meter.title.clone()))
         .child(div().flex_1().min_w(px(6.)))
         .child(div().flex_none().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).font_features(tabular()).text_color(if meter.short { fill } else { p.fg }).child(meter.left.clone()));
-    // The weekly chart already shows what's left (its line ends at it), so
-    // only the 5-hour window gets a bar. A model's own week is charted too.
+    // Weekly windows and active 5-hour windows (e.g. Antigravity's 5h quotas)
+    // draw burn-down prediction curves; flat untouched 5h bars stay compact.
     let picture: AnyElement = if meter.is_week() {
         let chart = meter.week_chart(now, &Local);
         let (grid, plot, labels, orange) = (p.grid, p.plot, p.secondary, p.orange);
         canvas(|_, _, _| (), move |bounds, _, window, cx| paint_week(&chart, colour, grid, plot, labels, orange, bounds, window, cx)).w_full().h(px(58.)).into_any_element()
+    } else if meter.kind == "model_five_hour" {
+        let chart = meter.burn_chart(now, &Local);
+        let (grid, plot, labels, orange, green, red, rule) = (p.grid, p.plot, p.secondary, p.orange, p.green, p.red, p.now_rule);
+        let line_colour = if meter.short { orange } else { p.teal };
+        canvas(|_, _, _| (), move |bounds, _, window, cx| paint_burn_chart(&chart, line_colour, grid, plot, labels, orange, green, red, rule, bounds, window, cx)).w_full().h(px(58.)).into_any_element()
     } else {
         let share = (meter.remaining / 100.).clamp(0., 1.) as f32;
         div().relative().w_full().h(px(4.)).rounded_full().bg(p.bar_track).child(div().absolute().top_0().left_0().h_full().w(relative(share)).rounded_full().bg(fill)).into_any_element()
@@ -901,6 +974,649 @@ fn paint_week(chart: &rules::WeekChart, colour: Hsla, grid: Hsla, plot_fill: Hsl
         clear = x + half + z(2.);
         paint_words(day, z(9.5), FontWeight::NORMAL, labels, point(x, top + height + z(9.)), Align::Centre, window, cx);
     }
+}
+
+// ---- Runway Studio components ----
+
+/// Top forecast-first section: active quota burn-down cards (Codex + Antigravity
+/// 5h & weekly) in a responsive 1/2/3-column grid, plus compact pills for
+/// untouched 100% buckets.
+fn runway_section(runways: &Runways, content: f32, now: i64, p: &Palette) -> AnyElement {
+    let z = style::zoomed;
+    let cols = if content >= z(700.) && runways.cards.len() >= 3 {
+        3
+    } else if content >= z(460.) && runways.cards.len() >= 2 {
+        2
+    } else {
+        1
+    };
+    let mut section = v_flex().gap(px(8.)).child(
+        h_flex()
+            .items_center()
+            .child(div().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(p.secondary).child("Quota burn-down predictions"))
+            .child(div().flex_1())
+            .when(content >= z(440.), |row| {
+                row.child(div().text_size(px(10.5)).line_height(px(14.)).text_color(p.tertiary).child("Solid recorded · Dotted pace · Vertical reset"))
+            }),
+    );
+
+    if !runways.cards.is_empty() {
+        let mut grid = v_flex().gap(px(10.));
+        for chunk in runways.cards.chunks(cols) {
+            let mut row = h_flex().items_stretch().gap(px(10.));
+            for card in chunk {
+                row = row.child(runway_card(card, now, p));
+            }
+            // Keep grid cells evenly sized on a short last row.
+            for _ in chunk.len()..cols {
+                row = row.child(div().flex_1().min_w_0());
+            }
+            grid = grid.child(row);
+        }
+        section = section.child(grid);
+    }
+
+    if !runways.pills.is_empty() {
+        let pills = div().flex().flex_wrap().gap(px(6.)).children(runways.pills.iter().enumerate().map(|(i, pill)| {
+            crate::highlights::tipped_as(
+                h_flex()
+                    .id(("usage-runway-pill", i))
+                    .gap(px(5.))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .bg(p.card)
+                    .border_1()
+                    .border_color(p.card_edge),
+                pill.tip.clone(),
+                gpui_kit::Role::GenericContainer,
+            )
+            .child(div().text_size(px(10.5)).line_height(px(13.)).text_color(p.secondary).whitespace_nowrap().child(pill.label.clone()))
+            .child(div().text_size(px(10.5)).line_height(px(13.)).font_weight(FontWeight::SEMIBOLD).font_features(tabular()).text_color(p.fg).whitespace_nowrap().child(pill.remaining.clone()))
+        }));
+        section = section.child(pills);
+    }
+
+    section.into_any_element()
+}
+
+/// One Runway Studio quota forecast card with a live burn-down curve.
+fn runway_card(card: &RunwayCard, now: i64, p: &Palette) -> AnyElement {
+    let meter = &card.meter;
+    let line_colour = if meter.remaining < 1. {
+        p.red
+    } else if card.urgent {
+        p.orange
+    } else if meter.is_five_hour() {
+        p.teal
+    } else {
+        p.green
+    };
+    let pct_text = format!("{}%", meter.remaining.round() as i64);
+    let header = h_flex()
+        .items_start()
+        .gap(px(6.))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(1.))
+                .child(div().text_size(px(10.5)).line_height(px(13.)).font_weight(FontWeight::MEDIUM).text_color(p.tertiary).truncate().child(card.provider_title.clone()))
+                .child(div().text_size(px(12.5)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(p.fg).truncate().child(meter.title.clone())),
+        )
+        .child(
+            v_flex()
+                .flex_none()
+                .items_end()
+                .child(div().text_size(px(17.)).line_height(px(20.)).font_weight(FontWeight::BOLD).font_features(tabular()).text_color(if card.urgent || card.healthy || meter.is_five_hour() { line_colour } else { p.fg }).child(pct_text))
+                .children(card.rate_text.as_ref().map(|r| div().text_size(px(10.5)).line_height(px(13.)).font_features(tabular()).text_color(p.secondary).whitespace_nowrap().child(r.clone()))),
+        );
+
+    let picture: AnyElement = if meter.has_burn_chart() {
+        let chart = meter.burn_chart(now, &Local);
+        let (grid, plot, labels, orange, green, red, rule) = (p.grid, p.plot, p.secondary, p.orange, p.green, p.red, p.now_rule);
+        canvas(|_, _, _| (), move |bounds, _, window, cx| paint_burn_chart(&chart, line_colour, grid, plot, labels, orange, green, red, rule, bounds, window, cx))
+            .w_full()
+            .h(px(64.))
+            .into_any_element()
+    } else {
+        let share = (meter.remaining / 100.).clamp(0., 1.) as f32;
+        div().relative().w_full().h(px(5.)).rounded_full().bg(p.bar_track).child(div().absolute().top_0().left_0().h_full().w(relative(share)).rounded_full().bg(line_colour)).into_any_element()
+    };
+
+    let verdict = meter.verdict.as_ref().map(|v| {
+        let (tone, loud) = match v.tone {
+            Tone::Out => (p.red, true),
+            Tone::Short => (p.orange, true),
+            Tone::Spare => (p.green, false),
+            Tone::Fine => (p.secondary, false),
+        };
+        div().text_size(px(11.)).line_height(px(14.)).when(loud, |d| d.font_weight(FontWeight::MEDIUM)).text_color(tone).line_clamp(2).child(v.text.clone())
+    });
+
+    let bg = if card.urgent { p.warn_card } else { p.card };
+    let edge = if card.urgent { p.warn_edge } else { p.card_edge };
+    crate::highlights::tipped_as(
+        v_flex()
+            .id(SharedString::from(format!("usage-runway-{}", card.id)))
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .rounded(px(9.))
+            .bg(bg)
+            .p(px(11.))
+            .gap(px(6.))
+            .child(div().absolute().inset_0().rounded(px(9.)).border_1().border_color(edge))
+            .child(header)
+            .child(picture)
+            .children(verdict),
+        meter.tip.clone(),
+        gpui_kit::Role::GenericContainer,
+    )
+    .into_any_element()
+}
+
+/// Paints a 5-hour or weekly burn-down prediction chart: soft fill under the
+/// recorded monotone curve, vertical dashed Reset line, dotted forecast slope
+/// to run-out (0%) or reset (% left at reset), and clean axis labels.
+#[allow(clippy::too_many_arguments)]
+fn paint_burn_chart(chart: &BurnChart, colour: Hsla, grid: Hsla, plot_fill: Hsla, labels: Hsla, orange: Hsla, green: Hsla, red: Hsla, rule: Hsla, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+    if !shown(bounds, window) {
+        return;
+    }
+    let z = style::zoomed;
+    let (left, top) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+    let width = f32::from(bounds.size.width).max(1.);
+    let height = (f32::from(bounds.size.height) - z(15.)).max(1.);
+    window.paint_quad(gpui_kit::fill(Bounds::new(point(gpui_kit::px(left), gpui_kit::px(top)), size(gpui_kit::px(width), gpui_kit::px(height))), plot_fill));
+    let span = (chart.to - chart.from).max(1) as f32;
+    let x_of = |at: i64| left + width * ((at - chart.from) as f32 / span).clamp(0., 1.);
+    let pad = z(3.5);
+    let y_of = |left_percent: f64| top + pad + (height - 2. * pad) * (1. - (left_percent.clamp(0., 100.) / 100.) as f32);
+
+    // Subtle horizontal guides (100%, 50%, 0%) and time grid lines.
+    for pct in [100., 50., 0.] {
+        let y = y_of(pct);
+        hairline(point(left, y), point(left + width, y), false, grid, window);
+    }
+    for at in &chart.grid_lines {
+        let x = x_of(*at);
+        if x > left + z(2.) && x < left + width - z(2.) {
+            hairline(point(x, top), point(x, top + height), true, grid, window);
+        }
+    }
+
+    // Vertical Reset marker at the end of the window.
+    if let Some(reset) = chart.reset_at {
+        let rx = x_of(reset);
+        dashed_line(point(rx, top + z(1.)), point(rx, top + height), z(1.), rule, window);
+    }
+
+    // Recorded burn-down curve + soft area fill.
+    for run in &chart.runs {
+        let points: Vec<Point<f32>> = run.iter().map(|s| point(x_of(s.at), y_of(s.remaining))).collect();
+        if points.is_empty() {
+            continue;
+        }
+        let floor = y_of(0.);
+        let mut area = PathBuilder::fill();
+        area.move_to(point(gpui_kit::px(points[0].x), gpui_kit::px(floor)));
+        area.line_to(px_point(points[0]));
+        monotone(&mut area, &points);
+        area.line_to(point(gpui_kit::px(points[points.len() - 1].x), gpui_kit::px(floor)));
+        area.close();
+        if let Ok(path) = area.build() {
+            window.paint_path(path, colour.opacity(0.12));
+        }
+        if points.len() > 1 {
+            let mut line = PathBuilder::stroke(gpui_kit::px(z(1.75)));
+            line.move_to(px_point(points[0]));
+            monotone(&mut line, &points);
+            if let Ok(path) = line.build() {
+                window.paint_path(path, colour);
+            }
+        }
+    }
+
+    // Dotted forecast trajectory from now to run-out or reset.
+    if let [from, to] = chart.ahead.as_slice() {
+        let proj_colour = if chart.short { orange.opacity(0.9) } else { colour.opacity(0.75) };
+        dashed_line(point(x_of(from.at), y_of(from.remaining)), point(x_of(to.at), y_of(to.remaining)), z(1.3), proj_colour, window);
+    }
+
+    let radius = z(2.7);
+    paint_dot(point(x_of(chart.now.at), y_of(chart.now.remaining)), radius, colour, window);
+    if let Some(out) = chart.runs_out {
+        paint_dot(point(x_of(out), y_of(0.)), radius, red, window);
+    } else if let (Some(reset), Some(left_pct)) = (chart.reset_at, chart.left_at_reset) {
+        paint_dot(point(x_of(reset), y_of(left_pct)), z(2.3), green, window);
+    }
+
+    // Bottom axis labels (clock times for 5h, weekdays for weekly).
+    let mut clear = left;
+    for (at, text) in &chart.labels {
+        let half = text_width(text, z(9.5), FontWeight::NORMAL, window) / 2.;
+        let x = x_of(*at).clamp(left + half, (left + width - half).max(left + half));
+        if x - half < clear {
+            continue;
+        }
+        clear = x + half + z(6.);
+        paint_words(text, z(9.5), FontWeight::NORMAL, labels, point(x, top + height + z(8.5)), Align::Centre, window, cx);
+    }
+}
+
+/// Quiet collapsible API-equivalent spend pill & drawer: cost stays secondary
+/// and out of the way until Jayden clicks to peek at total estimated value.
+fn cost_strip(cost: &CostSummary, open: bool, p: &Palette, cx: &mut Context<Threadbear>) -> AnyElement {
+    let arrow = if open { "▴" } else { "▾" };
+    let label = format!("Est. API value ({}d): ~{} {arrow}", cost.days, rules::format_usd(cost.range_usd));
+    let pill = div()
+        .id("usage-cost-toggle")
+        .role(Role::Button)
+        .aria_expanded(open)
+        .aria_label("Toggle estimated API-equivalent value")
+        .px(px(9.))
+        .py(px(4.))
+        .rounded(px(99.))
+        .bg(if open { p.selected_segment } else { p.card })
+        .border_1()
+        .border_color(p.card_edge)
+        .text_size(px(11.))
+        .line_height(px(14.))
+        .font_features(tabular())
+        .text_color(if open { p.fg } else { p.secondary })
+        .cursor_pointer()
+        .tip("Estimated API-equivalent value of your usage (subscription plans are flat-rate). Click to expand.")
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_usage_cost_drawer(cx)))
+        .child(label);
+
+    let mut box_el = v_flex().gap(px(6.)).child(h_flex().child(div().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(p.secondary).child("Tokens & models")).child(div().flex_1()).child(pill));
+    if open {
+        let summary_line = format!(
+            "{}-day est. total: {} · Today: {} · Avg: {}/day",
+            cost.days,
+            rules::format_usd_exact(cost.range_usd),
+            rules::format_usd_exact(cost.today_usd),
+            rules::format_usd_exact(cost.daily_avg_usd)
+        );
+        let model_parts: Vec<String> = cost.by_model.iter().take(4).map(|(m, u)| format!("{m} {}", rules::format_usd_exact(*u))).collect();
+        let mut drawer = card_box(v_flex().gap(px(4.)).px(px(12.)).py(px(9.)), p)
+            .child(div().text_size(px(11.5)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).font_features(tabular()).text_color(p.fg).child(summary_line));
+        if !model_parts.is_empty() {
+            drawer = drawer.child(div().text_size(px(11.)).line_height(px(14.)).font_features(tabular()).text_color(p.secondary).child(model_parts.join(" · ")));
+        }
+        let note = if cost.has_zero_cache_bridge {
+            "Reference estimate only (Codex and Antigravity are subscription plans). chatgpt-web reports 0 cached tokens."
+        } else {
+            "Reference estimate only (Codex and Antigravity are subscription plans)."
+        };
+        drawer = drawer.child(div().text_size(px(10.5)).line_height(px(14.)).text_color(p.tertiary).child(note));
+        box_el = box_el.child(drawer);
+    }
+    box_el.into_any_element()
+}
+
+/// Token Explorer card: stacked daily/hourly bar chart coloured by model
+/// (clickable to isolate any day) plus per-model Fresh Input / Cache / Output
+/// anatomy bars right below.
+#[allow(clippy::too_many_arguments)]
+fn model_explorer_card(
+    chart: &ModelChart,
+    breakdowns: &[ModelBreakdown],
+    ag_active: &[(String, String)],
+    hovered: Option<i64>,
+    selected: Option<i64>,
+    plot: Rc<Cell<Option<Bounds<Pixels>>>>,
+    range: Range,
+    now: i64,
+    dark: bool,
+    p: &Palette,
+    cx: &mut Context<Threadbear>,
+) -> AnyElement {
+    let hovered = hovered.filter(|h| chart.slots.iter().any(|(s, _)| s == h));
+    let segments = h_flex()
+        .id("usage-range")
+        .flex_none()
+        .h(px(20.))
+        .rounded(px(5.))
+        .bg(p.track)
+        .test_support()
+        .role(Role::RadioGroup)
+        .aria_label("Show today by the hour, the last 7 days, or the last 14 days".to_owned())
+        .tip("Show today by the hour, the last 7 days, or the last 14 days")
+        .children([(Range::Today, "Today"), (Range::Week, "7 days"), (Range::TwoWeeks, "14 days")].map(|(r, title)| {
+            let on = r == range;
+            div()
+                .id(SharedString::from(format!("usage-range-{}", r.name())))
+                .role(Role::RadioButton)
+                .aria_toggled(if on { Toggled::True } else { Toggled::False })
+                .aria_label(title)
+                .px(px(8.))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .when(on, |s| s.bg(p.selected_segment))
+                .text_size(px(11.))
+                .text_color(p.fg)
+                .cursor_pointer()
+                .tip(format!("Show {title}"))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_usage_range(r, cx)))
+                .child(title)
+        }));
+
+    let header = h_flex()
+        .items_center()
+        .gap(px(8.))
+        .child(div().text_size(px(12.5)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(p.fg).child(chart.title))
+        .child(div().flex_1())
+        .child(segments);
+
+    let drawn = chart.clone();
+    let (grid, rule, labels) = (p.grid, p.now_rule, p.secondary);
+    let paint_plot = plot.clone();
+    let active_slot = hovered.or(selected);
+    let picture = canvas(|_, _, _| (), move |bounds, _, window, cx| paint_model_tokens(&drawn, active_slot, selected, dark, grid, rule, labels, &paint_plot, bounds, window, cx)).size_full();
+    let click_plot = plot.clone();
+    let mut area = div()
+        .id("usage-chart")
+        .role(Role::Button)
+        .aria_label("Token usage chart. Click a bar to filter models.")
+        .relative()
+        .w_full()
+        .h(px(138.))
+        .cursor_pointer()
+        .tip("Hover a bar to inspect models, click a bar to filter the model breakdown below")
+        .child(picture)
+        .on_mouse_move(cx.listener({
+            let chart = chart.clone();
+            move |this, e: &MouseMoveEvent, _, cx| {
+                let slot = plot.get().filter(|b| b.contains(&e.position)).and_then(|b| {
+                    let along = f32::from(e.position.x - b.origin.x) / f32::from(b.size.width).max(1.);
+                    chart.slot_at(chart.start + ((chart.end - chart.start) as f64 * f64::from(along)) as i64)
+                });
+                if this.usage.hovered != slot {
+                    this.usage.hovered = slot;
+                    cx.notify();
+                }
+            }
+        }))
+        .on_click(cx.listener({
+            let chart = chart.clone();
+            move |this, e: &ClickEvent, _, cx| {
+                let slot = click_plot.get().filter(|b| b.contains(&e.position())).and_then(|b| {
+                    let along = f32::from(e.position().x - b.origin.x) / f32::from(b.size.width).max(1.);
+                    chart.slot_at(chart.start + ((chart.end - chart.start) as f64 * f64::from(along)) as i64)
+                });
+                if slot.is_some() {
+                    this.toggle_usage_slot(slot, cx);
+                }
+            }
+        }))
+        .on_hover(cx.listener(|this, over: &bool, _, cx| {
+            if !*over && this.usage.hovered.take().is_some() {
+                cx.notify();
+            }
+        }));
+    if let Some(slot) = hovered {
+        area = area.child(model_hover_note(chart, slot, dark, now, p));
+    }
+    if let Some(empty) = chart.empty {
+        area = area.child(div().absolute().inset_0().flex().items_center().justify_center().text_size(px(11.)).text_color(p.tertiary).child(empty));
+    }
+
+    let key = (!chart.models.is_empty()).then(|| {
+        div().flex().flex_wrap().gap_x(px(12.)).gap_y(px(4.)).children(chart.models.iter().enumerate().map(|(i, (model, total))| {
+            h_flex()
+                .flex_none()
+                .gap(px(5.))
+                .child(dot(model_colour(i, dark), p))
+                .child(div().text_size(px(11.)).line_height(px(14.)).text_color(p.secondary).whitespace_nowrap().child(format!("{model} ({})", rules::tokens(*total))))
+        }))
+    });
+
+    // Per-Model Token Anatomy (Fresh input / Cache read / Output).
+    let scope_title = match selected {
+        Some(slot) => format!("Models on {}", chart.slot_words(slot, now, &Local)),
+        None => match range {
+            Range::Today => "Tokens by model (Today)".to_owned(),
+            Range::Week => "Tokens by model (7 days)".to_owned(),
+            Range::TwoWeeks => "Tokens by model (14 days)".to_owned(),
+        },
+    };
+    let clear_btn = selected.map(|_| {
+        div()
+            .id("usage-clear-slot")
+            .role(Role::Button)
+            .aria_label("Show all days")
+            .px(px(7.))
+            .py(px(2.))
+            .rounded(px(5.))
+            .bg(p.track)
+            .text_size(px(10.5))
+            .text_color(p.fg)
+            .cursor_pointer()
+            .tip("Clear day filter and show all days in range")
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_usage_slot(None, cx)))
+            .child("Show all")
+    });
+    let max_tot = breakdowns.iter().map(|b| b.total).max().unwrap_or(1).max(1) as f32;
+    let mut anatomy = v_flex()
+        .pt(px(10.))
+        .gap(px(9.))
+        .child(div().w_full().h(gpui_kit::px(1.)).bg(p.divider))
+        .child(
+            h_flex()
+                .items_center()
+                .gap(px(8.))
+                .child(div().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(p.fg).child(scope_title))
+                .child(div().flex_1())
+                .children(clear_btn)
+                .when(selected.is_none(), |row| {
+                    row.child(div().text_size(px(10.5)).line_height(px(14.)).text_color(p.tertiary).child("Click a bar to filter"))
+                }),
+        );
+
+    if breakdowns.is_empty() {
+        anatomy = anatomy.child(div().text_size(px(11.)).text_color(p.tertiary).child("No token usage recorded for this selection."));
+    } else {
+        for b in breakdowns {
+            let color_idx = chart.model_index(&b.model);
+            let colour = model_colour(color_idx, dark);
+            let total_f = b.total.max(1) as f32;
+            let bar_width = (total_f / max_tot).clamp(0.06, 1.0);
+            let w_in = ((b.input as f32 / total_f) * bar_width).max(if b.input > 0 { 0.015 } else { 0. });
+            let w_cr = ((b.cache_read.saturating_add(b.cache_write) as f32) / total_f) * bar_width;
+            let w_out = ((b.output as f32 / total_f) * bar_width).max(if b.output > 0 { 0.01 } else { 0. });
+            let share_str = format!("{}%", b.share_pct.round() as i64);
+            let cache_label = if b.zero_cache_bridge {
+                ("0% cache (web bridge)".to_owned(), p.tertiary)
+            } else if let Some(pct) = b.cache_pct {
+                let c = if pct >= 75. { p.green } else { p.secondary };
+                (format!("{}% cached", pct.round() as i64), c)
+            } else {
+                (String::new(), p.tertiary)
+            };
+            let detail_left = format!(
+                "In {} · Cache {} · Out {}",
+                rules::tokens(b.input),
+                rules::tokens(b.cache_read.saturating_add(b.cache_write)),
+                rules::tokens(b.output),
+            );
+            anatomy = anatomy.child(
+                v_flex()
+                    .gap(px(4.))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(dot(colour, p))
+                            .child(div().min_w_0().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).text_color(p.fg).truncate().child(b.model.clone()))
+                            .child(div().px(px(5.)).py(px(1.)).rounded(px(4.)).bg(p.track).text_size(px(10.)).line_height(px(13.)).font_features(tabular()).text_color(p.secondary).child(share_str))
+                            .child(div().flex_1())
+                            .child(div().flex_none().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).font_features(tabular()).text_color(p.fg).child(rules::tokens(b.total))),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(p.bar_track)
+                            .overflow_hidden()
+                            .gap(gpui_kit::px(1.))
+                            .when(w_in > 0., |bar| bar.child(div().h_full().w(relative(w_in)).bg(colour)))
+                            .when(w_cr > 0., |bar| bar.child(div().h_full().w(relative(w_cr)).bg(colour.opacity(0.36))))
+                            .when(w_out > 0., |bar| bar.child(div().h_full().w(relative(w_out)).bg(p.fg.opacity(0.85)))),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().text_size(px(10.5)).line_height(px(13.)).font_features(tabular()).text_color(p.secondary).child(detail_left))
+                            .child(div().flex_1())
+                            .when(!cache_label.0.is_empty(), |row| row.child(div().text_size(px(10.5)).line_height(px(13.)).font_features(tabular()).text_color(cache_label.1).child(cache_label.0))),
+                    ),
+            );
+        }
+    }
+
+    // Active Antigravity quota models (quota-tracked rather than raw token logs).
+    if !ag_active.is_empty() && selected.is_none() {
+        let summary = ag_active.iter().map(|(t, l)| format!("{t}: {l}")).collect::<Vec<_>>().join(" · ");
+        anatomy = anatomy.child(
+            v_flex()
+                .pt(px(2.))
+                .gap(px(2.))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(dot(p.teal, p))
+                        .child(div().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).text_color(p.fg).child("Antigravity models"))
+                        .child(div().px(px(5.)).py(px(1.)).rounded(px(4.)).bg(p.track).text_size(px(10.)).line_height(px(13.)).text_color(p.secondary).child("Quota tracked"))
+                        .child(div().flex_1()),
+                )
+                .child(div().text_size(px(10.5)).line_height(px(14.)).text_color(p.tertiary).child(format!("{summary} (Antigravity reports quota windows above rather than raw token counts)"))),
+        );
+    }
+
+    card_box(v_flex().gap(px(8.)).p(px(12.)), p).child(header).child(area).children(key).child(anatomy).into_any_element()
+}
+
+/// Stacked token bar chart coloured by model, with optional clicked-day highlight.
+#[allow(clippy::too_many_arguments)]
+fn paint_model_tokens(
+    chart: &ModelChart,
+    focus: Option<i64>,
+    selected: Option<i64>,
+    dark: bool,
+    grid: Hsla,
+    rule: Hsla,
+    labels: Hsla,
+    plot_out: &Cell<Option<Bounds<Pixels>>>,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let z = style::zoomed;
+    let label_size = z(11.);
+    let value_words: Vec<String> = chart.value_ticks.iter().map(|v| rules::tokens(*v)).collect();
+    let widest = value_words.iter().map(|w| text_width(w, label_size, FontWeight::NORMAL, window)).fold(0., f32::max);
+    let (left, top) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+    let width = (f32::from(bounds.size.width) - widest - z(5.)).max(1.);
+    let height = (f32::from(bounds.size.height) - z(18.)).max(1.);
+    let plot = Bounds::new(point(gpui_kit::px(left), gpui_kit::px(top)), size(gpui_kit::px(width), gpui_kit::px(height)));
+    plot_out.set(Some(plot));
+    if !shown(bounds, window) {
+        return;
+    }
+    let span = (chart.end - chart.start).max(1) as f32;
+    let x_of = |at: i64| left + width * (at - chart.start) as f32 / span;
+    let top_value = chart.value_ticks.last().copied().unwrap_or(0).max(1) as f32;
+    let y_of = |v: f32| top + height - height * (v / top_value);
+
+    for (at, _) in &chart.ticks {
+        hairline(point(x_of(*at), top), point(x_of(*at), top + height), true, grid, window);
+    }
+    hairline(point(left + width, top), point(left + width, top + height), true, grid, window);
+    for value in &chart.value_ticks {
+        let y = y_of(*value as f32);
+        hairline(point(left, y), point(left + width, y), false, grid, window);
+    }
+
+    if let Some(sel) = selected {
+        if let Some(&(slot, length)) = chart.slots.iter().find(|(s, _)| *s == sel) {
+            let (x0, x1) = (x_of(slot), x_of(slot + length));
+            let hi = Bounds::new(point(gpui_kit::px(x0), gpui_kit::px(top)), size(gpui_kit::px((x1 - x0).max(1.)), gpui_kit::px(height)));
+            window.paint_quad(gpui_kit::fill(hi, rule.opacity(0.25)).corner_radii(Corners::all(gpui_kit::px(z(4.)))));
+        }
+    }
+
+    let mut stacked: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+    for bar in &chart.bars {
+        let Some(&(slot, length)) = chart.slots.iter().find(|(s, _)| *s == bar.start) else { continue };
+        let below = *stacked.get(&slot).unwrap_or(&0);
+        stacked.insert(slot, below.saturating_add(bar.tokens));
+        let (x0, x1) = (x_of(slot), x_of(slot + length));
+        let inset = (x1 - x0) * 0.12;
+        let (y_low, y_high) = (y_of(below as f32), y_of((below + bar.tokens) as f32));
+        let base = model_colour(chart.model_index(&bar.model), dark);
+        let colour = if focus.is_none_or(|f| f == slot) { base } else { base.opacity(0.32) };
+        window.paint_quad(gpui_kit::fill(
+            Bounds::new(point(gpui_kit::px(x0 + inset), gpui_kit::px(y_high)), size(gpui_kit::px((x1 - x0 - 2. * inset).max(0.5)), gpui_kit::px((y_low - y_high).max(0.)))),
+            colour,
+        ));
+    }
+
+    if let Some(at) = chart.now.filter(|at| *at >= chart.start && *at <= chart.end) {
+        dashed_line(point(x_of(at), top), point(x_of(at), top + height), 1., rule, window);
+    }
+    for (value, words) in chart.value_ticks.iter().zip(&value_words) {
+        paint_words(words, label_size, FontWeight::NORMAL, labels, point(left + width + z(5.), y_of(*value as f32)), Align::Left, window, cx);
+    }
+    let mut clear = left;
+    for (at, words) in &chart.ticks {
+        let x = x_of(*at) + z(3.5);
+        let end = x + text_width(words, label_size, FontWeight::NORMAL, window);
+        if x < clear || end > left + width + z(2.) {
+            continue;
+        }
+        clear = end + z(4.);
+        paint_words(words, label_size, FontWeight::NORMAL, labels, point(x, top + height + z(10.5)), Align::Left, window, cx);
+    }
+}
+
+/// Hover note for the model-stacked token chart: slot total + each model's share.
+fn model_hover_note(chart: &ModelChart, slot: i64, dark: bool, now: i64, p: &Palette) -> AnyElement {
+    let mut bars: Vec<&rules::ModelBar> = chart.bars_at(slot);
+    bars.sort_by(|a, b| b.tokens.cmp(&a.tokens));
+    let total = bars.iter().fold(0i64, |sum, b| sum.saturating_add(b.tokens));
+    v_flex()
+        .absolute()
+        .top_0()
+        .left_0()
+        .gap(px(3.))
+        .px(px(8.))
+        .py(px(6.))
+        .rounded(px(6.))
+        .bg(p.note)
+        .border_1()
+        .border_color(p.note_edge)
+        .shadow_sm()
+        .child(div().text_size(px(11.)).line_height(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(p.fg).whitespace_nowrap().child(format!("{}  {}", chart.slot_words(slot, now, &Local), rules::tokens(total))))
+        .children(bars.into_iter().map(|bar| {
+            h_flex()
+                .gap(px(5.))
+                .text_size(px(11.))
+                .line_height(px(14.))
+                .text_color(p.secondary)
+                .child(dot(model_colour(chart.model_index(&bar.model), dark), p))
+                .child(div().whitespace_nowrap().child(bar.model.clone()))
+                .child(div().flex_1().min_w(px(8.)))
+                .child(div().font_features(tabular()).whitespace_nowrap().child(rules::tokens(bar.tokens)))
+        }))
+        .into_any_element()
 }
 
 fn px_point(p: Point<f32>) -> Point<Pixels> {
