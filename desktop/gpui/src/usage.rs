@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use threadbear_core::chrono::{Local, TimeZone};
 use threadbear_core::logins::Account;
-use threadbear_core::usage::{self as rules, BurnChart, Card, Chart, CostSummary, LoginRow, LoginStatus, Meter, ModelBreakdown, ModelChart, Range, RunwayAccent, RunwayCard, Runways, StandbyGroup, Stats, Tile, Tone};
+use threadbear_core::usage::{self as rules, BurnChart, Card, Chart, CostChart, CostSummary, LoginRow, LoginStatus, Meter, ModelBreakdown, ModelChart, Range, RunwayAccent, RunwayCard, Runways, StandbyGroup, Stats, Tile, Tone};
 use crate::tips::Tip as _;
 
 /// How often the panel asks again while it's open, and how often it checks
@@ -59,6 +59,10 @@ pub(crate) struct UsageState {
     selected_slot: Option<i64>,
     /// Whether the quiet API-equivalent cost summary drawer is expanded.
     show_cost_drawer: bool,
+    /// Whether the cost breakdown shows lifetime instead of selected-period models.
+    cost_all_tracked: bool,
+    cost_hovered: Option<i64>,
+    cost_plot: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Whether the detailed quota forecasts at the top are expanded.
     show_runways: bool,
     /// Whether the legacy per-pool account cards at the foot are expanded.
@@ -114,7 +118,10 @@ impl UsageState {
             poll: None,
             hovered: None,
             selected_slot: None,
-            show_cost_drawer: false,
+            show_cost_drawer: true,
+            cost_all_tracked: false,
+            cost_hovered: None,
+            cost_plot: Rc::new(Cell::new(None)),
             show_runways: true,
             show_pool_details: false,
             show_model_details: false,
@@ -177,6 +184,7 @@ impl Threadbear {
         }
         self.usage.range = range;
         self.usage.hovered = None;
+        self.usage.cost_hovered = None;
         self.usage.selected_slot = None;
         self.settings.saved.usage_chart_range = Some(range.name().to_owned());
         self.save_settings_soon(cx);
@@ -190,6 +198,11 @@ impl Threadbear {
 
     pub(crate) fn toggle_usage_cost_drawer(&mut self, cx: &mut Context<Self>) {
         self.usage.show_cost_drawer = !self.usage.show_cost_drawer;
+        cx.notify();
+    }
+
+    pub(crate) fn set_usage_cost_scope(&mut self, all_tracked: bool, cx: &mut Context<Self>) {
+        self.usage.cost_all_tracked = all_tracked;
         cx.notify();
     }
 
@@ -290,7 +303,12 @@ impl Threadbear {
 
             // Show tracked total even when the selected chart range is empty.
             if cost.range_usd > 0.005 || cost.tracked_tokens > 0 {
-                spend = spend.child(cost_strip(&cost, self.usage.show_cost_drawer, &p, cx));
+                let chart = rules::cost_chart(stats, accounts, self.usage.range, now, &zone);
+                spend = spend.child(cost_strip(
+                    &cost, &chart, self.usage.show_cost_drawer, self.usage.cost_all_tracked,
+                    self.usage.cost_hovered, self.usage.cost_plot.clone(), self.usage.range,
+                    content, dark, &p, cx,
+                ));
             }
 
             spend = spend.child(h_flex().items_start().gap(px(10.)).children(tiles.iter().enumerate().map(|(i, t)| stat_tile(i, t, content, &p, measuring))));
@@ -1355,76 +1373,264 @@ fn paint_burn_chart(chart: &BurnChart, colour: Hsla, grid: Hsla, plot_fill: Hsla
 }
 
 /// Compact API-equivalent value summary with tracked lifetime details on demand.
-fn cost_strip(cost: &CostSummary, open: bool, p: &Palette, cx: &mut Context<Threadbear>) -> AnyElement {
-    let arrow = if open { "▴" } else { "▾" };
-    let label = if cost.tracked_tokens > 0 {
-        format!("Est. API cost · {}d {} · All tracked {} {arrow}", cost.days, rules::format_usd(cost.range_usd), rules::format_usd(cost.tracked_usd))
+fn chart_usd(amount: f64) -> String {
+    if amount == 0. {
+        "$0".to_owned()
+    } else if amount < 0.01 {
+        format!("${amount:.4}")
+    } else if amount < 1. {
+        format!("${amount:.3}")
+    } else if amount < 100. {
+        format!("${amount:.2}")
     } else {
-        format!("Est. API cost · {}d {} {arrow}", cost.days, rules::format_usd(cost.range_usd))
-    };
-    let pill = div()
+        format!("${amount:.0}")
+    }
+}
+
+fn cost_metric(title: &str, amount: Option<f64>, caption: String, colour: Hsla, p: &Palette) -> Div {
+    card_box(v_flex().flex_1().min_w(px(94.)).gap(px(3.)).px(px(10.)).py(px(9.)), p)
+        .child(div().text_size(px(10.5)).line_height(px(13.)).text_color(p.secondary).child(title.to_owned()))
+        .child(div().text_size(px(19.)).line_height(px(23.)).font_weight(FontWeight::SEMIBOLD).font_features(tabular()).text_color(colour).child(amount.map(chart_usd).unwrap_or_else(|| "—".to_owned())))
+        .child(div().id(SharedString::from(format!("usage-cost-metric-{title}"))).text_size(px(10.)).line_height(px(13.)).text_color(p.tertiary).truncate().tip(caption.clone()).child(caption))
+}
+
+/// Compact graphical API-equivalent spending: hourly/daily USD bars, plus the
+/// models contributing the most cost in the selected range or all tracked time.
+#[allow(clippy::too_many_arguments)]
+fn cost_strip(
+    cost: &CostSummary,
+    chart: &CostChart,
+    open: bool,
+    all_tracked: bool,
+    hovered: Option<i64>,
+    plot: Rc<Cell<Option<Bounds<Pixels>>>>,
+    range: Range,
+    content_width: f32,
+    dark: bool,
+    p: &Palette,
+    cx: &mut Context<Threadbear>,
+) -> AnyElement {
+    let has_lifetime = cost.tracked_since.is_some() || cost.tracked_tokens > 0;
+    let since = cost.tracked_since
+        .and_then(|ms| Local.timestamp_millis_opt(ms).single())
+        .map(|time| time.format("%-d %b %Y").to_string())
+        .unwrap_or_else(|| "tracking began".to_owned());
+    let toggle = div()
         .id("usage-cost-toggle")
         .role(Role::Button)
         .aria_expanded(open)
-        .aria_label("Toggle estimated API-equivalent value")
-        .px(px(9.))
-        .py(px(4.))
-        .rounded(px(99.))
-        .bg(if open { p.selected_segment } else { p.card })
-        .border_1()
-        .border_color(p.card_edge)
-        .text_size(px(11.))
-        .line_height(px(14.))
-        .font_features(tabular())
-        .text_color(if open { p.fg } else { p.secondary })
+        .aria_label("Toggle estimated API cost graphs")
         .cursor_pointer()
-        .tip("Estimated API-equivalent value of tracked tokens in USD. Click for all tracked usage and model costs.")
+        .text_size(px(11.))
+        .text_color(p.secondary)
         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_usage_cost_drawer(cx)))
-        .child(label);
-
-    let mut box_el = v_flex().gap(px(6.)).child(
-        h_flex().flex_wrap().justify_between().gap_x(px(8.)).gap_y(px(6.))
-            .child(div().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(p.secondary).child("Tokens & models"))
-            .child(pill),
-    );
-    if open {
-        let since = cost.tracked_since
-            .and_then(|ms| Local.timestamp_millis_opt(ms).single())
-            .map(|time| time.format("%-d %b %Y").to_string())
-            .unwrap_or_else(|| "tracking began".to_string());
-        let summary_line = format!(
-            "{}-day est. total: {} · Today: {} · Avg: {}/day",
-            cost.days,
-            rules::format_usd_exact(cost.range_usd),
-            rules::format_usd_exact(cost.today_usd),
-            rules::format_usd_exact(cost.daily_avg_usd)
-        );
-        let model_parts: Vec<String> = cost.by_model.iter().take(4).map(|(m, u)| format!("{m} {}", rules::format_usd_exact(*u))).collect();
-        let mut drawer = card_box(v_flex().gap(px(4.)).px(px(12.)).py(px(9.)), p)
-            .child(div().text_size(px(11.5)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).font_features(tabular()).text_color(p.fg).child(summary_line));
-        if cost.tracked_tokens > 0 {
-            drawer = drawer.child(div().text_size(px(11.5)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).font_features(tabular()).text_color(p.fg)
-                .child(format!("All tracked since {since}: {} tokens · {} est.", rules::tokens(cost.tracked_tokens), rules::format_usd_exact(cost.tracked_usd))));
-            let lifetime_models: Vec<String> = cost.tracked_by_model.iter().take(5)
-                .map(|(model, usd)| format!("{model} {}", rules::format_usd_exact(*usd))).collect();
-            if !lifetime_models.is_empty() {
-                drawer = drawer.child(div().text_size(px(10.5)).line_height(px(14.)).text_color(p.tertiary).child("Top models · all tracked"))
-                    .child(div().text_size(px(11.)).line_height(px(14.)).font_features(tabular()).text_color(p.secondary).child(lifetime_models.join(" · ")));
-            }
-        }
-        if !model_parts.is_empty() {
-            drawer = drawer.child(div().text_size(px(10.5)).line_height(px(14.)).text_color(p.tertiary).child("Top models · selected range"))
-                .child(div().text_size(px(11.)).line_height(px(14.)).font_features(tabular()).text_color(p.secondary).child(model_parts.join(" · ")));
-        }
-        let note = if cost.has_zero_cache_bridge {
-            "Estimated API-equivalent USD, based on reference rates. Subscription charges may differ. chatgpt-web reports 0 cached tokens."
-        } else {
-            "Estimated API-equivalent USD, based on reference rates. Subscription charges may differ."
-        };
-        drawer = drawer.child(div().text_size(px(10.5)).line_height(px(14.)).text_color(p.tertiary).child(note));
-        box_el = box_el.child(drawer);
+        .child(if open { "▾ Hide graphs" } else { "▸ Show graphs" });
+    let mut section = v_flex().gap(px(8.))
+        .child(h_flex().gap(px(8.))
+            .child(div().text_size(px(12.)).line_height(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(p.fg).child("Estimated API cost"))
+            .child(div().flex_1())
+            .child(toggle))
+        .child(h_flex().flex_wrap().gap(px(7.))
+            .child(cost_metric("Selected period", Some(cost.range_usd), match range {
+                Range::Today => "Today".to_owned(),
+                Range::Week => "Last 7 days".to_owned(),
+                Range::TwoWeeks => "Last 14 days".to_owned(),
+            }, p.teal, p))
+            .child(cost_metric("Today", Some(cost.today_usd), "So far today".to_owned(), p.fg, p))
+            .child(cost_metric("All tracked", has_lifetime.then_some(cost.tracked_usd), if has_lifetime { format!("Since {since}") } else { "History unavailable".to_owned() }, p.green, p)));
+    if !open {
+        return section.into_any_element();
     }
-    box_el.into_any_element()
+
+    let segments = h_flex()
+        .id("usage-cost-range")
+        .h(px(21.))
+        .rounded(px(5.))
+        .bg(p.track)
+        .children([(Range::Today, "Today"), (Range::Week, "7 days"), (Range::TwoWeeks, "14 days")].map(|(r, title)| {
+            div()
+                .id(SharedString::from(format!("usage-cost-range-{}", r.name())))
+                .role(Role::RadioButton)
+                .aria_toggled(if r == range { Toggled::True } else { Toggled::False })
+                .aria_label(title)
+                .px(px(7.))
+                .h_full()
+                .flex()
+                .items_center()
+                .rounded(px(5.))
+                .when(r == range, |s| s.bg(p.selected_segment))
+                .cursor_pointer()
+                .text_size(px(10.5))
+                .text_color(p.fg)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_usage_range(r, cx)))
+                .child(title)
+        }));
+
+    let drawn = chart.clone();
+    let paint_plot = plot.clone();
+    let focus = hovered.filter(|at| chart.slots.iter().any(|s| s.start == *at));
+    let (grid, labels, colour) = (p.grid, p.secondary, p.teal);
+    let picture = canvas(|_, _, _| (), move |bounds, _, window, cx| {
+        paint_cost_chart(&drawn, focus, grid, labels, colour, &paint_plot, bounds, window, cx);
+    }).size_full();
+    let area = div()
+        .id("usage-cost-chart")
+        .relative()
+        .w_full()
+        .h(px(116.))
+        .child(picture)
+        .on_mouse_move(cx.listener({
+            let chart = chart.clone();
+            move |this, e: &MouseMoveEvent, _, cx| {
+                let hovered = plot.get().filter(|b| b.contains(&e.position)).and_then(|b| {
+                    let along = f32::from(e.position.x - b.origin.x) / f32::from(b.size.width).max(1.);
+                    chart.slot_at(chart.start + ((chart.end - chart.start) as f64 * f64::from(along)) as i64)
+                });
+                if this.usage.cost_hovered != hovered {
+                    this.usage.cost_hovered = hovered;
+                    cx.notify();
+                }
+            }
+        }))
+        .on_hover(cx.listener(|this, over: &bool, _, cx| {
+            if !*over && this.usage.cost_hovered.take().is_some() {
+                cx.notify();
+            }
+        }));
+    let mut chart_card = card_box(v_flex().gap(px(6.)).p(px(10.)), p)
+        .child(h_flex().items_center().flex_wrap().gap_x(px(8.)).gap_y(px(5.))
+            .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(p.fg)
+                .child(if range == Range::Today { "Cost per hour" } else { "Cost per day" }))
+            .child(div().flex_1())
+            .child(segments))
+        .child(area);
+    if let Some(slot) = focus {
+        let label = match range {
+            Range::Today => Local.timestamp_millis_opt(slot).single().map(|dt| dt.format("%-I %p").to_string()).unwrap_or_default(),
+            Range::Week | Range::TwoWeeks => Local.timestamp_millis_opt(slot).single().map(|dt| dt.format("%a %-d %b").to_string()).unwrap_or_default(),
+        };
+        chart_card = chart_card.child(h_flex().gap(px(6.))
+            .child(div().text_size(px(11.)).text_color(p.secondary).child(label))
+            .child(div().flex_1())
+            .child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).font_features(tabular()).text_color(p.fg).child(chart_usd(chart.cost_at(slot)))));
+    } else if chart.peak() == 0. {
+        chart_card = chart_card.child(div().text_size(px(10.5)).text_color(p.tertiary).child("No recorded cost in this period"));
+    }
+    section = section.child(chart_card);
+
+    let rows = if all_tracked { &cost.tracked_by_model } else { &cost.by_model };
+    let max_cost = rows.first().map_or(1., |(_, value)| *value).max(f64::EPSILON);
+    let grand = if all_tracked { cost.tracked_usd } else { cost.range_usd };
+    let switch = h_flex().gap(px(3.)).p(px(2.)).rounded(px(5.)).bg(p.track)
+        .children([(false, "Period"), (true, "All tracked")].map(|(all, title)| {
+            div()
+                .id(SharedString::from(format!("usage-cost-scope-{}", all)))
+                .role(Role::RadioButton)
+                .aria_toggled(if all == all_tracked { Toggled::True } else { Toggled::False })
+                .aria_label(title)
+                .px(px(7.))
+                .py(px(3.))
+                .rounded(px(4.))
+                .when(all == all_tracked, |s| s.bg(p.selected_segment))
+                .text_size(px(10.5))
+                .text_color(p.fg)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_usage_cost_scope(all, cx)))
+                .child(title)
+        }));
+    let mut model_card = card_box(v_flex().gap(px(8.)).p(px(10.)), p)
+        .child(h_flex().flex_wrap().items_center().gap_x(px(8.)).gap_y(px(5.))
+            .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(p.fg).child("Cost by model"))
+            .child(div().flex_1())
+            .child(switch));
+    if rows.is_empty() {
+        model_card = model_card.child(div().text_size(px(11.)).text_color(p.tertiary)
+            .child(if all_tracked && !has_lifetime { "All-time model history unavailable" } else { "No model costs recorded" }));
+    }
+    for (i, (name, amount)) in rows.iter().take(4).enumerate() {
+        let model = name.rsplit_once(" · ").map_or(name.as_str(), |(_, model)| model);
+        let share = if grand > 0. { amount / grand * 100. } else { 0. };
+        let colour = model_colour(i, dark);
+        model_card = model_card.child(v_flex().gap(px(4.))
+            .child(h_flex().items_center().gap(px(6.))
+                .child(dot(colour, p))
+                .child(div().id(SharedString::from(format!("usage-cost-model-{i}"))).min_w_0().flex_1().text_size(px(11.)).text_color(p.fg).truncate().tip(name.clone()).child(model.to_owned()))
+                .child(div().flex_none().text_size(px(10.)).text_color(p.tertiary).font_features(tabular()).child(format!("{share:.0}%")))
+                .child(div().flex_none().text_size(px(11.)).font_weight(FontWeight::MEDIUM).text_color(p.fg).font_features(tabular()).child(chart_usd(*amount))))
+            .child(div().w_full().h(px(5.)).rounded_full().bg(p.bar_track).overflow_hidden()
+                .child(div().h_full().w(relative((*amount / max_cost).clamp(0., 1.) as f32)).rounded_full().bg(colour))));
+    }
+    if rows.len() > 4 {
+        let other: f64 = rows.iter().skip(4).map(|(_, usd)| *usd).sum();
+        model_card = model_card.child(h_flex().gap(px(6.))
+            .child(div().min_w_0().flex_1().text_size(px(10.5)).text_color(p.secondary).child(format!("{} other models", rows.len() - 4)))
+            .child(div().flex_none().text_size(px(10.5)).font_features(tabular()).text_color(p.secondary).child(chart_usd(other))));
+    }
+    section = section.child(model_card);
+    let note = if cost.has_zero_cache_bridge {
+        "Estimated API-equivalent USD at reference rates, not subscription charges. Web bridge cache reads may be missing."
+    } else {
+        "Estimated API-equivalent USD at reference rates, not subscription charges."
+    };
+    section.child(div().text_size(px(10.)).line_height(px(13.)).text_color(p.tertiary)
+        .child(if content_width < style::zoomed(350.) || !has_lifetime { note.to_owned() } else { format!("{note} · Daily avg {} · Tracked {} tokens since {since}", chart_usd(cost.daily_avg_usd), rules::tokens(cost.tracked_tokens)) }))
+        .into_any_element()
+}
+
+fn paint_cost_chart(
+    chart: &CostChart,
+    focus: Option<i64>,
+    grid: Hsla,
+    labels: Hsla,
+    colour: Hsla,
+    plot_out: &Cell<Option<Bounds<Pixels>>>,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let z = style::zoomed;
+    let highest = chart.peak().max(0.0001);
+    let value_labels = [chart_usd(0.), chart_usd(highest / 2.), chart_usd(highest)];
+    let widest = value_labels.iter().map(|word| text_width(word, z(10.), FontWeight::NORMAL, window)).fold(0., f32::max);
+    let (left, top) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
+    let width = (f32::from(bounds.size.width) - widest - z(6.)).max(1.);
+    let height = (f32::from(bounds.size.height) - z(18.)).max(1.);
+    let plot = Bounds::new(point(gpui_kit::px(left), gpui_kit::px(top)), size(gpui_kit::px(width), gpui_kit::px(height)));
+    plot_out.set(Some(plot));
+    if !shown(bounds, window) {
+        return;
+    }
+    let span = (chart.end - chart.start).max(1) as f32;
+    let x_of = |at: i64| left + width * (at - chart.start) as f32 / span;
+    let y_of = |amount: f64| top + height * (1. - (amount / highest).clamp(0., 1.) as f32);
+    for level in [0., highest / 2., highest] {
+        hairline(point(left, y_of(level)), point(left + width, y_of(level)), false, grid, window);
+    }
+    for slot in &chart.slots {
+        if slot.usd <= 0. {
+            continue;
+        }
+        let (x0, x1) = (x_of(slot.start), x_of(slot.start + slot.length));
+        let pad = (x1 - x0) * 0.16;
+        let y = y_of(slot.usd);
+        window.paint_quad(gpui_kit::fill(
+            Bounds::new(point(gpui_kit::px(x0 + pad), gpui_kit::px(y)), size(gpui_kit::px((x1 - x0 - pad * 2.).max(0.5)), gpui_kit::px((top + height - y).max(0.)))),
+            if focus.is_none_or(|at| at == slot.start) { colour } else { colour.opacity(0.35) },
+        ));
+    }
+    for (level, words) in [0., highest / 2., highest].iter().zip(value_labels.iter()) {
+        paint_words(words, z(10.), FontWeight::NORMAL, labels, point(left + width + z(5.), y_of(*level)), Align::Left, window, cx);
+    }
+    let mut clear = left;
+    for (at, words) in &chart.ticks {
+        let x = x_of(*at) + z(2.);
+        let end = x + text_width(words, z(10.), FontWeight::NORMAL, window);
+        if x < clear || end > left + width + z(2.) {
+            continue;
+        }
+        clear = end + z(4.);
+        paint_words(words, z(10.), FontWeight::NORMAL, labels, point(x, top + height + z(10.)), Align::Left, window, cx);
+    }
 }
 
 /// Token Explorer card: stacked daily/hourly bar chart coloured by model

@@ -2228,6 +2228,72 @@ pub fn cost_summary<Tz: TimeZone>(stats: &Stats, accounts: &[Account], range: Ra
     CostSummary { range_usd, today_usd, daily_avg_usd: range_usd / days as f64, days, has_zero_cache_bridge, by_model, tracked_usd, tracked_tokens, tracked_since: stats.lifetime.since, tracked_by_model }
 }
 
+/// Estimated API-equivalent USD per local hour/day, on the same slots as the
+/// token chart. Each model-hour is priced before it is added to its slot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CostSlot {
+    pub start: i64,
+    pub length: i64,
+    pub usd: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CostChart {
+    pub start: i64,
+    pub end: i64,
+    pub slots: Vec<CostSlot>,
+    pub ticks: Vec<(i64, String)>,
+}
+
+impl CostChart {
+    pub fn slot_at(&self, at: i64) -> Option<i64> {
+        self.slots.iter().find(|slot| at >= slot.start && at < slot.start + slot.length).map(|slot| slot.start)
+    }
+
+    pub fn cost_at(&self, at: i64) -> f64 {
+        self.slots.iter().find(|slot| slot.start == at).map_or(0., |slot| slot.usd)
+    }
+
+    pub fn peak(&self) -> f64 {
+        self.slots.iter().map(|slot| slot.usd).fold(0., f64::max)
+    }
+
+    pub fn total(&self) -> f64 {
+        self.slots.iter().map(|slot| slot.usd).sum()
+    }
+}
+
+pub fn cost_chart<Tz: TimeZone>(stats: &Stats, accounts: &[Account], range: Range, now: i64, zone: &Tz) -> CostChart {
+    let layout = model_chart(stats, accounts, range, now, zone);
+    let known_accounts: std::collections::HashSet<&str> = accounts.iter().map(|account| account.id.as_str()).collect();
+    let mut by_slot: HashMap<i64, f64> = HashMap::new();
+    for model in &stats.models {
+        if !known_accounts.contains(model.account_id.as_str()) {
+            continue;
+        }
+        for hour in &model.hours {
+            if hour.start < layout.start || hour.start >= layout.end || hour.total() <= 0 {
+                continue;
+            }
+            let bucket = match range {
+                Range::Today => hour_start(hour.start, zone),
+                Range::Week | Range::TwoWeeks => start_of_day(hour.start, zone),
+            };
+            *by_slot.entry(bucket).or_default() += est_cost_usd(&model.model, hour.input, hour.output, hour.cache_read, hour.cache_write);
+        }
+    }
+    CostChart {
+        start: layout.start,
+        end: layout.end,
+        ticks: layout.ticks,
+        slots: layout.slots.into_iter().map(|(start, length)| CostSlot {
+            start,
+            length,
+            usd: by_slot.get(&start).copied().unwrap_or(0.),
+        }).collect(),
+    }
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -3160,5 +3226,60 @@ mod tests {
         let cost = cost_summary(&s, &accounts, Range::Today, now, &z);
         assert_eq!(cost.by_model.len(), 2);
         assert!(cost.by_model.iter().any(|(m, _)| m == "Codex · shared-model"));
+    }
+
+    #[test]
+    fn cost_chart_prices_each_model_hour_and_matches_selected_cost_summary() {
+        let z = zone();
+        let now = at(14, 0);
+        let accounts = vec![
+            Account { id: "codex-main".into(), provider: "codex".into(), ..Default::default() },
+            Account { id: "antigravity-main".into(), provider: "antigravity".into(), ..Default::default() },
+        ];
+        let stats = Stats::decode(&json!({
+            "ready": true,
+            "models": [
+                { "accountId": "codex-main", "model": "gpt-6.1-sol", "hours": [
+                    [at_on(28, 10, 0), 1_000_000, 200_000, 0, 0],
+                    [at(10, 0), 500_000, 100_000, 0, 0],
+                    [at(11, 0), 500_000, 100_000, 0, 0]
+                ] },
+                { "accountId": "antigravity-main", "model": "gemini-3.8-flash-high", "hours": [
+                    [at(10, 0), 1_000_000, 300_000, 0, 0]
+                ] },
+                { "accountId": "unknown", "model": "claude-opus-5.5", "hours": [
+                    [at(10, 0), 100_000_000, 100_000_000, 0, 0]
+                ] }
+            ]
+        }));
+        let hourly = cost_chart(&stats, &accounts, Range::Today, now, &z);
+        assert_eq!(hourly.slots.len(), 24);
+        let gpt = est_cost_usd("gpt-6.1-sol", 500_000, 100_000, 0, 0);
+        let flash = est_cost_usd("gemini-3.8-flash-high", 1_000_000, 300_000, 0, 0);
+        assert!((hourly.cost_at(at(10, 0)) - gpt - flash).abs() < 1e-9);
+        assert!((hourly.cost_at(at(11, 0)) - gpt).abs() < 1e-9);
+        assert_eq!(hourly.cost_at(at(9, 0)), 0.);
+        assert_eq!(hourly.slot_at(at(10, 30)), Some(at(10, 0)));
+
+        for range in [Range::Today, Range::Week, Range::TwoWeeks] {
+            let chart = cost_chart(&stats, &accounts, range, now, &z);
+            let summary = cost_summary(&stats, &accounts, range, now, &z);
+            assert!((chart.total() - summary.range_usd).abs() < 1e-8);
+            assert_eq!(chart.slots.len(), if range == Range::Today { 24 } else if range == Range::Week { 7 } else { 14 });
+        }
+        let daily = cost_chart(&stats, &accounts, Range::Week, now, &z);
+        assert!((daily.cost_at(at(0, 0)) - (gpt * 2. + flash)).abs() < 1e-9);
+        assert!(daily.peak() >= daily.cost_at(at(0, 0)));
+    }
+
+    #[test]
+    fn cost_chart_keeps_empty_hours_and_models_at_zero() {
+        let now = at(14, 0);
+        let empty = Stats::default();
+        let chart = cost_chart(&empty, &[], Range::Week, now, &zone());
+        assert_eq!(chart.slots.len(), 7);
+        assert_eq!(chart.total(), 0.);
+        assert_eq!(chart.peak(), 0.);
+        assert_eq!(chart.slot_at(now), Some(start_of_day(now, &zone())));
     }
 }
