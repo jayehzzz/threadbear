@@ -64,6 +64,16 @@ pub fn tightest(usage: &AccountUsage) -> Option<&UsageWindow> {
     main_windows(usage).into_iter().min_by(|a, b| a.remaining_percent.partial_cmp(&b.remaining_percent).unwrap_or(std::cmp::Ordering::Equal))
 }
 
+/// The card can show a model-group quota when a provider has no account-wide
+/// limit. Keep this separate from `room`, which controls login selection.
+fn card_tightest(usage: &AccountUsage) -> Option<&UsageWindow> {
+    tightest(usage).or_else(|| {
+        usage.windows.iter()
+            .filter(|w| matches!(w.kind.as_str(), "model_five_hour" | "model_weekly"))
+            .min_by(|a, b| a.remaining_percent.partial_cmp(&b.remaining_percent).unwrap_or(std::cmp::Ordering::Equal))
+    })
+}
+
 /// `AccountUsageText.room`.
 pub fn room(usage: &AccountUsage) -> Option<f64> {
     tightest(usage).map(|w| w.remaining_percent)
@@ -90,7 +100,8 @@ pub fn room_line(usage: Option<&AccountUsage>) -> Option<String> {
     }
     let main = main_windows(usage);
     if main.is_empty() {
-        return None;
+        let window = card_tightest(usage)?;
+        return Some(format!("{} left · {}", percent(window.remaining_percent), window.title));
     }
     Some(format!("{} left", main.iter().map(|w| format!("{} {}", short_name(w), percent(w.remaining_percent))).collect::<Vec<_>>().join(" · ")))
 }
@@ -145,19 +156,24 @@ pub fn room_tooltip<Tz: TimeZone>(account: &Account, now: &DateTime<Tz>) -> Stri
     }
     let Some(usage) = usage_of(account) else { return text };
     let main = main_windows(&usage);
+    let display: Vec<&UsageWindow> = if main.is_empty() {
+        usage.windows.iter().filter(|w| matches!(w.kind.as_str(), "model_five_hour" | "model_weekly")).collect()
+    } else {
+        main.clone()
+    };
     if usage.blocked {
-        let reset = main.iter().filter(|w| w.remaining_percent < 1.).filter_map(|w| w.resets_at).min().or_else(|| main.iter().filter_map(|w| w.resets_at).min());
+        let reset = display.iter().filter(|w| w.remaining_percent < 1.).filter_map(|w| w.resets_at).min().or_else(|| display.iter().filter_map(|w| w.resets_at).min());
         let line = match reset {
             Some(ms) => format!("Limit reached, resets {}", reset_time(&at(ms, now), now)),
             None => "Limit reached".to_owned(),
         };
         return format!("{text}: {line}.");
     }
-    if main.is_empty() {
+    if display.is_empty() {
         return text;
     }
-    let mut words = main.iter().map(|w| format!("{} {} left", w.title, percent(w.remaining_percent))).collect::<Vec<_>>().join(", ");
-    if let Some(ms) = tightest(&usage).and_then(|w| w.resets_at) {
+    let mut words = display.iter().map(|w| format!("{} {} left", w.title, percent(w.remaining_percent))).collect::<Vec<_>>().join(", ");
+    if let Some(ms) = card_tightest(&usage).and_then(|w| w.resets_at) {
         words.push_str(&format!(", resets {}", reset_time(&at(ms, now), now)));
     }
     format!("{text}: {words}.")
@@ -738,9 +754,10 @@ impl Draft<'_> {
             .iter()
             .map(|account| {
                 let usage = usage_of(account);
-                let tight = usage.as_ref().and_then(tightest);
+                let tight = usage.as_ref().and_then(card_tightest);
                 let look = match tight {
-                    Some(t) if usage.as_ref().is_some_and(|u| u.blocked) || t.remaining_percent < 1. => RoomLook::Blocked,
+                    _ if usage.as_ref().is_some_and(|u| u.blocked) => RoomLook::Blocked,
+                    Some(t) if matches!(t.kind.as_str(), "five_hour" | "weekly") && t.remaining_percent < 1. => RoomLook::Blocked,
                     Some(t) if t.remaining_percent < CHIP_WARNING => RoomLook::Low,
                     _ => RoomLook::Ample,
                 };
@@ -966,6 +983,68 @@ mod tests {
         assert_eq!(cards[1].look, RoomLook::Low);
         assert_eq!(cards[0].fraction, Some(0.52));
         assert_eq!(cards[0].tooltip, "alex@home.example: 5-hour 52% left, Weekly 67% left, resets 6 pm.");
+    }
+
+    #[test]
+    fn antigravity_card_shows_model_quota_and_fills_its_bar() {
+        let l = RunnerLogins::from_hello(&json!({
+            "accounts": [
+                { "id": "codex-main", "provider": "codex", "usage": usage(50.0, 9.0) },
+                { "id": "antigravity-main", "provider": "antigravity", "usage": {
+                    "blocked": false,
+                    "windows": [
+                        { "kind": "model_five_hour", "title": "Gemini Models · 5h", "remainingPercent": 95.1 },
+                        { "kind": "model_weekly", "title": "Gemini Models · week", "remainingPercent": 98.2 },
+                        { "kind": "model_five_hour", "title": "Claude and GPT models · 5h", "remainingPercent": 100.0 },
+                        { "kind": "model_weekly", "title": "Claude and GPT models · week", "remainingPercent": 100.0 },
+                        { "kind": "model_weekly", "title": "Gemini 4 Argon · week", "remainingPercent": 100.0 }
+                    ]
+                }}
+            ],
+            "pools": [{ "id": "both", "title": "Both", "accountIds": ["codex-main", "antigravity-main"] }],
+            "defaults": { "cwd": "/x", "accountId": "codex-main", "poolId": "both" }
+        }));
+        let (picks, mem) = (NewThreadPicks::default(), Remembered::default());
+        let now = FixedOffset::east_opt(0).unwrap().timestamp_millis_opt(0).unwrap();
+        let cards = draft(&l, &picks, &mem).room_cards(&now);
+        let codex = cards.iter().find(|c| c.id == "codex-main").unwrap();
+        let antigravity = cards.iter().find(|c| c.id == "antigravity-main").unwrap();
+
+        assert_eq!(codex.line, "5h 50% · week 9% left");
+        assert_eq!(codex.fraction, Some(0.09));
+        assert_eq!(antigravity.line, "95% left · Gemini Models · 5h");
+        assert!((antigravity.fraction.unwrap() - 0.951).abs() < 0.0001);
+        assert_eq!(antigravity.look, RoomLook::Ample);
+        assert!(antigravity.tooltip.contains("Gemini Models · week 98% left"));
+        assert!(antigravity.tooltip.contains("Claude and GPT models · week 100% left"));
+        assert!(antigravity.tooltip.contains("Gemini 4 Argon · week 100% left"));
+        assert_eq!(room(&usage_of(l.account("antigravity-main").unwrap()).unwrap()), None,
+            "a single model group's quota does not determine account-wide login selection");
+    }
+
+    #[test]
+    fn empty_model_quota_does_not_block_other_antigravity_models() {
+        let l = RunnerLogins::from_hello(&json!({
+            "accounts": [
+                { "id": "codex-main", "provider": "codex", "usage": usage(80., 80.) },
+                { "id": "antigravity-main", "provider": "antigravity", "usage": {
+                    "windows": [
+                        { "kind": "model_weekly", "title": "Gemini Models · week", "remainingPercent": 0. },
+                        { "kind": "model_weekly", "title": "Claude and GPT models · week", "remainingPercent": 70. }
+                    ]
+                }}
+            ],
+            "pools": [],
+            "defaults": { "cwd": "/x", "accountId": "codex-main" }
+        }));
+        let (picks, mem) = (NewThreadPicks::default(), Remembered::default());
+        let now = FixedOffset::east_opt(0).unwrap().timestamp_millis_opt(0).unwrap();
+        let cards = draft(&l, &picks, &mem).room_cards(&now);
+        let antigravity = cards.iter().find(|c| c.id == "antigravity-main").unwrap();
+
+        assert_eq!(antigravity.line, "0% left · Gemini Models · week");
+        assert_eq!(antigravity.fraction, Some(0.));
+        assert_eq!(antigravity.look, RoomLook::Low);
     }
 
     #[test]
