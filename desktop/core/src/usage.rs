@@ -29,7 +29,7 @@ pub const CHIP_WARNING: f64 = 25.;
 /// `UsageWindow`: one limit, "5-hour 89% left, resets at 1 pm".
 #[derive(Clone, Debug, PartialEq)]
 pub struct Window {
-    /// "five_hour", "weekly", "weekly_model", "daily", "monthly", "allowance"
+    /// "five_hour", "weekly", "weekly_model", "model_five_hour", "model_weekly", "daily", "monthly", "allowance"
     /// or "other"; kept as it came so a new kind still shows by its title.
     pub kind: String,
     pub title: String,
@@ -51,7 +51,7 @@ impl Window {
 
     /// The weekly windows get a chart of the week; the 5-hour one a bar.
     pub fn is_week(&self) -> bool {
-        self.kind == "weekly" || self.kind == "weekly_model"
+        matches!(self.kind.as_str(), "weekly" | "weekly_model" | "model_weekly")
     }
 }
 
@@ -202,7 +202,8 @@ impl Stats {
     /// A window's readings. A model's own week ("Weekly Fable") is told
     /// apart from the others by its title.
     pub fn samples(&self, account: &str, kind: &str, title: Option<&str>) -> &[Sample] {
-        self.limits.iter().find(|l| l.account_id == account && l.kind == kind && (kind != "weekly_model" || l.title.as_deref() == title)).map_or(&[], |l| &l.samples)
+        let per_model = matches!(kind, "weekly_model" | "model_five_hour" | "model_weekly");
+        self.limits.iter().find(|l| l.account_id == account && l.kind == kind && (!per_model || l.title.as_deref() == title)).map_or(&[], |l| &l.samples)
     }
 }
 
@@ -453,9 +454,9 @@ impl Pace {
     pub fn of(window: &Window, samples: &[Sample], now: i64) -> Option<Pace> {
         let reset = window.resets_at.filter(|r| *r > now)?;
         let span = match window.kind.as_str() {
-            "five_hour" => 5 * HOUR,
+            "five_hour" | "model_five_hour" => 5 * HOUR,
             // A model's own week ("Weekly Fable") goes like the main one.
-            "weekly" | "weekly_model" => 7 * DAY,
+            "weekly" | "weekly_model" | "model_weekly" => 7 * DAY,
             _ => return None,
         };
         let week = span > DAY;
@@ -497,7 +498,7 @@ impl Pace {
     /// "9% a day", "12% an hour".
     pub fn rate_text(&self, kind: &str) -> String {
         let value = if self.rate < 1. { format!("{:.1}", self.rate) } else { format!("{}", self.rate.round() as i64) };
-        format!("{value}{}", if kind == "five_hour" { "% an hour" } else { "% a day" })
+        format!("{value}{}", if matches!(kind, "five_hour" | "model_five_hour") { "% an hour" } else { "% a day" })
     }
 }
 
@@ -631,21 +632,26 @@ pub fn midnights<Tz: TimeZone>(from: i64, to: i64, zone: &Tz) -> Vec<i64> {
 
 /// The 5-hour and weekly windows, the two that decide whether there's room.
 /// Codex Pro Lite and Claude Max (since the end of Oct 2026) have only the
-/// weekly one.
+/// weekly one. Antigravity has separate quotas for its model groups, all
+/// shown as meters, with no account-wide room inferred from one group.
 pub fn main_windows(usage: &Usage) -> Vec<&Window> {
-    ["five_hour", "weekly"].iter().filter_map(|kind| usage.windows.iter().find(|w| w.kind == *kind)).collect()
+    let main: Vec<&Window> = ["five_hour", "weekly"].iter().filter_map(|kind| usage.windows.iter().find(|w| w.kind == *kind)).collect();
+    if !main.is_empty() {
+        return main;
+    }
+    usage.windows.iter().filter(|w| matches!(w.kind.as_str(), "model_five_hour" | "model_weekly")).collect()
 }
 
 /// Everything else (a model's own weekly limit, an allowance, Codex's other
 /// buckets), each once.
 pub fn extra_windows(usage: &Usage) -> Vec<&Window> {
-    let main: Vec<&str> = main_windows(usage).iter().map(|w| w.kind.as_str()).collect();
+    let main: Vec<(&str, &str)> = main_windows(usage).iter().map(|w| (w.kind.as_str(), w.title.as_str())).collect();
     let mut seen: Vec<(String, String)> = Vec::new();
     usage
         .windows
         .iter()
         .filter(|w| {
-            if main.contains(&w.kind.as_str()) || seen.iter().any(|(k, t)| *k == w.kind && *t == w.title) {
+            if main.contains(&(w.kind.as_str(), w.title.as_str())) || seen.iter().any(|(k, t)| *k == w.kind && *t == w.title) {
                 return false;
             }
             seen.push((w.kind.clone(), w.title.clone()));
@@ -664,7 +670,7 @@ pub fn model_weeks(usage: &Usage) -> Vec<&Window> {
 
 /// The tighter of the main windows, the one that runs out first.
 pub fn tightest(usage: &Usage) -> Option<&Window> {
-    main_windows(usage).into_iter().min_by(|a, b| a.remaining.partial_cmp(&b.remaining).unwrap_or(std::cmp::Ordering::Equal))
+    main_windows(usage).into_iter().filter(|w| matches!(w.kind.as_str(), "five_hour" | "weekly")).min_by(|a, b| a.remaining.partial_cmp(&b.remaining).unwrap_or(std::cmp::Ordering::Equal))
 }
 
 /// The room left: the tighter of the 5-hour and weekly windows.
@@ -710,7 +716,7 @@ pub fn extra_lines<Tz: TimeZone>(usage: &Usage, notice: Option<&str>, now: i64, 
     let main_resets: Vec<i64> = main_windows(usage).iter().filter_map(|w| w.resets_at).collect();
     let mut lines = Vec::new();
     let mut money = Vec::new();
-    for window in extra_windows(usage).into_iter().filter(|w| w.kind != "weekly_model") {
+    for window in extra_windows(usage).into_iter().filter(|w| !matches!(w.kind.as_str(), "weekly_model" | "model_five_hour" | "model_weekly")) {
         let detail = window.detail.as_deref().unwrap_or("");
         if detail.is_empty() && window.kind != "allowance" {
             if window.remaining >= room {
@@ -1155,7 +1161,7 @@ impl Meter {
     }
 
     pub fn is_week(&self) -> bool {
-        self.kind == "weekly" || self.kind == "weekly_model"
+        matches!(self.kind.as_str(), "weekly" | "weekly_model" | "model_weekly")
     }
 
     /// The weekly chart's pieces (`WeekChart`).
@@ -1790,6 +1796,48 @@ mod tests {
         assert_eq!(main_windows(&u).iter().map(|w| w.kind.as_str()).collect::<Vec<_>>(), vec!["five_hour", "weekly"]);
         assert_eq!(extra_windows(&u).iter().map(|w| w.title.as_str()).collect::<Vec<_>>(), vec!["Weekly Fable"]);
         assert_eq!(room(&u), Some(78.));
+    }
+
+    #[test]
+    fn antigravity_quota_groups_have_independent_meters_and_history() {
+        let now = at(12, 0);
+        let windows = vec![
+            window("model_five_hour", "Gemini Models · 5h", 90., Some(now + 3 * HOUR)),
+            window("model_weekly", "Gemini Models · week", 70., Some(now + 5 * DAY)),
+            window("model_five_hour", "Claude and GPT models · 5h", 35., Some(now + 3 * HOUR)),
+            window("model_weekly", "Claude and GPT models · week", 20., Some(now + 5 * DAY)),
+            window("model_weekly", "Gemini 4 Argon · week", 100., Some(now + 5 * DAY)),
+        ];
+        let u = Usage { windows: windows.clone(), source: "live".into(), ..Default::default() };
+        assert_eq!(main_windows(&u).len(), 5);
+        assert!(extra_windows(&u).is_empty());
+        assert!(extra_lines(&u, None, now, &zone()).is_empty());
+        assert_eq!(room(&u), None, "a model-specific limit does not block the whole account");
+        let stats = Stats::decode(&json!({ "ready": true, "limits": [
+            { "accountId": "antigravity-main", "kind": "model_five_hour", "title": "Gemini Models · 5h", "samples": [[now - HOUR, 95]] },
+            { "accountId": "antigravity-main", "kind": "model_five_hour", "title": "Claude and GPT models · 5h", "samples": [[now - HOUR, 40]] },
+            { "accountId": "antigravity-main", "kind": "model_weekly", "title": "Gemini Models · week", "samples": [[now - DAY, 80]] },
+        ] }));
+        assert_eq!(stats.samples("antigravity-main", "model_five_hour", Some("Gemini Models · 5h"))[0].remaining, 95.);
+        assert_eq!(stats.samples("antigravity-main", "model_five_hour", Some("Claude and GPT models · 5h"))[0].remaining, 40.);
+        assert!(stats.samples("antigravity-main", "model_weekly", Some("Gemini 4 Argon · week")).is_empty());
+        let account = Account {
+            id: "antigravity-main".into(), provider: "antigravity".into(), title: "Antigravity".into(),
+            usage: Some(json!({ "windows": windows.iter().map(|w| json!({
+                "kind": w.kind, "title": w.title, "remainingPercent": w.remaining,
+                "resetsAt": w.resets_at.map(iso_time),
+            })).collect::<Vec<_>>() })),
+            ..Default::default()
+        };
+        let row = login_row(&account, None, Some(&stats), false, now, &zone());
+        assert_eq!(row.meters.len(), 5, "Antigravity quotas are visible with Claude model weeks hidden");
+        assert!(row.meters[1].is_week());
+        assert!(!row.meters[0].is_week());
+        assert_eq!(row.meters[0].samples[0].remaining, 95.);
+        assert_eq!(row.meters[2].samples[0].remaining, 40.);
+        assert_eq!(row.meters[0].pace.as_ref().unwrap().rate_text("model_five_hour"), "5% an hour");
+        assert_eq!(row.status, None);
+        assert!(row.more.is_empty());
     }
 
     #[test]

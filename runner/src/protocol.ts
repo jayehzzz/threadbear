@@ -83,7 +83,7 @@ export type ModelChoice = {
   defaultEffort?: EffortLevel; // the model's own level, when the CLI says (Codex)
 };
 
-export type UsageWindowKind = 'five_hour' | 'weekly' | 'weekly_model' | 'daily' | 'monthly' | 'allowance' | 'other';
+export type UsageWindowKind = 'five_hour' | 'weekly' | 'weekly_model' | 'model_five_hour' | 'model_weekly' | 'daily' | 'monthly' | 'allowance' | 'other';
 
 export type UsageWindow = {
   kind: UsageWindowKind;

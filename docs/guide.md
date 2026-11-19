@@ -1198,10 +1198,12 @@ message again. An existing Antigravity Google sign-in is reused by the CLI.
 Ask before edits gives you Threadbear's approval cards, Full access runs without
 them, Auto behaves like Ask, and Plan first proposes a plan. Your conversations
 resume when you return. Threadbear keeps a separate Antigravity settings profile
-so your terminal settings stay yours. Thinking level uses Antigravity's default;
-usage limits, sandboxed threads and going back to an earlier message aren't
-available for these threads yet. Updates > Antigravity CLI > Update runs its
-official updater.
+so your terminal settings stay yours. Thinking level uses Antigravity's default.
+The Usage panel shows the remaining Gemini, Claude/GPT and Argon quotas,
+including their five-hour and weekly reset times. These refresh from the
+authenticated CLI every two minutes. Sandboxed threads and going back to an
+earlier message aren't available for these threads yet.
+Updates > Antigravity CLI > Update runs its official updater.
 
 Once a thread has run a turn, a small ring beside the send button shows
 how full its context is: how much of the model's window the conversation
@@ -1274,8 +1276,10 @@ take the folder out of Grok's trusted folders (`/hooks-untrust`) to use Ask
 or Auto. Denying a card ends Grok's turn, as it does in Grok's own app. Grok's models each list their effort levels (low to extra
 high), and the effort you pick is the one it runs at. Small jobs (titles
 and summaries) use the pool selected in Settings. Claude, Codex, OpenCode and
-Grok support them; Cursor and Antigravity do not. There are no usage readings, sandbox or
-going back to an earlier message for these yet, and Threadbear only updates
+Grok support them; Cursor and Antigravity do not. Antigravity's Usage panel
+shows model-group quota percentages and reset times. The other ACP agents
+have no usage readings. Sandboxed threads and going back to an earlier message
+aren't available for these yet, and Threadbear only updates
 their CLIs when you press Update in the Updates panel.
 
 Antigravity uses the official `agy acp` CLI and your Google sign-in; run

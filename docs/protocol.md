@@ -215,7 +215,7 @@ type ModelChoice = {
 }
 
 type UsageWindow = {
-  kind: "five_hour" | "weekly" | "weekly_model" | "daily" | "monthly" | "allowance" | "other"
+  kind: "five_hour" | "weekly" | "weekly_model" | "model_five_hour" | "model_weekly" | "daily" | "monthly" | "allowance" | "other"
   title: string         // "5-hour", "Weekly", "Weekly Fable", "$250 allowance"
   remainingPercent: number // 0 to 100, may be fractional
   resetsAt?: string
@@ -1253,8 +1253,11 @@ each is found where it installs. Antigravity uses the official `agy acp` CLI
 - **One login each**, per machine, ids `opencode-main`, `cursor-main`,
   `antigravity-main` and `grok-main` (signed in: `~/.grok/auth.json` exists,
   never opened; Antigravity is offered once installed, and its own
-  authentication error asks for `agy acp --login` if needed). No
-  usage readings, so a pool can't move a thread by room.
+  authentication error asks for `agy acp --login` if needed). Antigravity
+  publishes the authenticated `/usage` quotas every two minutes as model-group
+  five-hour and weekly windows. Each group has a meter with its own reset time
+  in the Usage panel. Quotas are model-specific, so they cannot determine
+  account-wide room for pool selection. Other ACP agents have no live readings.
 - **Which program.** The process must say it's that agent in `initialize`, or
   the thread doesn't start. `agent` is a generic name: a file only counts as
   Cursor's by where it really lives (`~/.local/share/cursor-agent/...`), and
@@ -2188,7 +2191,9 @@ type UsageStats = {
   `THREADBEAR_TOKEN_TALLY=off` turns the reading off (dev runners and the
   e2e tests set it): `tokens` stays empty and `ready` false.
 - **Limit readings** are whatever `accounts.updated` would show, sampled
-  as above into `<data dir>/usage-history.json`, kept for 8 days.
+  as above into `<data dir>/usage-history.json`, kept for 8 days. Antigravity's
+  `model_five_hour` and `model_weekly` samples, like Claude's `weekly_model`
+  samples, are keyed separately by their window titles.
 - A draining runner (Handovers) keeps neither file: both are the new
   runner's to write.
 

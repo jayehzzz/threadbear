@@ -64,6 +64,7 @@ import { CliUpdates } from './updates/manager.ts';
 import { ExtraUpdates } from './updates/extra.ts';
 import { WebRuntimeUpdates, runtimeInstalled } from './updates/web-runtime.ts';
 import { UsageStore } from './usage.ts';
+import { AntigravityUsagePoller } from './antigravity-usage.ts';
 import { UsageHistory } from './usage-history.ts';
 import { TokenTally } from './token-tally.ts';
 import { usageStatsMethods } from './usage-stats.ts';
@@ -212,6 +213,13 @@ async function main(): Promise<void> {
   // the Restarter, made below; nothing calls them before start().
   const acpPaths: Record<AcpProvider, string | undefined> = { cursor: cfg.cursorPath, opencode: cfg.opencodePath, antigravity: cfg.antigravityPath, grok: cfg.grokPath };
   const acpBinary = (p: AcpProvider) => () => ACP_AGENTS[p].findBinary({ explicit: acpPaths[p], home: os.homedir(), pathEnv: process.env.PATH ?? '' });
+  const antigravityUsage = new AntigravityUsagePoller({
+    binary: acpBinary('antigravity'),
+    enabled: () => accounts.list().some((account) => account.id === 'antigravity-main'),
+    record: (reading) => usage.record('antigravity-main', reading),
+    clock: realClock,
+    log,
+  });
   const updates = new CliUpdates({
     cfg,
     log,
@@ -421,6 +429,7 @@ async function main(): Promise<void> {
   bootStep('peers');
   elsewhere = peersElsewhere(peers);
   runner.start({ skip: kept });
+  if (!copyOfReal) antigravityUsage.start();
   bootStep('threads');
   // Answers to ask_secret go after a day (docs/protocol.md, "Secrets").
   runner.secrets.startSweeping((e) => log.warn('secret sweep failed', { error: String(e) }));
@@ -1341,6 +1350,7 @@ async function main(): Promise<void> {
     keepAwake.stop();
     connectors.stop();
     projects.stop();
+    antigravityUsage.stop();
     usage.stop();
     tally.stop();
     webRuntimeUpdates.stop();
@@ -1395,6 +1405,7 @@ async function main(): Promise<void> {
     keepAwake.stop();
       connectors.stop();
       projects.freeze();
+      antigravityUsage.stop();
       webRuntimeUpdates.stop();
       updates.stop();
       extraUpdates.stop();

@@ -12,18 +12,19 @@ import type { Logger } from './log.ts';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
 
 export const HISTORY_KINDS = ['five_hour', 'weekly'] as const;
-export type HistoryKind = (typeof HISTORY_KINDS)[number] | 'weekly_model';
+export type HistoryKind = (typeof HISTORY_KINDS)[number] | 'weekly_model' | 'model_five_hour' | 'model_weekly';
 // A model's own week ("Weekly Fable") is kept too, so the Usage panel can
 // chart it like the main week. There can be several (Opus, Sonnet, Fable),
 // so each is kept under "weekly_model:<title>" and goes out with its title.
-const MODEL_PREFIX = 'weekly_model:';
+const MODEL_KINDS = ['weekly_model', 'model_five_hour', 'model_weekly'] as const;
 type Key = string;
 function keyOf(w: { kind: string; title: string }): Key | undefined {
   if ((HISTORY_KINDS as readonly string[]).includes(w.kind)) return w.kind;
-  return w.kind === 'weekly_model' ? MODEL_PREFIX + w.title : undefined;
+  return (MODEL_KINDS as readonly string[]).includes(w.kind) ? `${w.kind}:${w.title}` : undefined;
 }
 function kindOf(key: Key): { kind: HistoryKind; title?: string } {
-  return key.startsWith(MODEL_PREFIX) ? { kind: 'weekly_model', title: key.slice(MODEL_PREFIX.length) } : { kind: key as HistoryKind };
+  const model = MODEL_KINDS.find((kind) => key.startsWith(`${kind}:`));
+  return model ? { kind: model, title: key.slice(model.length + 1) } : { kind: key as HistoryKind };
 }
 export type HistoryRow = { accountId: string; kind: HistoryKind; title?: string; samples: Sample[] };
 export type Sample = [number, number]; // [atMs, remainingPercent]
@@ -54,7 +55,7 @@ export class UsageHistory {
       for (const [id, kinds] of Object.entries(saved.accounts)) {
         const m = new Map<Key, Sample[]>();
         for (const [key, list] of Object.entries(kinds ?? {})) {
-          if (!(HISTORY_KINDS as readonly string[]).includes(key) && !key.startsWith(MODEL_PREFIX)) continue;
+          if (!(HISTORY_KINDS as readonly string[]).includes(key) && !MODEL_KINDS.some((kind) => key.startsWith(`${kind}:`))) continue;
           if (Array.isArray(list)) m.set(key, list.filter((s) => Array.isArray(s) && typeof s[0] === 'number' && typeof s[1] === 'number'));
         }
         this.samples.set(id, m);

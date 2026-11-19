@@ -275,7 +275,12 @@ File references are where to look.
   Antigravity runs with `--process-per-session`, default customizations disabled
   and its own `~/.gemini/threadbear-acp` profile. Before each start, Threadbear
   writes that profile's `settings.json` (0600) with strict tool permissions;
-  terminal Antigravity settings are left alone. The official CLI keeps its own
+  terminal Antigravity settings are left alone. The runner reads the CLI's
+  authenticated `agy -p '/usage' --output-format json` response when it starts
+  and every two minutes thereafter, to show each model group's remaining
+  five-hour and weekly quota and its reset time in the Usage panel. If the
+  usage command fails, the runner keeps the previous reading and retries
+  after five minutes. The official CLI keeps its own
   conversations and logs in this profile, shares your Google login through its
   keyring, and may run its own automatic updater.
   Grok is started with `--plugin-dir <data dir>/grok-guard/threadbear-<random>`:

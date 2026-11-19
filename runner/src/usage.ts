@@ -15,7 +15,7 @@ import type { UsageHistory } from './usage-history.ts';
 // blockedUntil (ms) says when a block ends when no window does: the runner
 // marks a login blocked when a turn hits its limit (pools, runner.ts) and
 // the reading didn't already say so.
-export type UsageReading = { windows: UsageWindow[]; blocked?: boolean; blockedUntil?: number; email?: string; plan?: string };
+export type UsageReading = { windows: UsageWindow[]; blocked?: boolean; blockedUntil?: number; email?: string; plan?: string; replaceWindows?: boolean };
 
 // Another runner's reading of one of its logins, from the backend's
 // accounts table (sync.ts). A subscription is one limit wherever it's
@@ -35,7 +35,7 @@ export const POLL_MS = 60_000;
 // The longest delay setTimeout takes (scheduleWake).
 export const MAX_TIMER_MS = 2 ** 31 - 1;
 
-const WINDOW_KINDS: readonly UsageWindowKind[] = ['five_hour', 'weekly', 'weekly_model', 'daily', 'monthly', 'allowance', 'other'];
+const WINDOW_KINDS: readonly UsageWindowKind[] = ['five_hour', 'weekly', 'weekly_model', 'model_five_hour', 'model_weekly', 'daily', 'monthly', 'allowance', 'other'];
 // Kinds an account has at most one of. The rest (per-model weeks,
 // allowances, Codex's other buckets) can repeat, told apart by title.
 const SINGLE_KINDS = new Set<UsageWindowKind>(['five_hour', 'weekly', 'daily', 'monthly']);
@@ -233,7 +233,7 @@ export class UsageStore {
   record(accountId: string, reading: UsageReading): void {
     const now = this.clock.now();
     const have = this.live.get(accountId);
-    const next: LiveAccount = have ? { ...have, windows: [...have.windows] } : { at: now, windows: [] };
+    const next: LiveAccount = have ? { ...have, windows: reading.replaceWindows ? [] : [...have.windows] } : { at: now, windows: [] };
     next.at = now;
     for (const w of reading.windows) {
       const key = windowKey(w);
