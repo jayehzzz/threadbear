@@ -884,7 +884,7 @@ fn window_meter(key: &str, meter: &Meter, colour: Hsla, now: i64, p: &Palette) -
         let chart = meter.week_chart(now, &Local);
         let (grid, plot, labels, orange) = (p.grid, p.plot, p.secondary, p.orange);
         canvas(|_, _, _| (), move |bounds, _, window, cx| paint_week(&chart, colour, grid, plot, labels, orange, bounds, window, cx)).w_full().h(px(58.)).into_any_element()
-    } else if meter.show_five_hour_burn_chart() {
+    } else if meter.show_five_hour_burn_chart(now) {
         let chart = meter.burn_chart(now, &Local);
         let (grid, plot, labels, orange, green, red, rule) = (p.grid, p.plot, p.secondary, p.orange, p.green, p.red, p.now_rule);
         let line_colour = if meter.remaining < 1. {
@@ -1081,7 +1081,7 @@ fn runway_card(card: &RunwayCard, now: i64, p: &Palette) -> AnyElement {
                 .children(card.rate_text.as_ref().map(|r| div().text_size(px(10.5)).line_height(px(13.)).font_features(tabular()).text_color(p.secondary).whitespace_nowrap().child(r.clone()))),
         );
 
-    let picture: AnyElement = if meter.has_burn_chart() {
+    let picture: AnyElement = if meter.has_burn_chart(now) {
         let chart = meter.burn_chart(now, &Local);
         let (grid, plot, labels, orange, green, red, rule) = (p.grid, p.plot, p.secondary, p.orange, p.green, p.red, p.now_rule);
         canvas(|_, _, _| (), move |bounds, _, window, cx| paint_burn_chart(&chart, line_colour, grid, plot, labels, orange, green, red, rule, bounds, window, cx))

@@ -1236,18 +1236,31 @@ impl Meter {
         matches!(self.kind.as_str(), "five_hour" | "model_five_hour")
     }
 
-    /// Both 5-hour and weekly quota windows (including Antigravity's) can draw
-    /// a burn-down prediction curve. Untouched 100% 5-hour windows with no
-    /// burn history or forecast stay as a compact percentage bar instead of an
-    /// empty plot with a lone point.
-    pub fn has_burn_chart(&self) -> bool {
-        self.is_week() || self.show_five_hour_burn_chart()
+    fn five_hour_from(&self, now: i64) -> i64 {
+        let reset = self.resets_at.filter(|r| *r > now);
+        reset.map(|r| r - 5 * HOUR).unwrap_or(now - 5 * HOUR).min(now - 30 * 60_000)
     }
 
-    /// Whether a 5-hour meter has active burn, historical burn, or a pace
-    /// forecast that warrants a burn-down prediction chart over a compact bar.
-    pub fn show_five_hour_burn_chart(&self) -> bool {
-        self.is_five_hour() && (self.remaining < 99.5 || self.pace.is_some() || self.samples.iter().any(|s| s.remaining < 99.5))
+    /// Both 5-hour and weekly quota windows (including Antigravity's) can draw
+    /// a burn-down prediction curve. Untouched 100% 5-hour windows (or ones
+    /// with only stale samples outside the 5-hour span) stay as a compact
+    /// percentage bar instead of an empty plot with a lone point.
+    pub fn has_burn_chart(&self, now: i64) -> bool {
+        self.is_week() || self.show_five_hour_burn_chart(now)
+    }
+
+    /// Whether a 5-hour meter has in-window burn history or an active burn
+    /// curve/forecast that warrants a burn-down chart over a compact bar.
+    pub fn show_five_hour_burn_chart(&self, now: i64) -> bool {
+        if !self.is_five_hour() {
+            return false;
+        }
+        let from = self.five_hour_from(now);
+        let has_reset = self.resets_at.is_some_and(|r| r > now);
+        let has_in_range_burn = self.samples.iter().any(|s| s.at >= from && s.at < now && s.remaining < 99.5);
+        let has_active_forecast = has_reset && self.pace.is_some_and(|p| p.rate > 0.);
+        let has_active_curve = has_reset && self.remaining < 99.5;
+        has_in_range_burn || has_active_forecast || has_active_curve
     }
 
     /// Burn-down curve for either a 5-hour or weekly quota window: recorded
@@ -1259,7 +1272,7 @@ impl Meter {
         let reset = self.resets_at.filter(|r| *r > now);
         let to = reset.unwrap_or(now);
         let from = if five_hour {
-            reset.map(|r| r - span).unwrap_or(now - span).min(now - 30 * 60_000)
+            self.five_hour_from(now)
         } else {
             now - WEEK
         };
@@ -2716,7 +2729,7 @@ mod tests {
         let w5 = window("model_five_hour", "Gemini Models · 5h", 91., Some(now + 3 * HOUR));
         let samples5 = [Sample { at: now - 2 * HOUR, remaining: 100. }, Sample { at: now - HOUR, remaining: 95.5 }];
         let m5 = Meter::new(&w5, &samples5, false, now, &z);
-        assert!(m5.has_burn_chart());
+        assert!(m5.has_burn_chart(now));
         assert_eq!(m5.verdict.as_ref().map(|v| v.tone), Some(Tone::Spare));
         assert!(m5.verdict.as_ref().unwrap().text.contains("Lasts to 1 pm"));
         let b5 = m5.burn_chart(now, &z);
@@ -2729,22 +2742,31 @@ mod tests {
         let codex_five = window("five_hour", "5-hour", 40., Some(now + 3 * HOUR));
         let codex_samples = [Sample { at: now - 2 * HOUR, remaining: 100. }, Sample { at: now - HOUR, remaining: 70. }];
         let mf = Meter::new(&codex_five, &codex_samples, false, now, &z);
-        assert!(mf.is_five_hour() && mf.has_burn_chart());
+        assert!(mf.is_five_hour() && mf.has_burn_chart(now));
         assert_eq!(mf.verdict.as_ref().map(|v| v.tone), Some(Tone::Short));
         let bf = mf.burn_chart(now, &z);
         assert!(bf.is_five_hour && bf.short && bf.runs_out.is_some());
         assert_eq!(bf.ahead.len(), 2);
 
-        // Fresh untouched 100% five_hour window with no samples or forecast stays a compact bar.
+        // Fresh untouched 100% five_hour window with no samples, or only an old
+        // sample outside the 5-hour chart span, or a zero-rate reset stays a compact bar.
         let fresh_five = window("five_hour", "5-hour", 100., None);
         let m_fresh = Meter::new(&fresh_five, &[], false, now, &z);
         assert!(m_fresh.is_five_hour());
-        assert!(!m_fresh.show_five_hour_burn_chart() && !m_fresh.has_burn_chart());
+        assert!(!m_fresh.show_five_hour_burn_chart(now) && !m_fresh.has_burn_chart(now));
+
+        let old_sample = [Sample { at: now - 6 * HOUR, remaining: 40. }];
+        let m_old_only = Meter::new(&fresh_five, &old_sample, false, now, &z);
+        assert!(!m_old_only.show_five_hour_burn_chart(now) && !m_old_only.has_burn_chart(now));
+
+        let full_with_reset = window("five_hour", "5-hour", 100., Some(now + 4 * HOUR));
+        let m_full_reset = Meter::new(&full_with_reset, &[], false, now, &z);
+        assert!(!m_full_reset.show_five_hour_burn_chart(now));
 
         // Antigravity Gemini weekly: 97% left 2 days in, resets in 5 days -> ~90% goes unused.
         let ww = window("model_weekly", "Gemini Models · week", 97., Some(now + 5 * DAY));
         let mw = Meter::new(&ww, &[], false, now, &z);
-        assert!(mw.has_burn_chart());
+        assert!(mw.has_burn_chart(now));
         assert_eq!(mw.verdict.as_ref().map(|v| v.tone), Some(Tone::Spare));
         assert!(mw.verdict.as_ref().unwrap().text.contains("will go unused"));
     }
