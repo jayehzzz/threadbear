@@ -144,6 +144,21 @@ pub struct ModelTokens {
     pub hours: Vec<Hour>,
 }
 
+/// All recorded token counts for one account/model, including hours no longer
+/// retained for the chart.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelLifetime {
+    pub account_id: String,
+    pub model: String,
+    pub counts: Hour,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Lifetime {
+    pub since: Option<i64>,
+    pub models: Vec<ModelLifetime>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LimitHistory {
     pub account_id: String,
@@ -163,6 +178,7 @@ pub struct Stats {
     pub tokens: Vec<AccountTokens>,
     /// Optional per-model hourly token breakdown (empty on older runners).
     pub models: Vec<ModelTokens>,
+    pub lifetime: Lifetime,
     pub limits: Vec<LimitHistory>,
 }
 
@@ -196,6 +212,31 @@ impl Stats {
                 Some(ModelTokens { account_id, model, hours })
             })
             .collect();
+        let lifetime = Lifetime {
+            since: v["lifetime"]["since"].as_i64(),
+            models: v["lifetime"]["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|row| {
+                    let account_id = row["accountId"].as_str()?.to_owned();
+                    let model = row["model"].as_str()?.to_owned();
+                    let parts = row["counts"].as_array()?;
+                    if model.is_empty() || parts.len() != 4 { return None; }
+                    Some(ModelLifetime {
+                        account_id,
+                        model,
+                        counts: Hour {
+                            input: parts[0].as_i64()?,
+                            output: parts[1].as_i64()?,
+                            cache_read: parts[2].as_i64()?,
+                            cache_write: parts[3].as_i64()?,
+                            ..Default::default()
+                        },
+                    })
+                })
+                .collect(),
+        };
         let limits = v["limits"]
             .as_array()
             .into_iter()
@@ -217,7 +258,7 @@ impl Stats {
                 Some(LimitHistory { account_id, kind, title: l["title"].as_str().map(str::to_owned), samples })
             })
             .collect();
-        Stats { ready: v["ready"].as_bool().unwrap_or(true), tokens, models, limits }
+        Stats { ready: v["ready"].as_bool().unwrap_or(true), tokens, models, lifetime, limits }
     }
 
     pub fn hours(&self, account: &str) -> &[Hour] {
@@ -2155,6 +2196,10 @@ pub struct CostSummary {
     pub days: i64,
     pub has_zero_cache_bridge: bool,
     pub by_model: Vec<(String, f64)>,
+    pub tracked_usd: f64,
+    pub tracked_tokens: i64,
+    pub tracked_since: Option<i64>,
+    pub tracked_by_model: Vec<(String, f64)>,
 }
 
 pub fn cost_summary<Tz: TimeZone>(stats: &Stats, accounts: &[Account], range: Range, now: i64, zone: &Tz) -> CostSummary {
@@ -2167,7 +2212,20 @@ pub fn cost_summary<Tz: TimeZone>(stats: &Stats, accounts: &[Account], range: Ra
     let has_zero_cache_bridge = rows.iter().any(|r| r.zero_cache_bridge);
     let mut by_model: Vec<(String, f64)> = rows.into_iter().map(|r| (format!("{} · {}", r.provider, r.model), r.est_usd)).collect();
     by_model.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    CostSummary { range_usd, today_usd, daily_avg_usd: range_usd / days as f64, days, has_zero_cache_bridge, by_model }
+    let provider_by_id: HashMap<&str, String> = accounts.iter().map(|a| (a.id.as_str(), provider_title(a.provider_id()))).collect();
+    let mut tracked_usd = 0.;
+    let mut tracked_tokens = 0i64;
+    let mut tracked_by_model = Vec::new();
+    for row in &stats.lifetime.models {
+        let Some(provider) = provider_by_id.get(row.account_id.as_str()) else { continue };
+        let counts = row.counts;
+        tracked_tokens = tracked_tokens.saturating_add(counts.total());
+        let cost = est_cost_usd(&row.model, counts.input, counts.output, counts.cache_read, counts.cache_write);
+        tracked_usd += cost;
+        tracked_by_model.push((format!("{provider} · {}", row.model), cost));
+    }
+    tracked_by_model.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    CostSummary { range_usd, today_usd, daily_avg_usd: range_usd / days as f64, days, has_zero_cache_bridge, by_model, tracked_usd, tracked_tokens, tracked_since: stats.lifetime.since, tracked_by_model }
 }
 
 
@@ -2198,7 +2256,7 @@ mod tests {
     }
 
     fn stats(tokens: Vec<(&str, Vec<Hour>)>) -> Stats {
-        Stats { ready: true, tokens: tokens.into_iter().map(|(id, hours)| AccountTokens { account_id: id.into(), hours }).collect(), models: vec![], limits: vec![] }
+        Stats { ready: true, tokens: tokens.into_iter().map(|(id, hours)| AccountTokens { account_id: id.into(), hours }).collect(), ..Default::default() }
     }
 
     fn window(kind: &str, title: &str, left: f64, resets_at: Option<i64>) -> Window {
@@ -3041,6 +3099,38 @@ mod tests {
         let cost = cost_summary(&s, &accounts, Range::Week, now, &z);
         assert!(cost.range_usd > cost.today_usd && cost.today_usd > 0.);
         assert!(cost.has_zero_cache_bridge);
+    }
+
+    #[test]
+    fn all_tracked_usage_and_estimated_price_are_independent_of_chart_window() {
+        let z = zone();
+        let now = at(14, 0);
+        let accounts = vec![Account { id: "codex-main".into(), provider: "codex".into(), ..Default::default() }];
+        let since = at_on(1, 9, 0);
+        let stats = Stats::decode(&json!({
+            "ready": true,
+            "models": [{ "accountId": "codex-main", "model": "gpt-6.1-sol", "hours": [
+                [at(10, 0), 1_000_000, 100_000, 2_000_000, 0]
+            ] }],
+            "lifetime": {
+                "since": since,
+                "models": [
+                    { "accountId": "codex-main", "model": "gpt-6.1-sol", "counts": [4_000_000, 800_000, 10_000_000, 100_000] },
+                    { "accountId": "unknown-account", "model": "gpt-6.1-sol", "counts": [1_000_000, 0, 0, 0] },
+                    { "accountId": "codex-main", "model": "bad", "counts": [1, 2] }
+                ]
+            }
+        }));
+        assert_eq!(stats.lifetime.models.len(), 2, "malformed lifetime counts are skipped");
+        let today = cost_summary(&stats, &accounts, Range::Today, now, &z);
+        let week = cost_summary(&stats, &accounts, Range::Week, now, &z);
+        assert_eq!(today.tracked_since, Some(since));
+        assert_eq!(today.tracked_tokens, 14_900_000);
+        assert_eq!(today.tracked_by_model.len(), 1, "unknown logins are omitted");
+        assert_eq!(today.tracked_by_model[0].0, "Codex · gpt-6.1-sol");
+        assert!(today.tracked_usd > today.range_usd);
+        assert_eq!(today.tracked_usd, week.tracked_usd);
+        assert_eq!(today.tracked_tokens, week.tracked_tokens);
     }
 
     #[test]

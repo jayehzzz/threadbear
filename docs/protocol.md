@@ -2169,6 +2169,13 @@ type UsageStats = {
   // first. Older runners omit it; the Usage panel falls back to per-login
   // bars when absent.
   models?: { accountId: string, model: string, hours: [number, number, number, number, number][] }[]
+  // Cumulative per-model token counts since tracking began. The same four
+  // quantities as an hourly row, without a timestamp. Remains available
+  // when an hour falls outside the chart's 15-day retention window.
+  lifetime?: {
+    since: number | null,
+    models: { accountId: string, model: string, counts: [number, number, number, number] }[]
+  }
   // Per login, readings of its 5-hour and weekly windows over time, oldest
   // first: [atMs, remainingPercent]. A sample is kept when a window moves
   // by half a point or more, at a reset, and at least every 30 minutes
@@ -2195,6 +2202,12 @@ type UsageStats = {
   each file in `<data dir>/token-tally.json`, so a restart doesn't read
   everything again. The first read goes back 14 days and takes a while
   (`ready: false` until it's done). Hours older than 15 days are dropped.
+  Lifetime per-model counts stay in the same cache across hourly pruning and
+  restarts. The Usage panel shows the total tokens and estimated USD
+  API-equivalent value since this tally began. When upgrading from an older
+  cache, the lifetime baseline starts with the hourly records still retained
+  by that cache. Previously pruned data cannot be reconstructed. The value
+  uses reference API prices and is not an account bill or subscription charge.
   `THREADBEAR_TOKEN_TALLY=off` turns the reading off (dev runners and the
   e2e tests set it): `tokens` stays empty and `ready` false.
 - **Limit readings** are whatever `accounts.updated` would show, sampled

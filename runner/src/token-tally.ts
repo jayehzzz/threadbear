@@ -39,6 +39,7 @@ export type Counts = [number, number, number, number];
 // [startMs, input, output, cacheRead, cacheWrite]
 export type HourRow = [number, number, number, number, number];
 export type ModelTokens = { accountId: string; model: string; hours: HourRow[] };
+export type ModelLifetime = { accountId: string; model: string; counts: Counts };
 
 type Cursor = {
   account: string;
@@ -55,12 +56,13 @@ type Cursor = {
 };
 
 type TallyFile = {
-  version: 2 | 3 | 4;
+  version: 2 | 3 | 4 | 5;
   ready: boolean;
   // accountId -> [startMs, ...Counts][]
   hours: Record<string, HourRow[]>;
   // accountId -> model -> [startMs, ...Counts][]
   models: Record<string, Record<string, HourRow[]>>;
+  lifetime?: { since: number | null; models: Record<string, Record<string, Counts>> };
   files: Record<string, Cursor>;
 };
 
@@ -85,6 +87,9 @@ export class TokenTally {
   private accounts: () => TallyAccount[];
   private hours = new Map<string, Map<number, Counts>>();
   private modelHours = new Map<string, Map<string, Map<number, Counts>>>();
+  // Cumulative counts survive the 15-day hourly-history pruning window.
+  private lifetime = new Map<string, Map<string, Counts>>();
+  private trackedSince: number | null = null;
   private cursors = new Map<string, Cursor>();
   private ready = false;
   private timer?: TimerHandle;
@@ -108,7 +113,7 @@ export class TokenTally {
     const saved = readJsonSync<TallyFile>(this.file);
     // Older caches use the same representation; v3's Antigravity model
     // fallback needs a one-time rebuild, including saved transcript cursors.
-    if (saved?.version === 2 || saved?.version === 3 || saved?.version === 4) {
+    if (saved?.version === 2 || saved?.version === 3 || saved?.version === 4 || saved?.version === 5) {
       this.ready = saved.ready === true;
       for (const [id, rows] of Object.entries(saved.hours ?? {})) {
         if (!Array.isArray(rows)) continue;
@@ -145,6 +150,27 @@ export class TokenTally {
           if (antigravityIds.has(c.account)) this.cursors.delete(key);
         }
         this.rescanAntigravity = true;
+        this.dirty = true;
+      }
+      if (saved.version === 5 && saved.lifetime) {
+        this.trackedSince = typeof saved.lifetime.since === 'number' && Number.isFinite(saved.lifetime.since) ? saved.lifetime.since : null;
+        for (const [id, models] of Object.entries(saved.lifetime.models ?? {})) {
+          const totals = new Map<string, Counts>();
+          for (const [model, counts] of Object.entries(models ?? {})) {
+            if (Array.isArray(counts) && counts.length === 4 && counts.every((n) => typeof n === 'number' && Number.isFinite(n))) {
+              totals.set(model, [counts[0], counts[1], counts[2], counts[3]]);
+            }
+          }
+          if (totals.size) this.lifetime.set(id, totals);
+        }
+      } else {
+        // Upgrade an existing tally from the hourly buckets still on disk.
+        // Earlier pruned hours cannot be recovered from this cache.
+        for (const [id, models] of this.modelHours) {
+          for (const [model, hours] of models) {
+            for (const [hour, counts] of hours) this.addLifetime(id, model, counts, hour);
+          }
+        }
         this.dirty = true;
       }
     }
@@ -201,6 +227,14 @@ export class TokenTally {
       }
     }
     return out;
+  }
+
+  lifetimeRows(): { since: number | null; models: ModelLifetime[] } {
+    const models: ModelLifetime[] = [];
+    for (const [accountId, totals] of this.lifetime) {
+      for (const [model, counts] of totals) models.push({ accountId, model, counts: [...counts] as Counts });
+    }
+    return { since: this.trackedSince, models };
   }
 
   // One look now, for tests and `tb`; resolves when it's done.
@@ -334,6 +368,15 @@ export class TokenTally {
     if (!mh) byModel.set(cleanModel, (mh = new Map()));
     const mhave = mh.get(hour) ?? [0, 0, 0, 0];
     mh.set(hour, [mhave[0] + counts[0], mhave[1] + counts[1], mhave[2] + counts[2], mhave[3] + counts[3]]);
+    this.addLifetime(accountId, cleanModel, counts, hour);
+  }
+
+  private addLifetime(accountId: string, model: string, counts: Counts, hour: number): void {
+    this.trackedSince = this.trackedSince === null ? hour : Math.min(this.trackedSince, hour);
+    let byModel = this.lifetime.get(accountId);
+    if (!byModel) this.lifetime.set(accountId, (byModel = new Map()));
+    const have = byModel.get(model) ?? [0, 0, 0, 0];
+    byModel.set(model, [have[0] + counts[0], have[1] + counts[1], have[2] + counts[2], have[3] + counts[3]]);
   }
 
   private prune(keepFrom: number): void {
@@ -373,7 +416,7 @@ export class TokenTally {
     const wall = Date.now();
     for (const c of this.cursors.values()) if (c.ids && wall - c.mtimeMs > IDS_QUIET_MS) delete c.ids;
     const doc: TallyFile = {
-      version: 4,
+      version: 5,
       ready: this.ready,
       hours: Object.fromEntries([...this.hours].map(([id, m]) => [id, [...m].sort((a, b) => a[0] - b[0]).map(([h, c]) => [h, ...c] as HourRow)])),
       models: Object.fromEntries(
@@ -382,6 +425,10 @@ export class TokenTally {
           Object.fromEntries([...byModel].map(([model, m]) => [model, [...m].sort((a, b) => a[0] - b[0]).map(([h, c]) => [h, ...c] as HourRow)])),
         ]),
       ),
+      lifetime: {
+        since: this.trackedSince,
+        models: Object.fromEntries([...this.lifetime].map(([id, byModel]) => [id, Object.fromEntries(byModel)])),
+      },
       files: Object.fromEntries(this.cursors),
     };
     const data = JSON.stringify(doc) + '\n';

@@ -27,7 +27,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use threadbear_core::chrono::Local;
+use threadbear_core::chrono::{Local, TimeZone};
 use threadbear_core::logins::Account;
 use threadbear_core::usage::{self as rules, BurnChart, Card, Chart, CostSummary, LoginRow, LoginStatus, Meter, ModelBreakdown, ModelChart, Range, RunwayAccent, RunwayCard, Runways, StandbyGroup, Stats, Tile, Tone};
 use crate::tips::Tip as _;
@@ -59,6 +59,8 @@ pub(crate) struct UsageState {
     selected_slot: Option<i64>,
     /// Whether the quiet API-equivalent cost summary drawer is expanded.
     show_cost_drawer: bool,
+    /// Whether the detailed quota forecasts at the top are expanded.
+    show_runways: bool,
     /// Whether the legacy per-pool account cards at the foot are expanded.
     show_pool_details: bool,
     /// Whether the per-model input/cache/output breakdown is expanded.
@@ -113,6 +115,7 @@ impl UsageState {
             hovered: None,
             selected_slot: None,
             show_cost_drawer: false,
+            show_runways: true,
             show_pool_details: false,
             show_model_details: false,
             plot: Rc::new(Cell::new(None)),
@@ -187,6 +190,11 @@ impl Threadbear {
 
     pub(crate) fn toggle_usage_cost_drawer(&mut self, cx: &mut Context<Self>) {
         self.usage.show_cost_drawer = !self.usage.show_cost_drawer;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_usage_runways(&mut self, cx: &mut Context<Self>) {
+        self.usage.show_runways = !self.usage.show_runways;
         cx.notify();
     }
 
@@ -268,7 +276,7 @@ impl Threadbear {
         //    plus grouped standby model-access cards (Claude & GPT, Argon, etc.).
         let runways = rules::runways_named(accounts, stats, self.usage.show_model_weeks, now, &zone, |prov| self.logins.provider_title(prov));
         if !runways.cards.is_empty() || !runways.standby.is_empty() {
-            column = column.child(runway_section(&runways, content, now, &p));
+            column = column.child(runway_section(&runways, self.usage.show_runways, content, now, &p, cx));
         }
 
         // 2. Token-first explorer: summary tiles, daily/hourly stacked chart by
@@ -280,8 +288,8 @@ impl Threadbear {
             let measuring: &Window = window;
             let mut spend = v_flex().gap(px(10.));
 
-            // Quiet collapsible API-equivalent total value pill (only when model spend exists).
-            if cost.range_usd > 0.005 {
+            // Show tracked total even when the selected chart range is empty.
+            if cost.range_usd > 0.005 || cost.tracked_tokens > 0 {
                 spend = spend.child(cost_strip(&cost, self.usage.show_cost_drawer, &p, cx));
             }
 
@@ -1042,8 +1050,33 @@ fn paint_week(chart: &rules::WeekChart, colour: Hsla, grid: Hsla, plot_fill: Hsl
 /// Top forecast-first section: active quota burn-down cards (Codex + Antigravity
 /// 5h & weekly) in a responsive 1/2/3-column grid, plus grouped color-coded
 /// standby model-access cards (Claude & GPT, Gemini 4 Argon, etc.).
-fn runway_section(runways: &Runways, content: f32, now: i64, p: &Palette) -> AnyElement {
+fn runway_section(runways: &Runways, expanded: bool, content: f32, now: i64, p: &Palette, cx: &mut Context<Threadbear>) -> AnyElement {
     let z = style::zoomed;
+    let arrow = if expanded { "▾" } else { "▸" };
+    let toggle = h_flex()
+        .id("usage-runways-toggle")
+        .role(Role::Button)
+        .aria_expanded(expanded)
+        .aria_label("Toggle quota burn-down predictions")
+        .gap(px(6.))
+        .py(px(2.))
+        .cursor_pointer()
+        .tip("Expand or collapse quota forecasts and remaining model access")
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_usage_runways(cx)))
+        .child(div().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(p.secondary).child(format!("{arrow} Quota burn-down predictions")));
+    let mut section = v_flex().gap(px(8.)).child(
+        h_flex()
+            .items_center()
+            .child(toggle)
+            .child(div().flex_1())
+            .when(expanded && content >= z(440.), |row| {
+                row.child(div().text_size(px(10.5)).line_height(px(14.)).text_color(p.tertiary).child("Solid recorded · Dotted pace · Vertical reset"))
+            })
+            .when(!expanded, |row| {
+                row.child(div().text_size(px(10.5)).line_height(px(14.)).text_color(p.tertiary).child(format!("{} forecasts · {} groups", runways.cards.len(), runways.standby.len())))
+            }),
+    );
+    if !expanded { return section.into_any_element(); }
     let cols = if content >= z(700.) && runways.cards.len() >= 3 {
         3
     } else if content >= z(460.) && runways.cards.len() >= 2 {
@@ -1051,16 +1084,6 @@ fn runway_section(runways: &Runways, content: f32, now: i64, p: &Palette) -> Any
     } else {
         1
     };
-    let mut section = v_flex().gap(px(8.)).child(
-        h_flex()
-            .items_center()
-            .child(div().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(p.secondary).child("Quota burn-down predictions"))
-            .child(div().flex_1())
-            .when(content >= z(440.), |row| {
-                row.child(div().text_size(px(10.5)).line_height(px(14.)).text_color(p.tertiary).child("Solid recorded · Dotted pace · Vertical reset"))
-            }),
-    );
-
     if !runways.cards.is_empty() {
         let mut grid = v_flex().gap(px(10.));
         for chunk in runways.cards.chunks(cols) {
@@ -1331,11 +1354,14 @@ fn paint_burn_chart(chart: &BurnChart, colour: Hsla, grid: Hsla, plot_fill: Hsla
     }
 }
 
-/// Quiet collapsible API-equivalent spend pill & drawer: cost stays secondary
-/// and out of the way until Jayden clicks to peek at total estimated value.
+/// Compact API-equivalent value summary with tracked lifetime details on demand.
 fn cost_strip(cost: &CostSummary, open: bool, p: &Palette, cx: &mut Context<Threadbear>) -> AnyElement {
     let arrow = if open { "▴" } else { "▾" };
-    let label = format!("Est. API value ({}d): ~{} {arrow}", cost.days, rules::format_usd(cost.range_usd));
+    let label = if cost.tracked_tokens > 0 {
+        format!("Est. API cost · {}d {} · All tracked {} {arrow}", cost.days, rules::format_usd(cost.range_usd), rules::format_usd(cost.tracked_usd))
+    } else {
+        format!("Est. API cost · {}d {} {arrow}", cost.days, rules::format_usd(cost.range_usd))
+    };
     let pill = div()
         .id("usage-cost-toggle")
         .role(Role::Button)
@@ -1352,12 +1378,20 @@ fn cost_strip(cost: &CostSummary, open: bool, p: &Palette, cx: &mut Context<Thre
         .font_features(tabular())
         .text_color(if open { p.fg } else { p.secondary })
         .cursor_pointer()
-        .tip("Estimated API-equivalent value of your usage (subscription plans are flat-rate). Click to expand.")
+        .tip("Estimated API-equivalent value of tracked tokens in USD. Click for all tracked usage and model costs.")
         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_usage_cost_drawer(cx)))
         .child(label);
 
-    let mut box_el = v_flex().gap(px(6.)).child(h_flex().child(div().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(p.secondary).child("Tokens & models")).child(div().flex_1()).child(pill));
+    let mut box_el = v_flex().gap(px(6.)).child(
+        h_flex().flex_wrap().justify_between().gap_x(px(8.)).gap_y(px(6.))
+            .child(div().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(p.secondary).child("Tokens & models"))
+            .child(pill),
+    );
     if open {
+        let since = cost.tracked_since
+            .and_then(|ms| Local.timestamp_millis_opt(ms).single())
+            .map(|time| time.format("%-d %b %Y").to_string())
+            .unwrap_or_else(|| "tracking began".to_string());
         let summary_line = format!(
             "{}-day est. total: {} · Today: {} · Avg: {}/day",
             cost.days,
@@ -1368,13 +1402,24 @@ fn cost_strip(cost: &CostSummary, open: bool, p: &Palette, cx: &mut Context<Thre
         let model_parts: Vec<String> = cost.by_model.iter().take(4).map(|(m, u)| format!("{m} {}", rules::format_usd_exact(*u))).collect();
         let mut drawer = card_box(v_flex().gap(px(4.)).px(px(12.)).py(px(9.)), p)
             .child(div().text_size(px(11.5)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).font_features(tabular()).text_color(p.fg).child(summary_line));
+        if cost.tracked_tokens > 0 {
+            drawer = drawer.child(div().text_size(px(11.5)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).font_features(tabular()).text_color(p.fg)
+                .child(format!("All tracked since {since}: {} tokens · {} est.", rules::tokens(cost.tracked_tokens), rules::format_usd_exact(cost.tracked_usd))));
+            let lifetime_models: Vec<String> = cost.tracked_by_model.iter().take(5)
+                .map(|(model, usd)| format!("{model} {}", rules::format_usd_exact(*usd))).collect();
+            if !lifetime_models.is_empty() {
+                drawer = drawer.child(div().text_size(px(10.5)).line_height(px(14.)).text_color(p.tertiary).child("Top models · all tracked"))
+                    .child(div().text_size(px(11.)).line_height(px(14.)).font_features(tabular()).text_color(p.secondary).child(lifetime_models.join(" · ")));
+            }
+        }
         if !model_parts.is_empty() {
-            drawer = drawer.child(div().text_size(px(11.)).line_height(px(14.)).font_features(tabular()).text_color(p.secondary).child(model_parts.join(" · ")));
+            drawer = drawer.child(div().text_size(px(10.5)).line_height(px(14.)).text_color(p.tertiary).child("Top models · selected range"))
+                .child(div().text_size(px(11.)).line_height(px(14.)).font_features(tabular()).text_color(p.secondary).child(model_parts.join(" · ")));
         }
         let note = if cost.has_zero_cache_bridge {
-            "Reference estimate only (Codex and Antigravity are subscription plans). chatgpt-web reports 0 cached tokens."
+            "Estimated API-equivalent USD, based on reference rates. Subscription charges may differ. chatgpt-web reports 0 cached tokens."
         } else {
-            "Reference estimate only (Codex and Antigravity are subscription plans)."
+            "Estimated API-equivalent USD, based on reference rates. Subscription charges may differ."
         };
         drawer = drawer.child(div().text_size(px(10.5)).line_height(px(14.)).text_color(p.tertiary).child(note));
         box_el = box_el.child(drawer);

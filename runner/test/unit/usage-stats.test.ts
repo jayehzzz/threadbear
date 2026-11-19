@@ -146,6 +146,35 @@ test('tally: a version 2 cache preserves model totals and file cursors after upg
   fs.appendFileSync(f, assistant('m2', '2026-10-29T10:02:00Z', { input: 2 }) + '\n');
   await t2.pass();
   assert.deepEqual(hoursOf(t2, 'claude-a'), [[H('2026-10-29T10:00:00Z'), 13, 3, 0, 0]]);
+  assert.deepEqual(t2.lifetimeRows().models, [{ accountId: 'claude-a', model: 'claude-x', counts: [13, 3, 0, 0] }]);
+});
+
+test('tally: version 4 cache reconstructs lifetime once and keeps new appended counts', async () => {
+  const s = setup();
+  const transcript = path.join(s.claudeDir, 'projects', 'proj', 'a.jsonl');
+  fs.writeFileSync(transcript, assistant('m1', '2026-10-29T09:00:00Z', { input: 10, output: 2 }) + '\n');
+  const first = s.make();
+  await first.pass();
+  await first.flushed();
+  const cacheFile = path.join(s.data, 'token-tally.json');
+  const cache = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+  cache.version = 4;
+  delete cache.lifetime;
+  fs.writeFileSync(cacheFile, JSON.stringify(cache));
+
+  const upgraded = s.make();
+  await upgraded.pass();
+  assert.deepEqual(upgraded.lifetimeRows(), {
+    since: H('2026-10-29T09:00:00Z'),
+    models: [{ accountId: 'claude-a', model: 'claude-x', counts: [10, 2, 0, 0] }],
+  });
+  fs.appendFileSync(transcript, assistant('m2', '2026-10-29T10:00:00Z', { input: 4, output: 1 }) + '\n');
+  await upgraded.pass();
+  await upgraded.flushed();
+  const restarted = s.make();
+  await restarted.pass();
+  assert.deepEqual(restarted.lifetimeRows().models, [{ accountId: 'claude-a', model: 'claude-x', counts: [14, 3, 0, 0] }]);
+  assert.equal(JSON.parse(fs.readFileSync(cacheFile, 'utf8')).version, 5);
 });
 
 test('tally: Codex counts each total less the last, with cached input as cache reads', async () => {
@@ -190,13 +219,19 @@ test('tally: old files are skipped on the first read, old hours are dropped, row
   await t.pass();
   // 10-13 is more than 15 days before 10-29: its hour isn't kept.
   assert.deepEqual(hoursOf(t, 'claude-a'), [[H('2026-10-29T08:00:00Z'), 3, 0, 0, 0]]);
+  assert.deepEqual(t.lifetimeRows(), {
+    since: H('2026-10-29T08:00:00Z'),
+    models: [{ accountId: 'claude-a', model: 'claude-x', counts: [3, 0, 0, 0] }],
+  });
   s.clock.advance(16 * 24 * HOUR_MS);
   await t.pass();
   assert.deepEqual(t.rows(0), [], 'everything is older than 15 days now');
+  assert.equal(t.lifetimeRows().models[0].counts[0], 3, 'lifetime survives chart pruning');
   await t.flushed();
   const t2 = s.make();
   await t2.pass();
   assert.deepEqual(t2.rows(0), []);
+  assert.deepEqual(t2.lifetimeRows(), t.lifetimeRows(), 'all-time survives restart and reread');
   // rows(since) keeps an hour that ends after `since`.
   const s2 = setup();
   fs.writeFileSync(path.join(s2.claudeDir, 'projects', 'proj', 'b.jsonl'), assistant('b1', '2026-10-29T08:59:00Z', { input: 1 }) + '\n' + assistant('b2', '2026-10-29T10:00:00Z', { input: 2 }) + '\n');
@@ -296,19 +331,21 @@ test('usage.stats: the shape, days filtering both, and bad days', async () => {
   const history = new UsageHistory({ dataDir: s.data, clock: s.clock, log: nullLogger });
   history.observe('claude-a', usage(80, 50));
   const m = usageStatsMethods({ tally, history, clock: s.clock })['usage.stats'];
-  const all = m({}) as { generatedAt: string; ready: boolean; tokens: unknown; models: unknown; limits: unknown };
+  const all = m({}) as { generatedAt: string; ready: boolean; tokens: unknown; models: unknown; lifetime: { since: number | null; models: unknown[] }; limits: unknown };
   assert.equal(all.generatedAt, new Date(NOW).toISOString());
   assert.equal(all.ready, true);
   assert.deepEqual(all.tokens, [{ accountId: 'claude-a', hours: [[H('2026-10-25T10:00:00Z'), 5, 0, 0, 0], [H('2026-10-29T10:00:00Z'), 1, 2, 0, 0]] }]);
   assert.deepEqual(all.models, [{ accountId: 'claude-a', model: 'claude-x', hours: [[H('2026-10-25T10:00:00Z'), 5, 0, 0, 0], [H('2026-10-29T10:00:00Z'), 1, 2, 0, 0]] }]);
+  assert.deepEqual(all.lifetime, { since: H('2026-10-25T10:00:00Z'), models: [{ accountId: 'claude-a', model: 'claude-x', counts: [6, 2, 0, 0] }] });
   assert.deepEqual(all.limits, [
     { accountId: 'claude-a', kind: 'five_hour', samples: [[NOW, 80]] },
     { accountId: 'claude-a', kind: 'weekly', samples: [[NOW, 50]] },
     { accountId: 'claude-a', kind: 'weekly_model', title: 'Weekly Fable', samples: [[NOW, 50]] },
   ]);
-  const one = m({ days: 1 }) as { tokens: { hours: unknown[] }[]; models: { hours: unknown[] }[] };
+  const one = m({ days: 1 }) as { tokens: { hours: unknown[] }[]; models: { hours: unknown[] }[]; lifetime: unknown };
   assert.equal(one.tokens[0].hours.length, 1);
   assert.equal(one.models[0].hours.length, 1);
+  assert.deepEqual(one.lifetime, all.lifetime, 'all-time stays independent of chart day filter');
   for (const days of [0, 15, 2.5, '3']) {
     assert.throws(() => m({ days }), (e: unknown) => e instanceof RpcError && e.code === -32602);
   }
@@ -436,7 +473,7 @@ test('tally: versioned Antigravity settings names survive a v3 cache rebuild wit
   assert.deepEqual(hoursOf(t2, 'antigravity-main'), totalBefore);
   assert.deepEqual(hoursOf(t2, 'codex-a'), codexBefore);
   assert.deepEqual(hoursOf(t2, 'claude-a'), claudeBefore);
-  assert.equal(JSON.parse(fs.readFileSync(cacheFile, 'utf8')).version, 4);
+  assert.equal(JSON.parse(fs.readFileSync(cacheFile, 'utf8')).version, 5);
 
   // Every transcript cursor was rebuilt and another pass must be idempotent.
   await t2.pass();
