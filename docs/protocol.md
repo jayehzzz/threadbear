@@ -2185,9 +2185,12 @@ type UsageStats = {
   threads, so turns run in a terminal or another app count too: Claude's
   `<configDir>/projects/**/*.jsonl` (assistant lines, each message id
   counted once at its biggest, as Claude Code writes a message several
-  times while it streams), and Codex's `<configDir>/sessions` and
+  times while it streams), Codex's `<configDir>/sessions` and
   `archived_sessions` (`token_count` events, the difference between one
-  total and the last). The runner reads only what's new since its last
+  total and the last), and Antigravity's `<configDir>/brain/**/.system_generated/logs/transcript.jsonl`
+  (plus `~/.gemini/antigravity/brain` for standalone sessions; `PLANNER_RESPONSE`
+  steps with `input_tokens`, `cache_read_tokens`, `output_tokens` and `model`,
+  ignoring `transcript_full.jsonl`). The runner reads only what's new since its last
   look, once a minute, and keeps the hourly totals and where it got to in
   each file in `<data dir>/token-tally.json`, so a restart doesn't read
   everything again. The first read goes back 14 days and takes a while

@@ -55,7 +55,7 @@ type Cursor = {
 };
 
 type TallyFile = {
-  version: 2;
+  version: 2 | 3;
   ready: boolean;
   // accountId -> [startMs, ...Counts][]
   hours: Record<string, HourRow[]>;
@@ -68,9 +68,11 @@ type TallyFile = {
 // quotes it starts and ends with; 184 MB took 2.5 s), so only the ends of
 // each line are looked at. Claude Code writes `"type":"assistant"` after the
 // message, near the end of the line; Codex writes the payload's type near
-// the start. Both ends are checked, in case the order changes.
+// the start; Antigravity writes `"PLANNER_RESPONSE"` near the start and
+// `Model Selection` near the end of USER_INPUT lines. Both ends are checked.
 const CLAUDE_MARKERS = [Buffer.from('"type":"assistant"')];
 const CODEX_MARKERS = [Buffer.from('"token_count"'), Buffer.from('"turn_context"')];
+const ANTIGRAVITY_MARKERS = [Buffer.from('"PLANNER_RESPONSE"'), Buffer.from('Model Selection')];
 const LINE_END_BYTES = 1024;
 const UNKNOWN_MODEL = 'unknown';
 
@@ -101,7 +103,9 @@ export class TokenTally {
     this.log = o.log;
     this.accounts = o.accounts;
     const saved = readJsonSync<TallyFile>(this.file);
-    if (saved?.version === 2) {
+    // Version 3 adds Antigravity scanning. Existing v2 hourly history and
+    // file cursors use the same representation, so keep them on upgrade.
+    if (saved?.version === 2 || saved?.version === 3) {
       this.ready = saved.ready === true;
       for (const [id, rows] of Object.entries(saved.hours ?? {})) {
         if (!Array.isArray(rows)) continue;
@@ -204,12 +208,19 @@ export class TokenTally {
     const seenRoots = new Set<string>();
     const seenFiles = new Set<string>();
     for (const account of this.accounts()) {
-      // The ACP agents keep no transcripts in a form this can read.
-      if (account.provider !== 'claude' && account.provider !== 'codex') continue;
+      // Other ACP agents keep no transcripts in a form this can read.
+      if (account.provider !== 'claude' && account.provider !== 'codex' && account.provider !== 'antigravity') continue;
       const roots =
         account.provider === 'codex'
           ? [path.join(account.configDir, 'sessions'), path.join(account.configDir, 'archived_sessions')]
-          : [path.join(account.configDir, 'projects')];
+          : account.provider === 'antigravity'
+            ? [
+                path.join(account.configDir, 'brain'),
+                ...(path.basename(account.configDir) === 'threadbear-acp'
+                  ? [path.join(path.dirname(account.configDir), 'antigravity', 'brain')]
+                  : []),
+              ]
+            : [path.join(account.configDir, 'projects')];
       for (const root of roots) {
         let real: string;
         try {
@@ -222,6 +233,7 @@ export class TokenTally {
         seenRoots.add(real);
         for await (const file of walkJsonl(real)) {
           if (this.stopped) return;
+          if (account.provider === 'antigravity' && path.basename(file.path) !== 'transcript.jsonl') continue;
           const key = fileKey(account.provider, file.path);
           if (seenFiles.has(key)) continue;
           seenFiles.add(key);
@@ -264,8 +276,15 @@ export class TokenTally {
     const onLine =
       account.provider === 'codex'
         ? (line: Buffer) => codexLine(line, cursor, add)
-        : (line: Buffer) => claudeLine(line, cursor, add, (hour, counts, model) => this.addTo(account.id, hour, counts, model));
-    const markers = account.provider === 'codex' ? CODEX_MARKERS : CLAUDE_MARKERS;
+        : account.provider === 'antigravity'
+          ? (line: Buffer) => antigravityLine(line, cursor, add)
+          : (line: Buffer) => claudeLine(line, cursor, add, (hour, counts, model) => this.addTo(account.id, hour, counts, model));
+    const markers =
+      account.provider === 'codex'
+        ? CODEX_MARKERS
+        : account.provider === 'antigravity'
+          ? ANTIGRAVITY_MARKERS
+          : CLAUDE_MARKERS;
     try {
       cursor.offset = await readLines(file.path, cursor.offset, file.size, markers, onLine);
     } catch (err) {
@@ -331,7 +350,7 @@ export class TokenTally {
     const wall = Date.now();
     for (const c of this.cursors.values()) if (c.ids && wall - c.mtimeMs > IDS_QUIET_MS) delete c.ids;
     const doc: TallyFile = {
-      version: 2,
+      version: 3,
       ready: this.ready,
       hours: Object.fromEntries([...this.hours].map(([id, m]) => [id, [...m].sort((a, b) => a[0] - b[0]).map(([h, c]) => [h, ...c] as HourRow)])),
       models: Object.fromEntries(
@@ -527,4 +546,35 @@ function codexLine(line: Buffer, c: Cursor, add: (at: number, counts: Counts, mo
   c.prev = now;
   if (d.every((v) => v === 0)) return;
   add(Date.parse(root.timestamp), [Math.max(0, d[0] - d[1]), d[3], d[1], d[2]], c.model || UNKNOWN_MODEL);
+}
+
+const AGY_MODEL_CHANGE = /Model Selection`\s+from\s+.*?\s+to\s+([^.<\n]+)/;
+
+function normalizeAntigravityModel(raw: string): string {
+  const slug = raw
+    .trim()
+    .replace(/[()]/g, ' ')
+    .replace(/[^a-zA-Z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .toLowerCase();
+  return slug || 'antigravity';
+}
+
+// Antigravity transcript.jsonl: USER_INPUT settings lines supply a fallback
+// model name when older PLANNER_RESPONSE steps omit `model`; each
+// PLANNER_RESPONSE carries fresh input_tokens, cache_read_tokens and
+// output_tokens for that step.
+function antigravityLine(line: Buffer, c: Cursor, add: (at: number, counts: Counts, model: string) => number | undefined): void {
+  const entry = parse(line);
+  if (!entry) return;
+  if (entry.type === 'USER_INPUT' && typeof entry.content === 'string') {
+    const match = AGY_MODEL_CHANGE.exec(entry.content);
+    if (match?.[1]) c.model = normalizeAntigravityModel(match[1]);
+    return;
+  }
+  if (entry.type !== 'PLANNER_RESPONSE' || typeof entry.created_at !== 'string') return;
+  if (typeof entry.model === 'string' && entry.model.trim()) c.model = entry.model.trim();
+  const counts: Counts = [num(entry.input_tokens), num(entry.output_tokens), num(entry.cache_read_tokens), 0];
+  if (counts.every((v) => v === 0)) return;
+  add(Date.parse(entry.created_at), counts, c.model || 'antigravity');
 }

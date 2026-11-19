@@ -181,9 +181,11 @@ function mockUsageStats(days) {
     const byModel = new Map();
     const modelNames = a.provider === 'codex'
       ? ['gpt-6.1-sol', 'gpt-6.2-sol', 'chatgpt-web/gpt-6-sol']
-      : a.provider === 'claude'
-        ? ['claude-opus-5-5', 'claude-sonnet-5-5']
-        : [];
+      : a.provider === 'antigravity'
+        ? ['gemini-4-neon-high', 'gemini-4-argon-medium', 'gemini-flash-worker-agy']
+        : a.provider === 'claude'
+          ? ['claude-opus-5-5', 'claude-sonnet-5-5']
+          : [];
     if (modelNames.length) {
       for (let h = firstHour; h <= now; h += HOUR) {
         const local = new Date(h).getHours();

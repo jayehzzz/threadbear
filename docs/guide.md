@@ -1340,21 +1340,23 @@ Threadbear learns these numbers from the threads it runs, so a login's bars
 fill in once it has run something.
 
 At the top it shows quota burn-down predictions across your active Codex and
-Antigravity windows (both 5-hour and weekly): the recorded curve, your current
-pace dashed on to run-out or reset, and untouched 100% buckets as compact pills
-underneath.
+Antigravity windows (both 5-hour and weekly), colour-coded by provider and
+window span, with the recorded curve, your current pace dashed on to run-out
+or reset, and grouped standby model-access cards (such as Claude & GPT and
+Gemini 4 Argon) right underneath.
 
 Below the predictions sits your token usage: today, the last hour and the last
 7 days, a stacked chart over Today, 7 days or 14 days coloured by model (hover
 a bar to inspect models, click a bar to filter that day), and a per-model
 Fresh input / Cache read / Output breakdown underneath. A quiet collapsible
 pill in the section header shows an optional API-equivalent total estimate for
-reference. The tokens are read from the Claude and Codex transcripts on your
-Mac, so work done outside Threadbear counts too; the first read takes a minute
-or so after the runner updates.
+reference. The tokens are read from the Claude, Codex and Antigravity
+transcripts on your Mac, so work done outside Threadbear counts too; the
+first read takes a minute or so after the runner updates. Detailed per-pool
+account cards stay collapsed behind a compact toggle at the foot.
 
-Below that, each pool is a card, with each login in it: what it's spent
-today, and its weekly window (plus the 5-hour one where the login has it).
+Expand the pool details at the foot to see each login's usage today and its
+weekly window (plus the 5-hour one where the login has it).
 The weekly one has a small chart
 of the last seven days, rolling, with the days along the bottom: last
 week's readings stay on it after a reset, and your current pace is dashed

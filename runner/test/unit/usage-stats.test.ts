@@ -127,6 +127,27 @@ test('tally: what it read survives a restart, and a file cut short is read again
   assert.deepEqual(hoursOf(t2, 'claude-a'), [[H('2026-10-29T10:00:00Z'), 11, 0, 0, 0]]);
 });
 
+test('tally: a version 2 cache preserves model totals and file cursors after upgrade', async () => {
+  const s = setup();
+  const f = path.join(s.claudeDir, 'projects', 'proj', 'a.jsonl');
+  fs.writeFileSync(f, assistant('m1', '2026-10-29T10:00:00Z', { input: 11, output: 3 }) + '\n');
+  const t1 = s.make();
+  await t1.pass();
+  await t1.flushed();
+  const cacheFile = path.join(s.data, 'token-tally.json');
+  const cache = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+  cache.version = 2;
+  fs.writeFileSync(cacheFile, JSON.stringify(cache));
+  const t2 = s.make();
+  assert.equal(t2.isReady(), true);
+  await t2.pass();
+  assert.deepEqual(hoursOf(t2, 'claude-a'), [[H('2026-10-29T10:00:00Z'), 11, 3, 0, 0]]);
+  assert.equal(t2.modelRows(0)[0].model, 'claude-x');
+  fs.appendFileSync(f, assistant('m2', '2026-10-29T10:02:00Z', { input: 2 }) + '\n');
+  await t2.pass();
+  assert.deepEqual(hoursOf(t2, 'claude-a'), [[H('2026-10-29T10:00:00Z'), 13, 3, 0, 0]]);
+});
+
 test('tally: Codex counts each total less the last, with cached input as cache reads', async () => {
   const s = setup();
   const f = path.join(s.codexDir, 'sessions', '2026', '10', '29', 'rollout-x-abc.jsonl');
@@ -320,4 +341,49 @@ test('tally: Codex tracks model switches across turn_context and survives restar
     { accountId: 'codex-a', model: 'gpt-6.1-sol', hours: [[H('2026-10-29T09:00:00Z'), 400, 50, 600, 0]] },
     { accountId: 'codex-a', model: 'gpt-6.2-sol', hours: [[H('2026-10-29T10:00:00Z'), 200, 40, 2000, 0]] },
   ]);
+});
+
+test('tally: Antigravity counts transcript.jsonl PLANNER_RESPONSE tokens by model and ignores transcript_full.jsonl', async () => {
+  const s = setup();
+  const agyDir = path.join(s.home, 'threadbear-acp');
+  const standaloneDir = path.join(s.home, 'antigravity');
+  const logDir1 = path.join(agyDir, 'brain', 'conv-1', '.system_generated', 'logs');
+  const logDir2 = path.join(standaloneDir, 'brain', 'conv-2', '.system_generated', 'logs');
+  fs.mkdirSync(logDir1, { recursive: true });
+  fs.mkdirSync(logDir2, { recursive: true });
+  s.accounts.push({ id: 'antigravity-main', provider: 'antigravity', configDir: agyDir });
+  // Newer format: PLANNER_RESPONSE carries `model` directly.
+  const lines1 = [
+    JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-10-29T09:00:00Z', content: 'hi' }),
+    JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-10-29T09:05:00Z', model: 'gemini-4-neon-high', input_tokens: 1000, cache_read_tokens: 4000, output_tokens: 200 }),
+  ].join('\n') + '\n';
+  fs.writeFileSync(path.join(logDir1, 'transcript.jsonl'), lines1);
+  // transcript_full.jsonl must be ignored so tokens are never double-counted.
+  fs.writeFileSync(path.join(logDir1, 'transcript_full.jsonl'), lines1);
+  // Older format in standalone ~/.gemini/antigravity: USER_INPUT settings line names the model.
+  fs.writeFileSync(
+    path.join(logDir2, 'transcript.jsonl'),
+    [
+      JSON.stringify({
+        step_index: 0,
+        type: 'USER_INPUT',
+        created_at: '2026-10-29T10:00:00Z',
+        content: '<USER_REQUEST>hello</USER_REQUEST><USER_SETTINGS_CHANGE>The user changed setting `Model Selection` from None to Gemini 4 Argon (Medium).</USER_SETTINGS_CHANGE>',
+      }),
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-10-29T10:02:00Z', input_tokens: 500, cache_read_tokens: 1500, output_tokens: 80 }),
+    ].join('\n') + '\n',
+  );
+  const t = s.make();
+  await t.pass();
+  assert.deepEqual(hoursOf(t, 'antigravity-main'), [
+    [H('2026-10-29T09:00:00Z'), 1000, 200, 4000, 0],
+    [H('2026-10-29T10:00:00Z'), 500, 80, 1500, 0],
+  ]);
+  assert.deepEqual(
+    t.modelRows(0).filter((r) => r.accountId === 'antigravity-main'),
+    [
+      { accountId: 'antigravity-main', model: 'gemini-4-argon-medium', hours: [[H('2026-10-29T10:00:00Z'), 500, 80, 1500, 0]] },
+      { accountId: 'antigravity-main', model: 'gemini-4-neon-high', hours: [[H('2026-10-29T09:00:00Z'), 1000, 200, 4000, 0]] },
+    ],
+  );
 });

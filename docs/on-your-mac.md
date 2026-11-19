@@ -576,10 +576,12 @@ File references are where to look.
   executable file, following symlinks, to find native, npm and Homebrew
   installs. Only absolute PATH entries are used. An explicit `claudePath`
   or `THREADBEAR_CLAUDE_PATH` takes precedence (`runner/src/config.ts`).
-- From your Claude and Codex logins: which account each is (whether
+- From your Claude, Codex and Antigravity logins: which account each is (whether
   `oauthAccount` is present and the email in `~/.claude.json`), a few
-  settings, and the token counts in your session transcripts, so it can
-  show how much room each login has (`runner/src/accounts.ts`,
+  settings, and the token counts in your session transcripts (including
+  Antigravity's `~/.gemini/threadbear-acp/brain` and `~/.gemini/antigravity/brain`
+  `transcript.jsonl` logs), so it can
+  show how much room and model usage each login has (`runner/src/accounts.ts`,
   `runner/src/token-tally.ts`; `THREADBEAR_TOKEN_TALLY=off` stops the
   counting). A `.claude.json` with no `oauthAccount` (a signed-out CLI) is
   skipped. It never reads or copies login tokens or the Keychain.

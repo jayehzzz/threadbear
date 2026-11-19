@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use threadbear_core::chrono::Local;
 use threadbear_core::logins::Account;
-use threadbear_core::usage::{self as rules, BurnChart, Card, Chart, CostSummary, LoginRow, LoginStatus, Meter, ModelBreakdown, ModelChart, Range, RunwayCard, Runways, Stats, Tile, Tone};
+use threadbear_core::usage::{self as rules, BurnChart, Card, Chart, CostSummary, LoginRow, LoginStatus, Meter, ModelBreakdown, ModelChart, Range, RunwayAccent, RunwayCard, Runways, StandbyGroup, Stats, Tile, Tone};
 use crate::tips::Tip as _;
 
 /// How often the panel asks again while it's open, and how often it checks
@@ -59,6 +59,8 @@ pub(crate) struct UsageState {
     selected_slot: Option<i64>,
     /// Whether the quiet API-equivalent cost summary drawer is expanded.
     show_cost_drawer: bool,
+    /// Whether the legacy per-pool account cards at the foot are expanded.
+    show_pool_details: bool,
     /// The chart's plot, where it was last drawn, for the pointer.
     plot: Rc<Cell<Option<Bounds<Pixels>>>>,
     scroll: ScrollHandle,
@@ -109,6 +111,7 @@ impl UsageState {
             hovered: None,
             selected_slot: None,
             show_cost_drawer: false,
+            show_pool_details: false,
             plot: Rc::new(Cell::new(None)),
             scroll: ScrollHandle::new(),
             width: Rc::new(Cell::new(0.)),
@@ -184,6 +187,11 @@ impl Threadbear {
         cx.notify();
     }
 
+    pub(crate) fn toggle_usage_pool_details(&mut self, cx: &mut Context<Self>) {
+        self.usage.show_pool_details = !self.usage.show_pool_details;
+        cx.notify();
+    }
+
     /// The Settings card's switch: the meters go or come back at once, and
     /// it's remembered. Nothing goes to the runner.
     pub(crate) fn set_show_model_weeks(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -248,15 +256,16 @@ impl Threadbear {
             column = column.child(div().text_size(px(12.)).line_height(px(15.)).text_color(p.secondary).child(rules::NEWER_RUNNER));
         }
 
-        // 1. Forecast-first quota burn-down predictions (Codex + Antigravity 5h & weekly).
+        // 1. Forecast-first quota burn-down predictions (Codex + Antigravity 5h & weekly)
+        //    plus grouped standby model-access cards (Claude & GPT, Argon, etc.).
         let runways = rules::runways_named(accounts, stats, self.usage.show_model_weeks, now, &zone, |prov| self.logins.provider_title(prov));
-        if !runways.cards.is_empty() || !runways.pills.is_empty() {
+        if !runways.cards.is_empty() || !runways.standby.is_empty() {
             column = column.child(runway_section(&runways, content, now, &p));
         }
 
         // 2. Token-first explorer: summary tiles, daily/hourly stacked chart by
-        //    model (clickable day filter), per-model Input/Cache/Output anatomy,
-        //    and quiet collapsible API-equivalent cost summary.
+        //    model (Codex + Antigravity + Claude, clickable day filter),
+        //    per-model Input/Cache/Output anatomy, and quiet collapsible cost pill.
         if let Some(stats) = stats {
             let tiles = rules::tiles(stats, accounts, now, &zone);
             let cost = rules::cost_summary(stats, accounts, self.usage.range, now, &zone);
@@ -278,13 +287,7 @@ impl Threadbear {
                     None => rules::range_bounds(self.usage.range, now, &zone),
                 };
                 let breakdowns = rules::model_breakdowns(stats, accounts, from, to);
-                let ag_active: Vec<(String, String)> = runways
-                    .cards
-                    .iter()
-                    .filter(|c| c.provider_title == "Antigravity" && c.meter.remaining < 99.5)
-                    .map(|c| (c.meter.title.clone(), c.meter.left.clone()))
-                    .collect();
-                spend = spend.child(model_explorer_card(&mchart, &breakdowns, &ag_active, self.usage.hovered, selected, self.usage.plot.clone(), self.usage.range, now, dark, &p, cx));
+                spend = spend.child(model_explorer_card(&mchart, &breakdowns, self.usage.hovered, selected, self.usage.plot.clone(), self.usage.range, now, dark, &p, cx));
             } else {
                 let chart = rules::chart(stats, accounts, self.usage.range, now, &zone);
                 spend = spend.child(tokens_chart(&chart, accounts, self.usage.hovered, self.usage.plot.clone(), self.usage.range, now, &p, cx));
@@ -295,9 +298,29 @@ impl Threadbear {
             column = column.child(spend);
         }
 
-        // 3. Per-pool account cards (multi-login details, credits, notices).
-        for card in rules::cards_named(&self.logins.pools, accounts, stats, self.usage.show_model_weeks, now, &zone, |prov| self.logins.provider_title(prov)) {
-            column = column.child(pool_card(&card, accounts, content, dark, now, &p));
+        // 3. Optional per-pool login breakdown (collapsed by default so there
+        //    are no duplicate quota boxes at the foot of the panel).
+        let pool_cards = rules::cards_named(&self.logins.pools, accounts, stats, self.usage.show_model_weeks, now, &zone, |prov| self.logins.provider_title(prov));
+        if !pool_cards.is_empty() {
+            let expanded = self.usage.show_pool_details;
+            let arrow = if expanded { "▾" } else { "▸" };
+            let toggle = h_flex()
+                .id("usage-pool-details-toggle")
+                .role(Role::Button)
+                .aria_expanded(expanded)
+                .aria_label("Toggle per-pool login details")
+                .gap(px(5.))
+                .py(px(2.))
+                .cursor_pointer()
+                .tip("Show or hide detailed per-pool login cards")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_usage_pool_details(cx)))
+                .child(div().text_size(px(11.)).line_height(px(14.)).font_weight(FontWeight::MEDIUM).text_color(p.tertiary).child(format!("{arrow} Pools & account details ({})", pool_cards.len())));
+            column = column.child(toggle);
+            if expanded {
+                for card in pool_cards {
+                    column = column.child(pool_card(&card, accounts, content, dark, now, &p));
+                }
+            }
         }
         // Only when some login has a model's own week, or the switch would
         // do nothing.
@@ -497,6 +520,10 @@ struct Palette {
     orange: Hsla,
     green: Hsla,
     teal: Hsla,
+    blue: Hsla,
+    indigo: Hsla,
+    coral: Hsla,
+    purple: Hsla,
     note: Hsla,
     note_edge: Hsla,
 }
@@ -525,13 +552,30 @@ fn palette(cx: &App) -> Palette {
         bar_track: primary(0.08),
         bar_fill: primary(0.45),
         plot: primary(0.025),
-        // Color.red, .orange, .green and .teal: the system's.
+        // Distinct semantic and provider/window accent colours.
         red: system(0xFF453A, 0xFF3B30),
         orange,
-        green: system(0x30D158, 0x34C759),
+        green: system(0x30D158, 0x28A745),
         teal: system(0x5AC8FA, 0x32ADE6),
+        blue: system(0x0A84FF, 0x007AFF),
+        indigo: system(0x8E7CFF, 0x6E56CF),
+        coral: system(0xFF7A59, 0xE85D3F),
+        purple: system(0xBF5AF2, 0xAF52DE),
         note: cx.theme().popover,
         note_edge: style::hairline(cx),
+    }
+}
+
+fn accent_colour(accent: RunwayAccent, p: &Palette) -> Hsla {
+    match accent {
+        RunwayAccent::Red => p.red,
+        RunwayAccent::Orange => p.orange,
+        RunwayAccent::Blue => p.blue,
+        RunwayAccent::Cyan => p.teal,
+        RunwayAccent::Indigo => p.indigo,
+        RunwayAccent::Coral => p.coral,
+        RunwayAccent::Emerald => p.green,
+        RunwayAccent::Purple => p.purple,
     }
 }
 
@@ -988,8 +1032,8 @@ fn paint_week(chart: &rules::WeekChart, colour: Hsla, grid: Hsla, plot_fill: Hsl
 // ---- Runway Studio components ----
 
 /// Top forecast-first section: active quota burn-down cards (Codex + Antigravity
-/// 5h & weekly) in a responsive 1/2/3-column grid, plus compact pills for
-/// untouched 100% buckets.
+/// 5h & weekly) in a responsive 1/2/3-column grid, plus grouped color-coded
+/// standby model-access cards (Claude & GPT, Gemini 4 Argon, etc.).
 fn runway_section(runways: &Runways, content: f32, now: i64, p: &Palette) -> AnyElement {
     let z = style::zoomed;
     let cols = if content >= z(700.) && runways.cards.len() >= 3 {
@@ -1016,7 +1060,6 @@ fn runway_section(runways: &Runways, content: f32, now: i64, p: &Palette) -> Any
             for card in chunk {
                 row = row.child(runway_card(card, now, p));
             }
-            // Keep grid cells evenly sized on a short last row.
             for _ in chunk.len()..cols {
                 row = row.child(div().flex_1().min_w_0());
             }
@@ -1025,42 +1068,89 @@ fn runway_section(runways: &Runways, content: f32, now: i64, p: &Palette) -> Any
         section = section.child(grid);
     }
 
-    if !runways.pills.is_empty() {
-        let pills = div().flex().flex_wrap().gap(px(6.)).children(runways.pills.iter().enumerate().map(|(i, pill)| {
-            crate::highlights::tipped_as(
-                h_flex()
-                    .id(("usage-runway-pill", i))
-                    .gap(px(5.))
-                    .px(px(8.))
-                    .py(px(4.))
-                    .rounded(px(6.))
-                    .bg(p.card)
-                    .border_1()
-                    .border_color(p.card_edge),
-                pill.tip.clone(),
-                gpui_kit::Role::GenericContainer,
-            )
-            .child(div().text_size(px(10.5)).line_height(px(13.)).text_color(p.secondary).whitespace_nowrap().child(pill.label.clone()))
-            .child(div().text_size(px(10.5)).line_height(px(13.)).font_weight(FontWeight::SEMIBOLD).font_features(tabular()).text_color(p.fg).whitespace_nowrap().child(pill.remaining.clone()))
-        }));
-        section = section.child(pills);
+    if !runways.standby.is_empty() {
+        let standby_cols = if content >= z(460.) && runways.standby.len() >= 2 { 2 } else { 1 };
+        let mut sgrid = v_flex().gap(px(8.));
+        for chunk in runways.standby.chunks(standby_cols) {
+            let mut row = h_flex().items_stretch().gap(px(8.));
+            for group in chunk {
+                row = row.child(standby_card(group, p));
+            }
+            for _ in chunk.len()..standby_cols {
+                row = row.child(div().flex_1().min_w_0());
+            }
+            sgrid = sgrid.child(row);
+        }
+        section = section.child(sgrid);
     }
 
     section.into_any_element()
 }
 
-/// One Runway Studio quota forecast card with a live burn-down curve.
+/// Compact color-coded card showing available headroom for standby model groups
+/// (e.g. "Claude and GPT models" with 5h 100% + Week 100% in one tidy strip).
+fn standby_card(group: &StandbyGroup, p: &Palette) -> AnyElement {
+    let accent = accent_colour(group.accent, p);
+    let mut badges: Vec<(&'static str, f64)> = Vec::new();
+    if let Some(five) = group.five_hour {
+        badges.push(("5h", five));
+    }
+    if let Some(wk) = group.weekly {
+        badges.push(("Week", wk));
+    }
+    let min_left = badges.iter().map(|(_, v)| *v).fold(100.0f64, f64::min);
+    let share = (min_left / 100.).clamp(0., 1.) as f32;
+    crate::highlights::tipped_as(
+        v_flex()
+            .id(SharedString::from(format!("usage-standby-{}", group.id)))
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .rounded(px(8.))
+            .bg(p.card)
+            .px(px(10.))
+            .py(px(8.))
+            .gap(px(6.))
+            .child(div().absolute().inset_0().rounded(px(8.)).border_1().border_color(accent.opacity(0.22)))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(dot(accent, p))
+                    .child(div().min_w_0().text_size(px(11.5)).line_height(px(14.)).font_weight(FontWeight::MEDIUM).text_color(p.fg).truncate().child(group.title.clone()))
+                    .child(div().flex_1())
+                    .children(badges.into_iter().map(|(span, pct)| {
+                        h_flex()
+                            .flex_none()
+                            .gap(px(3.))
+                            .px(px(5.))
+                            .py(px(1.5))
+                            .rounded(px(4.))
+                            .bg(accent.opacity(0.14))
+                            .child(div().text_size(px(10.)).line_height(px(12.)).text_color(accent).child(span))
+                            .child(div().text_size(px(10.5)).line_height(px(12.)).font_weight(FontWeight::SEMIBOLD).font_features(tabular()).text_color(p.fg).child(format!("{}%", pct.round() as i64)))
+                    })),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(3.5))
+                    .rounded_full()
+                    .bg(p.bar_track)
+                    .child(div().absolute().top_0().left_0().h_full().w(relative(share)).rounded_full().bg(accent.opacity(0.85))),
+            ),
+        group.tip.clone(),
+        gpui_kit::Role::GenericContainer,
+    )
+    .into_any_element()
+}
+
+/// One Runway Studio quota forecast card with a distinct provider/window accent
+/// colour and live burn-down prediction curve.
 fn runway_card(card: &RunwayCard, now: i64, p: &Palette) -> AnyElement {
     let meter = &card.meter;
-    let line_colour = if meter.remaining < 1. {
-        p.red
-    } else if card.urgent {
-        p.orange
-    } else if meter.is_five_hour() {
-        p.teal
-    } else {
-        p.green
-    };
+    let line_colour = accent_colour(card.accent, p);
     let pct_text = format!("{}%", meter.remaining.round() as i64);
     let header = h_flex()
         .items_start()
@@ -1069,15 +1159,34 @@ fn runway_card(card: &RunwayCard, now: i64, p: &Palette) -> AnyElement {
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .gap(px(1.))
-                .child(div().text_size(px(10.5)).line_height(px(13.)).font_weight(FontWeight::MEDIUM).text_color(p.tertiary).truncate().child(card.provider_title.clone()))
+                .gap(px(2.))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(dot(line_colour, p))
+                        .child(div().min_w_0().text_size(px(10.5)).line_height(px(13.)).font_weight(FontWeight::MEDIUM).text_color(p.secondary).truncate().child(card.provider_title.clone()))
+                        .children(card.window_badge.map(|badge| {
+                            div()
+                                .flex_none()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(line_colour.opacity(0.16))
+                                .text_size(px(9.5))
+                                .line_height(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(line_colour)
+                                .child(badge)
+                        })),
+                )
                 .child(div().text_size(px(12.5)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(p.fg).truncate().child(meter.title.clone())),
         )
         .child(
             v_flex()
                 .flex_none()
                 .items_end()
-                .child(div().text_size(px(17.)).line_height(px(20.)).font_weight(FontWeight::BOLD).font_features(tabular()).text_color(if card.urgent || card.healthy || meter.is_five_hour() { line_colour } else { p.fg }).child(pct_text))
+                .child(div().text_size(px(17.)).line_height(px(20.)).font_weight(FontWeight::BOLD).font_features(tabular()).text_color(line_colour).child(pct_text))
                 .children(card.rate_text.as_ref().map(|r| div().text_size(px(10.5)).line_height(px(13.)).font_features(tabular()).text_color(p.secondary).whitespace_nowrap().child(r.clone()))),
         );
 
@@ -1097,14 +1206,14 @@ fn runway_card(card: &RunwayCard, now: i64, p: &Palette) -> AnyElement {
         let (tone, loud) = match v.tone {
             Tone::Out => (p.red, true),
             Tone::Short => (p.orange, true),
-            Tone::Spare => (p.green, false),
+            Tone::Spare => (line_colour, false),
             Tone::Fine => (p.secondary, false),
         };
         div().text_size(px(11.)).line_height(px(14.)).when(loud, |d| d.font_weight(FontWeight::MEDIUM)).text_color(tone).line_clamp(2).child(v.text.clone())
     });
 
-    let bg = if card.urgent { p.warn_card } else { p.card };
-    let edge = if card.urgent { p.warn_edge } else { p.card_edge };
+    let bg = if card.urgent { p.warn_card } else { line_colour.opacity(0.045) };
+    let edge = if card.urgent { p.warn_edge } else { line_colour.opacity(0.22) };
     crate::highlights::tipped_as(
         v_flex()
             .id(SharedString::from(format!("usage-runway-{}", card.id)))
@@ -1272,7 +1381,6 @@ fn cost_strip(cost: &CostSummary, open: bool, p: &Palette, cx: &mut Context<Thre
 fn model_explorer_card(
     chart: &ModelChart,
     breakdowns: &[ModelBreakdown],
-    ag_active: &[(String, String)],
     hovered: Option<i64>,
     selected: Option<i64>,
     plot: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -1376,12 +1484,12 @@ fn model_explorer_card(
     }
 
     let key = (!chart.models.is_empty()).then(|| {
-        div().flex().flex_wrap().gap_x(px(12.)).gap_y(px(4.)).children(chart.models.iter().enumerate().map(|(i, (model, total))| {
+        div().flex().flex_wrap().gap_x(px(12.)).gap_y(px(4.)).children(chart.models.iter().enumerate().map(|(i, series)| {
             h_flex()
                 .flex_none()
                 .gap(px(5.))
                 .child(dot(model_colour(i, dark), p))
-                .child(div().text_size(px(11.)).line_height(px(14.)).text_color(p.secondary).whitespace_nowrap().child(format!("{model} ({})", rules::tokens(*total))))
+                .child(div().text_size(px(11.)).line_height(px(14.)).text_color(p.secondary).whitespace_nowrap().child(format!("{} · {} ({})", series.provider, series.model, rules::tokens(series.tokens))))
         }))
     });
 
@@ -1431,7 +1539,7 @@ fn model_explorer_card(
         anatomy = anatomy.child(div().text_size(px(11.)).text_color(p.tertiary).child("No token usage recorded for this selection."));
     } else {
         for b in breakdowns {
-            let color_idx = chart.model_index(&b.model);
+            let color_idx = chart.model_index(&b.provider, &b.model);
             let colour = model_colour(color_idx, dark);
             let total_f = b.total.max(1) as f32;
             let bar_width = (total_f / max_tot).clamp(0.06, 1.0);
@@ -1462,6 +1570,7 @@ fn model_explorer_card(
                             .gap(px(6.))
                             .child(dot(colour, p))
                             .child(div().min_w_0().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).text_color(p.fg).truncate().child(b.model.clone()))
+                            .child(div().px(px(5.)).py(px(1.)).rounded(px(4.)).bg(p.track).text_size(px(9.5)).line_height(px(12.)).text_color(p.tertiary).child(b.provider.clone()))
                             .child(div().px(px(5.)).py(px(1.)).rounded(px(4.)).bg(p.track).text_size(px(10.)).line_height(px(13.)).font_features(tabular()).text_color(p.secondary).child(share_str))
                             .child(div().flex_1())
                             .child(div().flex_none().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).font_features(tabular()).text_color(p.fg).child(rules::tokens(b.total))),
@@ -1488,26 +1597,6 @@ fn model_explorer_card(
                     ),
             );
         }
-    }
-
-    // Active Antigravity quota models (quota-tracked rather than raw token logs).
-    if !ag_active.is_empty() && selected.is_none() {
-        let summary = ag_active.iter().map(|(t, l)| format!("{t}: {l}")).collect::<Vec<_>>().join(" · ");
-        anatomy = anatomy.child(
-            v_flex()
-                .pt(px(2.))
-                .gap(px(2.))
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(dot(p.teal, p))
-                        .child(div().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).text_color(p.fg).child("Antigravity models"))
-                        .child(div().px(px(5.)).py(px(1.)).rounded(px(4.)).bg(p.track).text_size(px(10.)).line_height(px(13.)).text_color(p.secondary).child("Quota tracked"))
-                        .child(div().flex_1()),
-                )
-                .child(div().text_size(px(10.5)).line_height(px(14.)).text_color(p.tertiary).child(format!("{summary} (Antigravity reports quota windows above rather than raw token counts)"))),
-        );
     }
 
     card_box(v_flex().gap(px(8.)).p(px(12.)), p).child(header).child(area).children(key).child(anatomy).into_any_element()
@@ -1570,7 +1659,7 @@ fn paint_model_tokens(
         let (x0, x1) = (x_of(slot), x_of(slot + length));
         let inset = (x1 - x0) * 0.12;
         let (y_low, y_high) = (y_of(below as f32), y_of((below + bar.tokens) as f32));
-        let base = model_colour(chart.model_index(&bar.model), dark);
+        let base = model_colour(chart.model_index(&bar.provider, &bar.model), dark);
         let colour = if focus.is_none_or(|f| f == slot) { base } else { base.opacity(0.32) };
         window.paint_quad(gpui_kit::fill(
             Bounds::new(point(gpui_kit::px(x0 + inset), gpui_kit::px(y_high)), size(gpui_kit::px((x1 - x0 - 2. * inset).max(0.5)), gpui_kit::px((y_low - y_high).max(0.)))),
@@ -1620,8 +1709,8 @@ fn model_hover_note(chart: &ModelChart, slot: i64, dark: bool, now: i64, p: &Pal
                 .text_size(px(11.))
                 .line_height(px(14.))
                 .text_color(p.secondary)
-                .child(dot(model_colour(chart.model_index(&bar.model), dark), p))
-                .child(div().whitespace_nowrap().child(bar.model.clone()))
+                .child(dot(model_colour(chart.model_index(&bar.provider, &bar.model), dark), p))
+                .child(div().whitespace_nowrap().child(format!("{} · {}", bar.provider, bar.model)))
                 .child(div().flex_1().min_w(px(8.)))
                 .child(div().font_features(tabular()).whitespace_nowrap().child(rules::tokens(bar.tokens)))
         }))

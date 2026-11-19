@@ -1648,6 +1648,61 @@ pub fn model_colour(slot: usize, dark: bool) -> u32 {
     palette[slot % palette.len()]
 }
 
+/// Intentional colour identity for quota cards and standby model-access chips
+/// so Codex vs. Antigravity, 5-hour vs. Weekly, and model groups never blend
+/// together, while urgent/depleted states always stand out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunwayAccent {
+    Red,
+    Orange,
+    Blue,
+    Cyan,
+    Indigo,
+    Coral,
+    Emerald,
+    Purple,
+}
+
+fn runway_accent(provider: &str, kind: &str, title: &str, remaining: f64, urgent: bool) -> RunwayAccent {
+    if remaining < 1. {
+        return RunwayAccent::Red;
+    }
+    if urgent {
+        return RunwayAccent::Orange;
+    }
+    let lower = title.to_ascii_lowercase();
+    let five_hour = matches!(kind, "five_hour" | "model_five_hour");
+    if provider == "antigravity" {
+        if lower.contains("claude") || lower.contains("gpt") {
+            RunwayAccent::Coral
+        } else if lower.contains("argon") {
+            RunwayAccent::Emerald
+        } else if five_hour {
+            RunwayAccent::Cyan
+        } else {
+            RunwayAccent::Indigo
+        }
+    } else if provider == "codex" {
+        if five_hour { RunwayAccent::Blue } else { RunwayAccent::Purple }
+    } else if provider == "claude" {
+        if five_hour { RunwayAccent::Coral } else { RunwayAccent::Purple }
+    } else if five_hour {
+        RunwayAccent::Cyan
+    } else {
+        RunwayAccent::Emerald
+    }
+}
+
+/// Strip the trailing " · 5h" or " · week" suffix from a model-group window title.
+fn base_group_title(title: &str) -> String {
+    for suffix in [" · 5h", " · week", " · 5-hour", " · weekly"] {
+        if let Some(stripped) = title.strip_suffix(suffix) {
+            return stripped.trim().to_owned();
+        }
+    }
+    title.trim().to_owned()
+}
+
 /// One active quota bucket drawn as a forecast card at the top of Runway Studio.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunwayCard {
@@ -1655,10 +1710,25 @@ pub struct RunwayCard {
     pub account_id: String,
     pub provider_title: String,
     pub account_name: String,
+    pub window_badge: Option<&'static str>,
+    pub accent: RunwayAccent,
     pub meter: Meter,
     pub rate_text: Option<String>,
     pub urgent: bool,
     pub healthy: bool,
+}
+
+/// A grouped standby / untouched model-access entry (e.g. "Claude and GPT
+/// models" combining its 5h 100% and Week 100% buckets in one compact chip).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StandbyGroup {
+    pub id: String,
+    pub provider_title: String,
+    pub title: String,
+    pub accent: RunwayAccent,
+    pub five_hour: Option<f64>,
+    pub weekly: Option<f64>,
+    pub tip: String,
 }
 
 /// An untouched 100% bucket shown as a compact pill under the runway cards.
@@ -1670,15 +1740,17 @@ pub struct RunwayPill {
     pub tip: String,
 }
 
-/// The top Runway Studio forecast strip: active burn-down cards + untouched pills.
+/// The top Runway Studio forecast strip: active burn-down cards + grouped
+/// standby model-access chips.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Runways {
     pub cards: Vec<RunwayCard>,
+    pub standby: Vec<StandbyGroup>,
     pub pills: Vec<RunwayPill>,
 }
 
 /// Partition every account's quota windows into forecast runway cards (burning,
-/// tight, or primary weekly windows) and compact pills (untouched 100% buckets).
+/// tight, or primary weekly windows) and grouped standby chips (untouched 100% buckets).
 pub fn runways_named<Tz: TimeZone>(accounts: &[Account], stats: Option<&Stats>, show_model_weeks: bool, now: i64, zone: &Tz, name: impl Fn(&str) -> String) -> Runways {
     let mut provider_counts: HashMap<&str, usize> = HashMap::new();
     for account in accounts {
@@ -1686,11 +1758,13 @@ pub fn runways_named<Tz: TimeZone>(accounts: &[Account], stats: Option<&Stats>, 
     }
     let mut all_cards: Vec<(u8, RunwayCard)> = Vec::new();
     let mut pills: Vec<RunwayPill> = Vec::new();
+    let mut standby: Vec<StandbyGroup> = Vec::new();
     for account in accounts {
         let Some(u) = usage(account) else { continue };
-        let prov_base = name(account.provider_id());
+        let prov_id = account.provider_id();
+        let prov_base = name(prov_id);
         let acct_name = account.name();
-        let prov = if provider_counts.get(account.provider_id()).copied().unwrap_or(0) > 1 {
+        let prov = if provider_counts.get(prov_id).copied().unwrap_or(0) > 1 {
             format!("{prov_base} · {}", login_name(&account.id, accounts))
         } else {
             prov_base
@@ -1704,6 +1778,14 @@ pub fn runways_named<Tz: TimeZone>(accounts: &[Account], stats: Option<&Stats>, 
             let primary_weekly = matches!(meter.kind.as_str(), "weekly");
             let rate_text = meter.pace.as_ref().filter(|p| p.rate >= 0.05).map(|p| format!("-{}", p.rate_text(&meter.kind)));
             let id = format!("{}:{}:{}", account.id, meter.kind, meter.title);
+            let window_badge = if meter.is_five_hour() {
+                Some("5h")
+            } else if meter.is_week() {
+                Some("Week")
+            } else {
+                None
+            };
+            let accent = runway_accent(prov_id, &meter.kind, &meter.title, meter.remaining, urgent);
             if urgent || active_burn || primary_weekly {
                 let rank = if urgent {
                     0
@@ -1722,6 +1804,8 @@ pub fn runways_named<Tz: TimeZone>(accounts: &[Account], stats: Option<&Stats>, 
                         account_id: account.id.clone(),
                         provider_title: prov.clone(),
                         account_name: acct_name.clone(),
+                        window_badge,
+                        accent,
                         meter,
                         rate_text,
                         urgent,
@@ -1729,6 +1813,28 @@ pub fn runways_named<Tz: TimeZone>(accounts: &[Account], stats: Option<&Stats>, 
                     },
                 ));
             } else {
+                let group_title = base_group_title(&meter.title);
+                let group_id = format!("{}:{group_title}", account.id);
+                if let Some(existing) = standby.iter_mut().find(|g| g.id == group_id) {
+                    if meter.is_five_hour() {
+                        existing.five_hour = Some(meter.remaining);
+                    } else if meter.is_week() {
+                        existing.weekly = Some(meter.remaining);
+                    }
+                    if !existing.tip.contains(&meter.tip) {
+                        existing.tip = format!("{} · {}: {}", existing.tip, meter.title, meter.tip);
+                    }
+                } else {
+                    standby.push(StandbyGroup {
+                        id: group_id,
+                        provider_title: prov.clone(),
+                        title: group_title,
+                        accent,
+                        five_hour: meter.is_five_hour().then_some(meter.remaining),
+                        weekly: meter.is_week().then_some(meter.remaining),
+                        tip: format!("{}: {}", meter.title, meter.tip),
+                    });
+                }
                 pills.push(RunwayPill {
                     id,
                     label: format!("{prov} · {}", meter.title),
@@ -1743,13 +1849,24 @@ pub fn runways_named<Tz: TimeZone>(accounts: &[Account], stats: Option<&Stats>, 
     if all_cards.is_empty() && !pills.is_empty() {
         for account in accounts {
             let Some(u) = usage(account) else { continue };
-            let prov = name(account.provider_id());
+            let prov_id = account.provider_id();
+            let prov = name(prov_id);
             let acct_name = account.name();
             for window in main_windows(&u).into_iter().take(3) {
                 let samples = stats.map_or(&[][..], |s| s.samples(&account.id, &window.kind, Some(&window.title)));
                 let meter = Meter::new(window, samples, u.stale, now, zone);
                 let id = format!("{}:{}:{}", account.id, meter.kind, meter.title);
+                let group_id = format!("{}:{}", account.id, base_group_title(&meter.title));
+                let window_badge = if meter.is_five_hour() {
+                    Some("5h")
+                } else if meter.is_week() {
+                    Some("Week")
+                } else {
+                    None
+                };
+                let accent = runway_accent(prov_id, &meter.kind, &meter.title, meter.remaining, false);
                 pills.retain(|p| p.id != id);
+                standby.retain(|g| g.id != group_id);
                 all_cards.push((
                     4,
                     RunwayCard {
@@ -1757,6 +1874,8 @@ pub fn runways_named<Tz: TimeZone>(accounts: &[Account], stats: Option<&Stats>, 
                         account_id: account.id.clone(),
                         provider_title: prov.clone(),
                         account_name: acct_name.clone(),
+                        window_badge,
+                        accent,
                         meter,
                         rate_text: None,
                         urgent: false,
@@ -1773,13 +1892,21 @@ pub fn runways_named<Tz: TimeZone>(accounts: &[Account], stats: Option<&Stats>, 
         }
     }
     all_cards.sort_by_key(|(rank, _)| *rank);
-    Runways { cards: all_cards.into_iter().map(|(_, c)| c).collect(), pills }
+    Runways { cards: all_cards.into_iter().map(|(_, c)| c).collect(), standby, pills }
 }
 
 /// One stacked bar segment for a model in a given hour or day slot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelBar {
     pub start: i64,
+    pub provider: String,
+    pub model: String,
+    pub tokens: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelSeries {
+    pub provider: String,
     pub model: String,
     pub tokens: i64,
 }
@@ -1796,7 +1923,7 @@ pub struct ModelChart {
     pub ticks: Vec<(i64, String)>,
     pub now: Option<i64>,
     /// Models that spent tokens in this chart, ordered by total tokens descending.
-    pub models: Vec<(String, i64)>,
+    pub models: Vec<ModelSeries>,
     pub value_ticks: Vec<i64>,
     pub empty: Option<&'static str>,
 }
@@ -1827,8 +1954,8 @@ impl ModelChart {
         sums.into_values().max().unwrap_or(0)
     }
 
-    pub fn model_index(&self, model: &str) -> usize {
-        self.models.iter().position(|(m, _)| m == model).unwrap_or(0)
+    pub fn model_index(&self, provider: &str, model: &str) -> usize {
+        self.models.iter().position(|series| series.provider == provider && series.model == model).unwrap_or(0)
     }
 
     pub fn slot_words<Tz: TimeZone>(&self, slot: i64, now: i64, zone: &Tz) -> String {
@@ -1850,7 +1977,7 @@ pub fn range_bounds<Tz: TimeZone>(range: Range, now: i64, zone: &Tz) -> (i64, i6
 }
 
 pub fn model_chart<Tz: TimeZone>(stats: &Stats, accounts: &[Account], range: Range, now: i64, zone: &Tz) -> ModelChart {
-    let ids: Vec<&str> = accounts.iter().map(|a| a.id.as_str()).collect();
+    let provider_by_id: HashMap<&str, String> = accounts.iter().map(|a| (a.id.as_str(), provider_title(a.provider_id()))).collect();
     let (start, end) = range_bounds(range, now, zone);
     let title = match range {
         Range::Today => "Tokens by hour",
@@ -1884,12 +2011,10 @@ pub fn model_chart<Tz: TimeZone>(stats: &Stats, accounts: &[Account], range: Ran
             .collect(),
     };
 
-    let mut per_slot: HashMap<(i64, String), i64> = HashMap::new();
-    let mut totals: HashMap<String, i64> = HashMap::new();
+    let mut per_slot: HashMap<(i64, String, String), i64> = HashMap::new();
+    let mut totals: HashMap<(String, String), i64> = HashMap::new();
     for mt in &stats.models {
-        if !ids.contains(&mt.account_id.as_str()) {
-            continue;
-        }
+        let Some(provider) = provider_by_id.get(mt.account_id.as_str()) else { continue };
         for hour in &mt.hours {
             let t = hour.total();
             if t <= 0 || hour.start < start || hour.start >= end || (range == Range::Today && hour.start > now) {
@@ -1899,17 +2024,17 @@ pub fn model_chart<Tz: TimeZone>(stats: &Stats, accounts: &[Account], range: Ran
                 Range::Today => hour_start(hour.start, zone),
                 Range::Week | Range::TwoWeeks => start_of_day(hour.start, zone),
             };
-            let entry = per_slot.entry((bucket, mt.model.clone())).or_default();
+            let entry = per_slot.entry((bucket, provider.clone(), mt.model.clone())).or_default();
             *entry = entry.saturating_add(t);
-            let msum = totals.entry(mt.model.clone()).or_default();
+            let msum = totals.entry((provider.clone(), mt.model.clone())).or_default();
             *msum = msum.saturating_add(t);
         }
     }
-    let mut models: Vec<(String, i64)> = totals.into_iter().collect();
-    models.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let order: HashMap<&str, usize> = models.iter().enumerate().map(|(i, (m, _))| (m.as_str(), i)).collect();
-    let mut bars: Vec<ModelBar> = per_slot.into_iter().map(|((start, model), tokens)| ModelBar { start, model, tokens }).collect();
-    bars.sort_by(|a, b| (a.start, order.get(a.model.as_str()).copied().unwrap_or(usize::MAX)).cmp(&(b.start, order.get(b.model.as_str()).copied().unwrap_or(usize::MAX))));
+    let mut models: Vec<ModelSeries> = totals.into_iter().map(|((provider, model), tokens)| ModelSeries { provider, model, tokens }).collect();
+    models.sort_by(|a, b| b.tokens.cmp(&a.tokens).then_with(|| a.provider.cmp(&b.provider)).then_with(|| a.model.cmp(&b.model)));
+    let order: HashMap<(&str, &str), usize> = models.iter().enumerate().map(|(i, s)| ((s.provider.as_str(), s.model.as_str()), i)).collect();
+    let mut bars: Vec<ModelBar> = per_slot.into_iter().map(|((start, provider, model), tokens)| ModelBar { start, provider, model, tokens }).collect();
+    bars.sort_by_key(|b| (b.start, order.get(&(b.provider.as_str(), b.model.as_str())).copied().unwrap_or(usize::MAX)));
 
     let empty = bars.is_empty().then_some(if stats.ready { "Nothing spent yet" } else { "Reading the transcripts…" });
     let mut out = ModelChart { range, title, bars, start, end, slots, ticks, now: (range == Range::Today).then_some(now), models, value_ticks: Vec::new(), empty };
@@ -1926,6 +2051,8 @@ pub fn est_cost_usd(model: &str, input: i64, output: i64, cache_read: i64, cache
         (15.0, 75.0, 1.5, 18.75)
     } else if lower.contains("haiku") || lower.contains("flash") || lower.contains("mini") || lower.contains("luna") {
         (0.8, 4.0, 0.08, 1.0)
+    } else if lower.contains("gemini") {
+        (2.0, 12.0, 0.20, 2.5)
     } else if lower.contains("gpt-6.2") {
         (3.0, 12.0, 0.30, 3.75)
     } else if lower.contains("sonnet") || lower.contains("claude") {
@@ -1955,6 +2082,7 @@ pub fn format_usd_exact(amount: f64) -> String {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelBreakdown {
     pub model: String,
+    pub provider: String,
     pub input: i64,
     pub output: i64,
     pub cache_read: i64,
@@ -1968,15 +2096,13 @@ pub struct ModelBreakdown {
 
 /// Per-model token breakdown in `[from, to)`, sorted by total tokens descending.
 pub fn model_breakdowns(stats: &Stats, accounts: &[Account], from: i64, to: i64) -> Vec<ModelBreakdown> {
-    let ids: Vec<&str> = accounts.iter().map(|a| a.id.as_str()).collect();
-    let mut by_model: HashMap<String, Hour> = HashMap::new();
+    let provider_by_id: HashMap<&str, String> = accounts.iter().map(|a| (a.id.as_str(), provider_title(a.provider_id()))).collect();
+    let mut by_model: HashMap<(String, String), Hour> = HashMap::new();
     for mt in &stats.models {
-        if !ids.contains(&mt.account_id.as_str()) {
-            continue;
-        }
+        let Some(prov) = provider_by_id.get(mt.account_id.as_str()) else { continue };
         for hour in &mt.hours {
             if hour.start >= from && hour.start < to && hour.total() > 0 {
-                let entry = by_model.entry(mt.model.clone()).or_default();
+                let entry = by_model.entry((prov.clone(), mt.model.clone())).or_default();
                 *entry = entry.plus(hour);
             }
         }
@@ -1984,7 +2110,7 @@ pub fn model_breakdowns(stats: &Stats, accounts: &[Account], from: i64, to: i64)
     let grand: i64 = by_model.values().fold(0i64, |s, h| s.saturating_add(h.total()));
     let mut out: Vec<ModelBreakdown> = by_model
         .into_iter()
-        .map(|(model, h)| {
+        .map(|((provider, model), h)| {
             let total = h.total();
             let denom = h.input.saturating_add(h.cache_read).saturating_add(h.cache_write);
             let cache_pct = (denom > 0).then(|| h.cache_read as f64 / denom as f64 * 100.);
@@ -1992,6 +2118,7 @@ pub fn model_breakdowns(stats: &Stats, accounts: &[Account], from: i64, to: i64)
             ModelBreakdown {
                 est_usd: est_cost_usd(&model, h.input, h.output, h.cache_read, h.cache_write),
                 model,
+                provider,
                 input: h.input,
                 output: h.output,
                 cache_read: h.cache_read,
@@ -2026,7 +2153,7 @@ pub fn cost_summary<Tz: TimeZone>(stats: &Stats, accounts: &[Account], range: Ra
     let today_usd: f64 = today_rows.iter().map(|r| r.est_usd).sum();
     let days = range.days().max(1);
     let has_zero_cache_bridge = rows.iter().any(|r| r.zero_cache_bridge);
-    let mut by_model: Vec<(String, f64)> = rows.into_iter().map(|r| (r.model, r.est_usd)).collect();
+    let mut by_model: Vec<(String, f64)> = rows.into_iter().map(|r| (format!("{} · {}", r.provider, r.model), r.est_usd)).collect();
     by_model.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     CostSummary { range_usd, today_usd, daily_avg_usd: range_usd / days as f64, days, has_zero_cache_bridge, by_model }
 }
@@ -2789,18 +2916,32 @@ mod tests {
                 title: "Antigravity".into(),
                 usage: Some(json!({ "windows": [
                     { "kind": "model_five_hour", "title": "Gemini Models · 5h", "remainingPercent": 91, "resetsAt": iso_time(now + 3 * HOUR) },
-                    { "kind": "model_five_hour", "title": "Claude and GPT · 5h", "remainingPercent": 100 }
+                    { "kind": "model_weekly", "title": "Gemini Models · week", "remainingPercent": 97, "resetsAt": iso_time(now + 5 * DAY) },
+                    { "kind": "model_five_hour", "title": "Claude and GPT · 5h", "remainingPercent": 100 },
+                    { "kind": "model_weekly", "title": "Claude and GPT · week", "remainingPercent": 100 },
+                    { "kind": "model_weekly", "title": "Gemini 4 Argon · week", "remainingPercent": 100 }
                 ] })),
                 ..Default::default()
             },
         ];
         let r = runways_named(&accounts, None, true, now, &z, provider_title);
-        assert_eq!(r.cards.len(), 2);
+        assert_eq!(r.cards.len(), 3);
         assert_eq!(r.cards[0].account_id, "codex-main", "urgent window sorted first");
-        assert!(r.cards[0].urgent);
+        assert!(r.cards[0].urgent && r.cards[0].accent == RunwayAccent::Orange);
         assert_eq!(r.cards[1].meter.title, "Gemini Models · 5h");
-        assert_eq!(r.pills.len(), 1);
-        assert!(r.pills[0].label.contains("Claude and GPT · 5h"));
+        assert_eq!(r.cards[1].accent, RunwayAccent::Cyan);
+        assert_eq!(r.cards[1].window_badge, Some("5h"));
+        assert_eq!(r.cards[2].meter.title, "Gemini Models · week");
+        assert_eq!(r.cards[2].accent, RunwayAccent::Indigo);
+        assert_eq!(r.cards[2].window_badge, Some("Week"));
+        // Claude and GPT 5h + week merge into one Coral standby group; Argon is Emerald.
+        assert_eq!(r.standby.len(), 2);
+        assert_eq!(r.standby[0].title, "Claude and GPT");
+        assert_eq!(r.standby[0].accent, RunwayAccent::Coral);
+        assert_eq!((r.standby[0].five_hour, r.standby[0].weekly), (Some(100.), Some(100.)));
+        assert_eq!(r.standby[1].title, "Gemini 4 Argon");
+        assert_eq!(r.standby[1].accent, RunwayAccent::Emerald);
+        assert_eq!((r.standby[1].five_hour, r.standby[1].weekly), (None, Some(100.)));
     }
 
     #[test]
@@ -2822,7 +2963,7 @@ mod tests {
         }));
         let mc = model_chart(&s, &accounts, Range::Week, now, &z);
         assert_eq!(mc.models.len(), 2);
-        assert_eq!(mc.models[0].0, "gpt-6.1-sol", "sorted by total tokens descending");
+        assert_eq!(mc.models[0].model, "gpt-6.1-sol", "sorted by total tokens descending");
         assert_eq!(mc.bars.len(), 2);
 
         // Full week breakdown
@@ -2842,5 +2983,34 @@ mod tests {
         let cost = cost_summary(&s, &accounts, Range::Week, now, &z);
         assert!(cost.range_usd > cost.today_usd && cost.today_usd > 0.);
         assert!(cost.has_zero_cache_bridge);
+    }
+
+    #[test]
+    fn model_chart_keeps_identical_model_names_separate_by_provider() {
+        let z = zone();
+        let now = at(14, 0);
+        let accounts = vec![
+            Account { id: "codex-main".into(), provider: "codex".into(), ..Default::default() },
+            Account { id: "antigravity-main".into(), provider: "antigravity".into(), ..Default::default() },
+        ];
+        let s = Stats::decode(&json!({
+            "ready": true,
+            "models": [
+                { "accountId": "codex-main", "model": "shared-model", "hours": [[at(10, 0), 10, 5, 0, 0]] },
+                { "accountId": "antigravity-main", "model": "shared-model", "hours": [[at(10, 0), 20, 10, 0, 0]] }
+            ]
+        }));
+        let chart = model_chart(&s, &accounts, Range::Today, now, &z);
+        assert_eq!(chart.models.len(), 2);
+        assert_ne!(chart.model_index("Codex", "shared-model"), chart.model_index("Antigravity", "shared-model"));
+        assert_eq!(chart.bars.len(), 2);
+        assert_eq!(chart.bars.iter().map(|b| b.tokens).sum::<i64>(), 45);
+        assert_eq!(chart.models.iter().map(|m| m.tokens).sum::<i64>(), 45);
+        let breakdowns = model_breakdowns(&s, &accounts, start_of_day(now, &z), now + 1);
+        assert_eq!(breakdowns.len(), 2);
+        assert_eq!(breakdowns[0].provider, "Antigravity");
+        let cost = cost_summary(&s, &accounts, Range::Today, now, &z);
+        assert_eq!(cost.by_model.len(), 2);
+        assert!(cost.by_model.iter().any(|(m, _)| m == "Codex · shared-model"));
     }
 }
