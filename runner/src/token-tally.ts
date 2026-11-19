@@ -55,7 +55,7 @@ type Cursor = {
 };
 
 type TallyFile = {
-  version: 2 | 3;
+  version: 2 | 3 | 4;
   ready: boolean;
   // accountId -> [startMs, ...Counts][]
   hours: Record<string, HourRow[]>;
@@ -96,6 +96,9 @@ export class TokenTally {
   private savedAt = 0;
   private dirty = false;
   private saving: Promise<void> = Promise.resolve();
+  // v3 truncated decimal Antigravity model names. Rebuild its cached totals
+  // from transcripts before writing v4, retaining other providers' cursors.
+  private rescanAntigravity = false;
 
   constructor(o: { dataDir: string; clock: Clock; log: Logger; accounts: () => TallyAccount[] }) {
     this.file = path.join(o.dataDir, 'token-tally.json');
@@ -103,9 +106,9 @@ export class TokenTally {
     this.log = o.log;
     this.accounts = o.accounts;
     const saved = readJsonSync<TallyFile>(this.file);
-    // Version 3 adds Antigravity scanning. Existing v2 hourly history and
-    // file cursors use the same representation, so keep them on upgrade.
-    if (saved?.version === 2 || saved?.version === 3) {
+    // Older caches use the same representation; v3's Antigravity model
+    // fallback needs a one-time rebuild, including saved transcript cursors.
+    if (saved?.version === 2 || saved?.version === 3 || saved?.version === 4) {
       this.ready = saved.ready === true;
       for (const [id, rows] of Object.entries(saved.hours ?? {})) {
         if (!Array.isArray(rows)) continue;
@@ -126,6 +129,23 @@ export class TokenTally {
       }
       for (const [key, c] of Object.entries(saved.files ?? {})) {
         if (c && typeof c.offset === 'number' && typeof c.account === 'string') this.cursors.set(key, c);
+      }
+      if (saved.version === 3) {
+        const antigravityIds = new Set(this.accounts().filter((a) => a.provider === 'antigravity').map((a) => a.id));
+        for (const [key, c] of this.cursors) {
+          if (path.basename(key) === 'transcript.jsonl' && key.includes(`${path.sep}brain${path.sep}`)) {
+            antigravityIds.add(c.account);
+          }
+        }
+        for (const id of antigravityIds) {
+          this.hours.delete(id);
+          this.modelHours.delete(id);
+        }
+        for (const [key, c] of this.cursors) {
+          if (antigravityIds.has(c.account)) this.cursors.delete(key);
+        }
+        this.rescanAntigravity = true;
+        this.dirty = true;
       }
     }
   }
@@ -237,8 +257,10 @@ export class TokenTally {
           const key = fileKey(account.provider, file.path);
           if (seenFiles.has(key)) continue;
           seenFiles.add(key);
-          await this.readFile(account, key, file, firstCutoff, keepFrom);
-          if (this.dirty && this.clock.now() - this.savedAt >= SAVE_EVERY_MS) this.save();
+          await this.readFile(account, key, file, this.rescanAntigravity && account.provider === 'antigravity' ? keepFrom : firstCutoff, keepFrom);
+          // Keep v3 on disk until the rebuild is complete, so an interrupted
+          // pass can safely start it over without losing older transcripts.
+          if (this.dirty && !this.rescanAntigravity && this.clock.now() - this.savedAt >= SAVE_EVERY_MS) this.save();
           await new Promise((r) => setImmediate(r));
         }
       }
@@ -251,6 +273,7 @@ export class TokenTally {
       }
     }
     this.prune(keepFrom);
+    this.rescanAntigravity = false;
     if (!this.ready) {
       this.ready = true;
       this.dirty = true;
@@ -350,7 +373,7 @@ export class TokenTally {
     const wall = Date.now();
     for (const c of this.cursors.values()) if (c.ids && wall - c.mtimeMs > IDS_QUIET_MS) delete c.ids;
     const doc: TallyFile = {
-      version: 3,
+      version: 4,
       ready: this.ready,
       hours: Object.fromEntries([...this.hours].map(([id, m]) => [id, [...m].sort((a, b) => a[0] - b[0]).map(([h, c]) => [h, ...c] as HourRow)])),
       models: Object.fromEntries(
@@ -548,7 +571,10 @@ function codexLine(line: Buffer, c: Cursor, add: (at: number, counts: Counts, mo
   add(Date.parse(root.timestamp), [Math.max(0, d[0] - d[1]), d[3], d[1], d[2]], c.model || UNKNOWN_MODEL);
 }
 
-const AGY_MODEL_CHANGE = /Model Selection`\s+from\s+.*?\s+to\s+([^.<\n]+)/;
+const AGY_SETTINGS_CHANGE = /<USER_SETTINGS_CHANGE>([\s\S]*?)<\/USER_SETTINGS_CHANGE>/g;
+// The period before a space or the end of the setting is punctuation. A
+// version's decimal point (Gemini 3.8, Claude 5.5) is part of the name.
+const AGY_MODEL_CHANGE = /Model Selection`\s+from\s+.*?\s+to\s+(.+?)(?=\.(?:\s|$)|$)/;
 
 function normalizeAntigravityModel(raw: string): string {
   const slug = raw
@@ -568,8 +594,10 @@ function antigravityLine(line: Buffer, c: Cursor, add: (at: number, counts: Coun
   const entry = parse(line);
   if (!entry) return;
   if (entry.type === 'USER_INPUT' && typeof entry.content === 'string') {
-    const match = AGY_MODEL_CHANGE.exec(entry.content);
-    if (match?.[1]) c.model = normalizeAntigravityModel(match[1]);
+    for (const settings of entry.content.matchAll(AGY_SETTINGS_CHANGE)) {
+      const match = AGY_MODEL_CHANGE.exec(settings[1]);
+      if (match?.[1]) c.model = normalizeAntigravityModel(match[1]);
+    }
     return;
   }
   if (entry.type !== 'PLANNER_RESPONSE' || typeof entry.created_at !== 'string') return;

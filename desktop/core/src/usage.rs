@@ -1850,7 +1850,12 @@ pub fn runways_named<Tz: TimeZone>(accounts: &[Account], stats: Option<&Stats>, 
         for account in accounts {
             let Some(u) = usage(account) else { continue };
             let prov_id = account.provider_id();
-            let prov = name(prov_id);
+            let prov_base = name(prov_id);
+            let prov = if provider_counts.get(prov_id).copied().unwrap_or(0) > 1 {
+                format!("{prov_base} · {}", login_name(&account.id, accounts))
+            } else {
+                prov_base
+            };
             let acct_name = account.name();
             for window in main_windows(&u).into_iter().take(3) {
                 let samples = stats.map_or(&[][..], |s| s.samples(&account.id, &window.kind, Some(&window.title)));
@@ -1866,7 +1871,14 @@ pub fn runways_named<Tz: TimeZone>(accounts: &[Account], stats: Option<&Stats>, 
                 };
                 let accent = runway_accent(prov_id, &meter.kind, &meter.title, meter.remaining, false);
                 pills.retain(|p| p.id != id);
-                standby.retain(|g| g.id != group_id);
+                if let Some(group) = standby.iter_mut().find(|g| g.id == group_id) {
+                    if meter.is_five_hour() {
+                        group.five_hour = None;
+                    } else if meter.is_week() {
+                        group.weekly = None;
+                    }
+                }
+                standby.retain(|g| g.five_hour.is_some() || g.weekly.is_some());
                 all_cards.push((
                     4,
                     RunwayCard {
@@ -2942,6 +2954,52 @@ mod tests {
         assert_eq!(r.standby[1].title, "Gemini 4 Argon");
         assert_eq!(r.standby[1].accent, RunwayAccent::Emerald);
         assert_eq!((r.standby[1].five_hour, r.standby[1].weekly), (None, Some(100.)));
+    }
+
+    #[test]
+    fn all_untouched_antigravity_windows_keep_unpromoted_weekly_access() {
+        let z = zone();
+        let now = at(10, 0);
+        let accounts = vec![Account {
+            id: "antigravity-main".into(),
+            provider: "antigravity".into(),
+            title: "Antigravity".into(),
+            usage: Some(json!({ "windows": [
+                { "kind": "model_five_hour", "title": "Gemini Models · 5h", "remainingPercent": 100 },
+                { "kind": "model_weekly", "title": "Gemini Models · week", "remainingPercent": 100 },
+                { "kind": "model_five_hour", "title": "Claude and GPT · 5h", "remainingPercent": 100 },
+                { "kind": "model_weekly", "title": "Claude and GPT · week", "remainingPercent": 100 },
+                { "kind": "model_weekly", "title": "Gemini 4 Argon · week", "remainingPercent": 100 }
+            ] })),
+            ..Default::default()
+        }];
+
+        let r = runways_named(&accounts, None, true, now, &z, provider_title);
+        assert_eq!(r.cards.iter().map(|c| c.meter.title.as_str()).collect::<Vec<_>>(),
+            vec!["Gemini Models · 5h", "Gemini Models · week", "Claude and GPT · 5h"]);
+        assert_eq!(r.standby.len(), 2);
+        assert_eq!(r.standby[0].title, "Claude and GPT");
+        assert_eq!((r.standby[0].five_hour, r.standby[0].weekly), (None, Some(100.)));
+        assert_eq!(r.standby[1].title, "Gemini 4 Argon");
+        assert_eq!((r.standby[1].five_hour, r.standby[1].weekly), (None, Some(100.)));
+    }
+
+    #[test]
+    fn fallback_runway_cards_identify_each_login_when_a_provider_has_two() {
+        let z = zone();
+        let now = at(10, 0);
+        let accounts = vec![
+            Account { id: "codex-one".into(), provider: "codex".into(), title: "One".into(),
+                usage: Some(json!({ "windows": [{ "kind": "five_hour", "title": "5-hour", "remainingPercent": 100 }] })),
+                ..Default::default() },
+            Account { id: "codex-two".into(), provider: "codex".into(), title: "Two".into(),
+                usage: Some(json!({ "windows": [{ "kind": "five_hour", "title": "5-hour", "remainingPercent": 100 }] })),
+                ..Default::default() },
+        ];
+        let r = runways_named(&accounts, None, false, now, &z, provider_title);
+        assert_eq!(r.cards.len(), 2);
+        assert_ne!(r.cards[0].provider_title, r.cards[1].provider_title);
+        assert!(r.cards.iter().all(|c| c.provider_title.starts_with("Codex · ")));
     }
 
     #[test]

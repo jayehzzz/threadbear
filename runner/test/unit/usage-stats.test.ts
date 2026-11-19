@@ -387,3 +387,58 @@ test('tally: Antigravity counts transcript.jsonl PLANNER_RESPONSE tokens by mode
     ],
   );
 });
+
+test('tally: versioned Antigravity settings names survive a v3 cache rebuild without duplicating other providers', async () => {
+  const s = setup();
+  const agyDir = path.join(s.home, 'threadbear-acp');
+  const logsDir = path.join(agyDir, 'brain', 'conv-decimal', '.system_generated', 'logs');
+  fs.mkdirSync(logsDir, { recursive: true });
+  s.accounts.push({ id: 'antigravity-main', provider: 'antigravity', configDir: agyDir });
+  const transcript = path.join(logsDir, 'transcript.jsonl');
+  const settings = (model: string) => `<USER_SETTINGS_CHANGE>The user changed setting \`Model Selection\` from None to ${model}. No need to comment on this change.</USER_SETTINGS_CHANGE>`;
+  fs.writeFileSync(transcript, [
+    JSON.stringify({ type: 'USER_INPUT', content: settings('Gemini 3.8 Flash (High)'), created_at: '2026-10-29T09:00:00Z' }),
+    JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-10-29T09:05:00Z', input_tokens: 100, output_tokens: 20 }),
+    // An unrelated quotation outside a settings tag must not change the model.
+    JSON.stringify({ type: 'USER_INPUT', content: 'The phrase `Model Selection` from None to Fake Model. is in my prompt.', created_at: '2026-10-29T09:10:00Z' }),
+    JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-10-29T09:15:00Z', input_tokens: 25, output_tokens: 5 }),
+    JSON.stringify({ type: 'USER_INPUT', content: settings('Claude Opus 5.5 (High)'), created_at: '2026-10-29T10:00:00Z' }),
+    JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-10-29T10:05:00Z', input_tokens: 50, output_tokens: 10 }),
+  ].join('\n') + '\n');
+  fs.writeFileSync(path.join(s.claudeDir, 'projects', 'proj', 'a.jsonl'), assistant('m1', '2026-10-29T10:00:00Z', { input: 12 }) + '\n');
+  fs.writeFileSync(path.join(s.codexDir, 'sessions', '2026', '10', '29', 'rollout-c.jsonl'), [
+    JSON.stringify({ timestamp: '2026-10-29T10:00:00Z', type: 'turn_context', payload: { model: 'gpt-6.1-sol' } }),
+    tokenCount('2026-10-29T10:05:00Z', { input: 40, cached: 0, output: 3 }),
+  ].join('\n') + '\n');
+
+  const expectedModels = ['claude-opus-5.5-high', 'gemini-3.8-flash-high'];
+  const t1 = s.make();
+  await t1.pass();
+  await t1.flushed();
+  assert.deepEqual(t1.modelRows(0).filter((r) => r.accountId === 'antigravity-main').map((r) => r.model), expectedModels);
+  const totalBefore = hoursOf(t1, 'antigravity-main');
+  const codexBefore = hoursOf(t1, 'codex-a');
+  const claudeBefore = hoursOf(t1, 'claude-a');
+
+  const cacheFile = path.join(s.data, 'token-tally.json');
+  const cache = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+  cache.version = 3;
+  cache.models['antigravity-main']['gemini-3'] = cache.models['antigravity-main']['gemini-3.8-flash-high'];
+  cache.models['antigravity-main']['claude-opus-5'] = cache.models['antigravity-main']['claude-opus-5.5-high'];
+  delete cache.models['antigravity-main']['gemini-3.8-flash-high'];
+  delete cache.models['antigravity-main']['claude-opus-5.5-high'];
+  fs.writeFileSync(cacheFile, JSON.stringify(cache));
+
+  const t2 = s.make();
+  await t2.pass();
+  await t2.flushed();
+  assert.deepEqual(t2.modelRows(0).filter((r) => r.accountId === 'antigravity-main').map((r) => r.model), expectedModels);
+  assert.deepEqual(hoursOf(t2, 'antigravity-main'), totalBefore);
+  assert.deepEqual(hoursOf(t2, 'codex-a'), codexBefore);
+  assert.deepEqual(hoursOf(t2, 'claude-a'), claudeBefore);
+  assert.equal(JSON.parse(fs.readFileSync(cacheFile, 'utf8')).version, 4);
+
+  // Every transcript cursor was rebuilt and another pass must be idempotent.
+  await t2.pass();
+  assert.deepEqual(hoursOf(t2, 'antigravity-main'), totalBefore);
+});
