@@ -3,7 +3,7 @@ import { Then, When } from '@cucumber/cucumber';
 import type { ThreadbearWorld } from '../support/world.ts';
 
 /** The Settings window while it's open, from either app's dump. */
-type SettingsInfo = { tab: string; keepAwake?: boolean | null; fullSync?: boolean | null; smallJobPools?: string[] | null; privateFolders?: string[] | null; labReviewers?: string[] | null };
+type SettingsInfo = { tab: string; accent?: string; compact?: boolean; keepAwake?: boolean | null; fullSync?: boolean | null; spareWeek?: boolean | null; modelWeeks?: { switch: string; on: boolean } | null; smallJobPools?: string[] | null; privateFolders?: string[] | null; labReviewers?: string[] | null; labPanel?: string[] | null };
 const shown = (d: unknown) => (d as { settingsWindow?: SettingsInfo | null }).settingsWindow;
 
 When('I open Settings', async function (this: ThreadbearWorld) {
@@ -24,7 +24,7 @@ When('I press {string} in Settings', async function (this: ThreadbearWorld, tip:
   // Tall enough for every section of General: a switch scrolled out of sight
   // can't be clicked, by a script any more than by a person (Sleep went below
   // the window's 620 points as Quitting, Notifications and Instructions came in).
-  await this.app.do({ cmd: 'resize', settings: true, w: 880, h: 1300 });
+  await this.app.do({ cmd: 'resize', settings: true, w: 880, h: 1600 });
   await this.app.do({ cmd: 'click', tipPrefix: tip, settings: true });
 });
 
@@ -65,4 +65,22 @@ Then('Settings lists the reviewers {string}', async function (this: ThreadbearWo
 // Where the keyboard is in the Settings window: its list of sections, as it opens.
 When('I press the {word} arrow in Settings', async function (this: ThreadbearWorld, dir: string) {
   await this.app.do({ cmd: 'arrow', dir, settings: true });
+});
+
+// Appearance's accent and spacing, this app's own (GPUI only).
+Then('Settings says the accent is {string}', async function (this: ThreadbearWorld, accent: string) {
+  await this.until(`the accent ${accent}`, (d) => shown(d)?.accent === accent);
+});
+
+Then('Settings says the spacing is compact', async function (this: ThreadbearWorld) {
+  await this.until('Compact spacing', (d) => shown(d)?.compact === true);
+});
+
+// Settings > General > Usage (features/usage.feature).
+Then('Settings says spare week nudges are {word}', async function (this: ThreadbearWorld, state: string) {
+  await this.until(`spare week nudges ${state}`, (d) => shown(d)?.spareWeek === (state === 'on'));
+});
+
+Then("Settings' {string} switch is {word}", async function (this: ThreadbearWorld, words: string, state: string) {
+  await this.until(`"${words}" ${state}`, (d) => shown(d)?.modelWeeks?.switch === words && shown(d)?.modelWeeks?.on === (state === 'on'));
 });

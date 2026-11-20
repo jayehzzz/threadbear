@@ -10,6 +10,7 @@ import { AccountRegistry, discoverAccounts, resolveDefaultModel } from '../../sr
 import { cliEnv } from '../../src/adapters/claude/adapter.ts';
 import { loadConfig, recordListening, readRunnerJson } from '../../src/config.ts';
 import { tmpDir } from '../helpers/fakes.ts';
+import { skipOnWindows } from '../helpers/platform.ts';
 import { makePng } from '../helpers/png.ts';
 
 test('diffLines matches the CLI patch shape', () => {
@@ -47,7 +48,7 @@ test('computeEditDiff uses file line numbers when the file is known', () => {
 
 test('displayPath shows paths relative to the thread folder, real path included', () => {
   const dir = tmpDir();
-  assert.equal(displayPath(path.join(dir, 'src', 'a.ts'), dir), 'src/a.ts');
+  assert.equal(displayPath(path.join(dir, 'src', 'a.ts'), dir), path.join('src', 'a.ts'));
   assert.equal(displayPath(path.join(fs.realpathSync(dir), 'b.ts'), dir), 'b.ts');
   assert.equal(displayPath('/elsewhere/c.ts', dir), '/elsewhere/c.ts');
 });
@@ -84,6 +85,11 @@ test('copyImageInto says why a file could not be read', () => {
   fs.writeFileSync(empty, '');
   assert.throws(() => copyImageInto(inbox, empty), /empty\.png is empty/);
   assert.throws(() => copyImageInto(inbox, dir), /Not a file/);
+});
+
+test('copyImageInto says when a file is not allowed to be read', skipOnWindows('chmod 000 does not stop a file being read on Windows'), () => {
+  const dir = tmpDir();
+  const inbox = path.join(dir, 'inbox');
   if (process.getuid?.() !== 0) {
     const locked = path.join(dir, 'locked.png');
     fs.writeFileSync(locked, makePng(4, 4));
@@ -135,14 +141,17 @@ test('account discovery reads only the login email', () => {
     { id: 'claude-10', provider: 'claude', title: 'claude-10', configDir: path.join(accts, 'claude-10') },
   ]);
   assert.ok(!JSON.stringify(found).includes('SHOULD-NOT-APPEAR'));
-  // A .claude.json written by a signed-out CLI has no oauthAccount, so that
-  // folder is not offered as a working Claude login until signed in.
-  fs.writeFileSync(path.join(root, 'claude.json'), JSON.stringify({ installMethod: 'homebrew', firstStartTime: '2026-11-12T00:00:00Z' }));
-  fs.writeFileSync(path.join(accts, 'claude-2', '.claude.json'), JSON.stringify({ installMethod: 'native' }));
-  assert.deepEqual(
-    discoverAccounts({ userHome: root, pathEnv: '', claudeMainDir: main, claudeMainJson: path.join(root, 'claude.json'), tokenStatsAccountsDir: accts }).map((a) => a.id),
-    ['claude-10'],
-  );
+});
+
+test('runner.json hiddenLogins leaves a login out, even claude-main', () => {
+  const root = tmpDir();
+  const main = path.join(root, 'dot-claude');
+  fs.mkdirSync(main);
+  const accts = path.join(root, 'Accounts');
+  fs.mkdirSync(path.join(accts, 'claude-1'), { recursive: true });
+  const cfg = { userHome: root, pathEnv: '', claudeMainDir: main, claudeMainJson: path.join(root, 'claude.json'), tokenStatsAccountsDir: accts };
+  assert.deepEqual(discoverAccounts({ ...cfg, hiddenLogins: ['claude-main'] }).map((a) => a.id), ['claude-1']);
+  assert.deepEqual(discoverAccounts(cfg).map((a) => a.id), ['claude-main', 'claude-1']);
 });
 
 test("without Token Stats, logins come from the data dir's accounts folder", () => {
