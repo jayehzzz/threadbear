@@ -24,6 +24,7 @@ on:
     paths:
       - desktop/**
       - runner/src/protocol.ts
+      - runner/src/providers.ts
       - runner/src/rpc-auth.ts
       - runner/src/reviews.ts
       - runner/src/samples.ts
@@ -41,6 +42,7 @@ on:
     paths:
       - desktop/**
       - runner/src/protocol.ts
+      - runner/src/providers.ts
       - runner/src/rpc-auth.ts
       - runner/src/reviews.ts
       - runner/src/samples.ts
