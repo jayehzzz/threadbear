@@ -919,6 +919,7 @@ async function smoke(c, id) {
       THREADBEAR_CODEX_MAIN_DIR: path.join(tmp, 'no-codex-main'),
       THREADBEAR_TOKEN_STATS_LIMITS: path.join(tmp, 'no-limits.json'),
       THREADBEAR_CLI_UPDATES: 'off',
+      THREADBEAR_ANTIGRAVITY_USAGE: 'off',
     }),
   });
   fs.closeSync(fd);

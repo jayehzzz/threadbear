@@ -1,6 +1,9 @@
 // Antigravity exposes its actual quota buckets through the authenticated
 // CLI's /usage command. The command reports zero model tokens consumed.
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { promisify } from 'node:util';
 import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
@@ -10,6 +13,13 @@ import type { UsageWindow } from './protocol.ts';
 const exec = promisify(execFile);
 export const ANTIGRAVITY_POLL_MS = 2 * 60_000;
 const RETRY_MS = 5 * 60_000;
+
+// Check only whether the default CLI profile exists (never open it).
+// Running `agy -p /usage` against an unauthenticated HOME opens a browser
+// OAuth tab on macOS (even with NO_BROWSER=1).
+export function hasAntigravityState(home = os.homedir()): boolean {
+  return fs.existsSync(path.join(home, '.gemini', 'antigravity-cli', 'jetski_state.pbtxt'));
+}
 
 export function parseAntigravityUsage(raw: unknown): UsageReading | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
@@ -94,7 +104,7 @@ export class AntigravityUsagePoller {
         const raw = this.options.fetch
           ? await this.options.fetch(binary)
           : JSON.parse((await exec(binary, ['-p', '/usage', '--output-format', 'json'], {
-              timeout: 20_000, maxBuffer: 256 * 1024,
+              timeout: 20_000, maxBuffer: 256 * 1024, env: { ...process.env, NO_BROWSER: '1', BROWSER: 'false' },
             })).stdout);
         const reading = parseAntigravityUsage(raw);
         if (!reading) throw new Error('unrecognized /usage response');

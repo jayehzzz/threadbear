@@ -76,6 +76,7 @@ function startRunner(entry: string, home: string, extra: Record<string, string> 
       THREADBEAR_ACCOUNTS_DIR: path.join(home, 'no-accounts'),
       THREADBEAR_CLAUDE_MAIN_DIR: path.join(home, 'no-main'),
       THREADBEAR_CLAUDE_MAIN_JSON: path.join(home, 'no-main.json'),
+      THREADBEAR_ANTIGRAVITY_USAGE: 'off',
       ...extra,
     },
     stdio: ['ignore', 'pipe', 'pipe'],

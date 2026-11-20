@@ -250,6 +250,9 @@ export THREADBEAR_CLI_UPDATES=off
 # Nor write to the real Convex project (the sync e2e points its own runner
 # at a local deployment with THREADBEAR_SYNC_URL).
 export THREADBEAR_SYNC=off
+# Nor poll the real Antigravity CLI from a test runner's empty temp HOME
+# (unauthenticated `agy` opens a Google Antigravity sign-in tab in the browser).
+export THREADBEAR_ANTIGRAVITY_USAGE=off
 
 # What this checkout changes from main: committed since they parted, plus
 # anything uncommitted or untracked. Empty on main itself.

@@ -58,6 +58,7 @@ function env(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
     THREADBEAR_DEPLOY_SETTLE_MS: '1500',
     THREADBEAR_LAUNCHCTL: FAKE_LAUNCHCTL,
     THREADBEAR_LAUNCH_AGENTS_DIR: agents,
+    THREADBEAR_ANTIGRAVITY_USAGE: 'off',
     FAKE_LAUNCHD_DIR: launchd,
     ...extra,
   };

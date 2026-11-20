@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
-import { AntigravityUsagePoller, ANTIGRAVITY_POLL_MS, parseAntigravityUsage } from '../../src/antigravity-usage.ts';
+import { AntigravityUsagePoller, ANTIGRAVITY_POLL_MS, hasAntigravityState, parseAntigravityUsage } from '../../src/antigravity-usage.ts';
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
 import { UsageStore } from '../../src/usage.ts';
@@ -122,4 +123,13 @@ test('Antigravity quota refresh replaces removed buckets and records separate hi
   assert.deepEqual(claude.samples.map((s) => s[1]), [100, 98]);
   history.flush();
   assert.equal(new UsageHistory({ dataDir: root, clock, log: nullLogger }).rows(0).length, 5);
+});
+
+test('hasAntigravityState checks for default CLI profile state before polling /usage', () => {
+  const home = tmpDir('tb-agy-state-');
+  assert.equal(hasAntigravityState(home), false);
+  const stateFile = path.join(home, '.gemini', 'antigravity-cli', 'jetski_state.pbtxt');
+  fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+  fs.writeFileSync(stateFile, '');
+  assert.equal(hasAntigravityState(home), true);
 });
