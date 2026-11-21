@@ -1,9 +1,9 @@
 // Settings › Phone & browser (DevicesSettings.swift, DevicesModel.swift): pair
 // the iPhone app with a QR code it scans, open the website signed in, and the
-// list of what's paired, each with Revoke. The runner issues every token
-// (docs/protocol.md, "Devices"), and a token is only ever inside the QR code on
-// screen or the link handed to the browser: the link is drawn into the code and
-// dropped, never kept, logged or put in the dump. The words and the code are
+// list of what's paired, each with Revoke. The runner issues each phone's
+// short-lived, one-use pairing code (docs/protocol.md, "Devices"). It's only
+// held by the dialog for its QR and Copy action, never logged or dumped.
+// The browser sign-in link is opened separately. The words and QR are
 // threadbear_core::devices.
 use crate::a11y::A11yRole as _;
 use super::{row_with, section, SettingsWindow};
@@ -131,8 +131,7 @@ impl SettingsWindow {
                         this.devices.error = None;
                         this.load_devices(false, cx);
                         match v["pairingLink"].as_str() {
-                            // The link goes into the code and no further.
-                            Some(link) => this.show_code(rules::pairing_qr(link), window, cx),
+                            Some(link) => this.show_code(rules::pairing_qr(link), link.to_owned(), window, cx),
                             None => this.devices.error = Some("The runner gave no pairing link back.".into()),
                         }
                     }
@@ -218,8 +217,8 @@ impl SettingsWindow {
     }
 
     /// The pairing code over the window (`PairPhoneSheet`), until Done, Esc or
-    /// Return. Only the code's squares are kept for it, never the link.
-    fn show_code(&mut self, qr: Option<Qr>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Return. The one-use text lives only in the dialog for Copy.
+    fn show_code(&mut self, qr: Option<Qr>, pairing_code: String, window: &mut Window, cx: &mut Context<Self>) {
         self.devices.showing_code = true;
         let closed = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog: Dialog, _, cx| {
@@ -238,7 +237,7 @@ impl SettingsWindow {
                     true
                 })
                 .on_close(move |_, _, cx| code_closed(&on_close, cx))
-                .child(code_sheet(qr.clone(), secondary, closed.clone(), cx))
+                .child(code_sheet(qr.clone(), pairing_code.clone(), secondary, closed.clone(), cx))
         });
     }
 
@@ -387,7 +386,7 @@ fn group_note(body: AnyElement, cx: &App) -> AnyElement {
 }
 
 /// The code's gone (Done, Return or Esc): the window says so, and with the
-/// dialog went the only copy of its squares.
+/// dialog went its copyable code and QR squares.
 fn code_closed(window: &WeakEntity<SettingsWindow>, cx: &mut App) {
     window
         .update(cx, |this, cx| {
@@ -397,8 +396,8 @@ fn code_closed(window: &WeakEntity<SettingsWindow>, cx: &mut App) {
         .ok();
 }
 
-/// `PairPhoneSheet`: the title, the code on white, how to scan it, and Done.
-fn code_sheet(qr: Option<Qr>, secondary: Hsla, closed: WeakEntity<SettingsWindow>, cx: &App) -> AnyElement {
+/// `PairPhoneSheet`: QR scanning and the alternative of copying to the phone.
+fn code_sheet(qr: Option<Qr>, pairing_code: String, secondary: Hsla, closed: WeakEntity<SettingsWindow>, cx: &App) -> AnyElement {
     let label = style::label_text(cx);
     let code: AnyElement = match qr {
         Some(qr) => div()
@@ -416,6 +415,8 @@ fn code_sheet(qr: Option<Qr>, secondary: Hsla, closed: WeakEntity<SettingsWindow
         code_closed(&closed, cx);
         window.close_dialog(cx);
     });
+    let copy = PushButton::new("settings-pairing-copy", "Copy pairing code", "Copy this one-use code to paste into Threadbear on your phone.")
+        .render(cx, move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(pairing_code.clone())));
     v_flex()
         .w_full()
         .items_center()
@@ -430,9 +431,10 @@ fn code_sheet(qr: Option<Qr>, secondary: Hsla, closed: WeakEntity<SettingsWindow
                 .text_size(px(13.))
                 .line_height(px(style::natural_line(13.)))
                 .child(div().child("Scan it with the Threadbear app on your iPhone."))
+                .child(div().text_size(px(12.)).line_height(px(style::natural_line(12.))).text_color(secondary).text_center().child("Or copy the code to your phone privately, then tap Paste a pairing code in the app. It expires in 10 minutes."))
                 .child(div().text_size(px(12.)).line_height(px(style::natural_line(12.))).text_color(secondary).text_center().child("Don't have the app yet? ios/README.md in the repo says how to put it on your phone.")),
         )
-        .child(done)
+        .child(h_flex().gap(px(10.)).items_center().child(copy).child(done))
         .into_any_element()
 }
 
