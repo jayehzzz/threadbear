@@ -44,6 +44,9 @@ test('Antigravity uses a strict separate profile without changing terminal setti
     fs.writeFileSync(path.join(home, 'runner.json'), JSON.stringify({ antigravityPath: '~/.local/bin/agy' }));
     const cfg = loadConfig({ THREADBEAR_HOME: home }, { readOnly: true });
     assert.equal(cfg.antigravityPath, path.join(os.homedir(), '.local', 'bin', 'agy'));
+    const disabled = loadConfig({ THREADBEAR_HOME: home, THREADBEAR_ANTIGRAVITY_PATH: '/nonexistent/agy' }, { readOnly: true });
+    assert.equal(disabled.antigravityPath, '/nonexistent/agy');
+    assert.equal(ACP_AGENTS.antigravity.findBinary({ explicit: disabled.antigravityPath, home, pathEnv: '' }), undefined);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 

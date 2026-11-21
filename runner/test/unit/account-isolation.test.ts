@@ -44,8 +44,8 @@ test('unit-test preload replaces inherited home and account overrides', () => {
     assert.equal(os.homedir(), home);
     assert.ok(os.tmpdir().startsWith(home + '/'));
     for (const key of ['XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME', 'CODEX_HOME']) assert.ok(process.env[key].startsWith(home + '/'), key);
-    for (const key of ['THREADBEAR_HOME', 'THREADBARE_HOME', 'THREADBEAR_CLAUDE_MAIN_JSON', 'THREADBEAR_CODEX_MAIN_DIR', 'CLAUDE_CONFIG_DIR', 'OPENCODE_CONFIG']) assert.equal(process.env[key], undefined, key);
-  `, { HOME: '/outside/home', XDG_CONFIG_HOME: '/outside/config', CODEX_HOME: '/outside/codex', CLAUDE_CONFIG_DIR: '/outside/claude', THREADBEAR_HOME: '/outside/data', THREADBARE_HOME: '/outside/old', THREADBEAR_CLAUDE_MAIN_JSON: '/outside/claude.json', THREADBEAR_CODEX_MAIN_DIR: '/outside/codex', OPENCODE_CONFIG: '/outside/opencode.json' });
+    for (const key of ['THREADBEAR_HOME', 'THREADBARE_HOME', 'THREADBEAR_CLAUDE_MAIN_JSON', 'THREADBEAR_CODEX_MAIN_DIR', 'THREADBEAR_ANTIGRAVITY_PATH', 'CLAUDE_CONFIG_DIR', 'OPENCODE_CONFIG']) assert.equal(process.env[key], undefined, key);
+  `, { HOME: '/outside/home', XDG_CONFIG_HOME: '/outside/config', CODEX_HOME: '/outside/codex', CLAUDE_CONFIG_DIR: '/outside/claude', THREADBEAR_HOME: '/outside/data', THREADBARE_HOME: '/outside/old', THREADBEAR_CLAUDE_MAIN_JSON: '/outside/claude.json', THREADBEAR_CODEX_MAIN_DIR: '/outside/codex', THREADBEAR_ANTIGRAVITY_PATH: '/outside/agy', OPENCODE_CONFIG: '/outside/opencode.json' });
   assert.equal(result.status, 0, result.stderr);
 });
 
