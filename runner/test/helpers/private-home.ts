@@ -44,10 +44,10 @@ for (const [name, suffix] of Object.entries({ XDG_CONFIG_HOME: '.config', XDG_DA
 // A test that needs an override supplies its own; never inherit the live
 // runner's data, account folders, config files or thread credentials.
 for (const name of Object.keys(process.env)) {
-  if (/^THREAD(?:BEAR|BARE)_(?:HOME|DATA_DIR|RUNNER_HOME|CLAUDE_MAIN_DIR|CLAUDE_MAIN_JSON|ACCOUNTS_DIR|CODEX_MAIN_DIR|TOKEN_STATS_LIMITS|THREAD_KEY|THREAD_ID|URL|LOG)$/.test(name) || /^OPENCODE_CONFIG(?:_DIR|_CONTENT)?$/.test(name)) delete process.env[name];
+  if (/^THREAD(?:BEAR|BARE)_(?:HOME|DATA_DIR|RUNNER_HOME|CLAUDE_MAIN_DIR|CLAUDE_MAIN_JSON|ACCOUNTS_DIR|CODEX_MAIN_DIR|TOKEN_STATS_LIMITS|CURSOR_PATH|OPENCODE_PATH|ANTIGRAVITY_PATH|GROK_PATH|THREAD_KEY|THREAD_ID|URL|LOG)$/.test(name) || /^OPENCODE_CONFIG(?:_DIR|_CONTENT)?$/.test(name)) delete process.env[name];
 }
 
-const roots = [...homes].flatMap((home) => ['.claude', '.claude.json', '.codex', '.cursor', '.opencode', '.config/opencode', '.local/share/opencode', 'Library/Application Support/Token Stats', 'Library/Application Support/Threadbear'].map((p) => path.join(home, p)));
+const roots = [...homes].flatMap((home) => ['.claude', '.claude.json', '.codex', '.cursor', '.gemini', '.grok', '.opencode', '.config/opencode', '.local/share/opencode', 'Library/Application Support/Token Stats', 'Library/Application Support/Threadbear'].map((p) => path.join(home, p)));
 const violations = new Map<string, string>();
 const canonical = new Map<string, string>();
 let clearQueued = false;
