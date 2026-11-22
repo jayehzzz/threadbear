@@ -81,6 +81,17 @@ desktop/scripts/remote.sh tinker-desk --desk -- bash -c 'cd features && TB_APP=s
 
 A failed scenario leaves a screenshot in `reports/failures/`.
 
+`bundled-resources.feature` checks that the Scheduled and Librarian artwork
+actually paints, and that a diagram renders. GPUI embeds these from
+`shared/art/` and `shared/rich/pele.js` at compile time; it needs no links
+back to the checkout. Run through `desktop/scripts/spec.sh` (with
+`TB_WEB_RUNTIME_ARCHIVE` set to the archive returned by
+`desktop/scripts/web-runtime-archive.sh <cache folder>`) to test a private
+copy of just the executable and web helper. Its `@schedule.page or @librarian.page or
+@rich.mermaid` tag expression includes these scenarios. To run only this file
+against an already-copied binary, set `TB_GPUI_BIN` and run
+`TB_APP=gpui node_modules/.bin/cucumber-js bundled-resources.feature` here.
+
 `@real-screen` cases post real pointer events and are excluded by default.
 Use `TB_REAL_SCREEN=1` only on Tinker Desk through `remote.sh --desk`, with
 no recording running there. Never run them on the Mac Mike is using. The
