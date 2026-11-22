@@ -33,7 +33,3 @@ process.env.THREADBEAR_JOB_PRIORITY = 'normal';
 // Claude trust tests check what the follow lets run by itself, which is
 // what runs once the rule goes. clicks-only.test.ts turns it on.
 process.env.THREADBEAR_CLICKS_ONLY = '0';
-
-// Never run the real `agy -p /usage` CLI inside unit tests' temp HOMEs:
-// an unauthenticated `agy` opens a Google Antigravity sign-in tab in the browser.
-process.env.THREADBEAR_ANTIGRAVITY_USAGE = 'off';

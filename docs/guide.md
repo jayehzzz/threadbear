@@ -196,7 +196,12 @@ Copy, change the words and press Done (or ⌘Return). The box says
 version goes on the end of your next message to that thread (an answer
 on its card counts, from the thread or a project page), with a line
 asking the agent to use your words, so picking "Post and close" posts
-what you wrote. The change is kept on your Mac, in the desktop app.
+what you wrote. Until then a chip over the message box says so ("Your
+edited email · 2 lines changed"): View shows the draft in its reply,
+and × puts the agent's back, as Undo does. Once sent, your message
+shows the same chip under your words in place of that line, and Show
+opens the draft you sent; the website and the phone show it that way
+too. The change is kept on your Mac, in the desktop app.
 
 A reply that needs nothing from you ends with a Done card at the top of
 the message box, with an Archive button to put the thread away. When something it talked about is
@@ -652,10 +657,13 @@ The caret stays visible after ten seconds without editing or moving it,
 and starts blinking again when you continue typing or refocus the box.
 
 On a Mac the composer checks your spelling as the Mac's own text boxes do. A
-misspelled word gets a red wavy line once you've finished typing it, and
-with Correct Spelling Automatically on (it starts as your Mac's Keyboard
-settings have it) the Mac's correction and your text replacements go in as
-you start the next word; ⌘Z puts back what you typed. A correction you
+misspelled word gets a red wavy line once you've finished typing it. Words
+aren't changed for you: Correct Spelling Automatically is off to start with,
+whatever your Mac's Keyboard settings say (right-click the box, then Spelling
+and Grammar, to turn it on). With it on, the Mac's correction goes in as you
+start the next word, as your text replacements do either way (those start
+as your Mac's Keyboard settings have them); ⌘Z puts back what you typed. A
+correction you
 take back (⌘Z straight after it, or deleting into the word and typing it
 your way again) isn't made again while the app runs, and the word stops
 being marked. "Threadbear" is never marked or corrected. Right-click a marked
@@ -1112,9 +1120,9 @@ only a quick reply is skipped without asking anything.
 
 Each look is one short call on the pool selected under Runs on (also in
 Settings > Models). A Claude pool uses Haiku; a Codex pool uses GPT-6-Luna
-when available, otherwise the login's default GPT model. When it wants to
+when available, otherwise the login's default GPT model. OpenCode and Grok use their default model. When it wants to
 file a thread in a project the thread hasn't touched the folders of, one
-more short call checks that it is really working on that project: Opus on
+more short call checks that it is really working on that project. It uses Opus on
 a Claude pool, or the login's default GPT model on Codex. These calls use
 the same pool that writes thread titles and count towards its logins' usage.
 When every login in the pool is out of room it waits. Choose None under
@@ -1142,7 +1150,8 @@ pool the composer was on when you made it, so each run starts on
 whichever of that pool's logins it would pick then; ask an agent to put
 it on another pool or one login. Its model and effort start as the
 composer's too, and you can change them in the schedule's editor (click it
-in the list). Click a heading to fold it away (Done starts folded); a
+in the list). In a pool with logins of several kinds, each run starts on
+the kind you picked its model under. Click a heading to fold it away (Done starts folded); a
 folded one shows how many are under it. Its page
 says what's coming up next with a few numbers: how many are on, due in the
 next day, repeating, set by threads, paused, and how often they've run.
@@ -1254,7 +1263,9 @@ if that's a folder; if no such folder is here, the card says so, and
 Start it sends the request back for the agent to ask again with one that
 is. The new thread is told which thread asked, and can
 message it back. Agents on this Mac start threads on the other Macs
-without asking.
+without asking, and each reply such a thread ends a turn with comes back
+to the thread that started it as a message (the other Macs can't message
+this one's threads themselves).
 To start a thread on another Mac, pick it with the machine chip on the composer: the
 folder, account and model are then that Mac's. New threads start on the
 starred one: change it under Default in that chip's menu, or in
@@ -1343,22 +1354,6 @@ Claude Code is found at `~/.local/bin/claude`, then on the runner's PATH,
 including npm and Homebrew installs. `claudePath` in `runner.json` (or
 `THREADBEAR_CLAUDE_PATH`) selects a specific install. If Claude is missing,
 the error bar applies to Claude turns; other providers can still run.
-
-To run **Antigravity** inside Threadbear, install Google's official
-[Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli), then
-turn on **ACP agents** in Settings > General > Experiments. Antigravity appears
-in the model picker with its own pool and the models your Google account offers.
-If it asks for a sign-in, run `agy acp --login` in a terminal, then send your
-message again. An existing Antigravity Google sign-in is reused by the CLI.
-Ask before edits gives you Threadbear's approval cards, Full access runs without
-them, Auto behaves like Ask, and Plan first proposes a plan. Your conversations
-resume when you return. Threadbear keeps a separate Antigravity settings profile
-so your terminal settings stay yours. Thinking level uses Antigravity's default.
-The Usage panel shows the remaining Gemini, Claude/GPT and Argon quotas,
-including their five-hour and weekly reset times. These refresh from the
-authenticated CLI every two minutes. Sandboxed threads and going back to an
-earlier message aren't available for these threads yet.
-Updates > Antigravity CLI > Update runs its official updater.
 
 Once a thread has run a turn, a small ring beside the send button shows
 how full its context is: how much of the model's window the conversation
@@ -1472,9 +1467,22 @@ The switch happens only when you click.
 
 OpenCode, Cursor, Antigravity and Grok, and other agent CLIs that speak the Agent Client
 Protocol, get threads of their own too. If one is installed and logged in
-it turns up as a login and a pool, with its models in the picker. OpenCode's
+it turns up as a login and a pool, with its models in the picker. A pool
+with logins of several kinds lists each one's models under its name. OpenCode's
 free models work with no login; Cursor needs `agent login` first, and Grok
 `grok login`.
+Gemini on a Google AI plan (Pro or Ultra) runs through Google's own
+Antigravity agent, the way T3 Code does: download `agy_acp_server.par` for
+your Mac from the [ACP Registry](https://agentclientprotocol.com) (version
+1.4.5 works; 1.5.0 didn't start sessions on a Mac on 20 Nov 2026), set its
+path as `antigravityPath` in `runner.json`, and sign it in once with your
+Google account. Threadbear can't sign it in for you yet: the login shows up
+once `~/.gemini/antigravity-acp/acp_token.json` exists, which signing in
+from an ACP client that uses that folder makes. It then shows as a Gemini
+login with your plan's models.
+Google's FAQ says using an Antigravity login from other software can get the
+account suspended, so that risk is yours. Every tool it uses asks Threadbear
+first, and reads inside the thread's folder go ahead.
 Everything the agent wants to do comes through Threadbear first: on Ask and
 Plan first you get the usual cards, Auto behaves like Ask, and Full access
 goes ahead without them. A folder's own OpenCode config and plugins aren't
@@ -1494,16 +1502,10 @@ take the folder out of Grok's trusted folders (`/hooks-untrust`) to use Ask
 or Auto. Denying a card ends Grok's turn, as it does in Grok's own app. Grok's models each list their effort levels (low to extra
 high), and the effort you pick is the one it runs at. Small jobs (titles
 and summaries) use the pool selected in Settings. Claude, Codex, OpenCode and
-Grok support them; Cursor and Antigravity do not. Antigravity's Usage panel
-shows model-group quota percentages and reset times. The other ACP agents
-have no usage readings. Sandboxed threads and going back to an earlier message
-aren't available for these yet, and Threadbear only updates
-their CLIs when you press Update in the Updates panel.
-
-Antigravity uses the official `agy acp` CLI and your Google sign-in; run
-`agy acp --login` if needed. Its separate strict profile lives under
-`~/.gemini/threadbear-acp`, so saved terminal grants cannot bypass cards.
-Models come from your account, and Update runs `agy update`.
+Grok support them. The ACP agents do not publish live usage readings in
+Threadbear. Going back to an earlier message is unavailable for ACP threads.
+Use the Updates panel for agents with an updater. Gemini updates are a
+new download.
 
 Titles, the librarian and Wake when… use the pool selected in Settings >
 Models > Small jobs > Run on. Pick Codex there to use your Codex subscription
@@ -1567,32 +1569,29 @@ logins that still have it (Claude Team does, Max plans don't any more).
 Threadbear learns these numbers from the threads it runs, so a login's bars
 fill in once it has run something.
 
-At the top it shows quota burn-down predictions across your active Codex and
-Antigravity windows (both 5-hour and weekly), colour-coded by provider and
-window span, with the recorded curve, your current pace dashed on to run-out
-or reset, and grouped standby model-access cards (such as Claude & GPT and
-Gemini 4 Argon) right underneath.
+At the top, each active quota forecast shows past readings and projects
+your current pace to the time it runs out or resets. Windows with little
+or no usage appear below the forecasts.
 
 Below the predictions sits your token usage: today, the last hour and the last
 7 days, a stacked chart over Today, 7 days or 14 days coloured by model (hover
 a bar to inspect models, click a bar to filter that day), and a per-model
 Fresh input / Cache read / Output breakdown underneath. A collapsible strip
 above the tiles shows an optional API-equivalent cost summary and graph for
-reference. The tokens are read from the Claude, Codex and Antigravity
+reference. The tokens are read from Claude, Codex and supported Antigravity
 transcripts on your Mac, so work done outside Threadbear counts too; the
 first read takes a minute or so after the runner updates. Detailed per-pool
 account cards stay collapsed behind a compact toggle at the foot.
 
-Expand the pool details at the foot to see each pool's login cards, each with
+Expand the pool details at the foot to see each pool's login rows, each with
 its provider's logo, a ring with how much of its week is left, and one line
 saying how it stands: in red, that it's used up and when it's back; in orange,
 when it runs out and how long before the reset; in green, how much of the week
 will go unused, so it's worth leaning on that login; otherwise that it's on
-track, or when it resets. Under that is a small chart of the last seven days,
-rolling, with the days along the bottom: last week's readings stay on it after
-a reset, and your current pace is dashed on to the next reset. At the foot of
-each card is the 5-hour window as a small chip, where the login has one, and
-what it's spent today. Hover the ring, the chart or the chip for its rate.
+track, or when it resets. Click a login row to see its seven-day chart,
+quota windows and account actions. Readings stay on the chart after a
+reset and the dashed line projects your current pace to the next reset.
+Hover the ring or chart for its rate.
 
 A login with no number yet says why on its card, with a dashed ring: a Claude
 or Codex login that hasn't run a turn here yet; Grok, which shows its plan's
@@ -1605,8 +1604,8 @@ A Claude login with a limit of its own on Fable shows that week too,
 other models, so it never makes a login look full. If you don't use Fable,
 turn off "Show models' own weeks" in Settings › General › Usage.
 
-When a login's week will go partly unused (the green line), its card has
-**Find work for it**. It starts a thread on that login that looks through
+When a login's week will go partly unused (the green line), its open row
+has **Find work for it**. It starts a thread on that login that looks through
 your projects and threads, suggests 2 to 4 jobs worth spending the rest of
 the week on (a deep review, the tests a report said were missing, rough
 options for something you're exploring), and asks before starting any.
@@ -1634,7 +1633,8 @@ model and
 effort. The first that isn't the thread's own provider and has a login
 with room does the review, so when one runs out for the week, the next
 takes over. You can list a provider more than once on different models.
-Gemini reviews through OpenCode: give OpenCode a Google AI Studio key
+Gemini reviews through the Gemini login on a Google plan (above), or
+through OpenCode: give OpenCode a Google AI Studio key
 (`opencode auth login google`) and its Gemini models show up under
 OpenCode once the runner restarts.
 
@@ -2165,7 +2165,7 @@ with a Back), so the patch's page stays put; if the page moves on to
 another of its own pages, a Back shows in the panel's bar, and Reload goes
 back to where it started. Closing a panel, or picking another thread,
 pauses anything it's playing. A panel's address can carry the thread
-it's beside, as `{threadId}` (docs/protocol.md, "Patches"), and an agent
+it's beside, as `{threadId}` (docs/protocol/patches.md, "Patches"), and an agent
 that has changed a panel's page can have it load afresh as it shows you
 (`show_panel` with `reload`). The new desktop app shows a panel's page, and the Convex dashboard, with the same
 Chromium it draws diagrams with: until that's installed the panel asks for
@@ -2204,8 +2204,8 @@ panel ("only in my acceptance testing threads").
 You don't need to write one yourself. In a thread in that folder, ask
 "add a button that runs the tests" or "add a panel showing localhost:3000",
 and the agent writes the patch into the folder's `.threadbear/patches/`
-(the format is under "Patches" in `docs/protocol.md`, in your Threadbear
-folder). It shows up within a few seconds. A patch is code that runs on your
+(the format is under "Patches" in `docs/protocol/patches.md`, in your
+Threadbear folder). It shows up within a few seconds. A patch is code that runs on your
 Mac, so keep only the ones you'd be happy to run.
 
 Patches only run once you've trusted them. One the agent writes for you in
@@ -2220,7 +2220,12 @@ cloned or with a `git pull`, waits: a "patch to trust" chip shows above the
 composer, and Patches lists it as "Not run yet" (or "Changed since you
 trusted it") with a Trust button. Open its file to read it first, and
 any files it imports or runs (a setup script, say), which Patches lists
-under it: a change to one of those asks again too. A patch that loads code
+under it: a change to one of those asks again too. When it changed since you
+trusted it, Patches says which files changed, in which commits (or that
+it isn't committed), and shows the changed lines, so a re-ask after your
+own merge reads differently from code you've never seen. In a folder
+last trusted before Threadbear changed how it checks patches (on 6 Nov),
+it says it can't tell what changed. A patch that loads code
 by a name it works out as it runs (`import(name)`) can't be checked, so it
 never runs and Patches says why: import its files by a plain path instead.
 The same goes for a command a patch runs by itself, a worktree's setup or
@@ -2345,6 +2350,12 @@ the new one is up. If one can't be sent, its words go
 back in that thread's box and a note above the thread says which thread,
 until you dismiss it.
 
+If the runner hits an unexpected error, it restarts itself the same way, so
+you may see that restart line with no update behind it; busy threads finish
+their turns first, as in an update. If that happens three times in ten
+minutes it stops restarting for it and says so in the error bar, and carries
+on until an hour goes by without another.
+
 A runner update lets a job a thread left running in the background finish, for
 up to about 4 hours after the thread's last turn. If one goes on longer it's
 stopped, and the thread gets told and wakes by itself to check on it, so you'll
@@ -2366,7 +2377,10 @@ builds the app by being one. With neither set it builds on this Mac in the
 background. With check hosts set but no update build host it builds
 nothing, and its Updates panel says to name one. With update build hosts
 set but none answering, the panel says it's waiting for a Mac and it tries
-again later. A new version waiting to go in that a Mac off that list built
+again later. When that Mac is busy with other builds and tests, the panel
+names it and says how long it's been busy, then, once the build has taken
+its place in that Mac's queue, how many runs are ahead of it and how long
+it's waited; once it starts, how long it's been building. A new version waiting to go in that a Mac off that list built
 is thrown away. An app installed before 12 Nov 2026 built its updates on a
 check host, so it can't update itself past then: install it again once
 (`desktop/scripts/install-app.sh`, with `--build-on <host>` to build on a

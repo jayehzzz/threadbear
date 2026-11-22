@@ -80,7 +80,6 @@ function startRunner(entry: string, home: string, extra: Record<string, string> 
       THREADBEAR_ACCOUNTS_DIR: path.join(home, 'no-accounts'),
       THREADBEAR_CLAUDE_MAIN_DIR: path.join(home, 'no-main'),
       THREADBEAR_CLAUDE_MAIN_JSON: path.join(home, 'no-main.json'),
-      THREADBEAR_ANTIGRAVITY_USAGE: 'off',
       THREADBEAR_CODEX_MAIN_DIR: path.join(home, 'no-codex-main'),
       THREADBEAR_TOKEN_STATS_LIMITS: path.join(home, 'no-limits.json'),
       THREADBEAR_CLI_UPDATES: 'off',

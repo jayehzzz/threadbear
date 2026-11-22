@@ -1,5 +1,5 @@
 // How many tokens each login has spent, by the hour, for the Usage panel's
-// charts (docs/protocol.md, "Usage history"). Read from the CLIs' own
+// charts (docs/protocol/settings.md, "Usage history"). Read from the CLIs' own
 // transcripts, so turns run outside Threadbear count too: Claude's
 // <configDir>/projects/**/*.jsonl and Codex's <configDir>/sessions and
 // archived_sessions. Only what's new since the last look is read, and the
@@ -270,9 +270,7 @@ export class TokenTally {
           : account.provider === 'antigravity'
             ? [
                 path.join(account.configDir, 'brain'),
-                ...(path.basename(account.configDir) === 'threadbear-acp'
-                  ? [path.join(path.dirname(account.configDir), 'antigravity', 'brain')]
-                  : []),
+                ...legacyAntigravityRoots(account.configDir),
               ]
             : [path.join(account.configDir, 'projects')];
       for (const root of roots) {
@@ -631,6 +629,18 @@ function normalizeAntigravityModel(raw: string): string {
     .replace(/^-+|-+$/g, '')
     .toLowerCase();
   return slug || 'antigravity';
+}
+
+// Keep counting transcripts from the old Threadbear CLI profile after
+// discovering the same account through Google's standalone ACP server.
+function legacyAntigravityRoots(configDir: string): string[] {
+  const profile = path.basename(configDir);
+  if (profile !== 'antigravity-acp' && profile !== 'threadbear-acp') return [];
+  const parent = path.dirname(configDir);
+  return [
+    path.join(parent, 'antigravity', 'brain'),
+    ...(profile === 'antigravity-acp' ? [path.join(parent, 'threadbear-acp', 'brain')] : []),
+  ];
 }
 
 // Antigravity transcript.jsonl: USER_INPUT settings lines supply a fallback

@@ -16,7 +16,7 @@ import type { UsageHistory } from './usage-history.ts';
 // blockedUntil (ms) says when a block ends when no window does: the runner
 // marks a login blocked when a turn hits its limit (pools, runner.ts) and
 // the reading didn't already say so.
-export type UsageReading = { windows: UsageWindow[]; blocked?: boolean; blockedUntil?: number; email?: string; plan?: string; replaceWindows?: boolean; resets?: UsageResets };
+export type UsageReading = { windows: UsageWindow[]; blocked?: boolean; blockedUntil?: number; email?: string; plan?: string; resets?: UsageResets };
 
 // Another runner's reading of one of its logins, from the backend's
 // accounts table (sync.ts). A subscription is one limit wherever it's
@@ -235,7 +235,7 @@ export class UsageStore {
   record(accountId: string, reading: UsageReading): void {
     const now = this.clock.now();
     const have = this.live.get(accountId);
-    const next: LiveAccount = have ? { ...have, windows: reading.replaceWindows ? [] : [...have.windows] } : { at: now, windows: [] };
+    const next: LiveAccount = have ? { ...have, windows: [...have.windows] } : { at: now, windows: [] };
     next.at = now;
     for (const w of reading.windows) {
       const key = windowKey(w);
@@ -469,7 +469,7 @@ export class UsageStore {
     }
   }
 
-  // A draining runner (docs/protocol.md, "Handovers") keeps readings in
+  // A draining runner (docs/protocol/updates.md, "Handovers") keeps readings in
   // memory only; usage.json is the new runner's to write.
   stopWriting(): void {
     this.writes = false;

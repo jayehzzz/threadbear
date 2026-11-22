@@ -56,7 +56,7 @@ test('an installed ACP agent adds its account', () => {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-disc-'));
   const bin = path.join(d, 'oc');
   fs.writeFileSync(bin, '#!/bin/sh\n', { mode: 0o755 });
-  const cfg = { userHome: d, pathEnv: '', claudeMainDir: path.join(d, 'none'), claudeMainJson: path.join(d, 'none.json'), tokenStatsAccountsDir: path.join(d, 'none2'), opencodePath: bin, cursorPath: path.join(d, 'no-cursor'), antigravityPath: path.join(d, 'no-agy'), grokPath: path.join(d, 'no-grok') };
+  const cfg = { userHome: d, pathEnv: '', claudeMainDir: path.join(d, 'none'), claudeMainJson: path.join(d, 'none.json'), tokenStatsAccountsDir: path.join(d, 'none2'), opencodePath: bin, cursorPath: path.join(d, 'no-cursor') };
   assert.deepEqual(discoverAccounts(cfg).map((a) => a.id), ['opencode-main']);
 });
 
@@ -80,7 +80,7 @@ test('a saved pool of only an agent this runner does not offer is gone', () => {
 test('hello lists each provider this runner offers', () => {
   assert.deepEqual(providersForHello().map((p) => p.id), [...PROVIDERS]);
   const h = makeHarness(undefined, {}, { accounts: new FakeAccounts(withCodex()) });
-  assert.deepEqual(h.runner.hello().providers.map((p) => p.name), ['Claude', 'Codex', 'Cursor', 'OpenCode', 'Antigravity', 'Grok']);
+  assert.deepEqual(h.runner.hello().providers.map((p) => p.name), ['Claude', 'Codex', 'Cursor', 'OpenCode', 'Grok', 'Gemini']);
 });
 
 test('what Grok can do', () => {

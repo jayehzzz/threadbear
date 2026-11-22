@@ -53,10 +53,11 @@ test('Codex small jobs are ephemeral, disable inherited MCP and tools, send text
   assert.equal(h.start.params.baseInstructions, 'Give a title');
   assert.deepEqual(h.start.params.dynamicTools, []);
   assert.equal(h.start.params.sandbox, 'read-only');
-  assert.deepEqual((h.start.params.config as any).skills, { include_instructions: false, bundled: { enabled: false }, config: [{ name: 'private-standalone-skill', enabled: false }] });
   const config = h.start.params.config as Record<string, unknown>;
-  assert.equal((config.mcp_servers as any).inherited.enabled, false);
-  assert.equal((config.mcp_servers as any)['with.dot'].enabled, false);
+  assert.deepEqual(config.skills, { include_instructions: false, bundled: { enabled: false }, config: [{ name: 'private-standalone-skill', enabled: false }] });
+  const servers = config.mcp_servers as Record<string, { enabled?: boolean }>;
+  assert.equal(servers.inherited.enabled, false);
+  assert.equal(servers['with.dot'].enabled, false);
   assert.deepEqual(h.turn.params.input, [{ type: 'text', text: h.req.user, text_elements: [] }]);
   finish(h.conn);
   assert.deepEqual(await h.result, { ok: true, text: 'A useful title', model: 'actual-gpt', inputTokens: 90, outputTokens: 8 });

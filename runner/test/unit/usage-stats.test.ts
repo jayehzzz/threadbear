@@ -380,7 +380,7 @@ test('tally: Codex tracks model switches across turn_context and survives restar
   ]);
 });
 
-test('tally: Antigravity counts transcript.jsonl PLANNER_RESPONSE tokens by model and ignores transcript_full.jsonl', async () => {
+test('tally: Gemini keeps older Antigravity token counts and ignores transcript_full.jsonl', async () => {
   const s = setup();
   const agyDir = path.join(s.home, 'threadbear-acp');
   const standaloneDir = path.join(s.home, 'antigravity');
@@ -388,7 +388,7 @@ test('tally: Antigravity counts transcript.jsonl PLANNER_RESPONSE tokens by mode
   const logDir2 = path.join(standaloneDir, 'brain', 'conv-2', '.system_generated', 'logs');
   fs.mkdirSync(logDir1, { recursive: true });
   fs.mkdirSync(logDir2, { recursive: true });
-  s.accounts.push({ id: 'antigravity-main', provider: 'antigravity', configDir: agyDir });
+  s.accounts.push({ id: 'antigravity-main', provider: 'antigravity', configDir: path.join(s.home, 'antigravity-acp') });
   // Newer format: PLANNER_RESPONSE carries `model` directly.
   const lines1 = [
     JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: '2026-10-29T09:00:00Z', content: 'hi' }),

@@ -28,10 +28,10 @@ Feature: The chips under the message box
   @composer.antigravity
   Scenario: Antigravity has its own pool and model in the composer
     When I start a new thread
-    Then the "model" menu has a row "# [ ] Antigravity"
+    Then the "model" menu has a row "# [ ] Gemini"
     When I pick "Gemini Flash" from the "model" menu
-    Then the model chip says "Antigravity · Gemini Flash"
-    And the "model" menu has a row "# [x] Antigravity"
+    Then the model chip says "Gemini · Gemini Flash"
+    And the "model" menu has a row "# [x] Gemini"
 
   # Return in the search picks the first model it lists (the Swift search's
   # onSubmit). The Swift app does this, but its automation, frozen since 12
@@ -46,6 +46,15 @@ Feature: The chips under the message box
   Scenario: Picking an effort level changes the chip
     When I pick "High" from the "model" menu
     Then the model chip says "Claude · Fable 5.1 · High"
+
+  # A pool with logins of several providers lists each one's models under
+  # its name (the Swift picker's sections). The GPUI picker showed only the
+  # first login's provider until 20 Nov, so OpenCode's Gemini models in
+  # Mike's Main pool were nowhere to be picked.
+  @composer.modelpicker
+  Scenario: A pool of Codex and Claude logins lists both providers' models
+    Then the "model" menu has a row "## Codex"
+    And the "model" menu has a row "## Claude"
 
   # The Login line under the effort levels (Mike's pick, 12 Nov): the Swift
   # app is frozen with its "Pinned to … · Unpin" line, so these are GPUI's.
