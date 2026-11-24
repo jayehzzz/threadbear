@@ -524,17 +524,12 @@ for real browsing. I'd skip it: two engines means two sandboxes to prove.
 
 ### Keeping Chromium current
 
-Checked on 13 Nov 2026 against [Spotify's CEF index](https://cef-builds.spotifycdn.com/index.json),
-[cef-rs releases](https://crates.io/crates/cef) and
-[Chrome's security releases](https://chromereleases.googleblog.com/search/label/Stable%20updates):
-the former CEF 156.0.15 used Chromium 156.0.8078.80 (31 Oct).
-CEF stable is 156.0.28, Chromium 156.0.8078.88 (11 Nov).
-The newest published Rust bindings are cef/cef-dll-sys 156.4.0+156.0.26,
-so Threadbear uses that exact CEF build (7 Nov), with the same Chromium
-156.0.8078.88. Compatibility with CEF 156.0.28 has not been proved.
-Chrome desktop is already 157.0.8103.78/.79 (11 Nov), with further security
-fixes. Updating CEF to the newest supported build doesn't close that upstream
-gap; no published cef-rs bindings for Chrome 157 were available at this check.
+Checked on 24 Nov 2026 against [Spotify's CEF index](https://cef-builds.spotifycdn.com/index.json)
+and [cef-rs releases](https://github.com/tauri-apps/cef-rs/releases).
+The newest published pair of bindings is cef/cef-dll-sys 156.7.0+156.0.31.
+Threadbear uses that exact CEF build, with Chromium 156.0.8078.100.
+The CDN also has newer stable builds. Updating to those requires matching
+Rust bindings before Threadbear can use them.
 
 The installed Mac runner checks the CDN index once a day while a web runtime
 is installed, starting a minute after launch. CEF-only patches count too;
@@ -565,7 +560,7 @@ specs; Rust builds stay on check hosts. Update this checked-date note.
 
 - **Where it comes from.** Threadbear has no place of its own to publish the
   runtime yet, so the app downloads CEF's official minimal build from
-  Spotify's CDN (cef-builds.spotifycdn.com), pinned to 156.0.26, the build
+  Spotify's CDN (cef-builds.spotifycdn.com), pinned to 156.0.31, the build
   the `cef` crate's bindings were made from. It's held to the size and the
   SHA-1 Spotify publishes for it and a SHA-256 worked out from that same
   file, all before anything is unpacked (`desktop/core/src/web_runtime.rs`).

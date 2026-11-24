@@ -6,21 +6,21 @@ import path from 'node:path';
 import { FakeClock } from '../../src/clock.ts';
 import { WebRuntimeUpdates, inspectIndex, runtimeInstalled, PIN, DAY_MS } from '../../src/updates/web-runtime.ts';
 
-const at = Date.parse('2026-11-13T00:00:00Z');
+const at = Date.parse('2026-11-24T00:00:00Z');
 const version = (v: string, date: string, channel = 'stable') => ({ cef_version: v, channel, files: [{ type: 'minimal', last_modified: date }] });
 const index = (...versions: unknown[]) => ({ macosarm64: { versions } });
-const old = version(PIN, '2026-11-07T00:00:00Z');
-const newer = '156.0.28+g57389f0+chromium-156.0.8078.88';
+const old = version(PIN, '2026-11-18T00:00:00Z');
+const newer = '156.0.33+g57389f0+chromium-156.0.8078.109';
 
 test('reports the earliest newer stable, ignoring beta and order', () => {
-  const got = inspectIndex(index(version('158.0.1+gabc+chromium-158.0.8127.18', '2026-10-01', 'beta'), version(newer, '2026-11-11'), old, version('156.0.27+gabc+chromium-156.0.8078.88', '2026-11-10')), 'macosarm64', at);
+  const got = inspectIndex(index(version('158.0.1+gabc+chromium-158.0.8127.18', '2026-10-01', 'beta'), version(newer, '2026-11-21'), old, version('156.0.32+gabc+chromium-156.0.8078.109', '2026-11-20')), 'macosarm64', at);
   assert.equal(got.latest, newer);
-  assert.equal(got.behindSince, Date.parse('2026-11-10'));
+  assert.equal(got.behindSince, Date.parse('2026-11-20'));
   assert.equal(inspectIndex(index(old), 'macosarm64', at).behindSince, undefined);
 });
 
 test('rejects missing, malformed and future stable metadata', () => {
-  for (const value of [{}, index(), index(version('garbage', '2026-11-10')), index(version(newer, '2027-01-01'))]) {
+  for (const value of [{}, index(), index(version('garbage', '2026-11-20')), index(version(newer, '2027-01-01'))]) {
     assert.throws(() => inspectIndex(value, 'macosarm64', at));
   }
 });
@@ -32,18 +32,18 @@ test('warns after two weeks, retains warning offline and across restart, clears 
   let current = false;
   const deps = { home, clock, platform: 'macosarm64', changed() {}, fetchIndex: async () => {
     if (offline) throw Error('offline');
-    return current ? index(old) : index(old, version(newer, '2026-11-11'));
+    return current ? index(old) : index(old, version(newer, '2026-11-21'));
   } };
   try {
     let check = new WebRuntimeUpdates(deps);
     await check.check();
     assert.equal(check.problem(), undefined);
     clock.advance(14 * DAY_MS);
-    assert.match(check.problem()!, /156.0.28/);
+    assert.match(check.problem()!, /156.0.33/);
     offline = true;
     await check.check();
     check = new WebRuntimeUpdates(deps);
-    assert.match(check.problem()!, /156.0.28/);
+    assert.match(check.problem()!, /156.0.33/);
     offline = false; current = true;
     await check.check();
     assert.equal(check.problem(), undefined);
@@ -94,7 +94,7 @@ test('the daily timer honours its persisted attempt and stops', async () => {
 });
 
 test('legacy CEF 3 builds in Intel history do not break freshness checks', () => {
-  const raw = { macosx64: { versions: [old, version('3.3626.1895.g7001d56', '2019-03-14'), version(newer, '2026-11-11')] } };
+  const raw = { macosx64: { versions: [old, version('3.3626.1895.g7001d56', '2019-03-14'), version(newer, '2026-11-21')] } };
   assert.equal(inspectIndex(raw, 'macosx64', at).latest, newer);
 });
 
