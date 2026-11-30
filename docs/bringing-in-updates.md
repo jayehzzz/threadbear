@@ -116,12 +116,11 @@ its clashes settled, merge there with:
 scripts/merge-prepared.sh "${TMPDIR:-/tmp}/tb-bring-in-<thread id>" -m "Bring in Mike's release <date>"
 ```
 
-It catches the branch up to the main the preview used, merges, and puts
-the settled files in. If main has moved on since, or a settled file still
-has markers, it changes nothing and says so: run the preview with
-`--prepare` again and settle only what's new. If git clashes in a file the
-preview didn't settle, it stops with the merge unfinished and names it:
-settle that in the worktree and `git commit --no-edit`.
+It recomputes the preview in a fresh bare repository with no configuration or
+attributes, puts the settled file bytes into that tree, and fast-forwards to
+a merge commit of exactly that tree. No checkout's hooks, filters, signing
+programs or merge drivers run. If main moved, a settled file still has
+markers, or the clashes differ, it changes nothing and asks for a fresh preview.
 
 It merges the commit as its id names it: git's replacement objects and
 grafts (`refs/replace/`, `.git/info/grafts`) can have git read a different,
@@ -135,7 +134,7 @@ prepared folder (git older than 2.40, which the preview needs), check
 isn't there, then merge with both off:
 
 ```sh
-GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null git -c core.commitGraph=false merge --no-ff -m "Bring in Mike's release <date>" <commit>
+node runner/scripts/deploy-git.mjs . merge --no-ff -m "Bring in Mike's release <date>" <commit>
 ```
 
 Always a merge, never a rebase or a cherry-pick: Mike's commits have to
@@ -163,12 +162,25 @@ node): your edits to the single file land in the file their section went
 to. A copy of the script older than the split doesn't know that kind
 and would leave the split as a conflict, so run the release's own copy. If
 this checkout doesn't have the script yet, the same, reading it from the
-release's commit as its id names it (stop if `git for-each-ref
-refs/replace/` prints anything or `.git/info/grafts` is there: section 4):
+release's commit from a fresh, configuration-free fetch of the official repository.
+Do not extract executable modules from the existing checkout: its object files
+may contain substituted bytes under an original ID. Stop if `git for-each-ref
+refs/replace/` prints anything or `.git/info/grafts` is there (section 4):
 
 ```sh
-git --no-replace-objects -c core.commitGraph=false show <commit>:runner/src/format-replay.ts > "${TMPDIR:-/tmp}/format-replay.ts"
-node "${TMPDIR:-/tmp}/format-replay.ts" --merge <commit> -m "Bring in Mike's release <date>"
+replay_dir=$(mktemp -d "${TMPDIR:-/tmp}/tb-format.XXXXXX")
+git_exe=$(command -v git)
+bootstrap_git() {
+  (cd "$replay_dir" && env -i PATH="$PATH" HOME="$replay_dir" XDG_CONFIG_HOME="$replay_dir" \
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_CEILING_DIRECTORIES="$replay_dir" \
+    NoDefaultCurrentDirectoryInExePath=1 "$git_exe" "$@")
+}
+bootstrap_git init -q --bare --template= "$replay_dir/objects.git"
+bootstrap_git -C "$replay_dir/objects.git" -c fetch.fsckObjects=true fetch --depth=1 --no-tags -- https://github.com/mikecann/threadbear.git <commit>
+for file in format-replay.ts safe-git.ts platform.ts; do
+  bootstrap_git -C "$replay_dir/objects.git" show "<commit>:runner/src/$file" > "$replay_dir/$file"
+done
+node "$replay_dir/format-replay.ts" --merge <commit> -m "Bring in Mike's release <date>"
 ```
 
 Your own branches made before it then land across it by themselves:

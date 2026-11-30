@@ -17,7 +17,8 @@ import type { CallerGate } from './rpc-gate.ts';
 import { ForeignPeer, type PeerCaller, type PeerSocket } from './peer.ts';
 import { cutSafely } from './safe-cut.ts';
 import { wellFormedJson } from './well-formed-json.ts';
-import { fetchPr, fetchPrFiles, forgetStates, parsePrUrl, prAct, prStates, type PrAction, type PrRef } from './github-pr.ts';
+import { unsupportedResetMessage } from './reset-hint.ts';
+import { fetchPr, fetchPrFiles, forgetStates, parsePrUrl, prAct, prStates, prStatus, type PrAction, type PrRef } from './github-pr.ts';
 
 type Conn = {
   id: number;
@@ -28,6 +29,8 @@ type Conn = {
   // hello's version and pid, and when it connected, for the log.
   clientVersion?: string;
   clientPid?: number;
+  drainLink?: boolean;
+  drainMutationGuard?: boolean;
   since: number;
   browserPanel?: boolean;
   authTimer?: AwakeTimer;
@@ -45,6 +48,9 @@ type Conn = {
   // lookup. Until then (and for good, if the lookup couldn't tell) an
   // undefined caller is nobody, never the owner (Daybreak finding 175).
   owner?: boolean;
+  ownerPids?: number[];
+  drainHelloSeen?: boolean;
+  projectWaitReports?: true;
   // While the process lookup runs, frames wait here so a request can't get
   // ahead of it (a stolen token's first request, say).
   identifying?: Promise<void>;
@@ -103,6 +109,7 @@ export const THREAD_METHODS = new Set([
   'threads.heldBody',
   'threads.markSeen',
   'threads.highlights',
+  'prWatch.set',
   'threads.commands',
   'threads.contextUsage',
   'threads.explain',
@@ -198,6 +205,7 @@ export type RpcServerOptions = {
   // calling"). Rejects when it can't say (UnresolvedPeer, AmbiguousPeer):
   // the connection closes.
   callerOf?: (sock: PeerSocket) => Promise<PeerCaller>;
+  isDrainingPid?: (pid: number) => boolean;
   // Tests shorten these.
   authTimeoutMs?: number;
   maxPendingAuth?: number;
@@ -263,8 +271,9 @@ export class RpcServer {
     const relay = this.opts.relay;
     if (!relay) throw new RpcError(ErrorCode.other, "This Mac's runner can't reach other runners through Convex.");
     const theirs = ((await relay.logins(runnerId)) as { accounts?: Account[] } | undefined)?.accounts?.find((a) => a.id === accountId);
+    if (theirs && theirs.provider !== 'codex') throw new RpcError(ErrorCode.badParams, unsupportedResetMessage(theirs.provider));
     const email = theirs?.email?.toLowerCase();
-    const mine = email ? this.opts.runner.safeAccounts().find((a) => a.provider === theirs!.provider && a.email?.toLowerCase() === email && !a.signedOut && !a.planEnded) : undefined;
+    const mine = email ? this.opts.runner.safeAccounts().find((a) => a.provider === 'codex' && a.email?.toLowerCase() === email && !a.signedOut && !a.planEnded) : undefined;
     if (mine) return this.opts.runner.useReset(mine.id);
     if (!relay.useReset) throw new RpcError(ErrorCode.other, "This Mac's runner can't use another runner's resets.");
     return relay.useReset(runnerId, accountId);
@@ -438,7 +447,7 @@ export class RpcServer {
             return this.dropConn(conn);
           }
           if (t) conn.caller = t;
-          else if (keyThread === undefined) conn.owner = true;
+          else if (keyThread === undefined) { conn.owner = true; conn.ownerPids = found.kind === 'owner' ? found.pids : undefined; }
         })
         .catch((e) => {
           // Under another runner's thread (Daybreak finding 177): no use
@@ -561,13 +570,17 @@ export class RpcServer {
 
   private broadcast(n: Notification): void {
     const msg = JSON.stringify({ jsonrpc: '2.0', method: n.method, params: n.params });
+    const withPending = n.method === 'thread.event' && n.projectWaitPending
+      ? JSON.stringify({ jsonrpc: '2.0', method: n.method, params: { ...n.params, projectWaitPending: true } })
+      : undefined;
     const transient = n.method === 'thread.event' && n.params.event.type.endsWith('.delta');
     for (const c of [...this.conns]) {
       // Not while the process lookup runs, nor after it refused (Gemini's
       // review of finding 175): it hasn't been placed yet.
       if (!c.authed || c.identifying || c.dropped || c.ws.readyState !== WebSocket.OPEN) continue;
       if (n.method === 'thread.event' && !c.subs.has(n.params.threadId)) continue;
-      this.write(c, msg, transient);
+      if (n.method === 'drain.projectWait' && (!c.projectWaitReports || !c.subs.has(n.params.threadId))) continue;
+      this.write(c, c.projectWaitReports && withPending ? withPending : msg, transient);
     }
   }
 
@@ -705,7 +718,15 @@ export class RpcServer {
   // a primary with the token talks to) refuses a thread outright.
   private gated(conn: Conn, method: string, p: Record<string, unknown>): Record<string, unknown> {
     if (conn.caller === undefined) {
-      if (conn.owner) return p;
+      if (conn.owner) {
+        const mutation = method === 'threads.update' || method === 'threads.interrupt' || (method === 'drain.projects' && p.op === 'changeMembership');
+        if (mutation) {
+          const drain = conn.drainLink || conn.ownerPids?.some((pid) => this.opts.isDrainingPid?.(pid));
+          if (drain) conn.drainLink = true;
+          if (drain && !conn.drainMutationGuard) throw new RpcError(ErrorCode.notAllowed, 'This older runner cannot change or stop other threads safely. Wait for its turn to finish and move to the new runner.');
+        }
+        return p;
+      }
       // Not a thread and not known to be the owner: the lookup never said
       // (unlock closes such a connection; this is the backstop).
       throw new RpcError(ErrorCode.notAllowed, "The runner couldn't tell which process this connection is from.");
@@ -786,6 +807,14 @@ export class RpcServer {
         conn.client = conn.caller === undefined ? optString(p, 'client') : 'thread';
         conn.clientVersion = typeof p.version === 'string' ? p.version : undefined;
         conn.clientPid = typeof p.pid === 'number' ? p.pid : undefined;
+        // Only the authenticated owner link may advertise this, never a
+        // thread key or a target's mirrored metadata. Old MCP handlers
+        // lack the internal cards, so their mutations stay closed here.
+        if (!conn.drainHelloSeen) {
+          conn.drainHelloSeen = true;
+          conn.drainLink = conn.owner === true && (conn.client === 'threadbear-drain' || Boolean(conn.ownerPids?.some((pid) => this.opts.isDrainingPid?.(pid))));
+          conn.drainMutationGuard = conn.owner === true && conn.client === 'threadbear-drain' && p.threadMutationGuard === 1;
+        }
         conn.browserPanel = conn.caller === undefined && p.browserPanel === true;
         // Only the Mac apps' own builds, the Swift app's and the GPUI app's,
         // each followed on its own: a dev build has none.
@@ -908,9 +937,10 @@ export class RpcServer {
         return r.editMessage(reqString(p, 'threadId'), reqNumber(p, 'seq'), optString(p, 'text') ?? '', optImages(p) ?? [], { stopBackground: p.stopBackground === true });
       case 'threads.interrupt':
         // Sent on for an agent's interrupt_thread (handover.ts), it isn't his Stop.
-        return r.interrupt(reqString(p, 'threadId'), { byMike: p.byAgent !== true });
+        return r.interrupt(reqString(p, 'threadId'), { byMike: p.byAgent !== true, ...(p.controlCeiling !== undefined ? { controlCeiling: isPermissionMode(p.controlCeiling) ? p.controlCeiling : 'ask' } : {}) });
       case 'threads.update': {
         const upd: Parameters<Runner['update']>[0] = { threadId: reqString(p, 'threadId') };
+        if (p.controlCeiling !== undefined) upd.controlCeiling = isPermissionMode(p.controlCeiling) ? p.controlCeiling : 'ask';
         if (p.title !== undefined) upd.title = reqString(p, 'title');
         if (p.titleBy !== undefined) {
           if (p.titleBy !== 'mike' && p.titleBy !== 'agent') throw bad('titleBy must be "mike" or "agent"');
@@ -1161,6 +1191,20 @@ export class RpcServer {
         if (!Array.isArray(p.urls) || p.urls.some((u) => typeof u !== 'string')) throw bad('urls must be an array of strings');
         return ghCall(async () => ({ states: await prStates(p.urls as string[]) }));
       }
+      // What decides whether each of a thread's PRs can merge, for
+      // Highlights' Pull requests.
+      case 'github.prStatus': {
+        if (!Array.isArray(p.urls) || p.urls.some((u) => typeof u !== 'string')) throw bad('urls must be an array of strings');
+        return ghCall(async () => ({ prs: await prStatus(p.urls as string[]) }));
+      }
+      // A PR's auto-fix wand (runner/pr-watch.ts).
+      case 'prWatch.set': {
+        if (!Array.isArray(p.urls) || p.urls.some((u) => typeof u !== 'string')) throw bad('urls must be an array of strings');
+        if (typeof p.on !== 'boolean') throw bad('on must be true or false');
+        return r.setPrWatch(reqString(p, 'threadId'), p.urls as string[], p.on);
+      }
+      case 'prWatch.list':
+        return r.listPrWatch();
       case 'github.prAct': {
         const ref = reqPrRef(p);
         const action = { action: reqString(p, 'action'), method: optString(p, 'method'), body: optString(p, 'body') } as PrAction;
@@ -1215,7 +1259,10 @@ export class RpcServer {
           return this.opts.relay.logins(reqString(p, 'runnerId'));
         }
         const methods = this.opts.methods;
-        if (methods && Object.hasOwn(methods, method)) return methods[method](p);
+        if (methods && Object.hasOwn(methods, method)) {
+          if (method === 'drain.hello' && this.opts.onlyOwn && conn.owner && p.projectWaitReports === true) conn.projectWaitReports = true;
+          return methods[method](p);
+        }
         throw new RpcError(ErrorCode.methodNotFound, `Unknown method ${method}`);
       }
     }

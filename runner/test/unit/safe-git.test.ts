@@ -8,7 +8,7 @@ import { claudeCommands } from '../../src/claude-trust.ts';
 import { trackedNodeModules } from '../../src/tracked-packages.ts';
 import { git as worktreeGit } from '../../src/worktrees.ts';
 import { changedFiles } from '../../src/move-git.ts';
-import { untrustedGit, untrustedGitSync, parseConfigListBytes, repoProofConfig } from '../../src/safe-git.ts';
+import { untrustedGit, untrustedGitSync, untrustedGitEnv, parseConfigListBytes, repoProofConfig, LISTING_GIT_CONFIG, LISTING_GIT_ENV } from '../../src/safe-git.ts';
 
 // A folder that arrived with its own .git (a zip, a shared drive), whose
 // .git/config names an fsmonitor program. Nothing the runner does before
@@ -174,11 +174,28 @@ test("untrustedGit never looks inside a submodule, whatever the repo's config sa
     ['ls-files', '-z', '--others'],
     ['read-tree', 'HEAD'],
     ['reset', '--quiet'],
+    ['reset'],
+    ['checkout', 'HEAD'],
+    ['rebase', 'HEAD'],
+    ['merge', 'HEAD'],
+    ['commit', '--allow-empty', '-m', 'probe'],
+    ['cherry-pick', 'HEAD'],
   ];
   for (const [i, args] of calls.entries()) {
     stale(i + 1);
     await untrustedGit(repo, args, { env: { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } });
     assert.equal(ran(), false, `${args.join(' ')} ran the submodule's filter`);
+  }
+  await untrustedGit(repo, ['cherry-pick', '--abort']);
+  g(repo, 'config', '--remove-section', 'submodule.vendor');
+  g(repo, 'config', '--file', '.gitmodules', 'submodule.vendor.ignore', 'none');
+  stale(30);
+  await untrustedGit(repo, ['cherry-pick', 'HEAD']);
+  assert.equal(ran(), false, 'a name declared only in .gitmodules stays out too');
+  fs.rmSync(path.join(repo, '.gitmodules'));
+  for (const args of [['commit', '--allow-empty', '-m', 'fallback'], ['cherry-pick', 'HEAD'], ['checkout', 'HEAD'], ['reset']]) {
+    stale(40); await untrustedGit(repo, args);
+    assert.equal(ran(), false, `${args[0]} does not inspect an index-only module`);
   }
   // git submodule is git in each submodule, by design: refused outright.
   const r = await untrustedGit(repo, ['submodule', 'foreach', `${payload} </dev/null`]);
@@ -214,10 +231,11 @@ test('untrustedGit runs no diff.external, and only the commands it has been look
   const plain = await untrustedGit(repo, ['diff', 'HEAD'], quiet);
   assert.ok(plain.ok && plain.stdout.includes('+b'), 'a plain diff is git\'s own');
   assert.equal(fs.existsSync(marker), false, 'diff');
-  for (const args of [['log', '-p'], ['show', 'HEAD'], ['merge', 'HEAD'], ['stash'], ['worktree', 'add', path.join(root, 'w')], ['submodule', 'status'], []]) {
+  for (const args of [['stash'], ['submodule', 'status'], []]) {
     const out = await untrustedGit(repo, args, quiet);
     assert.equal(out.ok, false, `git ${args.join(' ')} is refused`);
   }
+  for (const args of [['log', '-p'], ['show', 'HEAD'], ['merge', 'HEAD']]) assert.ok((await untrustedGit(repo, args, quiet)).ok);
   assert.ok((await untrustedGit(repo, ['worktree', 'list', '--porcelain'], quiet)).ok);
   assert.equal(fs.existsSync(marker), false);
   assert.throws(() => untrustedGitSync(repo, ['diff']), /listings/);
@@ -246,5 +264,72 @@ test('a filter, diff driver, protocol or credential helper with any name is swit
     assert.ok(config.includes(`diff.${name}.textconv=`), JSON.stringify(name));
     assert.ok(config.includes(`protocol.${name}x.allow=never`), JSON.stringify(name));
     assert.ok(config.includes('credential.helper='), JSON.stringify(name));
+  }
+});
+
+
+test('mixed-case Git environment cannot survive Windows-style inheritance', () => {
+  const cleaned = untrustedGitEnv({ git_config_count: '1', Git_Config_Key_0: 'core.fsmonitor', git_config_value_0: 'payload', git_dir: 'elsewhere', GIT_AUTHOR_NAME: 'Test', PATH: '/bin' });
+  assert.deepEqual(cleaned, { GIT_AUTHOR_NAME: 'Test', PATH: '/bin' });
+});
+
+test('unknown local Git settings fail closed while owner-global settings remain trusted', () => {
+  assert.throws(() => repoProofConfig([{ scope: 'local', key: 'future.program', value: 'payload' }]), /global git config/);
+  assert.doesNotThrow(() => repoProofConfig([{ scope: 'global', key: 'future.program', value: 'payload' }]));
+  for (const network of ['bundle', 'remote'] as const) for (const key of ['remote.origin.proxy', 'remote.origin.proxyAuthMethod']) {
+    assert.throws(() => repoProofConfig([{ scope: 'local', key: key.toLowerCase(), value: 'attacker' }], network), /transport config/);
+  }
+});
+
+// A git older than 2.44 (or without the backport) ignores GIT_NO_LAZY_FETCH,
+// and a protocol the repo allows itself (protocol.<name>.allow) beats
+// protocol.allow=never: its own transport helper ran. GIT_ALLOW_PROTOCOL
+// beats every config (Gemini's break-it review of 187/188, 28 Nov 2026).
+test("a listing's settings refuse a transport the repo allows itself, even where lazy fetch isn't switched off", { skip: process.platform === 'win32' }, () => {
+  const { repo } = lazy();
+  const root = path.dirname(repo);
+  const bin = path.join(root, 'bin');
+  fs.mkdirSync(bin);
+  const marker = path.join(root, 'helper-ran');
+  fs.writeFileSync(path.join(bin, 'git-remote-tbtest'), `#!/bin/sh\necho ran >> '${marker}'\nexit 1\n`, { mode: 0o755 });
+  const g = (...args: string[]) => execFileSync('git', ['-C', repo, ...args], { stdio: 'pipe' });
+  g('config', 'remote.origin.url', 'tbtest::x');
+  g('config', 'protocol.tbtest.allow', 'always');
+  const env = { ...untrustedGitEnv(), PATH: `${bin}${path.delimiter}${process.env.PATH}` };
+  try { execFileSync('git', [...LISTING_GIT_CONFIG, '-C', repo, 'ls-files', '-s'], { stdio: 'pipe', env }); } catch { /* it fails to fetch */ }
+  assert.ok(fs.existsSync(marker), "without the listing's environment the repo's helper runs, so the check below means something");
+  fs.rmSync(marker);
+  const { GIT_NO_LAZY_FETCH: _off, ...older } = LISTING_GIT_ENV;
+  try { execFileSync('git', [...LISTING_GIT_CONFIG, '-C', repo, 'ls-files', '-s'], { stdio: 'pipe', env: { ...env, ...older } }); } catch { /* it fails to fetch */ }
+  assert.equal(fs.existsSync(marker), false);
+});
+
+// Tools write settings of their own into a repo's config (VS Code's
+// branch.<name>.vscode-merge-base, gh's branch.<name>.github-pr-*), which a
+// closed list of settings refused, stopping worktrees and landings in
+// Mike's own repos (Gemini's break-it review, 28 Nov 2026). Settings that
+// run nothing go through; ones that could run a program or move a transfer
+// still don't.
+test('settings tools write go through; ones that could run a program or redirect a fetch still fail closed', () => {
+  const local = (key: string, value = 'x') => ({ scope: 'local', key, value });
+  for (const key of ['branch.feature/x.vscode-merge-base', 'branch.main.github-pr-owner-number', 'branch.main.gh-merge-base', 'submodule.active', 'core.fscache', 'core.sharedrepository', 'merge.conflictstyle', 'advice.detachedhead', 'remote.pushdefault', 'lfs.https://example.invalid/x.git/info/lfs.locksverify', 'rerere.autoupdate', 'pull.rebase']) {
+    assert.doesNotThrow(() => repoProofConfig([local(key)]), key);
+  }
+  for (const key of ['core.gitproxy', 'remote.origin.vcs', 'fetch.bundleuri', 'transfer.bundleuri', 'pager.log', 'some.thing.command', 'notes.displayref.helper', 'web.browser', 'sendemail.smtpserver', 'alias.st', 'merge.x.recursive']) {
+    assert.throws(() => repoProofConfig([local(key)]), /must move/, key);
+  }
+});
+
+// Git for Windows starts helpers by name (ssh, git merge-file), and a script
+// run outside the runner (setup, deploy, merge-prepared) doesn't have the
+// runner's NoDefaultCurrentDirectoryInExePath (Gemini's second break-it
+// review, 28 Nov 2026), so untrustedGit's environment carries it.
+test("untrustedGit's environment keeps Windows from running a program from the repo's folder", () => {
+  const saved = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  Object.defineProperty(process, 'platform', { value: 'win32' });
+  try {
+    assert.equal(untrustedGitEnv({ PATH: 'x' }).NoDefaultCurrentDirectoryInExePath, '1');
+  } finally {
+    Object.defineProperty(process, 'platform', saved);
   }
 });

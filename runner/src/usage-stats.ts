@@ -2,7 +2,7 @@
 // the hour and its limit readings over time, for the Usage panel's charts.
 import type { Clock } from './clock.ts';
 import { ErrorCode, RpcError } from './protocol.ts';
-import type { HourRow, ModelTokens, ModelLifetime, TokenTally } from './token-tally.ts';
+import type { HourRow, ModelLifetime, ModelTokens, SpendRow, TokenTally } from './token-tally.ts';
 import type { HistoryRow, UsageHistory } from './usage-history.ts';
 
 export const DEFAULT_DAYS = 8;
@@ -15,10 +15,12 @@ export type UsageStats = {
   models: ModelTokens[];
   lifetime: { since: number | null; models: ModelLifetime[] };
   limits: HistoryRow[];
+  spend?: { accountId: string; hours: SpendRow[] }[];
 };
 
 export function usageStats(tally: TokenTally, history: UsageHistory, now: number, days = DEFAULT_DAYS): UsageStats {
   const since = now - days * 24 * 3_600_000;
+  const spend = tally.spendRows(since);
   return {
     generatedAt: new Date(now).toISOString(),
     ready: tally.isReady(),
@@ -26,6 +28,7 @@ export function usageStats(tally: TokenTally, history: UsageHistory, now: number
     models: tally.modelRows(since),
     lifetime: tally.lifetimeRows(),
     limits: history.rows(since),
+    ...(spend.length > 0 ? { spend } : {}),
   };
 }
 

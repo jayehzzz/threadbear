@@ -36,6 +36,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
+import { gitResult, refuseSubstitutes, verifyRepositoryObjects } from '../runner/scripts/deploy-git.mjs';
 
 export const RECORD_DAYS = 7;
 const VERSION = 'check-cache 1';
@@ -89,12 +90,12 @@ function walk(root) {
 // that differ from the index, and untracked ones, are hashed here the same
 // way, so a dirty checkout and a clean one with the same text agree.
 export function treeOf(root) {
-  const git = (args) => spawnSync('git', ['-C', root, ...args], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
+  const git = (args) => gitResult(root, args);
   const top = git(['rev-parse', '--show-toplevel']);
-  if (top.status !== 0 || fs.realpathSync(top.stdout.trim()) !== fs.realpathSync(root)) return withoutCheckFiles(walk(root));
+  if (!top.ok || fs.realpathSync(top.stdout.trim()) !== fs.realpathSync(root)) return withoutCheckFiles(walk(root));
   const staged = git(['ls-files', '-s', '-z']);
   const dirty = git(['ls-files', '-m', '-o', '--exclude-standard', '-z']);
-  if (staged.status !== 0 || dirty.status !== 0) return withoutCheckFiles(walk(root));
+  if (!staged.ok || !dirty.ok) return withoutCheckFiles(walk(root));
   const out = new Map();
   for (const entry of staged.stdout.split('\0')) {
     const m = /^(\d+) ([0-9a-f]+) \d\t(.+)$/s.exec(entry);
@@ -518,27 +519,52 @@ export function testKeys(root, tree, files, { withFiles = false } = {}) {
 // (origin is mikecann/threadbear): his release is a commit of his main, so
 // it would vouch for his own unchecked work, and his checks run in full.
 
-const MIKES_REPO = 'github.com/mikecann/threadbear';
-// github.com/mikecann/threadbear, however the URL is written (as
-// runner/src/upstream.ts's repoKey).
-export const repoKey = (url) => url.trim().replace(/^git@([^:]+):/, '$1/').replace(/^[a-z+]+:\/\/(?:[^@/]+@)?/, '')
-  .replace(/\.git\/?$/, '').replace(/\/$/, '').toLowerCase();
+// A fork's origin as host/owner/repo, or '' when it isn't a plain https or
+// ssh address (scp-style included) with a clean path: a local path, another
+// protocol, a port, a query, an empty or dotted path part. Mike's copy is
+// told apart by its path alone, whatever the host or ssh user, as an ssh
+// host alias (git@gh-work:mikecann/threadbear) reaches GitHub too: a list of
+// the ways Mike's address can be written can't be complete (Gemini's review
+// of 187/188, 27 Nov 2026: a doubled slash and a local path both read as a
+// fork), so anything that isn't plainly someone else's isn't a fork.
+export function forkKey(value) {
+  const text = value.trim();
+  let host, pathname;
+  const scp = /^(?:[A-Za-z0-9._~+-]+@)?([A-Za-z0-9][A-Za-z0-9.-]*):([^:]+)$/.exec(text);
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) {
+    let url;
+    try { url = new URL(text); } catch { return ''; }
+    if (!['https:', 'ssh:'].includes(url.protocol) || url.search || url.hash || url.port || url.password || !url.hostname || /%/.test(url.pathname)) return '';
+    host = url.hostname; pathname = url.pathname;
+  } else if (scp && !scp[2].startsWith('/')) {
+    host = scp[1]; pathname = scp[2];
+  } else {
+    return '';
+  }
+  const parts = pathname.replace(/^\//, '').replace(/\/$/, '').replace(/\.git$/i, '').split('/');
+  if (parts.some((p) => !p || p === '.' || p === '..' || !/^[A-Za-z0-9._-]+$/.test(p))) return '';
+  const key = `${host}/${parts.join('/')}`.toLowerCase();
+  return /(^|\/)mikecann\/threadbear$/.test(key) ? '' : key;
+}
 
 // The newest verified release already in HEAD: { name, tree } or undefined.
 export function releaseIn(root) {
   if (process.env.THREADBEAR_CHECK_TRUST_RELEASE === 'off') return undefined;
-  const git = (args) => spawnSync('git', ['-C', root, ...args], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
+  try { refuseSubstitutes(root); } catch { return undefined; }
+  const git = (args) => gitResult(root, args);
   // A fork's own copy only: one with an origin that isn't Mike's. Mike's
   // copy, and a check host's copy (no origin), never take a release's word.
-  const origin = git(['config', '--get', 'remote.origin.url']);
-  if (origin.status !== 0 || !origin.stdout.trim() || repoKey(origin.stdout) === MIKES_REPO) return undefined;
+  const origin = git(['config', '--get-all', 'remote.origin.url']);
+  const urls = origin.ok ? origin.stdout.split('\n').map((s) => s.trim()).filter(Boolean) : [];
+  if (urls.length !== 1 || !forkKey(urls[0])) return undefined;
   // refs/threadbear/upstream/ holds the releases the runner checked the
   // signature of (runner/src/upstream.ts).
   const r = git(['for-each-ref', '--merged', 'HEAD', '--sort=-refname', '--count=1', '--format=%(refname)', 'refs/threadbear/upstream/']);
-  const name = r.status === 0 ? r.stdout.trim() : '';
+  const name = r.ok ? r.stdout.trim() : '';
   if (!name) return undefined;
+  try { verifyRepositoryObjects(root, [`${name}^{commit}`]); } catch { return undefined; }
   const ls = git(['ls-tree', '-r', '-z', `${name}^{commit}`]);
-  if (ls.status !== 0) return undefined;
+  if (!ls.ok) return undefined;
   const tree = new Map();
   for (const entry of ls.stdout.split('\0')) {
     const m = /^(\d+) \w+ ([0-9a-f]+)\t(.+)$/s.exec(entry);

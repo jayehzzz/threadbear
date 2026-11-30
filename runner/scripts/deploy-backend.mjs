@@ -15,12 +15,13 @@
 // <home>/secrets/convex-self-hosted.env instead (src/convex-admin.ts). What
 // it last deployed is in <home>/backend.json. Node built-ins only, like
 // deploy.mjs (convex-admin.ts is too).
+import { git, refuseSubstitutes, verifyRepositoryObjects, snapshotCommit, snapshotDigest } from './deploy-git.mjs';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { ConvexAdminError, convexEnv, prodArgs, readConvexAdmin } from '../src/convex-admin.ts';
+import { ConvexAdminError, convexEnv, prodArgs, readConvexAdmin, websiteBuildAddress } from '../src/convex-admin.ts';
 import { Fail, stepRetryingNetwork } from './deploy-steps.mjs';
 import { backfillsAt, lastJson, rearmCursor, STEPPING_FILE, withStepping } from './backend-stones.mjs';
 
@@ -45,12 +46,6 @@ const SITE_PATHS = ['web', 'package.json', 'package-lock.json', 'vendor'];
 const EXPORT_PATHS = ['convex', 'convex.json', 'web', 'package.json', 'package-lock.json', '.npmrc', 'vendor'];
 
 const say = (msg) => console.log(msg);
-
-function git(repo, args) {
-  const r = spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-  if (r.status !== 0) throw new Fail(`git ${args.join(' ')} failed: ${String(r.stderr).trim()}`);
-  return r.stdout.trim();
-}
 
 // The object hashes of the paths at the commit, joined: the same idea as a
 // runner release's tree (deploy.mjs releaseTree).
@@ -226,20 +221,31 @@ function main(argv) {
   }
   const state = readJson(stateFile);
   const repo = path.resolve(v.repo ?? git(import.meta.dirname, ['rev-parse', '--show-toplevel']));
+  refuseSubstitutes(repo);
   const commit = git(repo, ['rev-parse', v.commit ?? 'HEAD']);
+  verifyRepositoryObjects(repo, [commit]);
   const short = commit.slice(0, 7);
   const want = { functions: treeOf(repo, commit, FUNCTION_PATHS), site: treeOf(repo, commit, SITE_PATHS) };
   // The website has the backend's address built into it (VITE_CONVEX_URL),
-  // so it's built again when that changes too: a self-hosted backend whose
-  // Mac was renamed has a new one (docs/self-hosting.md). Deploys from before
-  // this was recorded have no url, and aren't redone for that alone.
-  const siteUrl = readJson(path.join(home, 'runner.json')).sync?.url;
+  // so it's built again when that changes too. sync.site also goes into the
+  // image policy, so a custom HTTP Actions domain needs another build.
+  // Deploys from before the API URL was recorded aren't redone for that alone.
+  const syncConfig = readJson(path.join(home, 'runner.json')).sync;
+  const siteUrl = syncConfig?.url;
+  let siteAddress;
+  let siteProblem;
+  try {
+    siteAddress = websiteBuildAddress(syncConfig?.site, process.env.VITE_CONVEX_SITE_URL);
+  } catch (e) {
+    // A bad site only blocks hosts that can actually deploy the website.
+    siteProblem = e.message;
+  }
   const todo = {
     // A stepping-stone deploy left live (an interrupted run) is never up to
     // date, whatever the tree says: its machine is off until the deploy ends.
     // So is one whose timers haven't been rearmed since (rearmDue, below).
     functions: v.force || state.functions?.tree !== want.functions || state.stepping !== undefined || state.rearmDue === true,
-    site: v.force || state.site?.tree !== want.site || (state.site?.url !== undefined && state.site.url !== siteUrl),
+    site: siteProblem !== undefined || v.force || state.site?.tree !== want.site || (state.site?.url !== undefined && state.site.url !== siteUrl) || state.site?.address !== siteAddress,
   };
   if (!todo.functions && !todo.site) {
     say(`Backend up to date at ${short}.`);
@@ -258,6 +264,7 @@ function main(argv) {
     say(`No deploy key in ${admin.file}, so the backend isn't deployed automatically. Make one with:\n  npx convex deployment token create threadbear-runner --prod --save-env "${admin.file}"`);
     return 0;
   }
+  if (siteProblem !== undefined) throw new Fail(siteProblem);
   const deployment = admin.kind === 'cloud' ? admin.deployment : undefined;
   const sync = syncDeployment(home);
   if (sync?.name && deployment && sync.name !== deployment) {
@@ -275,21 +282,15 @@ function main(argv) {
   }
 
   if (unlocked) throw new Fail('No lockf or flock here to keep two backend deploys apart. Install flock (util-linux).');
+  const snapshots = new Map();
   const exportAt = (rev) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'threadbear-backend-'));
     process.on('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
-    // Only the paths that commit has: git archive fails on a missing one, and an
-    // older commit (or a fork) may have no .npmrc (cross-lab review, 10 Nov 2026).
-    const present = spawnSync('git', ['-C', repo, 'ls-tree', '--name-only', rev, '--', ...EXPORT_PATHS], { encoding: 'utf8' });
-    if (present.status !== 0) throw new Fail(`git ls-tree failed: ${String(present.stderr).trim()}`);
-    const paths = present.stdout.split('\n').filter(Boolean);
-    const archive = spawnSync('git', ['-C', repo, 'archive', '--format=tar', rev, '--', ...paths], { maxBuffer: 512 * 1024 * 1024 });
-    if (archive.status !== 0) throw new Fail(`git archive failed: ${String(archive.stderr).trim()}`);
-    const untar = spawnSync('tar', ['-x', '-C', dir], { input: archive.stdout });
-    if (untar.status !== 0) throw new Fail(`tar failed: ${String(untar.stderr).trim()}`);
+    snapshots.set(dir, snapshotCommit(repo, '', rev, dir, EXPORT_PATHS));
     return dir;
   };
   const tmp = exportAt(commit);
+  const snapshotSha256 = snapshots.get(tmp);
 
   // Only the key picks the deployment: anything left over from a checkout's
   // .env.local or a thread's environment could point somewhere else.
@@ -304,6 +305,7 @@ function main(argv) {
   };
   try {
     step('Installing packages', npm, ['ci', '--no-audit', '--no-fund', '--prefer-offline'], opts);
+    if (snapshotDigest(tmp, EXPORT_PATHS) !== snapshotSha256) throw new Fail('The installed backend snapshot differs from the verified commit blobs.');
   } catch (e) {
     failed('packages', e);
   }
@@ -364,7 +366,7 @@ function main(argv) {
     } catch (e) {
       failed('functions', e);
     }
-    writeJson(stateFile, { ...readJson(stateFile), functions: { tree: want.functions, commit, at: new Date().toISOString() }, failed: undefined, stepping: undefined });
+    writeJson(stateFile, { ...readJson(stateFile), functions: { tree: want.functions, commit, snapshotSha256, at: new Date().toISOString() }, failed: undefined, stepping: undefined });
     // A timer due while a machine was off failed its job: deliver it again,
     // a page of the week's scheduled jobs a run until the last. Recorded
     // until it has gone through, so an interrupted or failed run does it
@@ -390,11 +392,14 @@ function main(argv) {
   }
   if (todo.site) {
     try {
-      step(`Uploading the website at ${short}`, npx, ['static-hosting', 'upload', '--build', '--build-command', 'npm run web:build', '--dist', 'web/dist', ...prodArgs(admin)], opts);
+      const siteEnv = { ...env };
+      delete siteEnv.VITE_CONVEX_SITE_URL;
+      if (siteAddress) siteEnv.VITE_CONVEX_SITE_URL = siteAddress;
+      step(`Uploading the website at ${short}`, npx, ['static-hosting', 'upload', '--build', '--build-command', 'npm run web:build', '--dist', 'web/dist', ...prodArgs(admin)], { ...opts, env: siteEnv });
     } catch (e) {
       failed('website', e);
     }
-    writeJson(stateFile, { ...readJson(stateFile), site: { tree: want.site, commit, at: new Date().toISOString(), ...(siteUrl ? { url: siteUrl } : {}) }, failed: undefined });
+    writeJson(stateFile, { ...readJson(stateFile), site: { tree: want.site, commit, snapshotSha256, at: new Date().toISOString(), ...(siteUrl ? { url: siteUrl } : {}), ...(siteAddress ? { address: siteAddress } : {}) }, failed: undefined });
   }
   say(`Backend deployed at ${short} (${what}).`);
   return 0;

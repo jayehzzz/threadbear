@@ -21,7 +21,7 @@
 // the tree as it is.
 //
 // Node built-ins only, like deploy-backend.mjs.
-import { spawnSync } from 'node:child_process';
+import { gitResult, verifyRepositoryObjects } from './deploy-git.mjs';
 
 export const MIGRATIONS_FILE = 'convex/migrations.json';
 export const STEPPING_FILE = 'convex/stepping.ts';
@@ -30,8 +30,9 @@ const STEPPING_LINE = /^export const STEPPING: readonly string\[\] = \[\];$/m;
 
 /** The backfills a commit needs before it can be deployed, by name. */
 export function backfillsAt(repo, commit) {
-  const r = spawnSync('git', ['-C', repo, 'show', `${commit}:${MIGRATIONS_FILE}`], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
-  if (r.status !== 0) return [];
+  verifyRepositoryObjects(repo, [commit]);
+  const r = gitResult(repo, ['show', `${commit}:${MIGRATIONS_FILE}`]);
+  if (!r.ok) return [];
   let parsed;
   try {
     parsed = JSON.parse(r.stdout);

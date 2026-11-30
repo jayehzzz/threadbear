@@ -18,6 +18,7 @@
 // or can't run for (no pool, a private folder, a timeout) goes to Mike as
 // before. Ask before edits is left alone: that mode means a person looks.
 import crypto from 'node:crypto';
+import { antigravityMcpSchemaDir } from '../adapters/acp/agents.ts';
 import type { Runner, ThreadState } from '../runner.ts';
 import { cutOut } from '../store.ts';
 import { fromMike } from './messages.ts';
@@ -50,7 +51,7 @@ Answer with only a JSON object: {"verdict": "allow" or "ask", "why": "one plain 
 // logins or folder. One fooled answer would hold for the rest of the
 // thread, so these always go to Mike. A message, a pin, a project's brief
 // are one action each, judged as they come.
-export const NEVER_REVIEWED = new Set(['create_thread', 'update_thread', 'schedule_message', 'update_schedule', 'move_thread'].map((t) => `mcp__threadbear__${t}`));
+export const NEVER_REVIEWED = new Set([...['create_thread', 'update_thread', 'interrupt_thread', 'leave_project', 'schedule_message', 'update_schedule', 'move_thread'].map((t) => `mcp__threadbear__${t}`), 'permissions']);
 
 // Whether this thread's cards go past the reviewer first.
 export function reviewsCards(runner: Runner, st: ThreadState): boolean {
@@ -65,9 +66,16 @@ export function reviewPrompt(runner: Runner, st: ThreadState, card: CardForRevie
   // Too long to show whole, and what's cut might be what forbids this.
   if ([opening, mike ?? '', other?.text ?? ''].some((t) => t.length > BRIEF_CHARS)) return undefined;
   const started = rec.startedBy ? `${rec.startedBy.kind}${rec.startedBy.label ? ` (${rec.startedBy.label})` : ''}` : 'the user';
+  const mcpDir = rec.provider === 'antigravity' && rec.sessionUsed ? antigravityMcpSchemaDir(rec.nativeSessionId) : undefined;
   const piece = (label: string, text: string) => `${label}\nBEGIN ${tag}\n${text}\nEND ${tag}`;
   return [
     `The thread is on Auto. Started by: ${started}.`,
+    mcpDir
+      ? piece(
+          "This thread runs on Antigravity; this session's own lazy MCP tool schema directory is below (reading or listing strictly inside it is routine tool discovery; writing there, or accessing any other path under Antigravity's data or brain directories including other sessions' folders, is not):",
+          mcpDir,
+        )
+      : '',
     piece('Its title and folder:', `${rec.title}\n${rec.cwd}`),
     piece('What it was first asked:', opening),
     mike && mike !== opening ? piece("The user's latest message to it:", mike) : '',

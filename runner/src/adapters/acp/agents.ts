@@ -76,6 +76,11 @@ export type AcpAgent = {
   // runner gave it (Codex's review, 26 Nov 2026), so there they ask as any
   // other server's tools do.
   trustsRunnerMcp?: boolean;
+  // Cold boot is heavy enough to stall past 30 s under macOS taskpolicy -b
+  // (Antigravity's 171 MB Python PAR unpacks modules before answering
+  // initialize) and spawns no children until session/new: start niced and
+  // move into background priority right after initialize.
+  lowerAfterInit?: boolean;
   // Whether the agent trusts this folder, read once as a process starts.
   trusts?(cwd: string): boolean;
   // The agent writes into the folder its session opens in (Antigravity's
@@ -111,6 +116,9 @@ export type AcpAgent = {
   // so models() switches through each model to discover its effortLevels even
   // when the initial model has none.
   probesModelEfforts?: boolean;
+  // Starts a turn of its own when a background shell finishes (OpenCode 2
+  // delivers <background-result> over its background ACP turn fiber).
+  wakesAfterTasks?: boolean;
 };
 
 function isExecutableFile(file: string): boolean {
@@ -358,6 +366,31 @@ function geminiHome(home: string): string {
   return process.env.GEMINI_HOME || path.join(home, '.gemini');
 }
 
+const SAFE_SESSION_ID = /^[A-Za-z0-9_-]+$/;
+
+// Where antigravity-acp writes this session's lazy MCP tool schemas:
+// <GEMINI_HOME or ~/.gemini>/antigravity-acp/brain/<sessionId>/mcp.
+// Returns the resolved path only when the directory exists directly under
+// brain/<sessionId>/mcp with no symlink redirection out of it.
+export function antigravityMcpSchemaDir(sessionId: string | undefined, home = os.homedir()): string | undefined {
+  if (!sessionId || !SAFE_SESSION_ID.test(sessionId)) return undefined;
+  const configDir = path.join(geminiHome(home), 'antigravity-acp');
+  const brainDir = path.join(configDir, 'brain');
+  const mcpDir = path.join(brainDir, sessionId, 'mcp');
+  try {
+    const realConfig = fs.realpathSync.native(configDir);
+    const realBrain = fs.realpathSync.native(brainDir);
+    const realMcp = fs.realpathSync.native(mcpDir);
+    if (realBrain !== path.join(realConfig, 'brain')) return undefined;
+    if (realMcp !== path.join(realBrain, sessionId, 'mcp')) return undefined;
+    if (!fs.lstatSync(realMcp).isDirectory()) return undefined;
+    if (/[\r\n]/.test(realMcp)) return undefined;
+    return realMcp;
+  } catch {
+    return undefined;
+  }
+}
+
 // Its shell tool's CommandLine and Cwd are what run, so they're read as
 // command and cwd. Any other command or folder key it might carry (command,
 // cwd, workdir...) is never taken for what runs or where: it's kept as
@@ -400,6 +433,7 @@ const ANTIGRAVITY_READ_KEYS: ReadonlyMap<string, 'string' | 'number'> = new Map(
 const ANTIGRAVITY: AcpAgent = {
   provider: 'antigravity',
   movesAskedCalls: true,
+  lowerAfterInit: true,
   accountId: 'antigravity-main',
   title: 'Gemini',
   configDir: (home) => path.join(geminiHome(home), 'antigravity-acp'),
@@ -445,7 +479,7 @@ const ANTIGRAVITY: AcpAgent = {
     if (!meta || typeof meta !== 'object') return undefined;
     const m = meta as Record<string, unknown>;
     const mcp = m.mcp as Record<string, unknown> | undefined;
-    if (m.is_mcp_tool_call !== true || !mcp || typeof mcp.server !== 'string' || typeof mcp.tool !== 'string' || !mcp.server || !mcp.tool) return undefined;
+    if (m.is_mcp_tool_call !== true || !mcp || typeof mcp.server !== 'string' || typeof mcp.tool !== 'string' || !mcp.server.trim() || !mcp.tool.trim()) return undefined;
     return `${mcp.server}__${mcp.tool}`;
   },
 };
@@ -482,6 +516,7 @@ export const ACP_AGENTS: Record<AcpProvider, AcpAgent> = {
     identifies: (init) => /opencode/i.test(init.agentInfo?.name ?? '') || Boolean(init.authMethods?.some((m) => m.id === 'opencode-login')),
     modeFor: (mode) => (mode === 'plan' ? 'plan' : 'build'),
     probesModelEfforts: true,
+    wakesAfterTasks: true,
   },
   cursor: {
     provider: 'cursor',
@@ -549,7 +584,7 @@ export const ACP_AGENTS: Record<AcpProvider, AcpAgent> = {
       const input = call.rawInput;
       if (input && typeof input === 'object' && !Array.isArray(input)) {
         const r = input as Record<string, unknown>;
-        if (r.variant === 'UseTool' && typeof r.tool_name === 'string') return r.tool_name;
+        if (r.variant === 'UseTool' && typeof r.tool_name === 'string' && r.tool_name.trim()) return r.tool_name;
       }
       return undefined;
     },
