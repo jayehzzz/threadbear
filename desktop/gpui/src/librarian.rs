@@ -731,7 +731,7 @@ impl Threadbear {
     /// what's set. None until the runner's settings have come, or from a
     /// runner too old to have the setting.
     fn render_small_jobs_pool(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let settings = self.runner_settings.as_ref()?;
+        let settings = self.runner_settings()?;
         let models = settings.get("models")?;
         let set = models
             .get("pool")?
@@ -763,13 +763,13 @@ impl Threadbear {
             .collect();
         let current = match &set {
             Some(id) => pools.iter().find(|p| &p.0 == id).map_or_else(
-                || format!("{id}, which has no supported login"),
+                || format!("{id}, which has no small-job login"),
                 |p| p.1.clone(),
             ),
             None => "No pool".to_owned(),
         };
         let app = cx.entity().downgrade();
-        let tip = "Which pool's logins it uses. It waits when they're all out of room. Titles use the same pool (Settings › Models)";
+        let tip = "Which pool's logins it uses, in the provider order from Settings › Models. It waits when they're all out of room. Titles use the same pool (Settings › Models)";
         let choices = pools;
         let set_for_menu = set;
         Some(
