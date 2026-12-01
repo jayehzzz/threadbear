@@ -30,6 +30,7 @@ export type ModelJob = 'classify' | 'extract' | 'summarize' | 'generate' | 'deci
 // a thread).
 export const HAIKU = 'claude-haiku-5-5';
 export const OPUS = 'claude-opus-5-5';
+const CODEX_SMALL_JOB_MODEL = 'gpt-6-luna';
 
 export const ROUTES: Record<ModelJob, string> = {
   classify: HAIKU,
@@ -262,7 +263,7 @@ export class Models {
         let selectedModel: string | undefined;
         if (provider === 'claude') selectedModel = model;
         else if (provider === 'codex') {
-          const cheapModel = account.models?.find((m) => m.id === ASK_CODEX_MODEL)?.id;
+          const cheapModel = account.models?.find((m) => m.id === CODEX_SMALL_JOB_MODEL)?.id;
           selectedModel = job === 'decide' ? account.defaultModel : cheapModel ?? account.defaultModel;
         }
         const res: CliResponse = await ask({

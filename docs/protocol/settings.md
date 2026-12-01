@@ -170,37 +170,26 @@ where it installs (Antigravity: an `agy_acp_server.par` on the PATH).
 
 ## Settings and models
 
-The runner makes small model calls of its own (classify, extract,
-summarise, generate) for features like titles, the librarian and "wake
-when" (`src/models/`). Features ask for a job, not a model: `ROUTES` says
-which model answers it, Haiku for everything but `decide`, which is Opus.
-Calls run on a supported login in the pool `models.pool` names, using the
-same subscription as threads. For Codex, small jobs use GPT-6-Luna when the login
-offers it. Decisions use the login's default GPT model.
+Titles, the librarian and "wake when" use small model jobs in `src/models/`.
+Calls use a supported login in `models.pool` and count towards its subscription.
+`ROUTES` picks Haiku for Claude jobs and Opus for `decide`. Codex uses
+GPT-6-Luna when offered and otherwise uses the login's default model.
+Codex decisions always use the default model.
 
-There used to be OpenRouter as well, with a key, a daily budget and a
-spend to show. It went on 29 Oct 2026: every feature is Haiku or Opus,
-which the pool runs anyway, and a key was one more thing to set up. An
-older runner's `openRouterKey`, `dailyBudgetUsd`, `spentTodayUsd` and
-`spentMonthUsd` in `Settings.models` are ignored by clients, and
-`secrets/openrouter-key`, if there is one, is no longer read.
+OpenRouter support ended on 29 Oct 2026. Clients ignore the old
+`openRouterKey`, `dailyBudgetUsd`, `spentTodayUsd` and `spentMonthUsd`
+fields in `Settings.models`. The runner skips `secrets/openrouter-key`.
 
-- **Consent.** A call sends thread text to the selected provider on
-  the selected login.
-- **The pool and provider order.** `models.pool` in `runner.json` is a
-  pool id, `"claude"` when it isn't set, or `null` for none, which turns
-  titles and the librarian off. `models.providers` is an optional ordered
-  list of `smallJobs`-capable providers (`claude`, `codex`, `grok`,
-  `opencode`), or `null` / absent for the default order: Claude first (on
-  the login it ran on last while that's OK to run on, see Pools, else the
-  one whose weekly window resets soonest / has the most room), then Codex,
-  then any other `smallJobs`-capable logins in that same pool in pool
-  order. When `models.providers` is set, only the listed providers are
-  tried, in that exact order, and the next provider takes over when no login has room
-  or the current provider returns an error. Spillover never
-  leaves the chosen pool, so separate pools (such as a work pool) stay
-  isolated, and providers without `smallJobs` (Cursor, Gemini) are never
-  used.
+- **Consent.** Calls send thread text to the selected provider on that login.
+- **The pool and provider order.** In `runner.json`, `models.pool` is a
+  pool id and defaults to `"claude"`. Set it to `null` to turn Small Jobs off.
+  `models.providers` optionally orders the eligible providers (`claude`,
+  `codex`, `grok`, `opencode`). With no list or `null`, Claude goes first,
+  then Codex, then other eligible providers in pool order. Claude reuses
+  its last eligible login or picks by reset time and room (see Pools).
+  With a list, the runner tries only those providers in order. The next
+  provider takes over if none of the current one's logins has room or it
+  returns an error. Fallback stays within the chosen pool.
   - On Claude, the CLI runs as `claude -p` at low effort in an empty
     folder (`models/cli` in the data dir), with no tools, MCP servers,
     settings, hooks, CLAUDE.md, skills or saved session (`--tools ""
