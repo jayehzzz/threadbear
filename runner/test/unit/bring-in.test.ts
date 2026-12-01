@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
 import { BringIn, parseBringIn, releaseDay } from '../../src/bring-in.ts';

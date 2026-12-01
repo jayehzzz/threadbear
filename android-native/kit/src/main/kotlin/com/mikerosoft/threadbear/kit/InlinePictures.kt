@@ -12,10 +12,13 @@ object InlinePictures {
     const val MARK = '￼'
     const val MARK_STRING = "￼"
 
-    fun marker(number: Int) = "[Picture $number]"
+    enum class MediaKind { PHOTO, VIDEO }
 
-    /** The same marker the runner reads (runner/src/pictures.ts). */
-    private val markerPattern = Regex("""\[Picture (\d{1,3})]""")
+    fun marker(number: Int) = "[Picture $number]"
+    fun videoMarker(number: Int) = "[Video $number]"
+
+    /** The same markers the runner reads (runner/src/pictures.ts and media.ts). */
+    private val markerPattern = Regex("""\[(Picture|Video) (\d{1,3})]""")
 
     fun markCount(text: String): Int = text.count { it == MARK }
 
@@ -44,6 +47,29 @@ object InlinePictures {
         val last = text.lastOrNull()
         if (last == null || last.isWhitespace()) return text + piece
         return "$text $piece"
+    }
+
+    /** The words as they're sent: each mark becomes `[Picture P]` or `[Video V]` according to [kinds], or "" when there's nothing but media. */
+    fun sentText(text: String, kinds: List<MediaKind>): String {
+        if (!text.contains(MARK)) return text
+        if (text.all { it == MARK || it.isWhitespace() }) return ""
+        val out = StringBuilder()
+        var index = 0
+        var photoNumber = 1
+        var videoNumber = 1
+        for (c in text) {
+            if (c == MARK) {
+                val kind = if (index < kinds.size) kinds[index] else MediaKind.PHOTO
+                index++
+                when (kind) {
+                    MediaKind.PHOTO -> { out.append(marker(photoNumber)); photoNumber++ }
+                    MediaKind.VIDEO -> { out.append(videoMarker(videoNumber)); videoNumber++ }
+                }
+            } else {
+                out.append(c)
+            }
+        }
+        return out.toString()
     }
 
     /** The words as they're sent: the k-th mark as `[Picture first+k]`, or "" when there's nothing but photos, which go as they always did. */
@@ -120,26 +146,40 @@ object InlinePictures {
         return count - placed.size
     }
 
+    /** How many of a message's `count` videos no `[Video N]` marker places. */
+    fun unplacedVideos(text: String, count: Int): Int {
+        val placed = pieces(text).mapNotNull { (it as? Piece.Video)?.number?.takeIf { n -> n <= count } }.toSet()
+        return count - placed.size
+    }
+
     sealed class Piece {
         data class Words(val text: String) : Piece()
         data class Picture(val number: Int) : Piece()
+        data class Video(val number: Int) : Piece()
     }
 
     /**
      * A message as words and chips, for drawing. The phone gets a message's
-     * words but not its pictures, so any `[Picture N]` from 1 to 99 is a
-     * chip, the first naming each number, as the runner places them.
+     * words but not its pictures, so any `[Picture N]` or `[Video N]` from 1
+     * to 99 is a chip, the first naming each number, as the runner places them.
      */
     fun pieces(text: String): List<Piece> {
-        if (!text.contains("[Picture ")) return listOf(Piece.Words(text))
+        if (!text.contains("[Picture ") && !text.contains("[Video ")) return listOf(Piece.Words(text))
         val pieces = mutableListOf<Piece>()
-        val seen = HashSet<Int>()
+        val seenPictures = HashSet<Int>()
+        val seenVideos = HashSet<Int>()
         var last = 0
         for (match in markerPattern.findAll(text)) {
-            val number = match.groupValues[1].toIntOrNull() ?: continue
-            if (number !in 1..99 || !seen.add(number)) continue
+            val kind = match.groupValues[1]
+            val number = match.groupValues[2].toIntOrNull() ?: continue
+            if (number !in 1..99) continue
+            if (kind == "Picture") {
+                if (!seenPictures.add(number)) continue
+            } else {
+                if (!seenVideos.add(number)) continue
+            }
             if (match.range.first > last) pieces += Piece.Words(text.substring(last, match.range.first))
-            pieces += Piece.Picture(number)
+            pieces += if (kind == "Picture") Piece.Picture(number) else Piece.Video(number)
             last = match.range.last + 1
         }
         if (last < text.length) pieces += Piece.Words(text.substring(last))

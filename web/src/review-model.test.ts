@@ -68,6 +68,21 @@ test('sources are every still and media, once', () => {
   assert.equal(reviewSources(review()).length, 5);
 });
 
+test('remote reviews are bounded before expanding layout and SVG work', () => {
+  const r = review();
+  const parsed = (patch: Partial<DesignReview>) => parseReviewResult({ review: { ...r, ...patch } });
+  assert.equal(parsed({ options: Array.from({ length: 1000 }, (_, i) => ({ id: `o${i}`, title: 'x', shots: [] })) }), undefined);
+  assert.equal(parsed({ options: [{ ...r.options[0], shots: Array.from({ length: 1000 }, () => ({ src: 'x', kind: 'image' })) }] }), undefined);
+  assert.equal(parsed({ note: 'x'.repeat(8001) }), undefined);
+  assert.equal(parsed({ revision: Infinity }), undefined);
+  assert.equal(parsed({ options: [r.options[0], r.options[0]] }), undefined);
+  assert.equal(parseReviewResult({ reviews: Array.from({ length: 101 }, (_, i) => ({ id: `r${i}` })) }), undefined);
+  assert.equal(parseReviewResult(' '.repeat(256 * 1024 + 1)), undefined);
+  const badMark = parsed({ options: [{ ...r.options[0], shots: [{ src: 'x', kind: 'image', marks: [{ kind: 'circle', box: [0, 0, 1e200, 1] }] }] }] });
+  assert.equal(badMark, undefined);
+  assert.ok(parsed({ note: 'Ordinary review', options: r.options }));
+});
+
 test('marks number on from the Mac’s and share the cap of 20', () => {
   const d: ReviewDraft = { notes: {}, nextMark: 3, markCount: 2 };
   assert.equal(nextMarkNumber(d), 4);
@@ -243,4 +258,15 @@ test('HTML label clearance follows open, zoom-in flights and zoom-out using the 
   const widths = [0.4, 1, 1.4, 0.4].map((scale) => htmlLabelWidth(option.title, option.shots[0]!.picture, scale));
   assert.deepEqual(widths, [90, 640, 640, 90]);
   assert.deepEqual(widths.map((width, i) => width * [0.4, 1, 1.4, 0.4][i]! >= 190), [false, true, true, false], 'tight headers collapse the recommendation so the title retains room');
+});
+
+
+test('review budgets cover total text, marks, nested coordinates and dense Markdown', () => {
+  const r = review();
+  const parse = (options: DesignReview['options']) => parseReviewResult({ review: { ...r, options } });
+  const mark = { kind: 'circle', box: [0, 0, 1, 1] };
+  assert.equal(parse([{ ...r.options[0], shots: [{ src: 'x', kind: 'image', marks: Array(21).fill(mark) }] }]), undefined);
+  assert.equal(parse([{ ...r.options[0], note: '*x* '.repeat(1000) }]), undefined);
+  assert.equal(parse(Array.from({ length: 9 }, (_, i) => ({ id: `o${i}`, title: 'x', note: 'x'.repeat(8000), shots: [] }))), undefined);
+  assert.equal(parse([{ ...r.options[0], shots: [{ src: 'x', kind: 'image', marks: [{ kind: 'circle', box: [[1], 0, 1, 1] as unknown as number[] }] }] }]), undefined);
 });

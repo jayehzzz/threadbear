@@ -32,8 +32,10 @@ card chrome like "Decision needed", folded activity rows).
 Results go in `~/Library/Caches/Threadbear/parity/<time>/`: `index.html`
 (the four pictures side by side, with what's missing or different),
 `results.json` (`failures`: missing pictures and words; `differences`: the
-looks check's; `lookErrors` when it couldn't compare), and `--check`
-prints both, which is what starts a thread.
+looks check's; `lookErrors` when it couldn't compare). The schedule's check
+reports the first time no Claude login has room. Later galleries keep that
+warning, but only a new problem starts a thread. A run that compares pictures
+again ends the quota block, so a later quota block can report once again.
 
 Debug builds only take a pairing from a launch: the iPhone's
 `-ThreadbearPair`, Android's `parityUrl`/`parityToken` intent extras

@@ -122,8 +122,11 @@ export function step(name, cmd, args, opts, io = {}) {
 // step itself going wrong: a connection that timed out, was reset or refused,
 // or a host name that didn't resolve. On 9 Nov 2026 a fork's website upload
 // lost its connection to Convex's storage once (UND_ERR_CONNECT_TIMEOUT) and
-// failed the whole backend deploy (teodorboev's fork).
-const NETWORK_DROP = /fetch failed|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|ENETUNREACH|EHOSTUNREACH|socket hang up/;
+// failed the whole backend deploy (teodorboev's fork). "Could not reach
+// component": the static-hosting CLI swallows the underlying `convex run`
+// network error behind that message, so a transient drop there says only
+// that. A real misconfiguration still fails all tries.
+const NETWORK_DROP = /fetch failed|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|ENETUNREACH|EHOSTUNREACH|socket hang up|Could not reach component/;
 export function networkDropped(text) {
   return NETWORK_DROP.test(text);
 }

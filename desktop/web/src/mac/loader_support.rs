@@ -57,7 +57,9 @@ impl Slot {
 /// A call that can't be made. Carrying on would mean calling nothing, so the
 /// process stops with the reason in its log, as the wrapper's own loader does.
 fn missing(name: &CStr, why: &str) -> ! {
-    eprintln!(
+    use std::io::Write as _;
+    let _ = writeln!(
+        std::io::stderr(),
         "threadbear-web: {} was called {why}",
         name.to_string_lossy()
     );
@@ -95,7 +97,9 @@ pub unsafe extern "C" fn cef_load_library(path: *const c_char) -> c_int {
             // it's used before any.
             unsafe { CStr::from_ptr(why) }.to_string_lossy()
         };
-        eprintln!(
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
             "threadbear-web: couldn't load {}: {why}",
             // SAFETY: `path` isn't null, and the caller passes a
             // NUL-terminated C string that lives through this call.

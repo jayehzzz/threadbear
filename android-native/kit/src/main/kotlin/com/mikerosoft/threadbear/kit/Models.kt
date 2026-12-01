@@ -1,6 +1,7 @@
 package com.mikerosoft.threadbear.kit
 
 import java.time.Instant
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -440,6 +441,8 @@ data class PhoneMessage(
     val plan: Boolean = false,
     /** Why the runner sent its own message, in a few words (backend API 98): "Codex answered". */
     val wakeReason: String? = null,
+    /** The asks answered by this user message (backend API 89). */
+    val answers: List<AskAnswer>? = null,
 ) {
     companion object {
         fun read(o: JsonObject): PhoneMessage = PhoneMessage(
@@ -464,6 +467,7 @@ data class PhoneMessage(
             at = o.needDate("at"),
             plan = o.bool("plan") ?: false,
             wakeReason = o.str("wakeReason"),
+            answers = o.arr("answers")?.lossy { val a = it as JsonObject; AskAnswer(a.needStr("action"), a.needStr("answer")) },
         )
     }
 }
@@ -578,8 +582,6 @@ object BackendApi {
     const val NOTIFICATION_SETTING = 3
     /** From 16 phone:search looks through archived threads past the newest 100. */
     const val SEARCH = 16
-    /** From 19 agents file cards in the Pocket (phone:pocket). */
-    const val POCKET = 19
     /** From 56 runners have an order (phone:setRunnerOrder). */
     const val RUNNER_ORDER = 56
     /** A message or new thread can carry photos (phone:imageUploadUrl). */
@@ -610,7 +612,153 @@ object BackendApi {
     const val REVIEW_MARKS = 106
     /** From 107 the desktop-twin model picker (pools, usage, defaults, existing-thread settings). */
     const val MOBILE_PICKER = 107
+    /** From 114 a message or new thread can carry compressed or chunked videos (`videos`). */
+    const val VIDEOS = 114
+    /** From 116 starred models in the model picker sync through Convex (`phone:starredModels`, `phone:setStarredModels`). */
+    const val STARRED_MODELS = 116
+    /** From 118 cross-device user preferences sync through Convex (`phone:userPrefs`, `phone:setUserPrefs`). */
+    const val USER_PREFS = 118
 }
+
+/** Synced model-picker favourites (`phone:starredModels`, `phone:setStarredModels`, API 116). */
+data class StarredModelsSnapshot(val models: List<String>, val rev: Int) {
+    companion object {
+        fun read(o: JsonObject): StarredModelsSnapshot {
+            val models = o.arr("models")
+                ?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }
+                ?: throw BadRow("Missing models")
+            val rev = o.num("rev")?.wholeCount() ?: 1
+            return StarredModelsSnapshot(models, rev)
+        }
+    }
+}
+
+/** Wayne Sutton's bear accent colours (matching desktop `style::Accent`), synced via `userPrefs.accent`. */
+enum class AccentChoice(val wire: String, val title: String, val rgb: Long?) {
+    SYSTEM("system", "System Blue", null),
+    FUR("fur", "Fur", 0xFFD69454),
+    HONEY("honey", "Honey", 0xFFE0A33A),
+    BERRY("berry", "Berry", 0xFFC2414B),
+    ROSE("rose", "Rose", 0xFFD9668C),
+    PLUM("plum", "Plum", 0xFF8A5CC2),
+    SKY("sky", "Sky", 0xFF3E8ED0),
+    MOSS("moss", "Moss", 0xFF5E9B4F),
+    SLATE("slate", "Slate", 0xFF6B7280);
+
+    companion object {
+        fun fromName(name: String?): AccentChoice = entries.firstOrNull { it.wire == name } ?: SYSTEM
+    }
+}
+
+/** Last-used new-thread picker choices synced across Mac and phones (`userPrefs.lastPicker`, API 118). */
+data class LastPickerPrefs(
+    val poolId: String? = null,
+    val poolProviders: Map<String, String> = emptyMap(),
+    val models: Map<String, String> = emptyMap(),
+    val efforts: Map<String, String> = emptyMap(),
+) {
+    val isEmpty: Boolean
+        get() = poolId.isNullOrEmpty() && poolProviders.isEmpty() && models.isEmpty() && efforts.isEmpty()
+
+    fun toJson(): JsonObject = buildJsonObject {
+        poolId?.takeIf { it.isNotEmpty() }?.let { put("poolId", JsonPrimitive(it)) }
+        if (poolProviders.isNotEmpty()) put("poolProviders", JsonObject(poolProviders.mapValues { JsonPrimitive(it.value) }))
+        if (models.isNotEmpty()) put("models", JsonObject(models.mapValues { JsonPrimitive(it.value) }))
+        if (efforts.isNotEmpty()) put("efforts", JsonObject(efforts.mapValues { JsonPrimitive(it.value) }))
+    }
+
+    companion object {
+        private fun readMap(o: JsonObject, key: String): Map<String, String> =
+            o.obj(key)?.entries?.mapNotNull { (k, v) ->
+                val s = (v as? JsonPrimitive)?.takeIf { it.isString }?.content
+                if (k.isNotEmpty() && !s.isNullOrEmpty()) k to s else null
+            }?.toMap() ?: emptyMap()
+
+        fun read(o: JsonObject): LastPickerPrefs = LastPickerPrefs(
+            poolId = o.str("poolId")?.takeIf { it.isNotEmpty() },
+            poolProviders = readMap(o, "poolProviders"),
+            models = readMap(o, "models"),
+            efforts = readMap(o, "efforts"),
+        )
+    }
+}
+
+/** Partial update to cross-device user preferences (`phone:setUserPrefs`, API 118). */
+data class UserPrefsPatch(
+    val recentSlash: List<String>? = null,
+    val lastPicker: LastPickerPrefs? = null,
+    val accent: String? = null,
+    val dictationWords: List<String>? = null,
+) {
+    val isEmpty: Boolean
+        get() = recentSlash == null && lastPicker == null && accent == null && dictationWords == null
+
+    fun hasField(field: String): Boolean = when (field) {
+        "recentSlash" -> recentSlash != null
+        "lastPicker" -> lastPicker != null
+        "accent" -> accent != null
+        "dictationWords" -> dictationWords != null
+        else -> false
+    }
+
+    fun merge(other: UserPrefsPatch): UserPrefsPatch = UserPrefsPatch(
+        recentSlash = other.recentSlash ?: recentSlash,
+        lastPicker = other.lastPicker ?: lastPicker,
+        accent = other.accent ?: accent,
+        dictationWords = other.dictationWords ?: dictationWords,
+    )
+
+    fun fillMissing(baseline: UserPrefsPatch): UserPrefsPatch = UserPrefsPatch(
+        recentSlash = recentSlash ?: baseline.recentSlash,
+        lastPicker = lastPicker ?: baseline.lastPicker,
+        accent = accent ?: baseline.accent,
+        dictationWords = dictationWords ?: baseline.dictationWords,
+    )
+
+    fun withoutFieldsIn(other: UserPrefsPatch): UserPrefsPatch = UserPrefsPatch(
+        recentSlash = if (other.recentSlash == null) recentSlash else null,
+        lastPicker = if (other.lastPicker == null) lastPicker else null,
+        accent = if (other.accent == null) accent else null,
+        dictationWords = if (other.dictationWords == null) dictationWords else null,
+    )
+
+    fun toJson(): JsonObject = buildJsonObject {
+        recentSlash?.let { put("recentSlash", JsonArray(it.map(::JsonPrimitive))) }
+        lastPicker?.let { put("lastPicker", it.toJson()) }
+        accent?.let { put("accent", JsonPrimitive(it)) }
+        dictationWords?.let { put("dictationWords", JsonArray(it.map(::JsonPrimitive))) }
+    }
+}
+
+/** Cross-device user preferences snapshot (`phone:userPrefs`, `phone:setUserPrefs`, API 118). */
+data class UserPrefsSnapshot(
+    val recentSlash: List<String>? = null,
+    val lastPicker: LastPickerPrefs? = null,
+    val accent: String? = null,
+    val dictationWords: List<String>? = null,
+    val revs: Map<String, Int> = emptyMap(),
+) {
+    fun rev(field: String): Int = revs[field] ?: 0
+
+    companion object {
+        fun read(o: JsonObject): UserPrefsSnapshot {
+            val revs = o.obj("revs")?.entries?.mapNotNull { (k, v) ->
+                val n = (v as? JsonPrimitive)?.content?.toDoubleOrNull()?.wholeCount()
+                if (n != null && n > 0) k to n else null
+            }?.toMap() ?: emptyMap()
+            return UserPrefsSnapshot(
+                recentSlash = o.arr("recentSlash")?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content },
+                lastPicker = o.obj("lastPicker")?.let(LastPickerPrefs::read),
+                accent = o.str("accent"),
+                dictationWords = o.arr("dictationWords")?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content },
+                revs = revs,
+            )
+        }
+    }
+}
+
+/** One video queued with `phone:send` or `phone:create` (backend API 114). */
+data class PhoneVideoUpload(val chunks: List<String>, val name: String? = null)
 
 enum class CommandState { PENDING, TAKEN, DONE, FAILED }
 
@@ -733,6 +881,7 @@ data class WaitingSend(
     val text: String,
     val photos: Int = 0,
     val createdAt: Double,
+    val videos: Int? = null,
 ) {
     val id get() = commandId
     val canCancel get() = state == CommandState.PENDING
@@ -744,6 +893,7 @@ data class WaitingSend(
             text = o.needStr("text"),
             photos = o.num("photos")?.wholeCount() ?: 0,
             createdAt = o.needNum("createdAt"),
+            videos = o.num("videos")?.wholeCount()?.takeIf { it > 0 },
         )
     }
 }

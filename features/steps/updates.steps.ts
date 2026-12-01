@@ -93,6 +93,11 @@ When("the app's next version is waiting for a Mac to build it on", async functio
   await this.app.do({ cmd: 'updates', preview: 'waiting' });
 });
 
+// Made up with "cargo: command not found" as the line its log ends on.
+When("the app's last build from main failed", async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'updates', preview: 'failed' });
+});
+
 When("the app's next version is waiting for main to settle", async function (this: ThreadbearWorld) {
   await this.app.do({ cmd: 'updates', preview: 'settling' });
 });
@@ -208,6 +213,21 @@ Then('the update popover says {string}', async function (this: ThreadbearWorld, 
     await new Promise((done) => setTimeout(done, 200));
   }
   assert.fail(`the popover doesn't say "${line}": ${JSON.stringify(lines)}`);
+});
+
+When('I press {string} in the update popover', async function (this: ThreadbearWorld, tip: string) {
+  await this.app.do({ cmd: 'click', tipPrefix: tip });
+});
+
+// The popover closed by what was pressed in it, and the line it would say now.
+Then('the update popover has closed, saying {string}', async function (this: ThreadbearWorld, line: string) {
+  let lines: string[] = [];
+  for (let i = 0; i < 20; i += 1) {
+    lines = JSON.parse(okValue(await this.app.do({ cmd: 'updates' }))) as string[];
+    if (lines.includes(`popover: closed, ${line}`)) return;
+    await new Promise((done) => setTimeout(done, 200));
+  }
+  assert.fail(`the popover isn't closed saying "${line}": ${JSON.stringify(lines)}`);
 });
 
 When('the web runtime needs a security update', async function (this: ThreadbearWorld) {

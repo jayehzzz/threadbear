@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { recordTestInstall } from '../../src/updates/codex-integrity.ts';
 import { CodexCopies } from '../../src/updates/codex.ts';
 
 function copies(platform: NodeJS.Platform): { c: CodexCopies; dir: string } {
@@ -13,8 +14,9 @@ function copies(platform: NodeJS.Platform): { c: CodexCopies; dir: string } {
     const pkg = path.join(dir, v, 'node_modules', '@openai', 'codex');
     fs.mkdirSync(pkg, { recursive: true });
     fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ name: '@openai/codex', version: v }));
+    recordTestInstall(path.join(dir, v));
   }
-  const c = new CodexCopies({ dir, platform, npmPath: 'npm', exec: async () => ({ code: 0, stdout: '', stderr: '' }), env: {}, tmpDir: dir, now: () => 0 } as unknown as ConstructorParameters<typeof CodexCopies>[0]);
+  const c = new CodexCopies({ dir, platform, npmPath: 'npm', installArtifacts: async () => {}, exec: async () => ({ code: 0, stdout: '', stderr: '' }), env: {}, tmpDir: dir, now: () => 0 } as unknown as ConstructorParameters<typeof CodexCopies>[0]);
   return { c, dir };
 }
 
@@ -44,6 +46,9 @@ test('elsewhere current stays a link Codex starts through', { skip: process.plat
     assert.equal(fs.readlinkSync(path.join(dir, 'current')), '0.1.0');
     assert.equal(c.currentLink, path.join(dir, 'current'));
     assert.equal(c.currentVersion(), '0.1.0');
+    fs.rmSync(path.join(dir, 'current'));
+    fs.symlinkSync(path.join(dir, 'elsewhere', '0.1.0'), path.join(dir, 'current'));
+    assert.equal(c.currentVersion(), undefined, 'an outside pointer cannot borrow a valid local cache stamp');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -56,6 +61,7 @@ test("on Windows a version some program is running from isn't cleaned up, whatev
       const pkg = path.join(dir, v, 'node_modules', '@openai', 'codex');
       fs.mkdirSync(pkg, { recursive: true });
       fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ name: '@openai/codex', version: v }));
+    recordTestInstall(path.join(dir, v));
     }
     c.activate('0.4.0');
     const running = `${path.join(dir, '0.1.0').toUpperCase()}${path.sep}node_modules\\x\\codex.exe app-server\r\n`;
@@ -67,18 +73,26 @@ test("on Windows a version some program is running from isn't cleaned up, whatev
   }
 });
 
-test("npm's install gets the inherited PATH however Windows spells it, after the runner's Node", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-codex-path-'));
+test('managed Codex ignores an old current cache without authenticated artifacts', () => {
+  const { c, dir } = copies('win32');
   try {
-    let seen: NodeJS.ProcessEnv | undefined;
-    const c = new CodexCopies({ dir, npmPath: path.join(path.dirname(process.execPath), 'npm'), exec: async (_f: string, _a: string[], o: { env?: NodeJS.ProcessEnv }) => ((seen = o.env), { code: 1, stdout: '', stderr: '' }), env: { Path: 'C:\\Git\\cmd', OTHER: '1' }, tmpDir: dir, now: () => 0 } as unknown as ConstructorParameters<typeof CodexCopies>[0]);
-    await (c as unknown as { install(v: string): Promise<unknown> }).install('0.1.0').catch(() => {});
-    assert.ok(seen, 'npm ran');
-    assert.deepEqual(Object.keys(seen!).filter((k) => k.toUpperCase() === 'PATH'), ['PATH']);
-    assert.equal(seen!.PATH, `${path.dirname(process.execPath)}${path.delimiter}C:\\Git\\cmd`);
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+    c.activate('0.1.0');
+    fs.rmSync(path.join(dir, '0.1.0', 'test-install.json'));
+    assert.equal(c.currentVersion(), undefined);
+    assert.equal(c.has('0.1.0'), false);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a pinned Codex version cached before archives were kept, or with a signed stamp, is not trusted', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-codex-old-'));
+  try {
+    const pkg = path.join(dir, '0.164.0', 'node_modules', '@openai', 'codex');
+    fs.mkdirSync(pkg, { recursive: true });
+    fs.writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ name: '@openai/codex', version: '0.164.0' }));
+    fs.writeFileSync(path.join(dir, '0.164.0', 'verified-artifacts.json'), '{"manifest":{},"proof":"' + '0'.repeat(64) + '"}');
+    const c = new CodexCopies({ dir, platform: 'darwin', arch: 'arm64', npmPath: 'npm', exec: async () => ({ code: 0, stdout: '', stderr: '' }), env: {}, tmpDir: dir, now: () => 0 } as unknown as ConstructorParameters<typeof CodexCopies>[0]);
+    assert.equal(c.has('0.164.0'), false, 'it downloads again from the pinned archives');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("a codexPath that's npm's codex.cmd starts the package beside it", async () => {

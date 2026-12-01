@@ -23,7 +23,9 @@ pub fn run() -> i32 {
     };
     let loader = LibraryLoader::new(&exe, true);
     if !loader.load() {
-        eprintln!(
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
             "threadbear-web-helper: couldn't load the web runtime beside {}",
             exe.display()
         );

@@ -7,7 +7,8 @@
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
-    reason = "a test: a panic is its failure, with the line"
+    clippy::print_stdout,
+    reason = "a benchmark test: it prints timings and a panic is its failure, with the line"
 )]
 use serde_json::{json, Value};
 use std::collections::HashMap;

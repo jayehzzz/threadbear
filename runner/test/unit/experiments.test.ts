@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { EXPERIMENTS, EXPERIMENTS_DIR, experimentOn, parseExperiment } from '../../src/experiments.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 test('experiments: each has a unique id, a landing date, a title and the schedule that asks about it', () => {
   const ids = new Set<string>();

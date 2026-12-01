@@ -8,6 +8,8 @@ struct ModelPickerSheet: View {
     let context: ModelPickerContext
     var now: Date = .now
     var initiallyExpandedLogin = false
+    var starredModels: [String] = []
+    var onToggleStar: ((_ provider: String, _ id: String) -> Void)? = nil
     var onPickModel: (_ row: PickerModelRow, _ column: String, _ provider: String) -> Void
     var onPickEffort: (_ level: String) -> Void
     var onPickLogin: (_ accountId: String?, _ column: String) -> Void
@@ -29,11 +31,21 @@ struct ModelPickerSheet: View {
     }
 
     private var activeProvider: String? {
-        context.resolvePickerProvider(for: activeColumn, picked: selectedProvider)
+        context.resolvePickerProvider(for: activeColumn, picked: selectedProvider, starred: starredModels)
+    }
+
+    private var starredRows: [StarredModelRow] {
+        context.starredRows(for: activeColumn, starred: starredModels)
+    }
+
+    private var onStarredTab: Bool {
+        !isSearching && activeProvider == ModelPicker.starredProvider
     }
 
     private var sections: [PickerModelSection] {
-        context.sections(for: activeColumn, provider: activeProvider, query: query)
+        if onStarredTab { return [] }
+        let filterProvider = activeProvider == ModelPicker.starredProvider ? nil : activeProvider
+        return context.sections(for: activeColumn, provider: filterProvider, query: query)
     }
 
     private var isSearching: Bool {
@@ -85,7 +97,9 @@ struct ModelPickerSheet: View {
                     Button {
                         selectedPool = tab.id
                         let nextProviders = context.pickerProviders(for: tab.id)
-                        if let current = selectedProvider, !nextProviders.contains(current) {
+                        if let current = selectedProvider,
+                           current != ModelPicker.starredProvider,
+                           !nextProviders.contains(current) {
                             selectedProvider = nextProviders.first
                         }
                         UISelectionFeedbackGenerator().selectionChanged()
@@ -134,8 +148,40 @@ struct ModelPickerSheet: View {
     // MARK: - Provider Bar
 
     private var providerBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        let starOn = activeProvider == ModelPicker.starredProvider && !isSearching
+        let starLit = starOn || !starredRows.isEmpty
+        return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
+                Button {
+                    selectedProvider = ModelPicker.starredProvider
+                    if isSearching { query = "" }
+                    UISelectionFeedbackGenerator().selectionChanged()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: starLit ? "star.fill" : "star")
+                            .font(.subheadline)
+                            .foregroundStyle(starLit ? starColor : mutedText)
+                        Text("Starred")
+                            .font(.subheadline.weight(starOn ? .semibold : .regular))
+                            .foregroundStyle(starOn ? primaryText : mutedText)
+                    }
+                    .padding(.horizontal, 13)
+                    .frame(minHeight: 36)
+                    .background(
+                        starOn ? starColor.opacity(colorScheme == .dark ? 0.18 : 0.15) : pillBackground(isOn: false),
+                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    )
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(starOn ? .isSelected : [])
+
+                Rectangle()
+                    .fill(Color.primary.opacity(0.12))
+                    .frame(width: 1, height: 20)
+                    .padding(.horizontal, 1)
+
                 ForEach(providers, id: \.self) { provider in
                     let isOn = activeProvider == provider && !isSearching
                     Button {
@@ -206,7 +252,21 @@ struct ModelPickerSheet: View {
     private var modelList: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
-                if sections.isEmpty {
+                if onStarredTab {
+                    if starredRows.isEmpty {
+                        Text("No starred models here yet. Pick a provider above and tap the star on any model.")
+                            .font(.subheadline)
+                            .foregroundStyle(faintText)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: .infinity)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 28)
+                    } else {
+                        ForEach(starredRows) { item in
+                            modelRow(item.row, provider: item.provider, showProviderInSubtitle: true)
+                        }
+                    }
+                } else if sections.isEmpty {
                     Text(isSearching ? "No matching models" : "No models available")
                         .font(.body)
                         .foregroundStyle(faintText)
@@ -247,65 +307,95 @@ struct ModelPickerSheet: View {
             .padding(.bottom, 4)
     }
 
-    private func modelRow(_ row: PickerModelRow, provider: String) -> some View {
-        Button {
-            UISelectionFeedbackGenerator().selectionChanged()
-            onPickModel(row, activeColumn, provider)
-            dismiss()
-        } label: {
-            HStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(Color.primary.opacity(row.isSelected ? (colorScheme == .dark ? 0.13 : 0.11) : (colorScheme == .dark ? 0.07 : 0.06)))
-                    ProviderMark(provider: provider, size: 18)
-                        .foregroundStyle(row.isSelected ? primaryText : secondaryText)
-                }
-                .frame(width: 36, height: 36)
-                .opacity(row.isOlder && !row.isSelected ? 0.55 : 1)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(row.title)
-                        .font(.body.weight(row.isOlder && !row.isSelected ? .medium : .semibold))
-                        .foregroundStyle(row.isOlder && !row.isSelected ? secondaryText : primaryText)
-                        .lineLimit(1)
-                    if let subtitle = row.subtitle {
-                        Text(subtitle)
-                            .font(.subheadline)
-                            .foregroundStyle(mutedText)
-                            .lineLimit(1)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                if row.isDefault || row.isSelected {
-                    HStack(spacing: 7) {
-                        if row.isDefault {
-                            Image(systemName: "star.fill")
-                                .font(.footnote)
-                                .foregroundStyle(faintText)
-                                .accessibilityLabel("Default")
-                        }
-                        if row.isSelected {
-                            Image(systemName: "checkmark")
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(Color.accentColor)
-                        }
-                    }
-                }
+    private func modelRow(_ row: PickerModelRow, provider: String, showProviderInSubtitle: Bool = false) -> some View {
+        let isStarred = ModelPicker.isStarred(starredModels, provider: provider, id: row.id)
+        let providerName = ModelPicker.providerTitle(provider)
+        let subtitle: String? = {
+            let trimmed = row.subtitle?.isEmpty == false ? row.subtitle : nil
+            if showProviderInSubtitle {
+                if let trimmed { return "\(providerName) · \(trimmed)" }
+                return providerName
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 9)
-            .frame(minHeight: 58)
-            .background(
-                row.isSelected
-                    ? Color.primary.opacity(colorScheme == .dark ? 0.095 : 0.08)
-                    : Color.clear,
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-            )
-            .contentShape(Rectangle())
+            return trimmed
+        }()
+        return HStack(spacing: 4) {
+            Button {
+                UISelectionFeedbackGenerator().selectionChanged()
+                onPickModel(row, activeColumn, provider)
+                dismiss()
+            } label: {
+                HStack(spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(Color.primary.opacity(row.isSelected ? (colorScheme == .dark ? 0.13 : 0.11) : (colorScheme == .dark ? 0.07 : 0.06)))
+                        ProviderMark(provider: provider, size: 18)
+                            .foregroundStyle(row.isSelected ? primaryText : secondaryText)
+                    }
+                    .frame(width: 36, height: 36)
+                    .opacity(row.isOlder && !row.isSelected ? 0.55 : 1)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(row.title)
+                            .font(.body.weight(row.isOlder && !row.isSelected ? .medium : .semibold))
+                            .foregroundStyle(row.isOlder && !row.isSelected ? secondaryText : primaryText)
+                            .lineLimit(1)
+                        if let subtitle {
+                            Text(subtitle)
+                                .font(.subheadline)
+                                .foregroundStyle(mutedText)
+                                .lineLimit(1)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if row.isDefault || row.isSelected {
+                        HStack(spacing: 7) {
+                            if row.isDefault {
+                                Text("Default")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(faintText)
+                            }
+                            if row.isSelected {
+                                Image(systemName: "checkmark")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                        }
+                    }
+                }
+                .padding(.leading, 10)
+                .padding(.trailing, onToggleStar == nil ? 10 : 4)
+                .padding(.vertical, 9)
+                .frame(minHeight: 58)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(row.isSelected ? .isSelected : [])
+
+            if let onToggleStar {
+                Button {
+                    if selectedProvider == nil {
+                        selectedProvider = activeProvider
+                    }
+                    UISelectionFeedbackGenerator().selectionChanged()
+                    onToggleStar(provider, row.id)
+                } label: {
+                    Image(systemName: isStarred ? "star.fill" : "star")
+                        .font(.subheadline)
+                        .foregroundStyle(isStarred ? starColor : faintText)
+                        .frame(width: 40, height: 48)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isStarred ? "Remove \(row.title) from Starred" : "Star \(row.title)")
+            }
         }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(row.isSelected ? .isSelected : [])
+        .background(
+            row.isSelected
+                ? Color.primary.opacity(colorScheme == .dark ? 0.095 : 0.08)
+                : Color.clear,
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
     }
 
     // MARK: - Effort Bar
@@ -358,7 +448,8 @@ struct ModelPickerSheet: View {
 
     private var loginFooter: some View {
         let line = context.loginLine
-        let rows = context.loginRows(for: activeColumn, provider: activeProvider, now: now)
+        let loginProvider = activeProvider == ModelPicker.starredProvider ? nil : activeProvider
+        let rows = context.loginRows(for: activeColumn, provider: loginProvider, now: now)
         return VStack(spacing: 0) {
             Button {
                 withAnimation(.snappy(duration: 0.22)) {
@@ -529,5 +620,11 @@ struct ModelPickerSheet: View {
 
     private var faintText: Color {
         colorScheme == .dark ? Color.white.opacity(0.38) : .secondary.opacity(0.72)
+    }
+
+    private var starColor: Color {
+        colorScheme == .dark
+            ? Color(red: 0.86, green: 0.70, blue: 0.33)
+            : Color(red: 0.72, green: 0.54, blue: 0.12)
     }
 }

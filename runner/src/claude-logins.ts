@@ -1,5 +1,4 @@
-// runner.json's claudeLogins (the claudeLogins experiment,
-// src/experiments/claudeLogins.md): Claude config folders someone already
+// runner.json's claudeLogins: Claude config folders someone already
 // signs in to by hand, such as ~/.claude-personal, run as logins of their own
 // without moving them into the accounts folder.
 //

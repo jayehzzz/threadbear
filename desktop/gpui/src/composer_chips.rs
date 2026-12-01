@@ -20,8 +20,8 @@ use serde_json::json;
 use threadbear_core::composer::{effort_porridge, effort_title, ContextMeter};
 use threadbear_core::inbox::ThreadSummary;
 use threadbear_core::logins::{
-    permission_help, permission_title, ChipSettings, PickerRow, PickerSection, RunnerLogins,
-    UNPOOLED_COLUMN,
+    is_model_starred, permission_help, permission_title, toggle_starred_model, ChipSettings,
+    PickerRow, PickerSection, RunnerLogins, StarredPickerRow, STARRED_PROVIDER, UNPOOLED_COLUMN,
 };
 
 /// What a chip row needs to know, read when it's drawn.
@@ -333,17 +333,12 @@ impl Composer {
         if column == provider {
             return self.set_model(model, cx);
         }
-        if let Some(account) = data
-            .logins
-            .accounts
-            .iter()
-            .find(|a| a.provider_id() == column)
-        {
+        if let Some((account_id, model)) = unpooled_provider_switch(row, column, &data.logins) {
             let (id, guess_id, guess_provider, guess_model) = (
-                account.id.clone(),
-                account.id.clone(),
+                account_id.clone(),
+                account_id,
                 column.to_owned(),
-                model.clone(),
+                Some(model.clone()),
             );
             self.change_thread(
                 move |t| {
@@ -1312,7 +1307,7 @@ impl Composer {
         let picker = cx.new(|cx| {
             let mut p = ModelPickerView::new(composer, window, cx);
             p.from_limit = true;
-            p.login_open = true;
+            p.login_expanded = true;
             p
         });
         self.limit_picker = Some(picker.clone());
@@ -1806,8 +1801,10 @@ pub(crate) struct ModelPickerView {
     pool: Option<String>,
     /// Selected provider id in the left rail, None for the thread's own / first.
     provider: Option<String>,
-    /// The Login line's list is open.
-    login_open: bool,
+    /// The inline login pills are expanded beyond the first row (`+N` clicked).
+    login_expanded: bool,
+    /// Scroll state for the left provider rail when a pool has many providers.
+    rail_scroll: ScrollHandle,
     /// Opened by the limit box's Continue now: a move it makes carries on
     /// at once (`Composer::carry_on_pick`).
     from_limit: bool,
@@ -1819,10 +1816,12 @@ struct PickerListing {
     pool: String,
     /// Providers shown down the left rail.
     providers: Vec<String>,
-    /// Active provider in the left rail, if any.
+    /// Active provider in the left rail (`STARRED_PROVIDER` for Starred), if any.
     active_provider: Option<String>,
     /// Model sections shown in the list, older rows sorted last in each.
     sections: Vec<PickerSection>,
+    /// Starred models available in `pool`, in the order the user starred them.
+    starred_rows: Vec<StarredPickerRow>,
 }
 
 impl ModelPickerView {
@@ -1844,14 +1843,15 @@ impl ModelPickerView {
             search,
             pool: None,
             provider: None,
-            login_open: false,
+            login_expanded: false,
+            rail_scroll: ScrollHandle::new(),
             from_limit: false,
             _subs: vec![sub],
         }
     }
 
     /// The limit box's Continue now opening it: on `target`'s pool and
-    /// provider (the login with most room), its Login list open.
+    /// provider (the login with most room), its login pills expanded.
     /// `carry_on`: the thread has a stopped turn to carry on
     /// (`LimitAdvice::carry_on`).
     pub(crate) fn open_for_limit(
@@ -1863,7 +1863,43 @@ impl ModelPickerView {
         self.from_limit = carry_on;
         self.pool = target.pool;
         self.provider = target.provider;
-        self.login_open = true;
+        self.login_expanded = true;
+        cx.notify();
+    }
+
+    fn starred_models(&self, cx: &App) -> Vec<String> {
+        self.composer
+            .upgrade()
+            .and_then(|c| c.read(cx).app.upgrade())
+            .map(|a| a.read(cx).new_thread.prefs.starred_models.clone())
+            .unwrap_or_default()
+    }
+
+    fn toggle_star(
+        &mut self,
+        current_tab: Option<String>,
+        provider: String,
+        id: String,
+        cx: &mut Context<Self>,
+    ) {
+        // Keep the user on the tab they're looking at: starring or unstarring
+        // the current model must not jump the picker to or from Starred.
+        if self.provider.is_none() {
+            self.provider = current_tab;
+        }
+        if let Some(app) = self
+            .composer
+            .upgrade()
+            .and_then(|c| c.read(cx).app.upgrade())
+        {
+            app.update(cx, |app, cx| {
+                let before = app.new_thread.prefs.starred_models.clone();
+                toggle_starred_model(&mut app.new_thread.prefs.starred_models, &provider, &id);
+                crate::prefs::save(&app.new_thread.prefs);
+                app.save_starred_models(before, cx);
+                cx.notify();
+            });
+        }
         cx.notify();
     }
 
@@ -1877,17 +1913,34 @@ impl ModelPickerView {
             String::new()
         };
         let providers = settings.picker_providers(&pool);
-        let active_provider = settings.resolve_picker_provider(&pool, self.provider.as_deref());
+        let starred = self.starred_models(cx);
+        let active_provider = settings.resolve_picker_provider_with_starred(
+            &pool,
+            self.provider.as_deref(),
+            &starred,
+        );
+        let starred_rows = settings.starred_rows(&pool, &starred);
         let query = self.search.read(cx).value().to_string();
-        let mut sections = settings.sections_for(&pool, active_provider.as_deref(), &query);
-        for section in &mut sections {
-            section.rows.sort_by_key(|r| r.is_older);
-        }
+        let on_starred =
+            query.trim().is_empty() && active_provider.as_deref() == Some(STARRED_PROVIDER);
+        let sections = if on_starred {
+            Vec::new()
+        } else {
+            let filter_provider = active_provider
+                .as_deref()
+                .filter(|p| *p != STARRED_PROVIDER);
+            let mut sections = settings.sections_for(&pool, filter_provider, &query);
+            for section in &mut sections {
+                section.rows.sort_by_key(|r| r.is_older);
+            }
+            sections
+        };
         Some(PickerListing {
             pool,
             providers,
             active_provider,
             sections,
+            starred_rows,
         })
     }
 
@@ -1902,11 +1955,22 @@ impl ModelPickerView {
         let Some(listing) = self.listed(&data, cx) else {
             return;
         };
-        let Some((provider, first)) = listing
+        let picked = listing
             .sections
             .into_iter()
             .find_map(|s| s.rows.into_iter().next().map(|r| (s.provider, r)))
-        else {
+            .or_else(|| {
+                (listing.active_provider.as_deref() == Some(STARRED_PROVIDER))
+                    .then(|| {
+                        listing
+                            .starred_rows
+                            .into_iter()
+                            .next()
+                            .map(|item| (item.provider, item.row))
+                    })
+                    .flatten()
+            });
+        let Some((provider, first)) = picked else {
             return;
         };
         let column = if pools {
@@ -1916,7 +1980,7 @@ impl ModelPickerView {
         };
         self.pool = None;
         self.provider = None;
-        self.login_open = false;
+        self.login_expanded = false;
         pick_on(&composer, self.from_limit, cx, |c, cx| {
             c.pick_model(&first, &column, &provider, &data, cx)
         });
@@ -1945,16 +2009,22 @@ impl Render for ModelPickerView {
             &data,
             &listing.providers,
             listing.active_provider.as_deref(),
+            !listing.starred_rows.is_empty(),
             cx,
         );
         let list = self.render_model_list(&data, &listing, &query, cx);
         let effort = (!levels.is_empty()).then(|| self.render_effort_bar(levels, chosen, cx));
-        // With pools, "Login: Auto (gmail for now)" under the effort levels,
-        // opening in place to pin the thread to one of the pool's logins
-        // (threadbear_core::login_picker, "The model picker's Login line").
-        let login = pools.then(|| {
-            self.render_login_footer(&data, &listing.pool, listing.active_provider.as_deref(), cx)
-        });
+        // With pools, flat inline login pills (Option C3) under the effort bar,
+        // hidden when a single login is on Auto with no actionable resets.
+        let login = if pools {
+            let login_provider = listing
+                .active_provider
+                .as_deref()
+                .filter(|p| *p != STARRED_PROVIDER);
+            self.render_login_footer(&data, &listing.pool, login_provider, cx)
+        } else {
+            None
+        };
         let right = v_flex()
             .flex_1()
             .min_w_0()
@@ -1982,6 +2052,7 @@ impl Render for ModelPickerView {
             .child(
                 div()
                     .id("picker-list")
+                    .flex_1()
                     .max_h(px(320.))
                     .overflow_y_scroll()
                     .child(list),
@@ -1999,8 +2070,12 @@ impl Render for ModelPickerView {
                     .child(l)
             }));
         // Stretched, so the provider rail and divider run down the full body
-        // beside the list, search, effort and login footer.
+        // beside the list, search, effort and login footer. Cap the floor at
+        // five providers so small pools stay compact while larger pools (e.g.
+        // ten providers) scroll inside the rail instead of stretching taller.
+        let rail_floor = 56. + (listing.providers.len().min(5) as f32) * 37.;
         let body = h_flex()
+            .min_h(px(rail_floor))
             .items_stretch()
             .child(rail)
             .child(div().w(px(1.)).bg(style::hairline(cx)))
@@ -2018,8 +2093,8 @@ impl Render for ModelPickerView {
 }
 
 impl ModelPickerView {
-    /// Top pool strip: each pool's title with its login count and best room
-    /// ("Main  7 · 100%"), plus a divider and "No pool" tab whenever at least
+    /// Top pool strip: plain pool names (counts and room percentages stay in
+    /// the hover tooltip), plus a divider and "No pool" tab whenever at least
     /// one login isn't in any pool, wrapping cleanly when there are several.
     fn render_pool_strip(
         &self,
@@ -2028,23 +2103,12 @@ impl ModelPickerView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let this = cx.entity().downgrade();
-        let (fg, secondary, faint) = (
-            cx.theme().foreground,
-            cx.theme().muted_foreground,
-            style::faint_text(cx),
-        );
-        let (warn, danger) = (style::needs_you(cx), cx.theme().danger);
+        let (fg, secondary) = (cx.theme().foreground, cx.theme().muted_foreground);
         let (active_fill, hover_fill) = (
             style::primary_opacity(cx, 0.11),
             style::primary_opacity(cx, 0.06),
         );
-        let sub_color = move |badge: Option<ChipBadge>, active: bool| match badge {
-            Some(b) if b.is_stop() => danger,
-            Some(ChipBadge::Low(_)) => warn,
-            _ if active => secondary,
-            _ => faint,
-        };
-        let format_sub = |count: usize, best: Option<f64>| match best {
+        let format_tip_sub = |count: usize, best: Option<f64>| match best {
             Some(best) => format!(
                 "{count} \u{00B7} {}",
                 threadbear_core::new_thread::percent(best)
@@ -2071,11 +2135,10 @@ impl ModelPickerView {
                 let title = p.title.clone();
                 let logins =
                     threadbear_core::new_thread::pool_logins(p, &data.logins.accounts, None);
-                let subtitle = format_sub(
+                let tip_sub = format_tip_sub(
                     logins.len(),
                     threadbear_core::new_thread::best_room_of(&logins),
                 );
-                let badge = threadbear_core::new_thread::group_chip_badge(&logins);
                 let pool_providers =
                     threadbear_core::new_thread::pool_providers(p, &data.logins.accounts);
                 let this = this.clone();
@@ -2085,22 +2148,21 @@ impl ModelPickerView {
                     .role(Role::Button)
                     .aria_label(SharedString::from(format!("Pool: {title}")))
                     .items_center()
-                    .gap(px(6.))
                     .px(px(10.))
                     .py(px(5.))
                     .rounded(px(7.))
                     .cursor_pointer()
                     .when(active, |s| s.bg(active_fill))
                     .when(!active, |s| s.hover(move |s| s.bg(hover_fill)))
-                    .tip(format!("{title}: {subtitle}"))
+                    .tip(format!("{title}: {tip_sub}"))
                     .on_click(move |_, _, cx| {
                         if let Some(this) = this.upgrade() {
                             this.update(cx, |this, cx| {
                                 this.pool = Some(pool_id.clone());
-                                let keep = this
-                                    .provider
-                                    .as_deref()
-                                    .is_some_and(|p| pool_providers.iter().any(|x| x == p));
+                                this.login_expanded = false;
+                                let keep = this.provider.as_deref().is_some_and(|p| {
+                                    p == STARRED_PROVIDER || pool_providers.iter().any(|x| x == p)
+                                });
                                 if !keep {
                                     this.provider = None;
                                 }
@@ -2117,20 +2179,13 @@ impl ModelPickerView {
                             .text_color(if active { fg } else { secondary })
                             .child(title),
                     )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(sub_color(badge, active))
-                            .child(subtitle),
-                    )
             }));
         if !unpooled.is_empty() {
             let active = active_pool == UNPOOLED_COLUMN;
-            let subtitle = format_sub(
+            let tip_sub = format_tip_sub(
                 unpooled.len(),
                 threadbear_core::new_thread::best_room_of(&unpooled),
             );
-            let badge = threadbear_core::new_thread::group_chip_badge(&unpooled);
             let providers = threadbear_core::new_thread::unpooled_providers(
                 &data.logins.pools,
                 &data.logins.accounts,
@@ -2151,22 +2206,21 @@ impl ModelPickerView {
                         .role(Role::Button)
                         .aria_label(SharedString::from("Pool: No pool"))
                         .items_center()
-                        .gap(px(6.))
                         .px(px(10.))
                         .py(px(5.))
                         .rounded(px(7.))
                         .cursor_pointer()
                         .when(active, |s| s.bg(active_fill))
                         .when(!active, |s| s.hover(move |s| s.bg(hover_fill)))
-                        .tip(format!("Not in a pool: {subtitle}"))
+                        .tip(format!("Not in a pool: {tip_sub}"))
                         .on_click(move |_, _, cx| {
                             if let Some(this) = this.upgrade() {
                                 this.update(cx, |this, cx| {
                                     this.pool = Some(UNPOOLED_COLUMN.to_owned());
-                                    let keep = this
-                                        .provider
-                                        .as_deref()
-                                        .is_some_and(|p| providers.iter().any(|x| x == p));
+                                    this.login_expanded = false;
+                                    let keep = this.provider.as_deref().is_some_and(|p| {
+                                        p == STARRED_PROVIDER || providers.iter().any(|x| x == p)
+                                    });
                                     if !keep {
                                         this.provider = None;
                                     }
@@ -2180,25 +2234,22 @@ impl ModelPickerView {
                                 .when(active, |s| s.font_weight(FontWeight::SEMIBOLD))
                                 .text_color(if active { fg } else { secondary })
                                 .child("No pool"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(sub_color(badge, active))
-                                .child(subtitle),
                         ),
                 );
         }
         strip.into_any_element()
     }
 
-    /// Left icon rail for the providers in the chosen pool (or on the runner
-    /// when pools aren't in use).
+    /// Left icon rail: Starred tab pinned at the top, divider, then a bounded
+    /// scrollable list of the providers in the chosen pool (or on the runner
+    /// when pools aren't in use) so pools with many providers never stretch the
+    /// popover vertically.
     fn render_provider_rail(
         &self,
         data: &ChipData,
         providers: &[String],
         active_provider: Option<&str>,
+        has_starred: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let this = cx.entity().downgrade();
@@ -2207,51 +2258,146 @@ impl ModelPickerView {
             style::primary_opacity(cx, 0.11),
             style::primary_opacity(cx, 0.06),
         );
+        let star_color = style::recommended_star(cx);
+        let star_active = active_provider == Some(STARRED_PROVIDER);
+        let star_lit = star_active || has_starred;
+        let this_star = this.clone();
+        let star_btn = div()
+            .id("picker-provider-starred")
+            .test_support()
+            .role(Role::Button)
+            .aria_label(SharedString::from("Provider: Starred"))
+            .size(px(32.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(7.))
+            .cursor_pointer()
+            .when(star_active, |s| s.bg(star_color.opacity(0.16)))
+            .when(!star_active, |s| s.hover(move |s| s.bg(hover_fill)))
+            .tip("Starred models")
+            .on_click(move |_, window, cx| {
+                if let Some(this) = this_star.upgrade() {
+                    this.update(cx, |this, cx| {
+                        this.provider = Some(STARRED_PROVIDER.to_owned());
+                        this.login_expanded = false;
+                        if !this.search.read(cx).value().is_empty() {
+                            this.search
+                                .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .child(
+                crate::icons::symbol(if star_lit { "star.fill" } else { "star" })
+                    .with_size(px(15.))
+                    .text_color(if star_lit { star_color } else { secondary }),
+            );
+        let rail_bg = cx.theme().popover;
+        let max_y = f32::from(self.rail_scroll.max_offset().y);
+        let cur_y = -f32::from(self.rail_scroll.offset().y);
+        let has_more_below = providers.len() > 5 && (max_y <= 0. || cur_y < max_y - 2.);
+        let provider_scroll = div()
+            .relative()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .overflow_hidden()
+            .child(
+                v_flex()
+                    .id("picker-provider-rail-scroll")
+                    .absolute()
+                    .inset_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.rail_scroll)
+                    .items_center()
+                    .gap(px(5.))
+                    .pt(px(3.))
+                    .pb(px(if providers.len() > 5 { 22. } else { 7. }))
+                    .children(providers.iter().enumerate().map(|(i, provider)| {
+                        let active = active_provider == Some(provider.as_str());
+                        let title = data.logins.provider_title(provider);
+                        let color = if active { fg } else { secondary };
+                        let provider_id = provider.clone();
+                        let this = this.clone();
+                        div()
+                            .id(("picker-provider", i))
+                            .test_support()
+                            .role(Role::Button)
+                            .aria_label(SharedString::from(format!("Provider: {title}")))
+                            .size(px(32.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(7.))
+                            .cursor_pointer()
+                            .when(active, |s| s.bg(active_fill))
+                            .when(!active, |s| s.hover(move |s| s.bg(hover_fill)))
+                            .tip(title)
+                            .on_click(move |_, window, cx| {
+                                if let Some(this) = this.upgrade() {
+                                    this.update(cx, |this, cx| {
+                                        this.provider = Some(provider_id.clone());
+                                        this.login_expanded = false;
+                                        if !this.search.read(cx).value().is_empty() {
+                                            this.search.update(cx, |s, cx| {
+                                                s.set_value(String::new(), window, cx)
+                                            });
+                                        }
+                                        cx.notify();
+                                    });
+                                }
+                            })
+                            .child(
+                                crate::icons::provider_mark(provider)
+                                    .with_size(px(16.))
+                                    .text_color(color),
+                            )
+                    })),
+            )
+            .when(has_more_below, |s| {
+                s.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(px(32.))
+                        .flex()
+                        .items_end()
+                        .justify_center()
+                        .pb(px(4.))
+                        .bg(linear_gradient(
+                            180.,
+                            linear_color_stop(rail_bg.opacity(0.), 0.),
+                            linear_color_stop(rail_bg, 0.72),
+                        ))
+                        .child(
+                            Icon::from(IconName::ChevronDown)
+                                .with_size(px(10.))
+                                .text_color(secondary.opacity(0.75)),
+                        ),
+                )
+            });
         v_flex()
             .w(px(46.))
             .flex_shrink_0()
-            .py(px(7.))
+            .pt(px(7.))
             .items_center()
             .gap(px(5.))
             .bg(style::primary_opacity(cx, 0.025))
-            .children(providers.iter().enumerate().map(|(i, provider)| {
-                let active = active_provider == Some(provider.as_str());
-                let title = data.logins.provider_title(provider);
-                let color = if active { fg } else { secondary };
-                let provider_id = provider.clone();
-                let this = this.clone();
+            .child(star_btn)
+            .child(
                 div()
-                    .id(("picker-provider", i))
-                    .test_support()
-                    .role(Role::Button)
-                    .aria_label(SharedString::from(format!("Provider: {title}")))
-                    .size(px(32.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(7.))
-                    .cursor_pointer()
-                    .when(active, |s| s.bg(active_fill))
-                    .when(!active, |s| s.hover(move |s| s.bg(hover_fill)))
-                    .tip(title)
-                    .on_click(move |_, window, cx| {
-                        if let Some(this) = this.upgrade() {
-                            this.update(cx, |this, cx| {
-                                this.provider = Some(provider_id.clone());
-                                if !this.search.read(cx).value().is_empty() {
-                                    this.search
-                                        .update(cx, |s, cx| s.set_value(String::new(), window, cx));
-                                }
-                                cx.notify();
-                            });
-                        }
-                    })
-                    .child(
-                        crate::icons::provider_mark(provider)
-                            .with_size(px(16.))
-                            .text_color(color),
-                    )
-            }))
+                    .w(px(22.))
+                    .h(px(1.))
+                    .my(px(2.))
+                    .bg(style::hairline(cx)),
+            )
+            .child(provider_scroll)
             .into_any_element()
     }
 
@@ -2263,33 +2409,62 @@ impl ModelPickerView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pools = data.settings().is_some_and(|s| s.uses_pools());
+        let starred = self.starred_models(cx);
         let this = cx.entity().downgrade();
         let carry_on = self.from_limit;
-        let row_view = |row: PickerRow, provider: &str, cx: &App| {
+        let current_tab = listing.active_provider.clone();
+        let row_view = |row: PickerRow,
+                        provider: &str,
+                        show_provider_sub: bool,
+                        is_starred: bool,
+                        cx: &App| {
             let composer = self.composer.clone();
-            let this = this.clone();
+            let this_pick = this.clone();
+            let this_star = this.clone();
             let column = if pools {
                 listing.pool.clone()
             } else {
                 provider.to_owned()
             };
-            let (data, picked, section) =
+            let (data_snap, picked, section) =
                 (self.chip_snapshot(cx), row.clone(), provider.to_owned());
-            model_row(row, provider, cx, move |window, cx| {
-                if let Some(this) = this.upgrade() {
-                    this.update(cx, |this, _| {
-                        this.pool = None;
-                        this.provider = None;
-                        this.login_open = false;
-                    });
-                }
-                if let Some(c) = composer.upgrade() {
-                    pick_on(&c, carry_on, cx, |c, cx| {
-                        c.pick_model(&picked, &column, &section, &data, cx)
-                    });
-                }
-                window.dispatch_action(Box::new(gpui_kit::base::actions::Cancel), cx);
-            })
+            let (star_tab, star_provider, star_id) =
+                (current_tab.clone(), provider.to_owned(), row.id.clone());
+            let provider_label = show_provider_sub.then(|| data.logins.provider_title(provider));
+            model_row(
+                row,
+                provider,
+                provider_label,
+                is_starred,
+                cx,
+                move |window, cx| {
+                    if let Some(this) = this_pick.upgrade() {
+                        this.update(cx, |this, _| {
+                            this.pool = None;
+                            this.provider = None;
+                            this.login_expanded = false;
+                        });
+                    }
+                    if let Some(c) = composer.upgrade() {
+                        pick_on(&c, carry_on, cx, |c, cx| {
+                            c.pick_model(&picked, &column, &section, &data_snap, cx)
+                        });
+                    }
+                    window.dispatch_action(Box::new(gpui_kit::base::actions::Cancel), cx);
+                },
+                move |_window, cx| {
+                    if let Some(this) = this_star.upgrade() {
+                        this.update(cx, |this, cx| {
+                            this.toggle_star(
+                                star_tab.clone(),
+                                star_provider.clone(),
+                                star_id.clone(),
+                                cx,
+                            );
+                        });
+                    }
+                },
+            )
         };
         let unpooled_hint = |provider: &str| -> Option<String> {
             if !pools || listing.pool != UNPOOLED_COLUMN {
@@ -2335,6 +2510,37 @@ impl ModelPickerView {
                 })
         };
         let mut list = v_flex().p(px(6.)).gap(px(1.));
+        if query.trim().is_empty() && listing.active_provider.as_deref() == Some(STARRED_PROVIDER) {
+            if listing.starred_rows.is_empty() {
+                let pool_label = if !pools {
+                    None
+                } else if listing.pool == UNPOOLED_COLUMN {
+                    Some("No pool".to_owned())
+                } else {
+                    data.logins.pool(&listing.pool).map(|p| p.title.clone())
+                };
+                let empty = match pool_label {
+                    Some(name) => format!(
+                        "No starred models in {name} yet. Pick a provider on the left and click the star on any model."
+                    ),
+                    None => "No starred models yet. Pick a provider on the left and click the star on any model.".to_owned(),
+                };
+                return list
+                    .child(
+                        div()
+                            .p(px(10.))
+                            .text_size(px(12.5))
+                            .line_height(px(style::natural_line(13.)))
+                            .text_color(cx.theme().muted_foreground)
+                            .child(empty),
+                    )
+                    .into_any_element();
+            }
+            for item in listing.starred_rows.iter().cloned() {
+                list = list.child(row_view(item.row, &item.provider, true, true, cx));
+            }
+            return list.into_any_element();
+        }
         if listing.sections.iter().all(|s| s.rows.is_empty()) {
             if query.trim().is_empty() {
                 if let Some(active) = &listing.active_provider {
@@ -2371,12 +2577,16 @@ impl ModelPickerView {
             }
             let (main, older): (Vec<_>, Vec<_>) =
                 section.rows.into_iter().partition(|r| !r.is_older);
-            list = list.children(main.into_iter().map(|r| row_view(r, &section.provider, cx)));
+            list = list.children(main.into_iter().map(|r| {
+                let on = is_model_starred(&starred, &section.provider, &r.id);
+                row_view(r, &section.provider, false, on, cx)
+            }));
             if !older.is_empty() {
                 list = list.child(heading("Older".into(), None, 8., cx)).children(
-                    older
-                        .into_iter()
-                        .map(|r| row_view(r, &section.provider, cx)),
+                    older.into_iter().map(|r| {
+                        let on = is_model_starred(&starred, &section.provider, &r.id);
+                        row_view(r, &section.provider, false, on, cx)
+                    }),
                 );
             }
         }
@@ -2447,118 +2657,163 @@ impl ModelPickerView {
             })
     }
 
-    /// The Login line (option C, 12 Nov 2026): "Login: Auto (gmail for
-    /// now)", or "Login: gmail" when pinned (with "(not in a pool)" when
-    /// pinned to an unpooled login), and a chevron. A click opens the list in
-    /// place: Auto then the pool's logins, or the unpooled logins for the
-    /// active provider (with no Auto row) when browsing the "No pool" tab.
+    /// Flat inline login pills (Option C3): hidden when a single login is on
+    /// Auto with no actionable resets, a quiet reset link when a reset is ready
+    /// or expiring, or flat pills with a bottom capacity bar that stay on one
+    /// row with `+N` and expand inline to wrapped rows with `Less`.
     fn render_login_footer(
         &self,
         data: &ChipData,
         column: &str,
         active_provider: Option<&str>,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(settings) = data.settings() else {
-            return div().into_any_element();
+    ) -> Option<AnyElement> {
+        use threadbear_core::login_picker::{
+            plan_login_pills, pool_provider_login_rows, pool_reset_summary, unpooled_login_rows,
+            LoginFooterPlan,
         };
+        let settings = data.settings()?;
         let accounts = &data.logins.accounts;
         let on_unpooled = column == UNPOOLED_COLUMN;
-        let pinned_unpooled = settings.is_pinned_to_unpooled();
-        let (line, on) = threadbear_core::login_picker::login_line_for(
-            &settings.account,
-            accounts,
-            settings.pool(),
-            pinned_unpooled,
-        );
-        let open = self.login_open;
         let pinned = settings.pool().is_none();
-        let tip = if on_unpooled {
-            if pinned_unpooled {
-                "Pinned to this unpooled login. Open to pick another unpooled login"
-            } else {
-                "Not in a pool. Open to pick a specific unpooled login"
-            }
-        } else if pinned {
-            "Pinned to this login. Open to pick another, or Auto to let the pool pick"
-        } else {
-            "Let the pool pick, or pin this thread to one login"
-        };
-        let header = h_flex()
-            .id("picker-login")
-            .test_support()
-            .role(Role::Button)
-            .aria_expanded(open)
-            .aria_label(SharedString::from(line.clone()))
-            .px(px(12.))
-            .py(px(9.))
-            .gap(px(4.))
-            .cursor_pointer()
-            .text_size(px(11.))
-            .line_height(px(style::natural_line(11.)))
-            .hover(|s| s.bg(style::primary_opacity(cx, 0.04)))
-            .tip(tip)
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.login_open = !this.login_open;
-                cx.notify();
-            }))
-            .child(div().text_color(style::secondary_label(cx)).child(line))
-            .when_some(on, |s, on| {
-                s.child(
-                    div()
-                        .truncate()
-                        .text_color(style::tertiary_label(cx))
-                        .child(on),
-                )
-            })
-            .child(div().flex_1())
-            .child(
-                Icon::from(if open {
-                    IconName::ChevronUp
-                } else {
-                    IconName::ChevronDown
-                })
-                .with_size(px(10.))
-                .text_color(style::faint_icon(cx)),
-            );
-        if !open {
-            return header.into_any_element();
-        }
         let now = threadbear_core::chrono::Local::now();
-        let Some((pool_id, rows)) = self.login_rows(data, column, active_provider, &now, cx) else {
-            return header.into_any_element();
-        };
-        let Some(app) = self.composer.upgrade().map(|c| c.read(cx).app.clone()) else {
-            return header.into_any_element();
-        };
-        let carry_on = self.from_limit;
-        let list = v_flex()
-            .px(px(6.))
-            .pb(px(6.))
-            .gap(px(1.))
-            .children(rows.into_iter().map(|row| {
-                let (composer, this, pool_id, login) = (
-                    self.composer.clone(),
-                    cx.entity().downgrade(),
-                    pool_id.clone(),
-                    row.id.clone(),
+        let scoped_provider = active_provider
+            .or_else(|| (!settings.provider.is_empty()).then_some(settings.provider.as_str()));
+
+        let (pool_id, plan) = if on_unpooled {
+            let mut logins = unpooled_login_rows(
+                &data.logins.pools,
+                accounts,
+                scoped_provider,
+                settings.pool().map(|p| p.id.as_str()),
+                pinned.then_some(settings.account.as_str()),
+                &now,
+            );
+            if logins.is_empty() && scoped_provider.is_some() {
+                logins = unpooled_login_rows(
+                    &data.logins.pools,
+                    accounts,
+                    None,
+                    settings.pool().map(|p| p.id.as_str()),
+                    pinned.then_some(settings.account.as_str()),
+                    &now,
                 );
-                let reset = row.reset.as_ref().zip(row.id.clone()).map(|(offer, id)| {
-                    crate::composer_account::reset_line(
-                        &format!("picker-login-{id}"),
-                        offer,
-                        app.clone(),
-                        data.runner.clone(),
-                        id,
-                        cx,
-                    )
-                });
-                pool_login_row(row, reset, cx, move |window, cx| {
+            }
+            if logins.is_empty() {
+                return None;
+            }
+            let unpooled_accounts =
+                threadbear_core::new_thread::unpooled_logins(&data.logins.pools, accounts, None);
+            let reset_summary = pool_reset_summary(&unpooled_accounts, &now);
+            let plan = plan_login_pills(
+                logins,
+                false,
+                false,
+                pinned,
+                None,
+                reset_summary,
+                self.login_expanded,
+            );
+            (String::new(), plan)
+        } else {
+            let pool_id = self.login_list_pool(data, column, cx)?;
+            let pool = data.logins.pool(&pool_id)?;
+            let logins = pool_provider_login_rows(
+                pool,
+                accounts,
+                scoped_provider,
+                settings.pool().map(|p| p.id.as_str()),
+                pinned.then_some(settings.account.as_str()),
+                &now,
+            );
+            let pool_accounts = threadbear_core::new_thread::pool_logins(pool, accounts, None);
+            let reset_summary = pool_reset_summary(&pool_accounts, &now);
+            let auto_selected = settings.pool().is_some_and(|p| p.id == pool.id);
+            let active_name = (!settings.account.is_empty()
+                && pool.account_ids.iter().any(|a| a == &settings.account)
+                && accounts.iter().any(|a| a.id == settings.account))
+            .then(|| threadbear_core::new_thread::login_name(&settings.account, accounts))
+            .or_else(|| logins.first().map(|r| r.title.clone()));
+            let plan = plan_login_pills(
+                logins,
+                true,
+                auto_selected,
+                pinned,
+                active_name.as_deref(),
+                reset_summary,
+                self.login_expanded,
+            );
+            (pool_id, plan)
+        };
+
+        let app = self.composer.upgrade().map(|c| c.read(cx).app.clone())?;
+        let carry_on = self.from_limit;
+        let this_weak = cx.entity().downgrade();
+
+        match plan {
+            LoginFooterPlan::Hidden => None,
+            LoginFooterPlan::QuietResets {
+                auto_summary,
+                reset_label,
+            } => Some(render_quiet_resets_footer(
+                auto_summary,
+                reset_label,
+                app,
+                cx,
+            )),
+            LoginFooterPlan::Pills(pills_plan) => Some(
+                self.render_login_pills_footer(pool_id, app, carry_on, this_weak, pills_plan, cx),
+            ),
+        }
+    }
+
+    fn render_login_pills_footer(
+        &self,
+        pool_id: String,
+        app: WeakEntity<Threadbear>,
+        carry_on: bool,
+        this_weak: WeakEntity<Self>,
+        plan: threadbear_core::login_picker::LoginPillsPlan,
+        cx: &App,
+    ) -> AnyElement {
+        use threadbear_core::login_picker::pill_tooltip;
+        let threadbear_core::login_picker::LoginPillsPlan {
+            show_auto,
+            auto_selected,
+            visible,
+            hidden_count,
+            show_less,
+            has_resets,
+            reset_summary,
+        } = plan;
+
+        let mut pills: Vec<AnyElement> = Vec::new();
+        if show_auto {
+            pills.push(auto_login_pill(
+                auto_selected,
+                self.composer.clone(),
+                this_weak.clone(),
+                pool_id.clone(),
+                carry_on,
+                cx,
+            ));
+        }
+
+        for row in visible {
+            let (composer, this, pool_id, login) = (
+                self.composer.clone(),
+                this_weak.clone(),
+                pool_id.clone(),
+                row.id.clone(),
+            );
+            let tip = pill_tooltip(&row);
+            pills.push(
+                login_pill(row, tip, cx, move |window, cx| {
                     if let Some(this) = this.upgrade() {
                         this.update(cx, |this, _| {
                             this.pool = None;
                             this.provider = None;
-                            this.login_open = false;
+                            this.login_expanded = false;
                         });
                     }
                     if let Some(c) = composer.upgrade() {
@@ -2568,13 +2823,76 @@ impl ModelPickerView {
                     }
                     window.dispatch_action(Box::new(gpui_kit::base::actions::Cancel), cx);
                 })
-            }));
-        v_flex().child(header).child(list).into_any_element()
+                .into_any_element(),
+            );
+        }
+
+        if hidden_count > 0 {
+            pills.push(login_expand_pill(
+                "picker-login-more",
+                format!("+{hidden_count}"),
+                format!("Show {hidden_count} more logins"),
+                format!("Show {hidden_count} more logins in this pool"),
+                this_weak,
+                true,
+                cx,
+            ));
+        } else if show_less {
+            pills.push(login_expand_pill(
+                "picker-login-less",
+                "Less".to_owned(),
+                "Show fewer logins".to_owned(),
+                "Collapse to one row".to_owned(),
+                this_weak,
+                false,
+                cx,
+            ));
+        }
+
+        let usage_btn = login_usage_button(has_resets, reset_summary, app, cx);
+        let pills_box = if show_less {
+            div()
+                .id("picker-login-pills")
+                .flex_1()
+                .min_w_0()
+                .max_h(px(116.))
+                .overflow_y_scroll()
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(5.))
+                        .children(pills),
+                )
+                .into_any_element()
+        } else {
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .items_center()
+                .gap(px(5.))
+                .children(pills)
+                .into_any_element()
+        };
+
+        h_flex()
+            .pl(px(12.))
+            .pr(px(10.))
+            .py(px(8.))
+            .gap(px(6.))
+            .when(show_less, |s| s.items_start())
+            .when(!show_less, |s| s.items_center())
+            .justify_between()
+            .child(pills_box)
+            .child(usage_btn)
+            .into_any_element()
     }
 
-    /// The opened Login list's rows and the pool they're in (empty for No
-    /// pool): the unpooled logins for the active provider on the No pool
-    /// tab, else Auto then the pool's logins.
+    /// The Login rows for Continue now's automation (`limit_menu_command`):
+    /// unpooled logins for the active provider on the No pool tab, else Auto
+    /// then the pool's logins.
+    #[cfg(feature = "automation")]
     fn login_rows(
         &self,
         data: &ChipData,
@@ -2609,7 +2927,7 @@ impl ModelPickerView {
         Some((pool_id, rows))
     }
 
-    /// The pool whose logins the opened Login list shows: the rail's column,
+    /// The pool whose logins the Login footer shows: the rail's column,
     /// or for a pinned thread's own column, the pool Auto would put it in.
     fn login_list_pool(&self, data: &ChipData, column: &str, cx: &App) -> Option<String> {
         if column != PINNED_COLUMN {
@@ -2621,100 +2939,293 @@ impl ModelPickerView {
     }
 }
 
-/// A row of the opened Login list (LoginRow, with the room as a bar): a
-/// tick in its own column, the name and its usage line, then a small bar and
-/// the room left, orange under a quarter and red at its limit.
-fn pool_login_row(
+/// The `Auto` pill at the start of a pool's inline login bar.
+fn auto_login_pill(
+    selected: bool,
+    composer: WeakEntity<Composer>,
+    this: WeakEntity<ModelPickerView>,
+    pool_id: String,
+    carry_on: bool,
+    cx: &App,
+) -> AnyElement {
+    let (fg, secondary) = (cx.theme().foreground, cx.theme().muted_foreground);
+    let hover_fill = style::primary_opacity(cx, 0.06);
+    div()
+        .id("picker-login-auto")
+        .test_support()
+        .role(Role::Button)
+        .aria_label(SharedString::from(if selected {
+            "Login: Auto, chosen"
+        } else {
+            "Login: Auto"
+        }))
+        .flex_none()
+        .px(px(8.))
+        .pt(px(4.))
+        .pb(px(6.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(if selected {
+            style::primary_opacity(cx, 0.22)
+        } else {
+            style::primary_opacity(cx, 0.09)
+        })
+        .bg(if selected {
+            style::primary_opacity(cx, 0.11)
+        } else {
+            style::primary_opacity(cx, 0.04)
+        })
+        .text_size(px(11.))
+        .line_height(px(14.))
+        .when(selected, |s| s.font_weight(FontWeight::SEMIBOLD))
+        .text_color(if selected { fg } else { secondary })
+        .cursor_pointer()
+        .when(!selected, |s| {
+            s.hover(move |s| s.bg(hover_fill).text_color(fg))
+        })
+        .tip("Pool picks automatically, moving on when a login runs low")
+        .on_click(move |_, window, cx| {
+            if let Some(this) = this.upgrade() {
+                this.update(cx, |this, _| {
+                    this.pool = None;
+                    this.provider = None;
+                    this.login_expanded = false;
+                });
+            }
+            if let Some(c) = composer.upgrade() {
+                pick_on(&c, carry_on, cx, |c, cx| c.pick_login(None, &pool_id, cx));
+            }
+            window.dispatch_action(Box::new(gpui_kit::base::actions::Cancel), cx);
+        })
+        .child("Auto")
+        .into_any_element()
+}
+
+/// The dashed `+N` / `Less` pill that unfolds or collapses overflowing logins.
+fn login_expand_pill(
+    id: &'static str,
+    label: String,
+    aria: String,
+    tip: String,
+    this: WeakEntity<ModelPickerView>,
+    expand: bool,
+    cx: &App,
+) -> AnyElement {
+    let (fg, secondary) = (cx.theme().foreground, cx.theme().muted_foreground);
+    let hover_fill = style::primary_opacity(cx, 0.06);
+    div()
+        .id(id)
+        .test_support()
+        .role(Role::Button)
+        .aria_label(SharedString::from(aria))
+        .flex_none()
+        .px(px(7.))
+        .pt(px(4.))
+        .pb(px(6.))
+        .rounded(px(6.))
+        .border_1()
+        .border_dashed()
+        .border_color(style::primary_opacity(cx, 0.14))
+        .text_size(px(11.))
+        .line_height(px(14.))
+        .text_color(secondary)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_fill).text_color(fg))
+        .tip(tip)
+        .on_click(move |_, _, cx| {
+            if let Some(this) = this.upgrade() {
+                this.update(cx, |this, cx| {
+                    this.login_expanded = expand;
+                    cx.notify();
+                });
+            }
+        })
+        .child(label)
+        .into_any_element()
+}
+
+/// The Usage panel shortcut button at the right end of the inline login bar.
+fn login_usage_button(
+    has_resets: bool,
+    reset_summary: Option<String>,
+    app: WeakEntity<Threadbear>,
+    cx: &App,
+) -> AnyElement {
+    let hover_fill = style::primary_opacity(cx, 0.06);
+    let usage_color = if has_resets {
+        style::needs_you(cx)
+    } else {
+        style::faint_text(cx)
+    };
+    let usage_tip = match reset_summary {
+        Some(summary) => format!("{summary} \u{00B7} Open Usage panel"),
+        None => "Open Usage panel".to_owned(),
+    };
+    div()
+        .id("picker-login-usage")
+        .test_support()
+        .role(Role::Button)
+        .aria_label(SharedString::from("Open Usage"))
+        .flex_none()
+        .size(px(22.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(5.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_fill))
+        .tip(usage_tip)
+        .on_click(move |_, window, cx| {
+            window.dispatch_action(Box::new(gpui_kit::base::actions::Cancel), cx);
+            if let Some(app) = app.upgrade() {
+                app.update(cx, |t, cx| t.show_usage_panel(cx));
+            }
+        })
+        .child(
+            crate::icons::symbol("arrow.up.right")
+                .with_size(px(11.))
+                .text_color(usage_color),
+        )
+        .into_any_element()
+}
+
+/// Quiet single-row footer shown when a single login is on Auto but at least
+/// one login in the pool has a reset ready or expiring.
+fn render_quiet_resets_footer(
+    auto_summary: String,
+    reset_label: String,
+    app: WeakEntity<Threadbear>,
+    cx: &App,
+) -> AnyElement {
+    let warn = style::needs_you(cx);
+    let hover_fill = style::primary_opacity(cx, 0.06);
+    h_flex()
+        .px(px(12.))
+        .py(px(6.))
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(11.))
+                .text_color(style::faint_text(cx))
+                .child(auto_summary),
+        )
+        .child(
+            h_flex()
+                .id("picker-login-resets")
+                .test_support()
+                .role(Role::Button)
+                .aria_label(SharedString::from(format!("{reset_label}, open Usage")))
+                .flex_none()
+                .items_center()
+                .gap(px(4.))
+                .px(px(5.))
+                .py(px(3.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .text_size(px(11.))
+                .text_color(warn)
+                .hover(move |s| s.bg(hover_fill))
+                .tip("Open Usage to use or review resets")
+                .on_click(move |_, window, cx| {
+                    window.dispatch_action(Box::new(gpui_kit::base::actions::Cancel), cx);
+                    if let Some(app) = app.upgrade() {
+                        app.update(cx, |t, cx| t.show_usage_panel(cx));
+                    }
+                })
+                .child(reset_label)
+                .child(
+                    crate::icons::symbol("arrow.up.right")
+                        .with_size(px(11.))
+                        .text_color(warn),
+                ),
+        )
+        .into_any_element()
+}
+
+/// A flat inline login pill with a thin bottom capacity meter (green, amber
+/// when low, full red when blocked/signed out/plan ended) and zero numbers;
+/// exact percentages and reset times live in its hover tooltip.
+fn login_pill(
     row: threadbear_core::login_picker::PoolLoginRow,
-    reset: Option<AnyElement>,
+    tip: String,
     cx: &App,
     action: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let color = match row.badge {
-        Some(ChipBadge::Blocked | ChipBadge::SignedOut | ChipBadge::PlanEnded) => cx.theme().danger,
-        Some(ChipBadge::Low(_)) => style::needs_you(cx),
-        None => style::secondary_label(cx),
+    let is_stopped = matches!(
+        row.badge,
+        Some(ChipBadge::Blocked | ChipBadge::SignedOut | ChipBadge::PlanEnded)
+    );
+    let bar_color = match row.badge {
+        Some(ChipBadge::Blocked | ChipBadge::SignedOut | ChipBadge::PlanEnded) => {
+            cx.theme().danger.opacity(0.95)
+        }
+        Some(ChipBadge::Low(_)) => style::needs_you(cx).opacity(0.95),
+        None => style::tick_green(cx).opacity(0.85),
     };
-    let words = row.room_words();
-    let fill = row.room.map(|r| (r.clamp(0., 100.) / 100.) as f32);
-    let id = row.id.clone().unwrap_or_else(|| "auto".to_owned());
-    let name = if row.is_selected {
-        format!("{}, chosen", row.title)
+    let fill = row.room.map(|r| {
+        if is_stopped {
+            1.0
+        } else {
+            (r.clamp(12., 100.) / 100.) as f32
+        }
+    });
+    let id = row.id.clone().unwrap_or_else(|| row.title.clone());
+    let aria = if row.is_selected {
+        format!("Login: {}, chosen", row.title)
     } else {
-        row.title.clone()
+        format!("Login: {}", row.title)
     };
-    h_flex()
+    let (fg, secondary) = (cx.theme().foreground, cx.theme().muted_foreground);
+    let hover_fill = style::primary_opacity(cx, 0.06);
+    div()
         .id(SharedString::from(format!("picker-login-{id}")))
         .test_support()
         .role(Role::Button)
-        .aria_label(SharedString::from(name))
-        .gap(px(8.))
+        .aria_label(SharedString::from(aria))
+        .relative()
+        .flex_none()
+        .overflow_hidden()
         .px(px(8.))
-        .py(px(5.))
-        .rounded(px(7.))
-        .cursor_pointer()
-        .when(row.is_selected, |s| s.bg(style::primary_opacity(cx, 0.1)))
-        .when(!row.is_selected, |s| {
-            s.hover(|s| s.bg(style::primary_opacity(cx, 0.06)))
+        .pt(px(4.))
+        .pb(px(6.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(if row.is_selected {
+            style::primary_opacity(cx, 0.22)
+        } else {
+            style::primary_opacity(cx, 0.09)
         })
+        .bg(if row.is_selected {
+            style::primary_opacity(cx, 0.11)
+        } else {
+            style::primary_opacity(cx, 0.04)
+        })
+        .text_size(px(11.))
+        .line_height(px(14.))
+        .when(row.is_selected, |s| s.font_weight(FontWeight::SEMIBOLD))
+        .text_color(if row.is_selected { fg } else { secondary })
+        .when(is_stopped && !row.is_selected, |s| s.opacity(0.62))
+        .cursor_pointer()
+        .when(!row.is_selected, |s| {
+            s.hover(move |s| s.bg(hover_fill).text_color(fg))
+        })
+        .tip(tip)
         .on_click(move |_, window, cx| action(window, cx))
-        .child(
-            div().flex_none().w(px(12.)).child(
-                Icon::from(IconName::Check)
-                    .with_size(px(12.))
-                    .text_color(style::label_text(cx))
-                    .when(!row.is_selected, |s| s.invisible()),
-            ),
-        )
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(style::label_text(cx))
-                        .child(row.title.clone()),
-                )
-                .when_some(row.subtitle, |s, sub| {
-                    s.child(
-                        div()
-                            .truncate()
-                            .text_size(px(11.))
-                            .text_color(style::secondary_label(cx))
-                            .child(sub),
-                    )
-                })
-                .children(reset),
-        )
+        .child(row.title)
         .when_some(fill, |s, fill| {
             s.child(
                 div()
-                    .flex_none()
-                    .w(px(46.))
-                    .h(px(3.))
-                    .rounded(px(2.))
-                    .bg(style::primary_opacity(cx, 0.1))
-                    .child(
-                        div()
-                            .h_full()
-                            .rounded(px(2.))
-                            .bg(color)
-                            .w(px(46. * fill.max(0.04))),
-                    ),
-            )
-        })
-        .when_some(words, |s, words| {
-            s.child(
-                div()
-                    .flex_none()
-                    .w(px(34.))
-                    .text_right()
-                    .text_size(px(11.))
-                    .text_color(color)
-                    .child(words),
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(2.5))
+                    .bg(style::primary_opacity(cx, 0.08))
+                    .child(div().h_full().w(relative(fill)).bg(bar_color)),
             )
         })
 }
@@ -2884,8 +3395,11 @@ fn switch_provider(t: &mut ThreadSummary, to: ProviderSwitch) {
 fn model_row(
     row: PickerRow,
     provider: &str,
+    provider_label: Option<String>,
+    is_starred: bool,
     cx: &App,
     action: impl Fn(&mut Window, &mut App) + 'static,
+    on_toggle_star: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let selected = row.is_selected;
     let (fg, secondary) = (cx.theme().foreground, cx.theme().muted_foreground);
@@ -2898,8 +3412,20 @@ fn model_row(
     } else {
         style::primary_opacity(cx, 0.065)
     };
+    let star_color = style::recommended_star(cx);
+    let star_hover_fill = star_color.opacity(0.14);
+    let group_name = SharedString::from(format!("model-row-{provider}-{}", row.id));
+    let subtitle = match (
+        provider_label,
+        row.subtitle.clone().filter(|s| !s.is_empty()),
+    ) {
+        (Some(label), Some(sub)) => Some(format!("{label} \u{00B7} {sub}")),
+        (Some(label), None) => Some(label),
+        (None, sub) => sub,
+    };
     h_flex()
         .id(SharedString::from(format!("model-{provider}-{}", row.id)))
+        .group(group_name.clone())
         .test_support()
         .role(Role::Button)
         .aria_label(SharedString::from(row.title.clone()))
@@ -2937,7 +3463,7 @@ fn model_row(
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(row.title.clone()),
                 )
-                .when_some(row.subtitle.clone().filter(|s| !s.is_empty()), |s, sub| {
+                .when_some(subtitle, |s, sub| {
                     s.child(
                         div()
                             .text_size(px(11.5))
@@ -2947,29 +3473,89 @@ fn model_row(
                     )
                 }),
         )
-        .when(row.is_default || selected, |s| {
-            s.child(
-                h_flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .flex_shrink_0()
-                    // The default, as a filled star (`star.fill`, tertiary).
-                    .when(row.is_default, |s| {
-                        s.child(
-                            crate::icons::symbol("star.fill")
-                                .with_size(px(10.))
-                                .text_color(style::faint_text(cx)),
-                        )
-                    })
-                    .when(selected, |s| {
-                        s.child(
-                            Icon::from(IconName::Check)
-                                .with_size(px(12.))
-                                .text_color(fg),
-                        )
-                    }),
-            )
-        })
+        .child(
+            h_flex()
+                .items_center()
+                .gap(px(6.))
+                .flex_shrink_0()
+                .when(row.is_default, |s| {
+                    s.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "model-default-{provider}-{}",
+                                row.id
+                            )))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(style::faint_text(cx))
+                            .tip("Default model for this provider")
+                            .child("Default"),
+                    )
+                })
+                .when(selected, |s| {
+                    s.child(
+                        Icon::from(IconName::Check)
+                            .with_size(px(12.))
+                            .text_color(fg),
+                    )
+                })
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "model-star-{provider}-{}",
+                            row.id
+                        )))
+                        .test_support()
+                        .role(Role::Button)
+                        .aria_label(SharedString::from(format!(
+                            "{}: {}",
+                            if is_starred { "Unstar" } else { "Star" },
+                            row.title
+                        )))
+                        .size(px(22.))
+                        .rounded(px(5.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .when(!is_starred, |s| s.hover(move |s| s.bg(hover_fill)))
+                        .when(is_starred, |s| s.hover(move |s| s.bg(star_hover_fill)))
+                        .tip(if is_starred {
+                            "Remove from Starred"
+                        } else {
+                            "Star model"
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_toggle_star(window, cx);
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(!is_starred, |s| {
+                                    s.opacity(0.).group_hover(group_name, |s| s.opacity(1.))
+                                })
+                                .child(
+                                    crate::icons::symbol(if is_starred {
+                                        "star.fill"
+                                    } else {
+                                        "star"
+                                    })
+                                    .with_size(px(12.))
+                                    .text_color(
+                                        if is_starred {
+                                            star_color
+                                        } else {
+                                            style::faint_text(cx)
+                                        },
+                                    ),
+                                ),
+                        ),
+                ),
+        )
 }
 
 /// The automation's search in the open model picker: `words` put in its
@@ -3360,4 +3946,53 @@ pub(crate) fn picker_click(
         return Ok(());
     }
     Err(format!("no item {title}"))
+}
+
+/// Target login and model for an unpooled provider switch: always names the
+/// picked row's model explicitly so a starred runner default isn't cleared
+/// onto the login's own default by a null `model` on the move.
+fn unpooled_provider_switch(
+    row: &PickerRow,
+    column: &str,
+    logins: &RunnerLogins,
+) -> Option<(String, String)> {
+    let account = logins.accounts.iter().find(|a| a.provider_id() == column)?;
+    Some((account.id.clone(), row.id.clone()))
+}
+
+#[cfg(test)]
+mod unpooled_switch_tests {
+    use super::unpooled_provider_switch;
+    use threadbear_core::logins::{Account, PickerRow, RunnerLogins};
+
+    #[test]
+    fn switching_provider_in_unpooled_mode_keeps_starred_model_explicit() {
+        let logins = RunnerLogins {
+            accounts: vec![
+                Account {
+                    id: "claude-1".into(),
+                    provider: "claude".into(),
+                    ..Default::default()
+                },
+                Account {
+                    id: "codex-1".into(),
+                    provider: "codex".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let starred = PickerRow {
+            id: "gpt-6.1-sol".into(),
+            title: "GPT 6.1 Sol".into(),
+            subtitle: None,
+            is_default: true,
+            is_selected: false,
+            is_older: false,
+        };
+        assert_eq!(
+            unpooled_provider_switch(&starred, "codex", &logins),
+            Some(("codex-1".into(), "gpt-6.1-sol".into()))
+        );
+    }
 }

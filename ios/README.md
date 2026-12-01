@@ -13,7 +13,7 @@ directly, so it works with the Mac asleep: whatever you send waits in
   sidebar), the Convex transport, a `FakeBackend` with sample data. `swift
   test` runs on the Mac, and `./check.sh` runs it whenever `ios/` changed.
 - Every mic tap goes through `Threadbear/MicTap.swift`, which waits for the
-  mic's format to settle (a tap too early crashed Ask);
+  mic's format to settle (a tap too early crashed dictation);
   `MicTapTests` fails on an `installTap` anywhere else.
 - The rows look like the Mac sidebar's (`Threadbear/Look.swift`): the
   project's tile with its picture (from `phone:projects`, backend API 5,
@@ -33,7 +33,9 @@ directly, so it works with the Mac asleep: whatever you send waits in
   it all out on stop; Apple's fills in until the download's done. Whisper gets a
   word list as its prompt, as Voice Type does ("Convex, Claude."):
   `DictationWords` has defaults, Settings › Dictation › Words edits them,
-  and `-ThreadbearAddWords "A, B"` at launch adds some. Debug builds take `-WhisperTestWAV
+  and `-ThreadbearAddWords "A, B"` at launch adds some. What Whisper makes
+  up over a pause before the mic's tapped off ("Thank you.", "Okay.") is
+  dropped, as Voice Type does (`ThreadbearKit/.../MadeUpWords.swift`). Debug builds take `-WhisperTestWAV
   <path>` to transcribe a file at launch and print it (the simulator runs
   it on the CPU, as its Metal can't map the model: about 50 s a clip).
 - `Threadbear/`: the SwiftUI app. iOS 18, so the XS Max runs it too.
@@ -92,8 +94,7 @@ leaving the image on disk. Scan it with the app's Scan the code, or paste
 it ("Paste a pairing code"). The app never takes an older
 `threadbear://pair?url=…&token=…` link, from anywhere: any app can register
 the threadbear scheme, so that token may have reached another app first.
-Not through the Mac clipboard: Quick Ask's key
-leaked that way. The app checks the token with `phone:me` before
+Never route a pairing token through the Mac clipboard. The app checks the token with `phone:me` before
 keeping it, in the Keychain keyed by deployment. Debug builds also take
 `http://127.0.0.1:3210`, the local `npx convex dev` backend, for the
 simulator.
@@ -106,38 +107,3 @@ are development-signed, so they're `sandbox`; App Store builds (Release,
 pushes come straight from the paired deployment with Mike's key
 (`convex/push.ts`); the relay in docs/setup-and-updates.md 2.4 is later. Tapping a notification opens
 its `threadId`.
-
-## Ask (quick ask in the code)
-
-The old Quick Ask app, folded in (29 Oct 2026). Shown as "Ask" so it isn't
-taken for that retired app; the code still says quick ask. The Action
-button runs `QuickAskIntent` (Settings › Action Button › Shortcut ›
-Threadbear › Ask), which opens the screen already listening. The question goes
-straight to the Agent Archive server's `/api/quick/ask` over Tailscale
-(contract in `~/dev/me/agent-archive/docs/quick-ask.md`), and the answer is
-spoken a sentence at a time as it streams in. When it's finished, or stopped,
-`phone:quickAsk` (backend API 10) has the runner keep it as a thread, so a
-follow-up is an ordinary reply there; ↗ opens it.
-
-- `Threadbear/QuickAskCore/`: the logic with no UIKit (end of speech, early
-  sending, the NDJSON stream, sentences, the filler cut, timings), from
-  Quick Ask's `QuickAskCore` without its OpenRouter path. The app compiles it;
-  `ThreadbearKit/Sources/QuickAskCore` is a link to it so `swift test` runs
-  its tests (`Tests/QuickAskCoreTests`).
-- `Threadbear/QuickAsk/`: the mic, speech recognition (SpeechAnalyzer on iOS
-  26, else SFSpeechRecognizer), the voice, the screen, Settings › Quick ask.
-- It only listens when asked (the intent or the inbox's waveform button), and
-  nothing shows until a server and token are set, so App Store users without
-  an archive never see it.
-- The server and token: Settings › Ask › Scan the code, of the setup code
-  agent-archive's `npm run phone-token -- issue --bruce --qr` shows
-  (`TBASK1_…`, a one-use code good for ten minutes, never the token), which
-  the phone trades for its token at `/api/quick/claim` (`QuickAskSetup`,
-  docs/ask-server.md); or typed into Settings. Never through the Mac
-  clipboard: Quick Ask's OpenRouter key leaked that way. A
-  `threadbear://quickask` link is refused from anywhere: any app can claim
-  the scheme, so it could catch the token as the link opened.
-- Debug builds take `-QuickAskServer <url> -QuickAskToken <token>
-  -QuickAskDebugQuestion "…"` (and `-quickAsk.speakAnswers NO`) to ask from
-  the simulator with no mic. The simulator reaches the server through the
-  Mac's Tailscale.

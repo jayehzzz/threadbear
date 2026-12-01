@@ -507,6 +507,336 @@ pub fn png_cost(bytes: &[u8]) -> usize {
     bytes.len().saturating_add(decoded)
 }
 
+/// The tallest an inline rich box grows automatically inside the reading column.
+/// Slightly taller than the old 560 pt cut so medium maps and cards (such as a
+/// 600 px map plus its legend) fit without slicing off the bottom.
+pub const INLINE_MAX_BODY: f32 = 640.;
+/// Automatic height cap when a box has broken out past the reading column.
+pub const INLINE_WIDE_MAX_BODY: f32 = 760.;
+pub const INLINE_MIN_HEIGHT: f32 = 160.;
+pub const INLINE_MAX_HEIGHT: f32 = 960.;
+pub const INLINE_MIN_ZOOM: f32 = 0.5;
+pub const INLINE_MAX_ZOOM: f32 = 4.0;
+pub const INLINE_PAD: f32 = 12.;
+
+/// Per-block inline pan, zoom, height resize, and wide-breakout state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RichViewState {
+    /// Zoom relative to base fit (`1.0` = 100%).
+    pub zoom: f32,
+    /// Horizontal offset in viewport points (`<= 0` when overflowing).
+    pub pan_x: f32,
+    /// Vertical offset in viewport points (`<= 0` when overflowing).
+    pub pan_y: f32,
+    /// User-dragged viewport height in 100% design points, or `None` for auto.
+    pub custom_height: Option<f32>,
+    /// Explicit wide breakout override (`Some(true)` = wide, `Some(false)` =
+    /// reading column, `None` = automatic).
+    pub wide: Option<bool>,
+}
+
+impl Default for RichViewState {
+    fn default() -> Self {
+        Self {
+            zoom: 1.,
+            pan_x: 0.,
+            pan_y: 0.,
+            custom_height: None,
+            wide: None,
+        }
+    }
+}
+
+/// Where the block's picture sits inside its viewport, in viewport points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlacedImage {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+    pub overflows_x: bool,
+    pub overflows_y: bool,
+    pub bottom_hidden: f32,
+}
+
+impl RichViewState {
+    pub fn is_default_transform(&self) -> bool {
+        (self.zoom - 1.).abs() <= 0.005 && self.pan_x.abs() <= 0.5 && self.pan_y.abs() <= 0.5
+    }
+
+    pub fn is_zoomed(&self) -> bool {
+        (self.zoom - 1.).abs() > 0.01
+    }
+
+    pub fn zoom_percent(&self) -> u32 {
+        (self.zoom * 100.).round().clamp(10., 999.) as u32
+    }
+
+    /// The card's target width in 100% design points: aligned to
+    /// `reading_width` by default, breaking out symmetrically up to
+    /// `max_wide_width` when content is naturally wider, when dragged taller,
+    /// or when explicitly widened.
+    pub fn target_width(
+        &self,
+        kind: RichKind,
+        natural: (f32, f32),
+        reading_width: f32,
+        max_wide_width: f32,
+    ) -> f32 {
+        let max_wide = max_wide_width.max(reading_width);
+        match self.wide {
+            Some(true) => return max_wide,
+            Some(false) => return reading_width,
+            None => {}
+        }
+        let (w, h) = natural;
+        if !w.is_finite() || !h.is_finite() || w <= 0. || h <= 0. {
+            return reading_width;
+        }
+        let ratio = w / h;
+        match kind {
+            RichKind::Mermaid => {
+                let max_h = self.custom_height.unwrap_or(INLINE_MAX_BODY);
+                let widest = w.min((max_h - INLINE_PAD * 2.).max(1.) * ratio);
+                let natural_card = widest + INLINE_PAD * 2.;
+                let grown = self
+                    .custom_height
+                    .map(|ch| {
+                        let base_h = (INLINE_MAX_BODY - INLINE_PAD * 2.).min(h);
+                        if ch > base_h + INLINE_PAD * 2. + 1. {
+                            (ch - INLINE_PAD * 2.).max(1.) * ratio + INLINE_PAD * 2.
+                        } else {
+                            0.
+                        }
+                    })
+                    .unwrap_or(0.);
+                natural_card.max(grown).clamp(reading_width, max_wide)
+            }
+            RichKind::Html => {
+                let mut desired = w;
+                if let Some(ch) = self.custom_height {
+                    let height_at_reading = h * (reading_width / w);
+                    if ch > height_at_reading + 1. {
+                        desired = desired.max(ch * ratio);
+                    }
+                }
+                desired.clamp(reading_width, max_wide)
+            }
+        }
+    }
+
+    /// Whether the box currently breaks out past the reading column.
+    pub fn is_wide(
+        &self,
+        kind: RichKind,
+        natural: (f32, f32),
+        reading_width: f32,
+        max_wide_width: f32,
+    ) -> bool {
+        self.target_width(kind, natural, reading_width, max_wide_width) > reading_width + 1.
+    }
+
+    /// The viewport height in 100% design points.
+    pub fn viewport_height(
+        &self,
+        kind: RichKind,
+        natural: (f32, f32),
+        card_width: f32,
+        reading_width: f32,
+    ) -> f32 {
+        if let Some(h) = self.custom_height {
+            return h.clamp(INLINE_MIN_HEIGHT, INLINE_MAX_HEIGHT);
+        }
+        let (w, h) = natural;
+        if !w.is_finite() || !h.is_finite() || w <= 0. || h <= 0. {
+            return INLINE_MIN_HEIGHT;
+        }
+        let auto_cap = if card_width > reading_width + 1. {
+            INLINE_WIDE_MAX_BODY
+        } else {
+            INLINE_MAX_BODY
+        };
+        match kind {
+            RichKind::Html => (h * (card_width / w)).clamp(48., auto_cap),
+            RichKind::Mermaid => {
+                let inner_w = (card_width - INLINE_PAD * 2.).max(1.);
+                let inner_h = (auto_cap - INLINE_PAD * 2.).max(1.);
+                let scale = 1f32.min(inner_w / w).min(inner_h / h);
+                (h * scale + INLINE_PAD * 2.).clamp(64., auto_cap)
+            }
+        }
+    }
+
+    /// Base size of the image inside `view` at `zoom == 1.0`, in viewport points.
+    pub fn base_size(
+        kind: RichKind,
+        natural: (f32, f32),
+        view: (f32, f32),
+        pad: f32,
+    ) -> (f32, f32) {
+        let (nw, nh) = natural;
+        let (vw, vh) = (view.0.max(1.), view.1.max(1.));
+        if !nw.is_finite() || !nh.is_finite() || nw <= 0. || nh <= 0. {
+            return (vw, vh);
+        }
+        match kind {
+            RichKind::Html => (vw, nh * (vw / nw)),
+            RichKind::Mermaid => {
+                let inner_w = (vw - pad * 2.).max(1.);
+                let inner_h = (vh - pad * 2.).max(1.);
+                // At 100% keep natural aspect fitted inside the viewport (never
+                // upscaled past what the viewport naturally asks for unless
+                // the user zoomed or widened/resized the box larger).
+                let scale = (inner_w / nw).min(inner_h / nh).min(1.);
+                (nw * scale, nh * scale)
+            }
+        }
+    }
+
+    /// Computes where the image sits inside `view`, clamping pan offsets.
+    pub fn place(
+        &self,
+        kind: RichKind,
+        natural: (f32, f32),
+        view: (f32, f32),
+        pad: f32,
+    ) -> PlacedImage {
+        let (vw, vh) = (view.0.max(1.), view.1.max(1.));
+        let (bw, bh) = Self::base_size(kind, natural, (vw, vh), pad);
+        let zoom = self.zoom.clamp(INLINE_MIN_ZOOM, INLINE_MAX_ZOOM);
+        let width = (bw * zoom).max(1.);
+        let height = (bh * zoom).max(1.);
+        let overflows_x = width > vw + 0.5;
+        let overflows_y = height > vh + 0.5;
+        let left = if overflows_x {
+            self.pan_x.clamp(vw - width, 0.)
+        } else {
+            (vw - width) * 0.5
+        };
+        let top = if overflows_y {
+            self.pan_y.clamp(vh - height, 0.)
+        } else {
+            (vh - height) * 0.5
+        };
+        let bottom_hidden = if overflows_y {
+            (top + height - vh).max(0.)
+        } else {
+            0.
+        };
+        PlacedImage {
+            left,
+            top,
+            width,
+            height,
+            overflows_x,
+            overflows_y,
+            bottom_hidden,
+        }
+    }
+
+    /// Clamps stored zoom and pan into valid bounds for `view`.
+    pub fn clamp(&mut self, kind: RichKind, natural: (f32, f32), view: (f32, f32), pad: f32) {
+        self.zoom = self.zoom.clamp(INLINE_MIN_ZOOM, INLINE_MAX_ZOOM);
+        let placed = self.place(kind, natural, view, pad);
+        self.pan_x = if placed.overflows_x { placed.left } else { 0. };
+        self.pan_y = if placed.overflows_y { placed.top } else { 0. };
+    }
+
+    /// Zooms by `factor` while keeping `cursor` (in viewport points) pinned to
+    /// the same point of the image.
+    pub fn zoom_at(
+        &mut self,
+        kind: RichKind,
+        natural: (f32, f32),
+        view: (f32, f32),
+        pad: f32,
+        factor: f32,
+        cursor: (f32, f32),
+    ) {
+        if !factor.is_finite() || factor <= 0. {
+            return;
+        }
+        let (vw, vh) = (view.0.max(1.), view.1.max(1.));
+        let old = self.place(kind, natural, (vw, vh), pad);
+        let u = ((cursor.0 - old.left) / old.width).clamp(0., 1.);
+        let v = ((cursor.1 - old.top) / old.height).clamp(0., 1.);
+        let next_zoom = (self.zoom * factor).clamp(INLINE_MIN_ZOOM, INLINE_MAX_ZOOM);
+        self.zoom = next_zoom;
+        let (bw, bh) = Self::base_size(kind, natural, (vw, vh), pad);
+        let new_w = (bw * next_zoom).max(1.);
+        let new_h = (bh * next_zoom).max(1.);
+        self.pan_x = if new_w > vw + 0.5 {
+            (cursor.0 - u * new_w).clamp(vw - new_w, 0.)
+        } else {
+            0.
+        };
+        self.pan_y = if new_h > vh + 0.5 {
+            (cursor.1 - v * new_h).clamp(vh - new_h, 0.)
+        } else {
+            0.
+        };
+    }
+
+    /// Pans by `(dx, dy)` in viewport points. Returns `true` if the view
+    /// actually moved.
+    pub fn pan_by(
+        &mut self,
+        kind: RichKind,
+        natural: (f32, f32),
+        view: (f32, f32),
+        pad: f32,
+        dx: f32,
+        dy: f32,
+    ) -> bool {
+        let before = self.place(kind, natural, view, pad);
+        if !before.overflows_x && !before.overflows_y {
+            return false;
+        }
+        let (vw, vh) = (view.0.max(1.), view.1.max(1.));
+        let next_x = if before.overflows_x {
+            (before.left + dx).clamp(vw - before.width, 0.)
+        } else {
+            0.
+        };
+        let next_y = if before.overflows_y {
+            (before.top + dy).clamp(vh - before.height, 0.)
+        } else {
+            0.
+        };
+        let moved = (before.overflows_x && (next_x - before.left).abs() > 0.1)
+            || (before.overflows_y && (next_y - before.top).abs() > 0.1);
+        self.pan_x = next_x;
+        self.pan_y = next_y;
+        moved
+    }
+
+    /// Resets zoom and pan back to `100%` top; if already at `100%` top on a
+    /// vertically overflowing page, zooms out so the whole page fits.
+    pub fn fit(&mut self, kind: RichKind, natural: (f32, f32), view: (f32, f32), pad: f32) {
+        if !self.is_default_transform() {
+            self.zoom = 1.;
+            self.pan_x = 0.;
+            self.pan_y = 0.;
+            return;
+        }
+        let (vw, vh) = (view.0.max(1.), view.1.max(1.));
+        let (_, bh) = Self::base_size(kind, natural, (vw, vh), pad);
+        if bh > vh + 1. {
+            self.zoom = (vh / bh).clamp(INLINE_MIN_ZOOM, 1.);
+            self.pan_x = 0.;
+            self.pan_y = 0.;
+        }
+    }
+
+    pub fn set_custom_height(&mut self, height: f32) {
+        self.custom_height = Some(height.clamp(INLINE_MIN_HEIGHT, INLINE_MAX_HEIGHT));
+    }
+
+    pub fn reset_height(&mut self) {
+        self.custom_height = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -775,5 +1105,111 @@ mod tests {
         // The same key again with the same parts doesn't count them twice.
         kept.keep_parts_with("b".into(), 10, &[(3, 30), (4, 5)], |_| false);
         assert_eq!((kept.len(), kept.used()), (1, 35));
+    }
+
+    #[test]
+    fn inline_html_target_width_breaks_out_when_naturally_wide_resized_or_toggled() {
+        let mut view = RichViewState::default();
+        // Normal 720-wide map stays in the 780 pt reading column.
+        assert_eq!(
+            view.target_width(RichKind::Html, (720., 580.), 780., 1160.),
+            780.
+        );
+        // Naturally wide 980-wide HTML table/SVG breaks out symmetrically.
+        assert_eq!(
+            view.target_width(RichKind::Html, (980., 480.), 780., 1160.),
+            980.
+        );
+        assert_eq!(
+            view.target_width(RichKind::Html, (1400., 480.), 780., 1160.),
+            1160.
+        );
+        // Dragging taller than the 780-column height (628.3 pt) breaks out wider.
+        view.set_custom_height(780.);
+        let wider = view.target_width(RichKind::Html, (720., 580.), 780., 1160.);
+        assert!(wider > 900. && wider <= 1160., "wider={wider}");
+        // Explicit toggle overrides auto width.
+        view.wide = Some(false);
+        assert_eq!(
+            view.target_width(RichKind::Html, (720., 580.), 780., 1160.),
+            780.
+        );
+        view.wide = Some(true);
+        assert_eq!(
+            view.target_width(RichKind::Html, (720., 580.), 780., 1160.),
+            1160.
+        );
+    }
+
+    #[test]
+    fn medium_html_fits_without_clipping_and_tall_html_pans_cleanly() {
+        let mut view = RichViewState::default();
+        // A 720x580 map at 780 wide scales to ~628 pt: fits under INLINE_MAX_BODY (640).
+        let vh = view.viewport_height(RichKind::Html, (720., 580.), 780., 780.);
+        assert!((vh - 628.33).abs() < 1., "vh={vh}");
+        let placed = view.place(RichKind::Html, (720., 580.), (780., vh), INLINE_PAD);
+        assert!(!placed.overflows_y && placed.bottom_hidden == 0.);
+
+        // A tall 720x1400 page caps at 640 and pans vertically without leaving bounds.
+        let tall_vh = view.viewport_height(RichKind::Html, (720., 1400.), 780., 780.);
+        assert_eq!(tall_vh, INLINE_MAX_BODY);
+        let p0 = view.place(RichKind::Html, (720., 1400.), (780., tall_vh), INLINE_PAD);
+        assert!(p0.overflows_y && p0.bottom_hidden > 800.);
+        assert!(view.pan_by(
+            RichKind::Html,
+            (720., 1400.),
+            (780., tall_vh),
+            INLINE_PAD,
+            0.,
+            -300.
+        ));
+        assert_eq!(view.pan_y, -300.);
+        // Panning past the top edge clamps at 0 and then reports no movement.
+        assert!(view.pan_by(
+            RichKind::Html,
+            (720., 1400.),
+            (780., tall_vh),
+            INLINE_PAD,
+            0.,
+            500.
+        ));
+        assert_eq!(view.pan_y, 0.);
+        assert!(!view.pan_by(
+            RichKind::Html,
+            (720., 1400.),
+            (780., tall_vh),
+            INLINE_PAD,
+            0.,
+            50.
+        ));
+    }
+
+    #[test]
+    fn cursor_anchored_zoom_keeps_point_under_pointer_and_fit_resets() {
+        let mut view = RichViewState::default();
+        let natural = (720., 540.);
+        let viewport = (780., 585.);
+        let cursor = (520., 195.);
+        // Anchor point at 100% is (u = 520/780, v = 195/585).
+        view.zoom_at(RichKind::Html, natural, viewport, INLINE_PAD, 2., cursor);
+        assert_eq!(view.zoom, 2.);
+        let placed = view.place(RichKind::Html, natural, viewport, INLINE_PAD);
+        let anchor_x = placed.left + (520. / 780.) * placed.width;
+        let anchor_y = placed.top + (195. / 585.) * placed.height;
+        assert!((anchor_x - cursor.0).abs() < 1., "anchor_x={anchor_x}");
+        assert!((anchor_y - cursor.1).abs() < 1., "anchor_y={anchor_y}");
+
+        // Fit resets back to 100%, centered.
+        view.fit(RichKind::Html, natural, viewport, INLINE_PAD);
+        assert!(view.is_default_transform());
+        assert_eq!(view.zoom, 1.);
+
+        // Fit on an already-100% tall page zooms out to show all of it.
+        let tall = (720., 1100.);
+        let tall_vp = (780., 640.);
+        view.fit(RichKind::Html, tall, tall_vp, INLINE_PAD);
+        assert!(view.zoom < 0.7 && view.zoom >= INLINE_MIN_ZOOM);
+        let fitted = view.place(RichKind::Html, tall, tall_vp, INLINE_PAD);
+        assert!(fitted.height <= tall_vp.1 + 1.);
     }
 }

@@ -320,12 +320,22 @@ test("a phone's message can carry only that phone's own uploads", async () => {
 test("a phone can't queue commands for a runner that doesn't exist", async () => {
   const s = await setup();
   assert.equal(await outcome(call(s.ctx, phone.create, { token: TOKEN, text: 'x', runnerId: 'fake-runner-1' })), 'notFound');
-  assert.equal(await outcome(call(s.ctx, phone.quickAsk, { token: TOKEN, question: 'q', answer: 'a', askedAt: 1, runnerId: 'fake-runner-2' })), 'notFound');
   assert.equal(s.rows('commands').length, 0);
   // Real ones, and "any", still go.
   assert.equal(await outcome(call(s.ctx, phone.create, { token: TOKEN, text: 'x', runnerId: MINI })), 'ok');
   assert.equal(await outcome(call(s.ctx, phone.create, { token: TOKEN, text: 'x', runnerId: 'any' })), 'ok');
   assert.equal(await outcome(call(s.ctx, phone.create, { token: TOKEN, text: 'x' })), 'ok');
+});
+
+test('legacy phone Pocket and Quick Ask stubs validate the token and answer cleanly', async () => {
+  const s = await setup();
+  await s.ctx.db.insert('pocketCards', { key: 'old', title: 'Old', text: 'Still in DB', updatedAt: 'u' });
+  assert.deepEqual(await call(s.ctx, phone.pocket, { token: TOKEN }), []);
+  assert.equal(await call(s.ctx, phone.removePocketCard, { token: TOKEN, id: 'old' }), null);
+  assert.equal(await outcome(call(s.ctx, phone.quickAsk, { token: TOKEN, question: 'q', answer: 'a', askedAt: 1, runnerId: MINI })), 'invalid');
+  assert.equal(await outcome(call(s.ctx, phone.pocket, { token: 'bad-token' })), 'auth');
+  assert.equal(await outcome(call(s.ctx, phone.removePocketCard, { token: 'bad-token', id: 'old' })), 'auth');
+  assert.equal(await outcome(call(s.ctx, phone.quickAsk, { token: 'bad-token', question: 'q', answer: 'a', askedAt: 1 })), 'auth');
 });
 
 test('what waits for one runner is capped, in number and in bytes', async () => {

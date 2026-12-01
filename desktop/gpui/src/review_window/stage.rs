@@ -756,7 +756,7 @@ impl ReviewWindow {
                             if !matches!(current, Ok(true)) { break; }
                             let file = path.clone();
                             let same = cx.background_executor().spawn(async move {
-                                crate::live_pages::prepare(&file).map(|(_, d)| d)
+                                crate::live_pages::check(&file).map(|(_, d)| d)
                             }).await.is_ok_and(|d| d == digest);
                             if !same {
                                 this.update(cx, |this, cx| {

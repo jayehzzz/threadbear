@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { deflateSync, inflateSync } from 'node:zlib';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { IS_WINDOWS } from '../../src/platform.ts';
 import { copyCheckGitFiles } from '../helpers/check-git-files.ts';
 import { setup as setupRemote } from '../helpers/check-remote-harness.ts';

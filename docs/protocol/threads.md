@@ -40,6 +40,27 @@ order.
 An older runner hands the agent the markers as words, with every picture
 before them; an older app shows them as words.
 
+## Videos from the phone
+
+From backend API 114, `phone:send` and `phone:create` take optional `videos`
+(`{ chunks: Id<'_storage'>[], name?: string }[]`) alongside `images`, with at
+most 6 photos and videos combined per message. Each video is compressed on the
+phone into an MP4 (H.264, metadata stripped). When it fits in 10 MB it goes up
+as one chunk through `phone:imageUploadUrl` and `/phone/upload`; a longer clip
+that still exceeds 10 MB after compression is split into up to 12 chunks of at
+most 9 MB each (24 total video chunks per command across all videos).
+
+The runner downloads each video's chunks straight to a temporary file in
+`inbox/`, checks its bytes with `readVideoInfo` (must be `video/mp4` or
+`video/quicktime`, capped at 120 MB), copies it into the thread's `media/`
+folder, replaces any `[Video N]` marker in the text (or appends it) with the
+saved file's path in backticks (matching how dropped videos work on the Mac),
+and records the saved `videos` on the `user.message` event. Videos of 10 MB or
+less are synced back to `replyImages` (`src: "video:N"`) so the phone and web
+can play them in the transcript; larger ones stay on the Mac and appear as
+video file chips. All chunk files in Convex are tracked in `commandFiles` and
+deleted when the command finishes, cancels, expires or lapses.
+
 ## Queued calls
 
 Claude Code asks about one tool call at a time, and only asks about the
@@ -344,7 +365,7 @@ idea why it exists. `ThreadSummary.startedBy` says who did; his own threads
 | --- | --- | --- |
 | `tool` | what the tool calls itself ("Sentry") | `tb new --from NAME [--why WORDS] [--icon SYMBOL]`; `icon` is an SF Symbol |
 | `thread` | "Agent" | `create_thread`, or `tb new` from inside a thread; `threadId` and `threadTitle` name it |
-| `schedule` | "Schedule" | a schedule; `ThreadSummary.schedule` has the details |
+| `schedule` | "Schedule" | a schedule; `ThreadSummary.schedule` has the details. `scheduledBy` is the thread that made the schedule, absent when Mike did, and `editedBy` the threads that changed what it sends, where or when since (kept on the runner in `schedule-authors.json`, never in the backend's row): the memory vault reads them to tell whose words the thread started from (runner/src/memory-vault.ts, `threadTaint`), and nothing draws them. Over RPC a thread's own key always names that thread (a new thread's `threadId`, a schedule's `createdBy`, an update's `by`) and can't claim `schedule` or `runner` |
 | `librarian` | "Librarian" | the librarian's fix threads, which it no longer starts (see No fix threads); older threads keep it. `threadId` and `threadTitle` name the thread Mike said it in |
 | `runner` | "Threadbear" | a notice from the runner itself, such as a dialog left on a Mac's screen |
 
@@ -536,7 +557,10 @@ itself), the runner checks:
   config never runs; kept a minute): an open PR names itself ("PR #1092 in
   website is still a draft"), and a merged or closed one whose head is
   still the branch's tip drops the line, as a squash merge leaves the
-  commits off main (one from before newer pushes doesn't). Every git the
+  commits off main (one from before newer pushes doesn't). In a fork (an
+  `upstream` remote that's another GitHub repo) it asks there too, for a PR
+  from `origin`'s owner: an open one names itself, one merged at the
+  branch's tip drops the line, and one closed unmerged doesn't. Every git the
   check runs (the worktree's status and commits too) goes through
   `untrustedGit`, so neither a repo's config nor a submodule's can run
   anything: it runs by itself when a turn ends, in any mode. Besides
@@ -702,7 +726,9 @@ starter's brief whatever it looks like, as `tb new` from an agent's shell
 has no "Sent by the agent" line.
 
 Anything else stays in the inbox: a turn that asks, fails or is stopped,
-one with follow-ups, uncommitted or unlanded work, an open PR. A message, an archive or a hibernate that arrives while git
+one with follow-ups, uncommitted or unlanded work, an open PR, or a turn that
+pinned a preview, left a pending panel request, generated an image/video or
+rendered visuals in its reply. A message, an archive or a hibernate that arrives while git
 runs wins, and a check that fails leaves the thread where it is. Threads a
 tool, a schedule, the librarian or the runner started are left alone: they
 are often what Mike wants to read, and no thread holds their result. A
@@ -711,34 +737,45 @@ way. The starter hears nothing new from this: it's woken only if it was
 waiting on the helper, and the helper shows as archived under "Threads it
 started" in its Highlights.
 
-Mike's own threads join in with the experiment `quietInboxMine` (23 Nov
-2026), on top of `inboxGuess`: the strong model's guess decides, and the
-app counts and lists what it hid. See "Inbox guess", "Acting on it".
+Your own threads join in when `Settings.quietInbox` (`"quietInbox": true` in
+`runner.json`, Settings > General > Quiet inbox; off by default; started as
+experiment `quietInboxMine` on 23 Nov 2026 and made a normal setting on 29 Nov)
+is on: the strong model's guess decides, and an archived row offers Should Have
+Shown Me. See "Inbox guess", "Acting on it".
 
 ## Inbox guess
 
-`runner/src/runner/inbox-guess.ts`, the experiment `inboxGuess` (18 Nov
-2026). About half the threads Mike archives from his inbox are ones he
-didn't need to see: he'd told the agent what to do, it did it, and the
-reply is a receipt he has to load back into his head to put away. A
-helper thread like that archives itself (A quiet inbox); his own don't, as
-a reply is often the thing he asked for and hiding one of those is the
-expensive mistake. This collects what's needed to tell the two apart
-before anything acts on it. On its own it archives nothing and shows
-nowhere; with `quietInboxMine` on as well, the strong model's guess
-archives the thread (Acting on it, below).
+`runner/src/runner/inbox-guess.ts`: Quiet inbox for your own threads
+(`Settings.quietInbox`, off by default; started on top of the `inboxGuess`
+experiment from 18 Nov 2026, which was retired on 29 Nov once Quiet inbox
+became a normal setting). About half the threads Mike archives from his inbox
+are ones he didn't need to see: he'd told the agent what to do, it did it, and
+the reply is a receipt he has to load back into his head to put away. A helper
+thread like that archives itself (A quiet inbox); his own don't, as a reply is
+often the thing he asked for and hiding one of those is the expensive mistake.
+With `Settings.quietInbox` on, a strong model's guess archives the routine
+ones (Acting on it, below).
 
-**The guess.** When a turn finishes for good as in A quiet inbox, the
+**The guess.** When a turn finishes for good as in A quiet inbox (and
+`Settings.quietInbox` is on), the
 runner makes a guess for its done card (`seq`, the turn's `needs` event,
 as loose ends use): `skip` (it could have gone straight to Archived) or
-not. A turn with `next` follow-ups, or with any loose end (a booked
-check-in counts), is never a skip, by rule, and no model is asked. A
-helper nobody's touched gets only that rule's guess, when it stays in
-the inbox; one that finishes clean archives itself and has none, and nor
-does another lab's review. Otherwise `models.generate` is asked twice, Haiku and (`strong`) Opus, with `GUESS_SYSTEM` and the
-thread's title, who started it, Mike's latest message, any newer message
-that isn't his, and the reply (each clipped, as data between tagged
-lines). A model that can't run (no pool, a private folder, no room) or
+not. A turn with any loose end (uncommitted code, unmerged PRs, a booked
+check-in), or one that pinned a preview, has a pending panel request, generated
+an image/video or showed visuals in its reply (inline images/pages or
+`mermaid`/`html` blocks outside code), or has a suggested follow-up that
+finishes the job once something happens ("release it once approved", "once he
+forwards them": `pendingStepWhy`), is never a skip, by rule, and no model
+is asked. A helper nobody's
+touched that has no follow-ups archives itself (`settleQuietly`) and is not
+guessed, and nor is another lab's review. Otherwise `models.generate` is asked
+(`strong`) Opus (or Codex when the pool's Claude logins are out of room) with
+`GUESS_SYSTEM` (prompt 5: protects scheduled briefings/scorecards and short
+factual question answers, judges suggested follow-ups in context rather
+than auto-showing them, and shows one that's the job's last step waiting on
+something outside) and the thread's title, who started it, Mike's latest
+message, any newer message that isn't his, the reply, and any suggested `next`
+follow-ups (each clipped, as data between tagged lines). A model that can't run (no pool, a private folder, no room) or
 gives no clear answer has no guess. The guesses are kept on the thread's
 record as `inboxGuess: { seq, guesses: [{ by, skip, why }] }` (`by` is the
 model's id, or `"rule"`), which no summary carries.
@@ -756,26 +793,19 @@ the reply from the turn's last text. A runner that stopped between
 writing a guess and saving the thread leaves two lines for one card; the
 later one counts.
 
-**The label.** While the experiment is on, the GPUI app's done card
-Archive opens a menu for a thread on its own runner, "Didn't need this"
-(`verdict: "didntNeedToSee"`), "Glad I saw this" (`"gladISaw"`) or "Not
-sure" (`"notSure"`, for the in-between ones); each archives as ever, with the verdict's note. ⌘E, a row's box and a swipe
-archive with no verdict.
-
 **The file.** `<home>/inbox-guess.jsonl`, a line each:
 `{ at, kind: "guess", threadId, seq, prompt?, guesses }` when a guess is made
-(`prompt`: which `GUESS_SYSTEM` asked, from 2 on 22 Nov 2026; none is the first), and
-`{ at, kind: "archive", threadId, seq, label?: "skip" | "show" | "unsure", guesses? }`
-when Mike (`archivedBy: "mike"`) archives a thread whose last turn left a
-done card, `guesses` being that card's if there were any. An `unsure` label is left out of
-scoring: it's neither a thread to hide nor one a guess got wrong. Agents' and
-Threadbear's archives aren't written. How long he had a thread open
-before a plain archive is in the app's activity log, as a second, rougher
-signal.
+(`prompt`: which `GUESS_SYSTEM` asked, from 2 on 22 Nov 2026; none is the first),
+`{ at, kind: "quiet", threadId, seq, why }` when Quiet inbox archives a thread,
+`{ at, kind: "wrongHide", threadId, seq?, quiet, guesses? }` when a thread is
+brought back with `verdict: "shouldHaveShown"`, and
+`{ at, kind: "revive", threadId, from, putAwayBy, putAwayAt, putAwayWhy, text }`
+when you write to an archived or hibernating thread.
 
-**Acting on it.** The experiment `quietInboxMine` ("Quiet inbox for your
-threads", 23 Nov 2026, part of A quiet inbox; it needs `inboxGuess` on, as
-the guess comes from there). After the guess line is written, the thread
+**Acting on it.** `Settings.quietInbox` ("Quiet inbox", Settings > General >
+Quiet inbox, `"quietInbox": true` in `runner.json`; off by default; graduated
+from `quietInboxMine` on 29 Nov 2026).
+After the guess line is written, the thread
 is archived when the strong model's guess (`strong: true` on it) is a skip
 and no rule's guess is among them. Opus, or Codex: a pool whose Claude
 logins are out of room has another agent answer on its own default (its

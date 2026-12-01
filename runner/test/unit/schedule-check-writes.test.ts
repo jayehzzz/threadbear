@@ -188,3 +188,70 @@ test("a check the runner handing over is still running stays guarded on the new 
   assert.equal(mine.cwd, cwd);
   assert.equal(fs.statSync(runningCheckFile(h.home, 'mine')).mode & 0o777, 0o600);
 });
+
+// Handover regression (30 Nov 2026): during a runner update main.ts calls
+// scheduler.stop(), peers.close(), then runner.beginDrain(keeps). Letting go
+// of idle threads removed them from runner.threads and peers, so checkFolder()
+// returned undefined and localChecks() silently dropped every thread-bound
+// check — losing protection for kept threads and flipping writeRunsAsCode
+// mid-approval.
+test('thread-bound schedule checks stay guarded in localChecks() and writeRunsAsCode() after stop() and beginDrain() drop idle threads and peers', async () => {
+  const root = fs.realpathSync(tmpDir());
+  const cwd = path.join(root, 'repo');
+  const peerCwd = path.join(root, 'peer-repo');
+  const keptCwd = path.join(cwd, 'sub');
+  fs.mkdirSync(path.join(cwd, '.git'), { recursive: true });
+  fs.mkdirSync(path.join(peerCwd, '.git'), { recursive: true });
+  fs.mkdirSync(keptCwd, { recursive: true });
+  put(path.join(cwd, 'README.md'), 'hi\n');
+  put(path.join(cwd, 'check.sh'), '#!/bin/sh\necho ok\n', 0o755);
+  put(path.join(peerCwd, 'peer-check.sh'), '#!/bin/sh\necho peer\n', 0o755);
+
+  const data = tmpDir();
+  const h = makeHarness(data, {}, { panelsRoot: root, patchTrust: new PatchTrust({ file: path.join(data, 'patch-trust.json'), claudeHome: root }) });
+  let peerAlive = true;
+  const sched = new Scheduler({
+    runner: h.runner,
+    home: h.home,
+    clock: h.clock,
+    log: nullLogger,
+    zone: () => 'UTC',
+    elsewhere: (id) => peerAlive && id === 'peer-thread',
+    folderElsewhere: (id) => (peerAlive && id === 'peer-thread' ? peerCwd : undefined),
+  });
+  sched.start();
+  h.runner.scheduleChecks = () => sched.localChecks();
+
+  const { thread: idle } = h.runner.create({ text: 'idle', accountId: 'claude-3', cwd, permissionMode: 'auto' });
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  await tick();
+
+  const { thread: kept } = h.runner.create({ text: 'busy', accountId: 'claude-3', cwd: keptCwd, permissionMode: 'auto' });
+  h.adapter.last.init();
+  await tick();
+
+  await sched.create({ text: 'Run check', cron: '*/5 * * * *', threadId: idle.id, check: './check.sh' });
+  await sched.create({ text: 'Run dynamic', cron: '*/5 * * * *', threadId: idle.id, check: 'sh -c "$(cat ./list.txt)"' });
+  await sched.create({ text: 'Peer check', cron: '*/5 * * * *', threadId: 'peer-thread', check: './peer-check.sh' });
+
+  const runsAsCode = (file: string) => h.runner.writeRunsAsCode(h.runner.threads.get(kept.id)!.rec, file);
+  assert.equal(runsAsCode(path.join(cwd, 'check.sh')), true, 'guarded before handover');
+  assert.equal(runsAsCode(path.join(cwd, 'README.md')), 'unsure', 'unfollowable check guarded before handover');
+  assert.equal(runsAsCode(path.join(peerCwd, 'peer-check.sh')), true, 'peer check guarded before handover');
+
+  // Exact handover order from main.ts: scheduler.stop(), peers.close(), beginDrain().
+  sched.stop();
+  peerAlive = false;
+  await h.runner.beginDrain([kept.id], { onHandedOver: () => {} });
+
+  assert.equal(h.runner.has(idle.id), false, 'idle thread was handed over');
+  assert.equal(runsAsCode(path.join(cwd, 'check.sh')), true, 'idle thread check stays guarded while draining');
+  assert.equal(runsAsCode(path.join(cwd, 'README.md')), 'unsure', 'idle thread unfollowable check stays guarded while draining');
+  assert.equal(runsAsCode(path.join(peerCwd, 'peer-check.sh')), true, 'peer thread check stays guarded while draining');
+
+  // A second stop() (as finishDrain() calls during shutdown) must not clear snapshots.
+  sched.stop();
+  assert.equal(runsAsCode(path.join(cwd, 'check.sh')), true, 'second stop() keeps snapshots intact');
+});
+

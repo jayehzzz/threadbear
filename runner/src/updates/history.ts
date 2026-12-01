@@ -11,13 +11,13 @@ export const OUTPUT_MAX_BYTES = 10 * 1024;
 
 // Per provider: the last check, the last update's outcome, the policy the
 // app chose (over runner.json's), and how many sessions in a row failed to
-// start on a new version.
+// start on one version (unknown, for a CLI that can't say).
 export type ProviderState = {
   policy?: CliPolicy;
   latestVersion?: string;
   checkedAt?: string;
   update?: CliStatus['update'];
-  startFailures?: { version: string; count: number; warned?: boolean };
+  startFailures?: { version?: string; count: number; warned?: boolean };
 };
 export type UpdatesFile = Partial<Record<Provider, ProviderState>>;
 

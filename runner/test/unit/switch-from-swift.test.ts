@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 const REPO = path.resolve(import.meta.dirname, '..', '..', '..');
 const SCRIPT = path.join(REPO, 'desktop', 'scripts', 'switch-from-swift.sh');

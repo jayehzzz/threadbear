@@ -20,6 +20,13 @@ that was waiting, or passes the email to the thread it's about. Anything else
 that looks like it needs me goes on a short list twice a day, and newsletters,
 receipts and notifications are left alone.
 
+## What it sets up
+
+- Feature: Turns on the mailWatch runner watcher (checks every few minutes)
+- Folder: Local folder for your mail script (reads passwords from macOS Keychain, never plain text)
+- Reads: Sender, subject and first 1,500 characters of new emails to match waiting threads
+- Safe: Never replies to or deletes emails by itself; switch off to stop watching at once
+
 ## Example
 
 Title: Your emails, 4 pm

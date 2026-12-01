@@ -111,6 +111,7 @@ pub struct MarkdownNode {
     markdown: SharedString,
     accessibility_label: Option<SharedString>,
     data: Arc<dyn Any + Send + Sync>,
+    wide: bool,
     pub(crate) span: Option<Span>,
 }
 
@@ -126,6 +127,7 @@ impl MarkdownNode {
             markdown: SharedString::default(),
             accessibility_label: None,
             data: Arc::new(data),
+            wide: false,
             span: None,
         }
     }
@@ -197,6 +199,18 @@ impl MarkdownNode {
     pub fn markdown(mut self, markdown: impl Into<SharedString>) -> Self {
         self.markdown = markdown.into();
         self
+    }
+
+    /// Allow this custom block to manage its own width past `reading_width`
+    /// when rendered in a wider breakout container.
+    pub fn wide(mut self, wide: bool) -> Self {
+        self.wide = wide;
+        self
+    }
+
+    /// Whether this custom block manages its own width past `reading_width`.
+    pub fn is_wide(&self) -> bool {
+        self.wide
     }
 
     /// Read typed data.

@@ -35,7 +35,7 @@ export const SAVE_MAX_BYTES = 10 * 1024 * 1024;
 // Unpacked, a save is held to this, by the box that writes it (before it's
 // acknowledged) and the box that reads it (as it's gunzipped), the same
 // number on both sides so a save one takes the other can read. A move may
-// grow to 1 GB (move-pack.ts), but boxes are small: 1024 MB at the least
+// grow to 128 MB (move-pack.ts), but boxes are small: 1024 MB at the least
 // (convex/boxes.ts setRunnerService). Writing a save holds about three
 // copies of it unpacked (the files read, the archive, the read-back), and a
 // restore one (gunzipped into one buffer, its files views of it), so 128 MB

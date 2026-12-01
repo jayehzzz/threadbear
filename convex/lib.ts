@@ -220,6 +220,208 @@ export async function saveRunnerOrder(ctx: MutationCtx, runnerIds: string[]): Pr
   else await ctx.db.insert('runnerOrder', { runnerIds: ids });
 }
 
+const MAX_STARRED_MODELS = 100;
+const MAX_STARRED_MODEL_LEN = 200;
+
+function validStarredModelKey(key: string): boolean {
+  if (!key || key.length > MAX_STARRED_MODEL_LEN) return false;
+  // Reject ASCII control characters (including newlines, which Android's local
+  // storage uses as a separator) and require non-empty `<provider>:<id>`.
+  if (/[\u0000-\u001f\u007f]/.test(key)) return false;
+  const sep = key.indexOf(':');
+  return sep > 0 && sep < key.length - 1;
+}
+
+// Starred model picker keys ("<provider>:<id>", API 116): null until the first
+// save so a client with local favourites can seed once without overwriting a
+// later explicit clear (empty list). `rev` increases monotonically on writes so
+// stale mutation replies never overwrite a newer live subscription snapshot.
+export async function readStarredModels(ctx: QueryCtx): Promise<{ models: string[]; rev: number } | null> {
+  const row = await ctx.db.query('starredModels').first();
+  return row ? { models: row.models, rev: row.rev ?? 1 } : null;
+}
+
+export async function saveStarredModels(ctx: MutationCtx, models: string[], onlyIfUnset?: boolean): Promise<{ models: string[]; rev: number }> {
+  if (models.length > MAX_STARRED_MODELS || models.some((m) => !validStarredModelKey(m))) {
+    throw new ConvexError({ kind: 'invalid', message: 'models must be at most 100 "<provider>:<id>" keys of up to 200 characters' });
+  }
+  const deduped = [...new Set(models)];
+  const row = await ctx.db.query('starredModels').first();
+  if (row) {
+    const rev = row.rev ?? 1;
+    if (onlyIfUnset) return { models: row.models, rev };
+    if (row.models.length !== deduped.length || row.models.some((m, i) => m !== deduped[i])) {
+      const nextRev = rev + 1;
+      await ctx.db.patch('starredModels', row._id, { models: deduped, rev: nextRev });
+      return { models: deduped, rev: nextRev };
+    }
+    return { models: row.models, rev };
+  }
+  await ctx.db.insert('starredModels', { models: deduped, rev: 1 });
+  return { models: deduped, rev: 1 };
+}
+
+export const USER_PREF_ACCENTS = ['system', 'fur', 'honey', 'berry', 'rose', 'plum', 'sky', 'moss', 'slate'] as const;
+const USER_PREF_ACCENT_SET = new Set<string>(USER_PREF_ACCENTS);
+const MAX_RECENT_SLASH = 30;
+const MAX_DICTATION_WORDS = 200;
+const MAX_PICKER_MAP = 50;
+
+export type LastPickerPrefs = {
+  poolId?: string;
+  poolProviders?: Record<string, string>;
+  models?: Record<string, string>;
+  efforts?: Record<string, string>;
+};
+
+export type UserPrefsPatch = {
+  recentSlash?: string[];
+  lastPicker?: LastPickerPrefs;
+  accent?: string;
+  dictationWords?: string[];
+};
+
+export type UserPrefsSnapshot = UserPrefsPatch & {
+  revs: Record<string, number>;
+};
+
+function validPrefString(s: string, maxLen: number): boolean {
+  if (!s || s.length > maxLen) return false;
+  return !/[\u0000-\u001f\u007f]/.test(s);
+}
+
+function cleanStringRecord(rec: Record<string, string> | undefined, maxKey: number, maxVal: number, label: string): Record<string, string> | undefined {
+  if (rec === undefined) return undefined;
+  const entries = Object.entries(rec);
+  if (entries.length > MAX_PICKER_MAP) throw new ConvexError({ kind: 'invalid', message: `${label} must have at most ${MAX_PICKER_MAP} entries` });
+  const out: Record<string, string> = {};
+  for (const [k, val] of entries) {
+    if (!validPrefString(k, maxKey) || !validPrefString(val, maxVal)) {
+      throw new ConvexError({ kind: 'invalid', message: `invalid entry in ${label}` });
+    }
+    out[k] = val;
+  }
+  return out;
+}
+
+function cleanLastPicker(raw: LastPickerPrefs): LastPickerPrefs {
+  const out: LastPickerPrefs = {};
+  if (raw.poolId !== undefined) {
+    if (!validPrefString(raw.poolId, 100)) throw new ConvexError({ kind: 'invalid', message: 'lastPicker.poolId is invalid' });
+    out.poolId = raw.poolId;
+  }
+  const poolProviders = cleanStringRecord(raw.poolProviders, 100, 50, 'lastPicker.poolProviders');
+  if (poolProviders !== undefined) out.poolProviders = poolProviders;
+  const models = cleanStringRecord(raw.models, 50, 200, 'lastPicker.models');
+  if (models !== undefined) out.models = models;
+  const efforts = cleanStringRecord(raw.efforts, 50, 30, 'lastPicker.efforts');
+  if (efforts !== undefined) out.efforts = efforts;
+  return out;
+}
+
+function cleanUserPrefsPatch(patch: UserPrefsPatch): UserPrefsPatch {
+  const out: UserPrefsPatch = {};
+  if (patch.recentSlash !== undefined) {
+    if (patch.recentSlash.length > MAX_RECENT_SLASH || patch.recentSlash.some((c) => !validPrefString(c, 100))) {
+      throw new ConvexError({ kind: 'invalid', message: `recentSlash must be at most ${MAX_RECENT_SLASH} commands of up to 100 characters` });
+    }
+    out.recentSlash = [...new Set(patch.recentSlash)];
+  }
+  if (patch.lastPicker !== undefined) {
+    out.lastPicker = cleanLastPicker(patch.lastPicker);
+  }
+  if (patch.accent !== undefined) {
+    if (!USER_PREF_ACCENT_SET.has(patch.accent)) {
+      throw new ConvexError({ kind: 'invalid', message: `accent must be one of ${USER_PREF_ACCENTS.join(', ')}` });
+    }
+    out.accent = patch.accent;
+  }
+  if (patch.dictationWords !== undefined) {
+    if (patch.dictationWords.length > MAX_DICTATION_WORDS) {
+      throw new ConvexError({ kind: 'invalid', message: `dictationWords must be at most ${MAX_DICTATION_WORDS} words` });
+    }
+    const seen = new Set<string>();
+    const cleaned: string[] = [];
+    for (const raw of patch.dictationWords) {
+      const w = raw.trim();
+      if (!validPrefString(w, 80)) {
+        throw new ConvexError({ kind: 'invalid', message: 'dictationWords entries must be 1 to 80 printable characters' });
+      }
+      const lower = w.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        cleaned.push(w);
+      }
+    }
+    out.dictationWords = cleaned;
+  }
+  return out;
+}
+
+function formatUserPrefs(row: { recentSlash?: string[]; lastPicker?: LastPickerPrefs; accent?: string; dictationWords?: string[]; revs?: Record<string, number> }): UserPrefsSnapshot {
+  const revs: Record<string, number> = { ...(row.revs ?? {}) };
+  if (row.recentSlash !== undefined && !(revs.recentSlash! > 0)) revs.recentSlash = 1;
+  if (row.lastPicker !== undefined && !(revs.lastPicker! > 0)) revs.lastPicker = 1;
+  if (row.accent !== undefined && !(revs.accent! > 0)) revs.accent = 1;
+  if (row.dictationWords !== undefined && !(revs.dictationWords! > 0)) revs.dictationWords = 1;
+  return {
+    ...(row.recentSlash !== undefined ? { recentSlash: row.recentSlash } : {}),
+    ...(row.lastPicker !== undefined ? { lastPicker: row.lastPicker } : {}),
+    ...(row.accent !== undefined ? { accent: row.accent } : {}),
+    ...(row.dictationWords !== undefined ? { dictationWords: row.dictationWords } : {}),
+    revs,
+  };
+}
+
+function stableJson(v: unknown): string {
+  if (v === null || typeof v !== 'object') return JSON.stringify(v);
+  if (Array.isArray(v)) return `[${v.map(stableJson).join(',')}]`;
+  const entries = Object.entries(v as Record<string, unknown>)
+    .filter(([, val]) => val !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, val]) => `${JSON.stringify(k)}:${stableJson(val)}`).join(',')}}`;
+}
+
+// Cross-device user preferences (API 118): null until any field is saved. Each
+// field has its own monotonic revision in `revs` so independent updates never
+// clobber each other and `onlyIfUnset` seeds per field atomically.
+export async function readUserPrefs(ctx: QueryCtx): Promise<UserPrefsSnapshot | null> {
+  const row = await ctx.db.query('userPrefs').first();
+  return row ? formatUserPrefs(row) : null;
+}
+
+export async function saveUserPrefs(ctx: MutationCtx, patch: UserPrefsPatch, onlyIfUnset?: boolean): Promise<UserPrefsSnapshot> {
+  const cleaned = cleanUserPrefsPatch(patch);
+  const fields = (['recentSlash', 'lastPicker', 'accent', 'dictationWords'] as const).filter((k) => cleaned[k] !== undefined);
+  const row = await ctx.db.query('userPrefs').first();
+  const base = row ? formatUserPrefs(row) : { revs: {} as Record<string, number> };
+  const next: UserPrefsSnapshot = { ...base, revs: { ...base.revs } };
+  let changed = false;
+
+  for (const field of fields) {
+    const existing = next[field];
+    const existingRev = next.revs[field] ?? 0;
+    if (onlyIfUnset && (existing !== undefined || existingRev > 0)) continue;
+    const incoming = cleaned[field];
+    if (existingRev === 0 || stableJson(existing) !== stableJson(incoming)) {
+      (next as Record<string, unknown>)[field] = incoming;
+      next.revs[field] = existingRev + 1;
+      changed = true;
+    }
+  }
+
+  if (row) {
+    if (changed) {
+      await ctx.db.patch('userPrefs', row._id, next);
+    }
+    return next;
+  }
+  if (changed) {
+    await ctx.db.insert('userPrefs', next);
+  }
+  return next;
+}
+
 // A repo's address with nothing in it that could be a password or token
 // (runner/src/move-git.ts withoutCredentials, the same rule): what a move
 // stores about a thread's repo is for knowing which repo it is, and the

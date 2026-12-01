@@ -15,7 +15,7 @@ import { after } from 'node:test';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { tmpDir } from './fakes.ts';
+import { tmpDir } from './tmp.ts';
 import { testSkippedOnWindows } from './platform.ts';
 import { copyCheckGitFiles } from './check-git-files.ts';
 

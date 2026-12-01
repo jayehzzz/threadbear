@@ -310,6 +310,13 @@ impl Threadbear {
             .pb(px(32.))
             .child(far.marker());
         if self.sidebar.loaded {
+            if self.sidebar.hovered.as_deref().is_some_and(|id| {
+                !items
+                    .iter()
+                    .any(|item| matches!(item, Item::Row { thread, .. } if thread.id == id))
+            }) {
+                self.sidebar.hovered = None;
+            }
             for (n, item) in items.into_iter().enumerate() {
                 // Far out of view it's a gap its height (far_rows.rs),
                 // unless the pointer's on it.

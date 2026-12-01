@@ -69,7 +69,7 @@ export const ciRunsPart = {
     const state = (st.rec.ciRuns ??= emptyCiRuns());
     const added = addWatches(state, st.rec.highlights!);
     if (added) this.markDirty(st);
-    if (!watching(state) || st.rt.ciChecking) return;
+    if (this.stopping || this.draining || !watching(state) || st.rt.ciChecking) return;
     if (added) st.rt.ciTimer?.cancel();
     else if (st.rt.ciTimer) return;
     st.rt.ciTimer = this.clock.setTimeout(() => void this.checkCiRuns(st), added ? FIRST_LOOK_MS : delayMs(state));
@@ -78,7 +78,7 @@ export const ciRunsPart = {
   async checkCiRuns(this: Runner, st: ThreadState): Promise<void> {
     st.rt.ciTimer = undefined;
     const state = st.rec.ciRuns;
-    if (!state || st.rt.deleted || st.rec.archivedAt) return;
+    if (!state || st.rt.deleted || st.rec.archivedAt || this.stopping || this.draining) return;
     const run = this.ciShell ?? shell;
     const cwd = st.rec.cwd;
     const gh: Gh = (args, dir) => run(dir ?? cwd, `gh ${shellQuote(args)}`);
@@ -109,7 +109,7 @@ export const ciRunsPart = {
     } finally {
       st.rt.ciChecking = false;
     }
-    if (st.rt.deleted) return;
+    if (st.rt.deleted || this.stopping || this.draining) return;
     // Saved only when something moved: a quiet look sends no summary.
     if (changed) this.highlightsChanged(st);
     else if (state.watches.filter((w) => !w.done).length !== open) this.markDirty(st);
@@ -154,8 +154,9 @@ export const ciRunsPart = {
     this.markDirty(st);
     const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     this.emit(st, { type: 'system.note', text: `Hibernating until its GitHub workflows finish, or ${localWhen(Date.parse(until), timeZone)} at the latest.` });
-    // A named run needs a look booked: it came from no push.
-    if (!st.rt.ciTimer && !st.rt.ciChecking) st.rt.ciTimer = this.clock.setTimeout(() => void this.checkCiRuns(st), FIRST_LOOK_MS);
+    // A named run needs a look booked: it came from no push. A draining
+    // runner leaves polling to the primary once the thread moves across.
+    if (!this.stopping && !this.draining && !st.rt.ciTimer && !st.rt.ciChecking) st.rt.ciTimer = this.clock.setTimeout(() => void this.checkCiRuns(st), FIRST_LOOK_MS);
     return true;
   },
 
@@ -172,14 +173,19 @@ export const ciRunsPart = {
     this.log.info('woke after waiting on workflow runs', { threadId: st.rec.id, runs: res.runs.length, unfinished: res.unfinished.length });
   },
 
+  // Resumes watching workflow runs for one thread (start or handover adopt),
+  // both explicit waitForRuns hibernations and ordinary open CI watches.
+  resumeRunsWait(this: Runner, st: ThreadState): void {
+    if (st.rt.deleted || st.rec.archivedAt || this.stopping || this.draining) return;
+    if (!st.rec.waitingOnRuns && !(st.rec.ciRuns && watching(st.rec.ciRuns))) return;
+    this.kickCiRuns(st);
+    if (st.rec.waitingOnRuns && !st.rt.ciTimer && !st.rt.ciChecking) st.rt.ciTimer = this.clock.setTimeout(() => void this.checkCiRuns(st), FIRST_DELAY_MS);
+  },
+
   // A start: threads hibernating until runs finish look again, as their
   // timers went with the last runner.
   resumeRunsWaits(this: Runner): void {
-    for (const st of this.threads.values()) {
-      if (!st.rec.waitingOnRuns || st.rt.deleted || st.rec.archivedAt) continue;
-      this.kickCiRuns(st);
-      if (!st.rt.ciTimer && !st.rt.ciChecking) st.rt.ciTimer = this.clock.setTimeout(() => void this.checkCiRuns(st), FIRST_DELAY_MS);
-    }
+    for (const st of this.threads.values()) this.resumeRunsWait(st);
   },
 };
 

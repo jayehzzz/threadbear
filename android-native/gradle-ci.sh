@@ -7,7 +7,9 @@
 # try failed as well, and the same files passed six minutes later. Wait,
 # then try again, twice, ignoring the cache so a cached miss can't stick.
 # Any other failure stops at once. The last of these still stands: rerun
-# the job and it starts on another machine.
+# the job and it starts on another machine. Maven Central's own files
+# come from Google's mirror of it first, as Central rate limited GitHub's
+# runners on 1 Dec (ci-mirror.init.gradle.kts).
 #   ./gradle-ci.sh :kit:test :app:assembleGithubDebug :app:assembleFdroidRelease
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -15,7 +17,7 @@ log="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/threadbear-gradle-ci.log"
 
 run_gradle() {
   set +e
-  ./gradlew --no-daemon "$@" 2>&1 | tee "$log"
+  ./gradlew --no-daemon --init-script ci-mirror.init.gradle.kts "$@" 2>&1 | tee "$log"
   code=${PIPESTATUS[0]}
   set -e
 }
@@ -37,7 +39,7 @@ for wait in 15 45; do
   fi
   echo "Plugin resolution failed with its cause hidden. Waiting ${wait}s, then trying again."
   sleep "$wait"
-  run_gradle --refresh-dependencies --stacktrace "$@"
+  run_gradle --refresh-dependencies --info --stacktrace "$@"
   if [ "$code" = 0 ]; then
     exit 0
   fi

@@ -42,6 +42,10 @@ Then("the activity bar's {string} button has the accent dot", async function (th
   await this.until(`the accent dot on ${title}`, (d) => d.rails?.activity.find((b) => b.title === title)?.dot === true);
 });
 
+Then("the activity bar's {string} button has no accent dot", async function (this: ThreadbearWorld, title: string) {
+  await this.until(`no accent dot on ${title}`, (d) => d.rails?.activity.find((b) => b.title === title)?.dot === false);
+});
+
 Then("the activity bar's {string} button has the grey dot", async function (this: ThreadbearWorld, title: string) {
   await this.until(`the grey dot on ${title}`, (d) => {
     const b = d.rails?.activity.find((x) => x.title === title);

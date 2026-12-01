@@ -279,6 +279,42 @@
         {"seq": 5, "role": "assistant", "text": "Port 3000.", "at": 15, "turn": "t1"}
       ] },
       "expect": ["m1", "m2", "Worked for 10s: tools 3", "m4", "m5"]
+    },
+    {
+      "name": "quiet code-review rounds and their hibernation notes fold into Worked behind the initial reply",
+      "input": { "busy": false, "messages": [
+        {"seq": 1, "role": "user", "text": "Track sub-agents", "at": 0, "turn": "t1"},
+        {"seq": 2, "role": "tool", "text": "Edit adapter.ts", "at": 5, "turn": "t1"},
+        {"seq": 3, "role": "assistant", "text": "Sub-agents are tracked.", "at": 60, "turn": "t1"},
+        {"seq": 4, "role": "note", "text": "Hibernating until \"Review: Track sub-agents\" finishes, or Tuesday 1 December, 12:42 pm at the latest.", "at": 61},
+        {"seq": 5, "role": "user", "text": "Codex reviewed the change you just made (thread 8fe27872). Its findings, numbered:\n\n#1 [high] adapter.ts:961: Bug.", "at": 420, "origin": "runner", "turn": "t2"},
+        {"seq": 6, "role": "tool", "text": "Edit adapter.ts", "at": 450, "turn": "t2"},
+        {"seq": 7, "role": "assistant", "text": "Fixed #1 from Codex.", "at": 600, "turn": "t2"},
+        {"seq": 8, "role": "note", "text": "Hibernating until \"Review: Track sub-agents\" finishes, or Tuesday 1 December, 1:01 pm at the latest.", "at": 601},
+        {"seq": 9, "role": "user", "text": "Codex reviewed the change you just made (review round 2) (thread 652e2cb4). Its findings, numbered:\n\n#2 [medium] adapter.ts:2508: Sibling.", "at": 780, "origin": "runner", "turn": "t3"},
+        {"seq": 10, "role": "tool", "text": "Edit adapter.ts", "at": 800, "turn": "t3"},
+        {"seq": 11, "role": "assistant", "text": "Fixed #2 from round 2.", "at": 900, "turn": "t3"}
+      ] },
+      "expect": ["m1", "Worked for 15m: tools 2, note 4, m5, tools 6, m7, note 8, m9, tools 10, m11", "m3"]
+    },
+    {
+      "name": "a review hibernation note stays visible while still waiting on the review",
+      "input": { "busy": false, "messages": [
+        {"seq": 1, "role": "user", "text": "Track sub-agents", "at": 0, "turn": "t1"},
+        {"seq": 2, "role": "tool", "text": "Edit adapter.ts", "at": 5, "turn": "t1"},
+        {"seq": 3, "role": "assistant", "text": "Sub-agents are tracked.", "at": 60, "turn": "t1"},
+        {"seq": 4, "role": "note", "text": "Hibernating until \"Review: Track sub-agents\" finishes, or Tuesday 1 December, 12:42 pm at the latest.", "at": 61}
+      ] },
+      "expect": ["m1", "Worked for 1m: tools 2", "m3", "note 4"]
+    },
+    {
+      "name": "a page starting at a review round keeps its reply rather than hiding everything",
+      "input": { "busy": false, "messages": [
+        {"seq": 5, "role": "user", "text": "Codex reviewed the change you just made (thread 8fe27872). Its findings, numbered:\n\n#1 [high] adapter.ts:961: Bug.", "at": 420, "origin": "runner", "turn": "t2"},
+        {"seq": 6, "role": "tool", "text": "Edit adapter.ts", "at": 450, "turn": "t2"},
+        {"seq": 7, "role": "assistant", "text": "Fixed #1 from Codex.", "at": 600, "turn": "t2"}
+      ] },
+      "expect": ["Worked: m5, tools 6", "m7"]
     }
   ]
 }

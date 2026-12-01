@@ -6,7 +6,7 @@ import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { ProcessRegistry, approxStartTime, followUpKillDue, groupAlive, hasExited, groupSpawner, killGroup, ownStartTime, pidExists, processInfo, sameStart, sameStartTime, startOf } from '../../src/proc.ts';
 import { acquireLock } from '../../src/lock.ts';
 import { nullLogger } from '../../src/log.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { PATIENCE_MS } from '../helpers/patience.ts';
 import { IS_WINDOWS, NO_SIGNALS_ON_WINDOWS, onlyOnWindows, skipOnWindows, withoutPowerShell } from '../helpers/platform.ts';
 import { pathToFileURL } from 'node:url';
@@ -325,4 +325,65 @@ test('a member of a CLI\'s group that ignores SIGTERM is still killed when the C
       // gone
     }
   }
+});
+
+
+test('writable foreign process files never authorize RPC callers', async () => {
+  const run = tmpDir();
+  const registry = new ProcessRegistry(run, nullLogger);
+  const entry = { pid: process.pid, command: 'main.ts', startedAt: new Date().toISOString(), threadId: 'victim', ...startOf(processInfo(process.pid)!) };
+  for (const e of [entry, { ...entry, lstart: undefined, started: undefined }]) {
+    fs.writeFileSync(path.join(run, 'children-123.json'), JSON.stringify([e]));
+    assert.equal(await registry.threadOfPid(process.pid), undefined);
+  }
+  registry.foreignEntries = async () => [entry];
+  assert.equal(await registry.threadOfPid(process.pid), 'victim', 'live authenticated peer entries still place the CLI');
+  registry.foreignEntries = async () => [{ ...entry, lstart: undefined, started: undefined }];
+  assert.equal(await registry.threadOfPid(process.pid), undefined, 'missing start identity fails closed');
+});
+
+
+test('exited foreign CLI entries cannot shadow a recycled PID but still name their live job', async () => {
+  const registry = new ProcessRegistry(tmpDir(), nullLogger);
+  registry.foreignEntries = async () => [{ pid: process.pid, command: 'node', startedAt: '', lstart: 'old-start', threadId: 'old', job: 'job-old', exited: true }];
+  assert.equal(await registry.threadOfPid(process.pid), undefined);
+  assert.equal(await registry.threadOfJob('job-old'), 'old');
+  registry.foreignEntries = async () => [
+    { pid: process.pid, command: 'node', startedAt: '', lstart: 'old-start', threadId: 'old' },
+    { pid: process.pid, command: 'node', startedAt: '', ...startOf(processInfo(process.pid)!), threadId: 'current' },
+  ];
+  assert.equal(await registry.threadOfPid(process.pid), 'current');
+});
+
+test('a stale or cold foreign PID cache gets one authenticated refresh before deciding', async () => {
+  const registry = new ProcessRegistry(tmpDir(), nullLogger);
+  const current = { pid: process.pid, command: 'node', startedAt: '', ...startOf(processInfo(process.pid)!), threadId: 'current' };
+  for (const cold of [false, true]) {
+    const calls: (boolean | undefined)[] = [];
+    registry.foreignEntries = async (fresh) => {
+      calls.push(fresh);
+      return fresh ? [current] : cold ? [] : [{ ...current, threadId: 'old', lstart: 'old-start', started: undefined }];
+    };
+    assert.equal(await registry.threadOfPid(process.pid), 'current');
+    assert.deepEqual(calls, [false, true]);
+  }
+  registry.foreignEntries = async (fresh) => fresh ? [] : [{ ...current, lstart: 'old-start', started: undefined }];
+  assert.equal(await registry.threadOfPid(process.pid), undefined, 'an exited drain entry no longer rejects a recycled unrelated PID');
+});
+
+test('the process-registry key: one per home, a leftover temporary link is swept, a foreign hard link is refused', async () => {
+  const { readRegistryKey, paths } = await import('../../src/config.ts');
+  const home = tmpDir();
+  const key = readRegistryKey(home);
+  assert.match(key, /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(readRegistryKey(home), key, 'a second runner reads the same key');
+  const file = path.join(paths.secrets(home), 'process-registry-key');
+  // A runner stopped between linking its temporary file and removing it.
+  fs.linkSync(file, path.join(paths.secrets(home), 'process-registry-key.123.abc'));
+  assert.equal(readRegistryKey(home), key);
+  assert.equal(fs.statSync(file).nlink, 1);
+  // A hard link anywhere else keeps it readable outside secrets/.
+  const outside = path.join(tmpDir(), 'stolen');
+  fs.linkSync(file, outside);
+  assert.throws(() => readRegistryKey(home), /signing-key file/);
 });

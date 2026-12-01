@@ -390,6 +390,9 @@ pub mod size {
 
 /// Widest the reading column gets; wider windows centre it.
 pub const MAX_CONTENT_WIDTH: f32 = 780.;
+/// Widest a wide block (table, wide Mermaid diagram) breaks out symmetrically
+/// past the reading column when the window has room.
+pub const MAX_WIDE_WIDTH: f32 = 1160.;
 pub const SIDE_INSET: f32 = 28.;
 
 /// The composer's card (ComposerView).

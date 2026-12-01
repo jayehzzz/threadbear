@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 const RELEASE_ID = '20261029T012558Z-3e0bd5d';
 const MIKES = 'https://github.com/mikecann/threadbear.git';

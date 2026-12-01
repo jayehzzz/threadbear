@@ -42,7 +42,8 @@ pub fn dropped<T>(kind: &str) {
     if let Some(log) = LOGGER.get() {
         log(&message);
     } else {
-        eprintln!("threadbear: decode {message}");
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), "threadbear: decode {message}");
     }
 }
 

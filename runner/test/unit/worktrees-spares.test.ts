@@ -635,3 +635,98 @@ test("a thread put in another's worktree or borrow after it was theirs (a Lab re
     assert.equal(h.adapter.last.opts.cwd, folder, 'still there on its next turn');
   }
 });
+
+type SweepRunnerInternals = {
+  threads: Map<string, { rec: { worktree?: { removedAt?: string } }; rt: { cleaning?: Promise<void>; archivePending?: boolean } }>;
+  cleanUpWorktree: (st: unknown, ...rest: unknown[]) => Promise<void>;
+  sweepArchivedWorktrees: () => Promise<number>;
+};
+
+test('re-archiving a thread while sweepArchivedWorktrees runs chains its cleanup via endCleanup instead of dropping it', async () => {
+  const { main } = makeRepo();
+  const h = harness();
+  const { id, w } = await threadWithWorktree(h, main);
+  // Archive with an unlanded commit so the worktree stays held.
+  commit(w.path, { 'runner/unlanded.ts': '1\n' }, 'Unlanded');
+  h.runner.update({ threadId: id, archived: true });
+  await until(() => notes(h, id).some((n) => n.includes(' stay: ')), 'initial archive keeps unlanded worktree');
+  const internal = h.runner as unknown as SweepRunnerInternals;
+  const rt = internal.threads.get(id)!.rt;
+  await until(() => !rt.cleaning, 'initial cleanup done');
+
+  // Start sweepArchivedWorktrees while cleanUpWorktree is paused in-flight.
+  const origClean = internal.cleanUpWorktree.bind(h.runner);
+  let releaseFirst!: () => void;
+  let calls = 0;
+  internal.cleanUpWorktree = async (st: unknown, ...rest: unknown[]) => {
+    calls++;
+    if (calls === 1) {
+      await new Promise<void>((r) => { releaseFirst = r; });
+      return;
+    }
+    return origClean(st, ...rest);
+  };
+
+  const sweeping = internal.sweepArchivedWorktrees();
+  await until(() => Boolean(rt.cleaning) && Boolean(releaseFirst), 'sweep cleanup active');
+
+  // While sweep cleanup is running, land the work, unarchive, and re-archive!
+  sh(main, `git merge -q --ff-only $(git -C '${w.path}' rev-parse HEAD) >/dev/null`);
+  h.runner.update({ threadId: id, archived: false });
+  h.runner.update({ threadId: id, archived: true });
+  assert.equal(rt.archivePending, true, 'archivePending waits while sweep cleaning is active');
+
+  // Release first sweep cleanup: endCleanup MUST chain into archiveWhenGone and remove the worktree.
+  releaseFirst();
+  await sweeping;
+  await until(() => !rt.cleaning && Boolean(internal.threads.get(id)?.rec.worktree?.removedAt), 'chained archive cleanup removed worktree');
+  assert.equal(calls, 2);
+  assert.ok(!fs.existsSync(w.path));
+});
+
+test('handover letGo waits for a chained cleanup started by endCleanup -> archiveWhenGone before saving', async () => {
+  const { main } = makeRepo();
+  const h = harness();
+  const { id, w } = await threadWithWorktree(h, main);
+  commit(w.path, { 'runner/unlanded.ts': '1\n' }, 'Unlanded');
+  h.runner.update({ threadId: id, archived: true });
+  await until(() => notes(h, id).some((n) => n.includes(' stay: ')), 'initial archive keeps unlanded worktree');
+  const internal = h.runner as unknown as SweepRunnerInternals;
+  const rt = internal.threads.get(id)!.rt;
+  await until(() => !rt.cleaning, 'initial cleanup done');
+
+  const origClean = internal.cleanUpWorktree.bind(h.runner);
+  let releaseFirst!: () => void;
+  let releaseSecond!: () => void;
+  let calls = 0;
+  internal.cleanUpWorktree = async (st: unknown, ...rest: unknown[]) => {
+    calls++;
+    if (calls === 1) {
+      await new Promise<void>((r) => { releaseFirst = r; });
+      return;
+    }
+    await new Promise<void>((r) => { releaseSecond = r; });
+    return origClean(st, ...rest);
+  };
+
+  const sweeping = internal.sweepArchivedWorktrees();
+  await until(() => Boolean(rt.cleaning) && Boolean(releaseFirst), 'first cleanup active');
+
+  // Land commit, unarchive, and re-archive while first cleanup is running.
+  sh(main, `git merge -q --ff-only $(git -C '${w.path}' rev-parse HEAD) >/dev/null`);
+  h.runner.update({ threadId: id, archived: false });
+  h.runner.update({ threadId: id, archived: true });
+
+  // Start handover while clean1 is running and archivePending is queued.
+  const handed: string[] = [];
+  await h.runner.beginDrain([], { onHandedOver: (t) => handed.push(t) });
+  releaseFirst();
+  await until(() => Boolean(releaseSecond), 'chained second cleanup started');
+  assert.equal(handed.includes(id), false, 'letGo must wait for chained second cleanup');
+
+  releaseSecond();
+  await until(() => handed.includes(id), 'handover completes after chained cleanup');
+  await sweeping;
+  const saved = JSON.parse(fs.readFileSync(path.join(h.home, 'threads', id, 'thread.json'), 'utf8'));
+  assert.ok(saved.worktree.removedAt, 'saved record reflects chained cleanup removal');
+});

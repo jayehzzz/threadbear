@@ -734,7 +734,7 @@ test('maxLive cap does not evict an OpenCode thread during wake grace', async ()
       accountId: 'opencode-main',
       permissionMode: 'full',
     });
-    await until(() => rig.h.runner.get(t3.id).status === 'idle');
+    await until(() => rig.h.runner.get(t3.id).status === 'idle' && !rig.h.runner.get(t1.id).live);
     assert.equal(rig.h.runner.get(t1.id).live, false, 't1 should be evictable once wake grace ends');
   } finally {
     await rig.close();

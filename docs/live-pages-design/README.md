@@ -146,14 +146,32 @@ Second round (the fixes above, again):
 
 For Mike:
 
-- **The Mac's Chromium runs with its own sandbox off** (`host.rs`,
-  `no_sandbox`), as it can't read the runtime in the data folder with it
-  on. That was there before live pages: the side pane's Run them and the
-  web panels (real websites) run under it too. A live page is
-  agent-written script under it, so a Chromium exploit in one would have
-  Mike's user's access. Turning the sandbox on means bundling the runtime
-  in the app (docs/gpui-port.md, "Choice 1", option B).
-  Mike, 20 Nov: not yet. Asked again at the experiment's check-in.
+- **The Mac's Chromium ran with its own sandbox off** (`host.rs`,
+  `no_sandbox`), as it couldn't read the runtime in the data folder with
+  it on, so a Chromium exploit in an agent's page would have had Mike's
+  user's access. Mike, 20 Nov: not yet. 1 Dec, at the second check-in
+  (six threads had shown pages unprompted in a week): fix it first, then
+  make live pages standard. Built: a Mac app is built on the Mac that runs
+  it, so `make-bundle.sh` puts the installed runtime into each bundle it
+  makes (`put_in_app`, APFS clones, no extra disk or download; Neon agreed
+  over a separate WebKit view or an out-of-process host), and the app runs
+  Chromium sandboxed when its bundle has the build it pins (`InApp`).
+  Every agent page that runs scripts in Chromium (the card, Full size,
+  the review window's pages through `live_pages::prepare`, the side
+  pane's Run them) runs only then; otherwise it says when it will. A
+  copy that follows main builds itself again once the runtime is
+  installed but not in its bundle (`wants_runtime_in_bundle` in
+  app_update.rs), so that's its next update. With the sandbox on, the
+  app's own command line can't turn it off (`command_line_args_disabled`).
+  `desktop/scripts/test-web-sandbox.sh` checks every helper is sandboxed
+  with the runtime in the bundle (`sandbox_check`). Codex and Gemini tried
+  to break it on 1 Dec: the review window's and the side pane's script
+  runs got round the first gate, `--no-sandbox` on the app's command
+  line turned it off, and the copy step took any folder: all fixed.
+  Still open: the browser process is the app itself, unsandboxed, as in
+  Chrome, so an escape from a renderer into it would still be the user's;
+  and a public release's zip (built on CI, no runtime, no self-update)
+  never runs agents' scripts: it says to install from source.
 
 Not fixed, lower:
 

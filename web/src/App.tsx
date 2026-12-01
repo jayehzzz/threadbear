@@ -227,11 +227,19 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
   }, [t?.title]);
 
   const rows = (shown?.messages ?? []) as PageMessage[];
-  const items = useMemo(() => fold(rows, t ? busy(t) : false), [rows, t?.status]);
+  const review = t?.review as LabReviewLedger | undefined;
   // Without the login notes, which only the fold places: everything else
   // here (links to steps, pictures, the review's place) is about what Mike
   // and the agent said and did.
   const messages = useMemo(() => rows.filter((m) => !isNote(m)), [rows]);
+  const keepTurn = !t
+    ? undefined
+    : t.status === 'error' || t.status === 'stopped' || t.status === 'waiting'
+      ? messages.at(-1)?.turn
+      : t.needs === 'you' || review?.findings.some((f) => f.outcome === 'left')
+        ? (t.cardTurn ?? messages.at(-1)?.turn)
+        : undefined;
+  const items = useMemo(() => fold(rows, t ? busy(t) : false, keepTurn), [rows, t?.status, keepTurn]);
   if (!shown || !t) return <div className="pad muted">Loading…</div>;
 
   // A live page (API 95) runs only in the Mac and iPhone apps' sealed views:
@@ -242,8 +250,7 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
   const linkTo = (id: string) => threadPath(inbox?.find((r) => r.threadId.startsWith(id))?.threadId ?? id);
   const act = (c: Parameters<typeof update>[0]['change']) => void change.run(() => update({ token, threadId, change: c }), undefined);
   // Another lab's review goes over its turn's reply, as on the Mac (backend API 76).
-  const review = t.review as LabReviewLedger | undefined;
-  const reviewAt = review ? reviewSeq(messages, t.cardTurn) : undefined;
+  const reviewAt = review ? reviewSeq(messages, t.cardTurn, items) : undefined;
 
   // The meta line under the last reply: how long its turn took and what the
   // thread has cost, as on the Mac.

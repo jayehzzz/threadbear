@@ -3,21 +3,51 @@ import SwiftUI
 import ThreadbearKit
 import UniformTypeIdentifiers
 
-/// A photo waiting in a composer, already prepared off the main thread
-/// (PhotoPrep.prepared). `upload` is its copy in file storage, which goes
-/// back if this is dropped before it's sent, and which trying a failed send
-/// again reuses rather than leaving a second one in Convex.
-@MainActor final class PickedPhoto: Identifiable {
+/// A photo or video waiting in a composer, already prepared off the main thread
+/// (`PhotoPrep.prepared` or `VideoExporter.prepare`). Its upload starts right
+/// away and goes back if dropped before it's sent; retrying a failed send
+/// reuses completed uploads rather than leaving duplicates in Convex.
+@MainActor @Observable final class PickedPhoto: Identifiable {
+    enum Payload: Sendable {
+        case photo(Data)
+        case video(fileURL: URL, name: String?, duration: Double, byteCount: Int)
+    }
+
     nonisolated let id = UUID()
-    let jpeg: Data
+    nonisolated let payload: Payload
     let thumbnail: UIImage
-    var upload: PhotoUpload?
-    /// Which connection `upload` started on (AppModel.startUpload).
-    var uploadConnection = 0
+    @ObservationIgnored var upload: PhotoUpload?
+    @ObservationIgnored var videoUpload: VideoUpload?
+    /// Which connection the upload started on (`AppModel.startUpload`).
+    @ObservationIgnored var uploadConnection = 0
+    @ObservationIgnored var uploadPairingEpoch = -1
+    /// Live chunk progress for a video while uploading: `(done, total)`, nil once done.
+    var uploadProgress: (done: Int, total: Int)?
 
     init(_ prepared: PhotoPrep.Prepared) {
-        jpeg = prepared.jpeg
+        payload = .photo(prepared.jpeg)
         thumbnail = UIImage(cgImage: prepared.thumbnail)
+    }
+
+    init(_ prepared: PreparedVideo) {
+        payload = .video(fileURL: prepared.fileURL, name: prepared.name, duration: prepared.duration, byteCount: prepared.byteCount)
+        thumbnail = UIImage(cgImage: prepared.thumbnail)
+    }
+
+    var isVideo: Bool {
+        if case .video = payload { true } else { false }
+    }
+
+    var mediaKind: InlinePictures.MediaKind { isVideo ? .video : .photo }
+
+    var duration: Double? {
+        if case let .video(_, _, duration, _) = payload { duration } else { nil }
+    }
+
+    deinit {
+        if case let .video(fileURL, _, _, _) = payload {
+            try? FileManager.default.removeItem(at: fileURL)
+        }
     }
 }
 
@@ -28,13 +58,13 @@ final class TextCursor {
     var range = NSRange(location: NSNotFound, length: 0)
 }
 
-/// A composer's words and photos together: each photo a chip in the words,
-/// a mark there (InlinePictures), and the photos in the marks' order.
+/// A composer's words and attachments together: each photo or video a chip in
+/// the words, a mark there (`InlinePictures`), and the attachments in order.
 @MainActor struct PhotoWords {
     var text: Binding<String>
     var photos: Binding<[PickedPhoto]>
-    /// Photos being read and prepared, which the strip shows as spinners.
-    /// Reading one can take seconds when iCloud has the original.
+    /// Attachments being read and prepared, which the strip shows as spinners.
+    /// Reading or compressing one can take seconds when iCloud has the original.
     var adding: Binding<Int>
     var cursor: TextCursor
 
@@ -50,6 +80,7 @@ final class TextCursor {
     func add(_ loads: [@Sendable () async -> Data?], model: AppModel, inTurn: Bool = false) {
         let loads = Array(loads.prefix(room))
         guard !loads.isEmpty else { return }
+        let pairingEpoch = model.currentPairingEpoch
         adding.wrappedValue += loads.count
         let reading = loads.map { load in
             Task.detached(priority: .userInitiated) { () -> PhotoPrep.Prepared? in
@@ -67,13 +98,112 @@ final class TextCursor {
             for task in reading {
                 let prepared = await task.value
                 adding.wrappedValue -= 1
+                guard model.liveBackend(forPairing: pairingEpoch) != nil else { continue }
                 if let prepared {
                     let photo = PickedPhoto(prepared)
-                    model.startUpload(photo)
+                    model.startUpload(photo, forPairing: pairingEpoch)
                     insert([photo])
                 } else {
                     model.report(TransportError.server("Couldn't read that photo."))
                 }
+            }
+        }
+    }
+
+    /// Reads and prepares mixed photos and videos chosen from the library,
+    /// keeping the picker's order. Live Photos advertise both `.image` and
+    /// `.movie`, so only items that don't conform to `.image` go through the
+    /// video exporter.
+    func addPickerItems(_ items: [PhotosPickerItem], model: AppModel) {
+        let items = Array(items.prefix(room))
+        guard !items.isEmpty else { return }
+        let pairingEpoch = model.currentPairingEpoch
+        adding.wrappedValue += items.count
+        enum Ready: Sendable {
+            case photo(PhotoPrep.Prepared)
+            case video(PreparedVideo)
+            case failed(String)
+        }
+        let allowVideos = model.canSendVideos
+        let reading = items.map { item in
+            let isVideo = allowVideos
+                && item.supportedContentTypes.contains(where: { $0.conforms(to: .movie) })
+                && !item.supportedContentTypes.contains(where: { $0.conforms(to: .image) })
+            return Task.detached(priority: .userInitiated) { () -> Ready in
+                if isVideo {
+                    do {
+                        guard let picked = try await item.loadTransferable(type: PickedVideoFile.self) else {
+                            return .failed("Couldn't read that video.")
+                        }
+                        return .video(try await VideoExporter.prepare(sourceURL: picked.url, name: picked.name))
+                    } catch {
+                        return .failed(error.localizedDescription)
+                    }
+                }
+                guard let data = try? await item.loadTransferable(type: Data.self),
+                      let prepared = await PhotoPrep.preparedInTurn(from: data) else {
+                    return .failed("Couldn't read that photo.")
+                }
+                return .photo(prepared)
+            }
+        }
+        Task {
+            for task in reading {
+                let result = await task.value
+                adding.wrappedValue -= 1
+                guard model.liveBackend(forPairing: pairingEpoch) != nil else {
+                    if case .video(let prepared) = result {
+                        try? FileManager.default.removeItem(at: prepared.fileURL)
+                    }
+                    continue
+                }
+                switch result {
+                case .photo(let prepared):
+                    let item = PickedPhoto(prepared)
+                    model.startUpload(item, forPairing: pairingEpoch)
+                    insert([item])
+                case .video(let prepared):
+                    let item = PickedPhoto(prepared)
+                    model.startUpload(item, forPairing: pairingEpoch)
+                    insert([item])
+                case .failed(let message):
+                    model.report(TransportError.server(message))
+                }
+            }
+        }
+    }
+
+    /// Compresses and adds a camera-recorded video already copied to a temp URL.
+    func addVideoFile(_ url: URL, name: String?, model: AppModel) {
+        guard room > 0 else {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        let pairingEpoch = model.currentPairingEpoch
+        adding.wrappedValue += 1
+        let preparing = Task.detached(priority: .userInitiated) { () -> Result<PreparedVideo, Error> in
+            do {
+                return .success(try await VideoExporter.prepare(sourceURL: url, name: name))
+            } catch {
+                return .failure(error)
+            }
+        }
+        Task {
+            let result = await preparing.value
+            adding.wrappedValue -= 1
+            guard model.liveBackend(forPairing: pairingEpoch) != nil else {
+                if case .success(let prepared) = result {
+                    try? FileManager.default.removeItem(at: prepared.fileURL)
+                }
+                return
+            }
+            switch result {
+            case .success(let prepared):
+                let item = PickedPhoto(prepared)
+                model.startUpload(item, forPairing: pairingEpoch)
+                insert([item])
+            case .failure(let error):
+                model.report(error)
             }
         }
     }
@@ -107,7 +237,7 @@ final class TextCursor {
         }
     }
 
-    /// New photos as chips where the cursor is (the end, before it's been
+    /// New attachments as chips where the cursor is (the end, before it's been
     /// in the box), as many as still fit.
     func insert(_ new: [PickedPhoto]) {
         let have = photos.wrappedValue
@@ -123,7 +253,7 @@ final class TextCursor {
         text.wrappedValue = result.text
     }
 
-    /// The strip's remove button: the photo and its chip.
+    /// The strip's remove button: the attachment and its chip.
     func remove(_ photo: PickedPhoto) {
         var all = photos.wrappedValue
         guard let index = all.firstIndex(where: { $0.id == photo.id }) else { return }
@@ -133,55 +263,73 @@ final class TextCursor {
         text.wrappedValue = InlinePictures.removingMark(index, from: words)
     }
 
-    /// What's sent: the words with each chip as a [Picture N] marker, or
-    /// none when there are only photos.
+    /// What's sent: the words with each chip as a `[Picture N]` or `[Video N]`
+    /// marker, or none when there are only attachments.
     var message: String {
-        InlinePictures.sentText(InlinePictures.normalized(text.wrappedValue, count: photos.wrappedValue.count))
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let items = photos.wrappedValue
+        return InlinePictures.sentText(
+            InlinePictures.normalized(text.wrappedValue, count: items.count),
+            kinds: items.map(\.mediaKind)
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
-/// The menu that adds a photo: take one or choose from the library. The
-/// library picker runs outside the app, so it needs no permission; the camera
-/// asks the first time. Left out where there's no camera (the simulator).
+/// The menu that adds a photo or video: take/record one or choose from the
+/// library. The library picker runs outside the app, so it needs no permission;
+/// the camera asks the first time. Left out where there's no camera (the simulator).
 struct PhotoMenu<Label: View>: View {
     @Environment(AppModel.self) private var model
     var words: PhotoWords
     @ViewBuilder var label: () -> Label
     @State private var choosing = false
     @State private var chosen: [PhotosPickerItem] = []
-    @State private var takingPhoto = false
+    @State private var cameraMode: CameraPicker.Mode?
+
+    private var pickerFilter: PHPickerFilter {
+        model.canSendVideos ? .any(of: [.images, .videos]) : .images
+    }
 
     var body: some View {
         Menu {
             if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                Button("Take Photo", systemImage: "camera") { takingPhoto = true }
+                Button("Take Photo", systemImage: "camera") { cameraMode = .photo }
+                if model.canSendVideos {
+                    Button("Record Video", systemImage: "video") { cameraMode = .video }
+                }
             }
-            Button("Choose Photo", systemImage: "photo.on.rectangle") { choosing = true }
+            Button(model.canSendVideos ? "Choose Photo or Video" : "Choose Photo", systemImage: "photo.on.rectangle") {
+                choosing = true
+            }
         } label: {
             label()
         }
         .disabled(words.room == 0)
         // .current: as it's stored. The default can have the system convert
-        // each HEIC first, and PhotoPrep reads HEIC and makes its own JPEG anyway.
-        .photosPicker(isPresented: $choosing, selection: $chosen, maxSelectionCount: max(1, words.room), matching: .images, preferredItemEncoding: .current)
+        // each HEIC first, and PhotoPrep/VideoExporter handle their own formats.
+        .photosPicker(isPresented: $choosing, selection: $chosen, maxSelectionCount: max(1, words.room), matching: pickerFilter, preferredItemEncoding: .current)
         .onChange(of: chosen) {
             let items = chosen
             guard !items.isEmpty else { return }
             chosen = []
-            words.add(items.map { item in { try? await item.loadTransferable(type: Data.self) } }, model: model)
+            words.addPickerItems(items, model: model)
         }
-        .fullScreenCover(isPresented: $takingPhoto) {
-            CameraPicker { image in
-                // Encoding a full-size photo takes a moment too, so not on the main thread.
-                words.add([{ image.jpegData(compressionQuality: 1) }], model: model)
-            }
+        .fullScreenCover(item: $cameraMode) { mode in
+            CameraPicker(
+                mode: mode,
+                onPhoto: { image in
+                    // Encoding a full-size photo takes a moment too, so not on the main thread.
+                    words.add([{ image.jpegData(compressionQuality: 1) }], model: model)
+                },
+                onVideo: { url in
+                    words.addVideoFile(url, name: "recording.mp4", model: model)
+                }
+            )
             .ignoresSafeArea()
         }
     }
 }
 
-/// The photos waiting to go, each with a button to take it out.
+/// The photos and videos waiting to go, each with a button to take it out.
 struct PhotoStrip: View {
     var words: PhotoWords
 
@@ -189,24 +337,9 @@ struct PhotoStrip: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(words.photos.wrappedValue) { photo in
-                    Image(uiImage: photo.thumbnail)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: 64, height: 64)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay(alignment: .topTrailing) {
-                            Button {
-                                words.remove(photo)
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .symbolRenderingMode(.palette)
-                                    .foregroundStyle(.white, .black.opacity(0.6))
-                                    .font(.system(size: 20))
-                                    .padding(3)
-                            }
-                            .accessibilityLabel("Remove photo")
-                        }
-                        .accessibilityLabel("Photo to send")
+                    PhotoStripTile(photo: photo) {
+                        words.remove(photo)
+                    }
                 }
                 ForEach(0..<words.adding.wrappedValue, id: \.self) { _ in
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -214,22 +347,97 @@ struct PhotoStrip: View {
                         .fill(Color(.tertiarySystemFill))
                         .frame(width: 64, height: 64)
                         .overlay { ProgressView() }
-                        .accessibilityLabel("Adding a photo")
+                        .accessibilityLabel("Preparing attachment")
                 }
             }
         }
     }
 }
 
-/// The system camera. There's no SwiftUI one, so UIKit's picker, as QRScanner
-/// wraps UIKit for the pairing code.
+private struct PhotoStripTile: View {
+    let photo: PickedPhoto
+    let onRemove: () -> Void
+
+    var body: some View {
+        Image(uiImage: photo.thumbnail)
+            .resizable()
+            .scaledToFill()
+            .frame(width: 64, height: 64)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay {
+                if let progress = photo.uploadProgress, progress.done < progress.total {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(.black.opacity(0.45))
+                        .overlay {
+                            VStack(spacing: 2) {
+                                ProgressView()
+                                    .tint(.white)
+                                    .scaleEffect(0.75)
+                                if progress.total > 1 {
+                                    Text("\(progress.done)/\(progress.total)")
+                                        .font(.caption2.monospacedDigit().weight(.semibold))
+                                        .foregroundStyle(.white)
+                                }
+                            }
+                        }
+                }
+            }
+            .overlay(alignment: .bottomLeading) {
+                if let duration = photo.duration {
+                    HStack(spacing: 2) {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 7))
+                        Text(VideoPrep.formatDuration(duration))
+                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1.5)
+                    .background(.black.opacity(0.65), in: Capsule())
+                    .padding(3)
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                Button(action: onRemove) {
+                    Image(systemName: "xmark.circle.fill")
+                        .symbolRenderingMode(.palette)
+                        .foregroundStyle(.white, .black.opacity(0.6))
+                        .font(.system(size: 20))
+                        .padding(3)
+                }
+                .accessibilityLabel(photo.isVideo ? "Remove video" : "Remove photo")
+            }
+            .accessibilityLabel(photo.isVideo ? "Video to send" : "Photo to send")
+    }
+}
+
+/// The system camera for taking a photo or recording a video.
 private struct CameraPicker: UIViewControllerRepresentable {
+    enum Mode: String, Identifiable {
+        case photo
+        case video
+        var id: String { rawValue }
+    }
+
+    var mode: Mode
     var onPhoto: (UIImage) -> Void
+    var onVideo: (URL) -> Void
     @Environment(\.dismiss) private var dismiss
 
     func makeUIViewController(context: Context) -> UIImagePickerController {
         let picker = UIImagePickerController()
         picker.sourceType = .camera
+        switch mode {
+        case .photo:
+            picker.mediaTypes = [UTType.image.identifier]
+            picker.cameraCaptureMode = .photo
+        case .video:
+            picker.mediaTypes = [UTType.movie.identifier]
+            picker.cameraCaptureMode = .video
+            // Capture full resolution so VideoExporter downscales cleanly to 720p/540p
+            // (.typeMedium captures 480x360, which leaves short recordings soft).
+            picker.videoQuality = .typeHigh
+        }
         picker.delegate = context.coordinator
         return picker
     }
@@ -243,7 +451,11 @@ private struct CameraPicker: UIViewControllerRepresentable {
         init(_ parent: CameraPicker) { self.parent = parent }
 
         func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
-            if let image = info[.originalImage] as? UIImage { parent.onPhoto(image) }
+            if let url = info[.mediaURL] as? URL, let copy = try? VideoExporter.copyCameraMovie(from: url) {
+                parent.onVideo(copy)
+            } else if let image = info[.originalImage] as? UIImage {
+                parent.onPhoto(image)
+            }
             parent.dismiss()
         }
 

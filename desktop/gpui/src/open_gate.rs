@@ -136,6 +136,17 @@ pub(crate) fn open_web_page(url: &str, cx: &mut App) {
 /// browser (or an agent's tab already on it), a file through `open_file` (a relative one from `cwd`), anything
 /// else only once Mike says yes to it.
 pub(crate) fn open_link(url: &str, origin: Origin, cwd: &str, cx: &mut App) {
+    // Threadbear's own settings link opens Settings directly inside the app
+    // instead of handing back to the system.
+    if let Some(tab) = crate::deep_links::settings_tab(url) {
+        if let Some(app) = cx.try_global::<GateNotices>().and_then(|n| n.0.upgrade()) {
+            // Defer past the click's own view update, as `refuse` does.
+            cx.defer(move |cx| {
+                app.update(cx, |app, cx| app.open_settings(Some(tab), cx));
+            });
+        }
+        return;
+    }
     match policy::link_kind(url) {
         LinkKind::Web(web) => open_web_page(&web, cx),
         LinkKind::File(path) => match policy::absolute(&path, cwd, &crate::files::home_dir()) {
@@ -448,7 +459,7 @@ pub(crate) fn is_running(_bundle_id: &str) -> bool {
 fn open_other(url: &str, cx: &mut App) {
     if policy::is_own_scheme(url) {
         refuse(
-            "Threadbear's own links only open threads from inside a thread.".to_owned(),
+            "Threadbear's own links only open threads and Settings inside Threadbear.".to_owned(),
             cx,
         );
         return;

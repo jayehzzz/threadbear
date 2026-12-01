@@ -3997,6 +3997,11 @@ impl BlockNode {
         };
 
         let style = &node_cx.style;
+        let cell_wrap_min = style
+            .table_column_min_width()
+            .map(f32::from)
+            .unwrap_or(CELL_WRAP_MIN_PX);
+        let cell_wrap_max = CELL_WRAP_MAX_PX.max(cell_wrap_min);
         let col_count = table
             .children
             .iter()
@@ -4024,7 +4029,7 @@ impl BlockNode {
                     w
                 } else if scroll {
                     (w / CELL_WRAP_MAX_LINES)
-                        .clamp(CELL_WRAP_MIN_PX, CELL_WRAP_MAX_PX)
+                        .clamp(cell_wrap_min, cell_wrap_max)
                         .min(w)
                 } else {
                     w.min(wrap_min_px)
@@ -4077,18 +4082,26 @@ impl BlockNode {
             // gesture is locked to its starting axis and a horizontal swipe
             // is consumed before an ancestor scroller (`gpui::list` under
             // `TextView::scrollable`) can take its vertical component.
-            horizontal_scroll_area(
-                block_element_id("table", table.span, options.ix),
-                &scroll_handle,
-                &frame,
-                // Row track sized to `max(viewport, column floors)`:
-                // `min_w_full` fills the frame while the columns can still
-                // shrink-to-fit (their text wrapping), the definite
-                // `w(min_total_w)` keeps the floors once they are reached,
-                // letting the track exceed the viewport and scroll.
-                div().min_w_full().w(px(min_total_w)).children(rows),
-            )
-            .into_any_element()
+            div()
+                .w_full()
+                .relative()
+                .when(style.table_natural_width(), |el| el.max_w(px(natural_width)))
+                .child(horizontal_scroll_area(
+                    block_element_id("table", table.span, options.ix),
+                    &scroll_handle,
+                    &frame,
+                    // Row track sized to `max(viewport, column floors)`:
+                    // `min_w_full` fills the frame while the columns can still
+                    // shrink-to-fit (their text wrapping), the definite
+                    // `w(min_total_w)` keeps the floors once they are reached,
+                    // letting the track exceed the viewport and scroll.
+                    div().min_w_full().w(px(min_total_w)).children(rows),
+                ))
+                .child(
+                    Scrollbar::horizontal(&scroll_handle)
+                        .id(block_element_id("table-hscroll", table.span, options.ix)),
+                )
+                .into_any_element()
         } else {
             div()
                 .w_full()
@@ -4098,7 +4111,7 @@ impl BlockNode {
                 .into_any_element()
         };
 
-        div()
+        let content = div()
             .pb(block_gap(options, style))
             .w_full()
             .child(body)
@@ -4113,8 +4126,21 @@ impl BlockNode {
                     .id(block_element_id("table-actions", table.span, options.ix))
                     .mt_1()
                     .child(f(&table.cached_table_data(), window, cx))
-            }))
-            .into_any_element()
+            }));
+
+        if options.depth == 0
+            && let Some(reading_width) = style.reading_width()
+        {
+            let mut slot = div().w_full().min_w_0().child(content);
+            if natural_width <= f32::from(reading_width) {
+                slot = slot.max_w(reading_width);
+            } else if style.table_natural_width() {
+                slot = slot.max_w(px(natural_width));
+            }
+            return h_flex().w_full().justify_center().child(slot).into_any_element();
+        }
+
+        content.into_any_element()
     }
 
     /// Corner radii for the first and last table rows, derived from the

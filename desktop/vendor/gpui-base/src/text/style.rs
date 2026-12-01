@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use gpui::{HighlightStyle, Hsla, Rems, StyleRefinement, rems};
+use gpui::{HighlightStyle, Hsla, Pixels, Rems, StyleRefinement, rems};
 
 use crate::ColorTokens;
 
@@ -21,6 +21,8 @@ pub struct TextViewStyle {
     paragraph_gap: Rems,
     list_item_gap: Option<Rems>,
     table_natural_width: bool,
+    reading_width: Option<Pixels>,
+    table_column_min_width: Option<Pixels>,
     heading: Arc<dyn Fn(u8) -> StyleRefinement + Send + Sync + 'static>,
     code_block: StyleRefinement,
     table: StyleRefinement,
@@ -49,6 +51,8 @@ impl PartialEq for TextViewStyle {
         self.paragraph_gap == other.paragraph_gap
             && self.list_item_gap == other.list_item_gap
             && self.table_natural_width == other.table_natural_width
+            && self.reading_width == other.reading_width
+            && self.table_column_min_width == other.table_column_min_width
             && self.foreground == other.foreground
             && self.muted_foreground == other.muted_foreground
             && self.link == other.link
@@ -102,6 +106,8 @@ impl TextViewStyle {
             paragraph_gap: rems(0.75),
             list_item_gap: None,
             table_natural_width: false,
+            reading_width: None,
+            table_column_min_width: None,
             heading: Arc::new(|_| StyleRefinement::default()),
             code_block: StyleRefinement::default(),
             table: StyleRefinement::default(),
@@ -128,6 +134,17 @@ impl TextViewStyle {
     /// still shrink or scroll inside the available width.
     pub fn with_table_natural_width(mut self, natural: bool) -> Self { self.table_natural_width = natural; self }
     pub fn table_natural_width(&self) -> bool { self.table_natural_width }
+
+    /// Maximum width for prose blocks when the view sits in a wider container;
+    /// wide tables and opt-in wide custom blocks may break out symmetrically
+    /// past it while narrow blocks stay centred inside it.
+    pub fn with_reading_width(mut self, width: Pixels) -> Self { self.reading_width = Some(width); self }
+    pub fn reading_width(&self) -> Option<Pixels> { self.reading_width }
+
+    /// Minimum wrapped column width before a horizontally scrollable table
+    /// overflows and scrolls instead of shrinking columns further.
+    pub fn with_table_column_min_width(mut self, width: Pixels) -> Self { self.table_column_min_width = Some(width); self }
+    pub fn table_column_min_width(&self) -> Option<Pixels> { self.table_column_min_width }
 
     /// Sets the default body-text color.
     pub fn with_foreground(mut self, color: Hsla) -> Self {

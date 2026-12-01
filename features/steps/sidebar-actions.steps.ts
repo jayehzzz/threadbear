@@ -143,3 +143,23 @@ When('I right-click the row {string} and leave its menu open', async function (t
   await this.until(`a thread called "${title}"`, (d) => this.thread(d, title));
   await this.app.do({ cmd: 'realMenu', tipPrefix: `${title}\n`, right: true, keep: true });
 });
+
+// A menu's Rename box (header.rs `rename_in_box`), seen as a dialog with the
+// Rename button in it.
+async function renameBoxUp(world: ThreadbearWorld, up: boolean): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  for (;;) {
+    const dialogs = JSON.parse(await world.app.do({ cmd: 'dialogs' })) as string[];
+    if (dialogs.some((d) => d.includes('Rename')) === up) return;
+    if (Date.now() > deadline) assert.fail(`the rename box ${up ? "didn't open" : 'stayed open'}: ${JSON.stringify(dialogs)}`);
+    await sleep(100);
+  }
+}
+
+Then('the rename box is open', async function (this: ThreadbearWorld) {
+  await renameBoxUp(this, true);
+});
+
+Then('the rename box is closed', async function (this: ThreadbearWorld) {
+  await renameBoxUp(this, false);
+});

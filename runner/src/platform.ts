@@ -165,3 +165,30 @@ export function codexBeside(execPath: string, platform: NodeJS.Platform = proces
   const P = platform === 'win32' ? path.win32 : path.posix;
   return platform === 'win32' ? P.join(P.dirname(execPath), 'node_modules', '@openai', 'codex', 'bin', 'codex.js') : P.join(P.dirname(execPath), 'codex');
 }
+
+export function isExecutableFile(file: string): boolean {
+  try {
+    fs.accessSync(file, fs.constants.X_OK);
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+// For config.ts (a claude from npm or Homebrew) and the ACP agents. It lives
+// here, not in adapters/acp/agents.ts, so config.ts doesn't load the adapters
+// (the mock runner imports config.ts and has none of their packages). Relative PATH folders
+// never count: a thread's folder must not supply the runner's CLI.
+// On Windows the PATH is split on ; and a program is name.exe (a .cmd shim
+// can't be started without a shell, so it never counts).
+export function onPath(name: string, pathEnv: string, platform: NodeJS.Platform = process.platform): string | undefined {
+  const win = platform === 'win32';
+  const P = win ? path.win32 : path.posix;
+  for (const entry of pathEnv.split(win ? ';' : ':')) {
+    const dir = win ? entry.trim().replace(/^"(.*)"$/, '$1') : entry;
+    if (!P.isAbsolute(dir)) continue;
+    const file = P.join(dir, exeName(name, platform));
+    if (isExecutableFile(file)) return file;
+  }
+  return undefined;
+}

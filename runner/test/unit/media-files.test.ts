@@ -7,7 +7,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { copyImageFileInto, saveDataUrl } from '../../src/media.ts';
 import { fileContext } from '../../src/adapters/context.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { makePng } from '../helpers/png.ts';
 
 // A 24-bit BMP, which sips turns into a PNG.

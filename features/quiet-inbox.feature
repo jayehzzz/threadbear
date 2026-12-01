@@ -3,10 +3,11 @@ Feature: Quietly archived threads
   I want the ones a model is sure I didn't need to see to skip my inbox
   So I only open the threads that have something for me, and can bring back one it got wrong
 
-  # Experiment quietInboxMine (docs/protocol/threads.md, "Inbox guess"): the
-  # runner archives the thread. Mike checks them in a daily thread; in the
-  # app, an archived row it hid offers Should Have Shown Me. The Swift app is
-  # frozen and shows them as plain archived threads.
+  # Quiet inbox for your own threads (Settings.quietInbox;
+  # docs/protocol/threads.md, "Inbox guess"): the runner archives the thread.
+  # Mike checks them in a daily thread; in the app, an archived row it hid
+  # offers Should Have Shown Me. The Swift app is frozen and shows them as
+  # plain archived threads.
 
   Background:
     Given the app is connected to a runner with the demo threads

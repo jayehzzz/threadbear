@@ -65,6 +65,33 @@ Feature: Acting on a thread from its sidebar row
     When I press Escape
     Then no right-click menu is open
 
+  # Rename in a row's menu used to open the thread and edit the title in its
+  # panel's bar, which isn't there when that panel's title is hidden. The
+  # Swift app's menu still does that.
+  @sidebar.row.menu @swift-pending
+  Scenario: Rename in a row's menu renames that thread without opening it
+    When I open the thread "Rename the Settings tabs"
+    And I right-click the row "Morning brief" and leave its menu open
+    And I choose "Rename" in the menu
+    Then the rename box is open
+    When I type "Evening brief" where the cursor is
+    And I press Return
+    Then the rename box is closed
+    And the sidebar lists "Evening brief"
+    And the open thread is "Rename the Settings tabs"
+
+  @sidebar.row.menu @swift-pending
+  Scenario: Escape in the rename box leaves the name as it was
+    When I open the thread "Rename the Settings tabs"
+    And I right-click the row "Morning brief" and leave its menu open
+    And I choose "Rename" in the menu
+    Then the rename box is open
+    When I type "Evening brief" where the cursor is
+    And I press Escape
+    Then the rename box is closed
+    And the sidebar lists "Morning brief"
+    And the open thread is "Rename the Settings tabs"
+
   @sidebar.hibernate.presets
   Scenario: The Hibernate menu lists when to bring it back
     When I open the Hibernate menu for "Morning brief"

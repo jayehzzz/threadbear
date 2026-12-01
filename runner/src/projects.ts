@@ -323,9 +323,13 @@ export class Projects {
   private briefBlock(p: ProjectRecord, max: number): string {
     const head = `## ${p.title} (${p.id})` + (p.folders.length ? `\nFolders: ${p.folders.map((f) => this.tilde(f)).join(', ')}` : '');
     const room = Math.max(120, max - head.length - 20);
-    const goals = clip(p.goals, Math.floor(room / 2));
-    const state = clip(p.state, room - goals.length);
-    return [head, goals && `Goals: ${goals}`, state && `State: ${state}`, this.tasksLine(p)]
+    const hasNotes = Boolean(p.notes.trim());
+    const notesBudget = hasNotes ? Math.min(360, Math.floor(room * 0.35)) : 0;
+    const gsRoom = Math.max(80, room - notesBudget);
+    const goals = clip(p.goals, Math.floor(gsRoom / 2));
+    const state = clip(p.state, gsRoom - goals.length);
+    const notesIdx = hasNotes ? notesIndex(p.notes, notesBudget) : '';
+    return [head, goals && `Goals: ${goals}`, state && `State: ${state}`, notesIdx && `Notes index: ${notesIdx}`, this.tasksLine(p)]
       .filter(Boolean)
       .join('\n');
   }
@@ -844,6 +848,31 @@ function sameUrl(a: string, b: string): boolean {
 function clip(text: string, max: number): string {
   const t = text.trim();
   return t.length > max ? t.slice(0, Math.max(0, max - 1)).trimEnd() + '…' : t;
+}
+
+// Compact one-line signpost index of project notes (markdown headings or
+// leading bullets) so ordinary threads know what lives in read_project before
+// repeating past work.
+export function notesIndex(notes: string, max: number): string {
+  if (max < 24) return '';
+  const items: string[] = [];
+  for (const raw of notes.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const h = /^#{1,3}\s+(.+)$/.exec(line);
+    if (h) {
+      items.push(h[1]!.trim());
+      continue;
+    }
+    const b = /^[-*]\s+(.+)$/.exec(line);
+    if (b && items.length < 6) {
+      const text = b[1]!.replace(/\*\*/g, '').trim();
+      const head = text.length > 70 ? `${text.slice(0, 69).trimEnd()}…` : text;
+      items.push(head);
+    }
+  }
+  if (!items.length) return clip(notes.replace(/\s+/g, ' '), max);
+  return clip(items.join(' · '), max);
 }
 
 function bad(message: string): RpcError {

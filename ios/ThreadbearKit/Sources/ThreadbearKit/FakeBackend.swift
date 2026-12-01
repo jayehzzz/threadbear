@@ -12,7 +12,8 @@ public final class FakeBackend: Backend, @unchecked Sendable {
     private var messagesById: [String: [PhoneMessage]]
     private var runnerList: [PhoneRunner]
     private var scheduleList: [PhoneSchedule]
-    private var pocketCards = FakeBackend.samplePocket
+    private var starredModelsSnapshot: StarredModelsSnapshot? = StarredModelsSnapshot(models: [], rev: 1)
+    private var userPrefsSnapshot: UserPrefsSnapshot? = UserPrefsSnapshot(revs: [:])
     private var commands: [String: CommandStatus] = [:]
     /// Messages sent while the runner's offline (`runnerOnline: false`),
     /// by thread, as phone:waiting lists them.
@@ -544,12 +545,76 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         watch { [unowned self] in lock.withLock { runnerList } }
     }
 
-    public func pocket() -> AsyncThrowingStream<[PocketCard], Error> {
-        watch { [unowned self] in lock.withLock { pocketCards } }
+    public func runnersSnapshot() async throws -> [PhoneRunner] {
+        lock.withLock { runnerList }
     }
 
-    public func removePocketCard(id: String) async throws {
-        mutate { s in s.pocketCards.removeAll { $0.id == id } }
+    public func starredModels() -> AsyncThrowingStream<StarredModelsSnapshot?, Error> {
+        watch { [unowned self] in lock.withLock { starredModelsSnapshot } }
+    }
+
+    public func setStarredModels(_ models: [String], onlyIfUnset: Bool = false) async throws -> StarredModelsSnapshot {
+        var result = StarredModelsSnapshot(models: [], rev: 1)
+        mutate { s in
+            if onlyIfUnset, let existing = s.starredModelsSnapshot {
+                result = existing
+                return
+            }
+            var seen = Set<String>()
+            let deduped = models.filter { seen.insert($0).inserted }
+            if let existing = s.starredModelsSnapshot {
+                if existing.models == deduped {
+                    result = existing
+                    return
+                }
+                let next = StarredModelsSnapshot(models: deduped, rev: existing.rev + 1)
+                s.starredModelsSnapshot = next
+                result = next
+            } else {
+                let next = StarredModelsSnapshot(models: deduped, rev: 1)
+                s.starredModelsSnapshot = next
+                result = next
+            }
+        }
+        return result
+    }
+
+    public func userPrefs() -> AsyncThrowingStream<UserPrefsSnapshot?, Error> {
+        watch { [unowned self] in lock.withLock { userPrefsSnapshot } }
+    }
+
+    public func setUserPrefs(_ patch: UserPrefsPatch, onlyIfUnset: Bool = false) async throws -> UserPrefsSnapshot {
+        var result = UserPrefsSnapshot()
+        mutate { s in
+            var cur = s.userPrefsSnapshot ?? UserPrefsSnapshot()
+            if let v = patch.recentSlash, !(onlyIfUnset && cur.rev(for: "recentSlash") > 0) {
+                if cur.recentSlash != v || cur.rev(for: "recentSlash") == 0 {
+                    cur.recentSlash = v
+                    cur.revs["recentSlash"] = cur.rev(for: "recentSlash") + 1
+                }
+            }
+            if let v = patch.lastPicker, !(onlyIfUnset && cur.rev(for: "lastPicker") > 0) {
+                if cur.lastPicker != v || cur.rev(for: "lastPicker") == 0 {
+                    cur.lastPicker = v
+                    cur.revs["lastPicker"] = cur.rev(for: "lastPicker") + 1
+                }
+            }
+            if let v = patch.accent, !(onlyIfUnset && cur.rev(for: "accent") > 0) {
+                if cur.accent != v || cur.rev(for: "accent") == 0 {
+                    cur.accent = v
+                    cur.revs["accent"] = cur.rev(for: "accent") + 1
+                }
+            }
+            if let v = patch.dictationWords, !(onlyIfUnset && cur.rev(for: "dictationWords") > 0) {
+                if cur.dictationWords != v || cur.rev(for: "dictationWords") == 0 {
+                    cur.dictationWords = v
+                    cur.revs["dictationWords"] = cur.rev(for: "dictationWords") + 1
+                }
+            }
+            s.userPrefsSnapshot = cur
+            result = cur
+        }
+        return result
     }
 
     public func projects() -> AsyncThrowingStream<[PhoneProject], Error> {
@@ -588,10 +653,12 @@ public final class FakeBackend: Backend, @unchecked Sendable {
             let all = lock.withLock { Array(threadsById.values) }
             let now = Date.now
             return all.filter { t in
+                let pinnedStar = t.starredAt != nil
+                let asleep = InboxSections.isSnoozed(t, now: now) || t.wait == .hibernating
                 switch view {
-                case .den: t.archivedAt != nil
-                case .hibernating: t.archivedAt == nil && t.coordinatorProjectId == nil && t.starredAt == nil && InboxSections.isSnoozed(t, now: now)
-                case .inbox: t.archivedAt == nil && (t.coordinatorProjectId != nil || t.starredAt != nil || !InboxSections.isSnoozed(t, now: now))
+                case .den: return t.archivedAt != nil
+                case .hibernating: return t.archivedAt == nil && !pinnedStar && asleep
+                case .inbox: return t.archivedAt == nil && (pinnedStar || !asleep)
                 }
             }.sorted { $0.lastActivityAt > $1.lastActivityAt }
         }
@@ -609,7 +676,7 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         watch { [unowned self] in
             let all = lock.withLock { Array(threadsById.values) }
             let now = Date.now
-            return PhoneCounts(hibernating: all.filter { $0.archivedAt == nil && $0.coordinatorProjectId == nil && $0.starredAt == nil && InboxSections.isSnoozed($0, now: now) }.count,
+            return PhoneCounts(hibernating: all.filter { $0.archivedAt == nil && $0.starredAt == nil && (InboxSections.isSnoozed($0, now: now) || $0.wait == .hibernating) }.count,
                                den: all.filter { $0.archivedAt != nil }.count)
         }
     }
@@ -720,18 +787,27 @@ public final class FakeBackend: Backend, @unchecked Sendable {
     }
 
     public func uploadPhoto(_ jpeg: Data) async throws -> String { UUID().uuidString }
+    public func uploadBytes(_ data: Data, contentType: String) async throws -> String { UUID().uuidString }
     public func discardPhoto(_ storageId: String) async throws {}
 
-    /// What the runner's mirror shows for a message with pictures (sync.ts
-    /// toMessageDoc): a line for the ones no [Picture N] marker places.
-    private static func withPictures(_ text: String, _ images: [String]) -> String {
-        let count = InlinePictures.unplaced(text, count: images.count)
-        guard count > 0 else { return text }
-        let note = count == 1 ? "[1 picture]" : "[\(count) pictures]"
+    /// What the runner's mirror shows for a message with pictures/videos (sync.ts
+    /// toMessageDoc): a line for the ones no [Picture N] / [Video N] marker places.
+    private static func withMedia(_ text: String, _ images: [String], _ videos: [PhoneVideoUpload]) -> String {
+        var notes: [String] = []
+        let photoCount = InlinePictures.unplaced(text, count: images.count)
+        if photoCount > 0 { notes.append(photoCount == 1 ? "[1 picture]" : "[\(photoCount) pictures]") }
+        let videoCount = InlinePictures.unplacedVideos(text, count: videos.count)
+        if videoCount > 0 { notes.append(videoCount == 1 ? "[1 video]" : "[\(videoCount) videos]") }
+        guard !notes.isEmpty else { return text }
+        let note = notes.joined(separator: " ")
         return text.isEmpty ? note : "\(text)\n\n\(note)"
     }
 
     public func send(threadId: String, text: String, answers: [AskAnswer], images: [String]) async throws -> String {
+        try await send(threadId: threadId, text: text, answers: answers, images: images, videos: [])
+    }
+
+    public func send(threadId: String, text: String, answers: [AskAnswer], images: [String], videos: [PhoneVideoUpload]) async throws -> String {
         // The runner's offline: it waits, as it would in Convex.
         let runnerId = lock.withLock { threadsById[threadId]?.runnerId }
         if let runnerId, WaitingSends.offlineRunner(runnerId, in: lock.withLock { runnerList }, at: .now) != nil {
@@ -739,11 +815,12 @@ public final class FakeBackend: Backend, @unchecked Sendable {
             mutate { s in
                 s.commands[id] = CommandStatus(state: .pending)
                 s.waitingByThread[threadId, default: []].append(WaitingSend(commandId: id, state: .pending, text: text, photos: images.count,
+                                                                            videos: videos.isEmpty ? nil : videos.count,
                                                                             createdAt: Date.now.timeIntervalSince1970 * 1000))
             }
             return id
         }
-        let text = Self.withPictures(text, images)
+        let text = Self.withMedia(text, images, videos)
         let id = answered { fake in
             fake.mutate { s in
                 s.waitingByThread[threadId] = nil
@@ -764,6 +841,7 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         if answerDelay > .zero, !answersFail {
             mutate { s in
                 s.waitingByThread[threadId, default: []].append(WaitingSend(commandId: id, state: .pending, text: text, photos: images.count,
+                                                                            videos: videos.isEmpty ? nil : videos.count,
                                                                             createdAt: Date.now.timeIntervalSince1970 * 1000))
             }
         }
@@ -1114,9 +1192,13 @@ public final class FakeBackend: Backend, @unchecked Sendable {
     }()
 
     public func create(text: String, runnerId: String?, cwd: String?, images: [String], settings: NewThreadSettings) async throws -> String {
+        try await create(text: text, runnerId: runnerId, cwd: cwd, images: images, videos: [], settings: settings)
+    }
+
+    public func create(text: String, runnerId: String?, cwd: String?, images: [String], videos: [PhoneVideoUpload], settings: NewThreadSettings) async throws -> String {
         let id = UUID().uuidString.lowercased()
-        let title = text.isEmpty ? "Untitled" : String(text.prefix(48))
-        let text = Self.withPictures(text, images)
+        let title = text.isEmpty ? (images.isEmpty && !videos.isEmpty ? "Video" : "Untitled") : String(text.prefix(48))
+        let text = Self.withMedia(text, images, videos)
         // Pending for a moment, as a real runner takes a second or more to
         // make it, so the demo shows the inbox's Starting row.
         let commandId = "cmd_" + UUID().uuidString.prefix(8)
@@ -1146,17 +1228,6 @@ public final class FakeBackend: Backend, @unchecked Sendable {
             runTurn(id, reply: newThreadReply, after: newThreadTurn)
         }
         return String(commandId)
-    }
-
-    public func quickAsk(_ ask: QuickAskRecord) async throws -> String {
-        let id = UUID().uuidString.lowercased()
-        mutate { s in
-            s.threadsById[id] = PhoneThread(threadId: id, title: String(ask.question.prefix(48)), cwd: "~/code/misc", status: .idle,
-                                            lastActivityAt: .now)
-            s.append(id, role: .user, text: ask.question, origin: "phone")
-            s.append(id, role: .assistant, text: ask.answer)
-        }
-        return newCommand(threadId: id)
     }
 
     public func setNotifications(apnsToken: String, notify: NotifyMode) async throws {}
@@ -1198,12 +1269,6 @@ public final class FakeBackend: Backend, @unchecked Sendable {
     /// FakeBackendTests checks for the names that used to be here.
     /// The projects the sample threads are in, with symbols for icons (a
     /// picture would need a URL to fetch; the demo has no backend).
-    public static let samplePocket = [
-        PocketCard(id: "seeds to pick up", title: "Seeds to pick up", text: "Sweet peas\nRunner beans\nThe small terracotta pots", place: "garden centre", icon: "shopping", source: "Garden planner", updatedAt: "2026-10-20T09:00:00Z"),
-        PocketCard(id: "train home", title: "Train home", text: "Booking ABC123\nCoach C, seat 42", icon: "ticket", source: "Trip", updatedAt: "2026-10-21T09:00:00Z"),
-        PocketCard(id: "post the parcel", title: "Post the parcel", text: "Sam Taylor\n12 Harbour Street\nBristol BS1 4QA\nUK", icon: "parcel", threadId: "demo_upload", source: "Website", updatedAt: "2026-10-22T09:00:00Z"),
-    ]
-
     public static let sampleProjects = [
         PhoneProject(id: "p_garden", title: "Garden planner", icon: PhoneProjectIcon(symbol: "leaf", by: "librarian")),
         PhoneProject(id: "p_site", title: "Website", icon: PhoneProjectIcon(symbol: "globe", by: "librarian")),

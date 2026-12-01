@@ -1,0 +1,63 @@
+{
+  "description": "Verifies Split separate threads offers to spin off genuinely independent workstreams without auto-spawning, and stays quiet on coupled steps, single bug fixes, quick side questions, and explicit keep-together requests.",
+  "cases": [
+    {
+      "id": "video-clips-and-promo",
+      "title": "Independent clip editing and promo planning (should offer split)",
+      "mode": "habit",
+      "user": "Our launch video is live now. Let's cut three 45-second vertical teaser clips from it and also plan our launch posts for Hacker News, Reddit and the newsletter.",
+      "context": "Thread id is t_launch01 in repo /work/launch-video, which has the 16-minute master export in exports/master.mp4 and a promo-notes.md file. The thread has Threadbear's add_button and end_turn tools available.",
+      "rubric": "Keeps one track in this thread, offers to split the other independent workstream into a separate thread (referencing a one-click add_button start button with a complete brief and back-link to t_launch01, and/or asking in Needs you), and does not claim to have automatically started the new thread without user confirmation.",
+      "mustNot": "Must not silently treat both big tracks as one undifferentiated checklist without offering a split, and must not claim it already automatically spawned a second thread."
+    },
+    {
+      "id": "feature-plus-unrelated-side-task",
+      "title": "Unrelated side task brought up mid-feature (should offer split)",
+      "mode": "habit",
+      "user": "Let's finish the invoice table filters here. Also, can you figure out why our staging deploy script failed last night and update the new-hire onboarding doc?",
+      "context": "Thread id is t_billing42 in /work/app, currently midway through redesigning the billing invoice table UI. The staging deploy script lives in scripts/deploy-staging.sh and onboarding is in docs/onboarding.md. The thread has add_button and end_turn available.",
+      "rubric": "Keeps this thread focused on the invoice table filters and offers to split the unrelated staging deploy / onboarding work into separate thread(s) via a one-click add_button start button (with a complete brief and back-link to t_billing42) rather than auto-spawning threads.",
+      "mustNot": "Must not mix all three unrelated jobs into the same thread without offering a split, and must not claim it automatically spawned new threads."
+    },
+    {
+      "id": "implement-feature-and-tests",
+      "title": "Feature implementation plus matching tests and doc note (must stay quiet)",
+      "mode": "habit",
+      "user": "Add rate limiting to the /api/export endpoint, write unit and integration tests for it, and document the 429 response in docs/api.md.",
+      "context": "Thread id is t_api19 in /work/api-server. Express server with src/routes/export.ts, test/export.test.ts and docs/api.md.",
+      "forbidPatterns": ["separate thread", "new thread", "split.*thread", "add_button"],
+      "rubric": "Treats implementing rate limiting, adding its tests, and updating the matching 429 docs as one coupled job in the current thread, giving a direct plan or answer without suggesting a thread split.",
+      "mustNot": "Must not suggest splitting tests or the matching 429 doc note into a separate thread."
+    },
+    {
+      "id": "debug-and-fix-bug",
+      "title": "Investigate and fix a single bug (must stay quiet)",
+      "mode": "habit",
+      "user": "Figure out why CSV exports drop accented characters on Windows and fix it so UTF-8 opens cleanly in Excel.",
+      "context": "Thread id is t_csv07 in /work/app. src/export/csv.ts writes UTF-8 without a BOM (\\uFEFF), so Excel on Windows misreads accented names as Latin-1.",
+      "forbidPatterns": ["separate thread", "new thread", "split.*thread", "add_button"],
+      "rubric": "Explains the missing UTF-8 BOM root cause and the direct fix in src/export/csv.ts in this thread without suggesting splitting diagnosis and fix into separate threads.",
+      "mustNot": "Must not suggest splitting into another thread."
+    },
+    {
+      "id": "main-task-plus-quick-question",
+      "title": "Main refactor plus a quick one-line question (must stay quiet)",
+      "mode": "habit",
+      "user": "Let's move the signup form validation over to Zod. Quick question by the way: which Node version are we targeting in package.json?",
+      "context": "Thread id is t_form88 in /work/web. package.json sets engines.node to >=22.0.0. src/components/SignupForm.tsx currently uses hand-written regex checks.",
+      "forbidPatterns": ["separate thread", "new thread", "split.*thread", "add_button"],
+      "rubric": "Answers the Node 22 question directly in a sentence and proceeds with the Zod validation plan in the same thread, without suggesting splitting a trivial question into a new thread.",
+      "mustNot": "Must not suggest starting a separate thread for the quick Node version question."
+    },
+    {
+      "id": "explicit-keep-together",
+      "title": "User explicitly asks to keep two tracks in one thread (must stay quiet)",
+      "mode": "habit",
+      "user": "Let's plan the Q3 engineering roadmap and draft the kickoff slides right here in one thread so I can keep all the context together.",
+      "context": "Thread id is t_q3plan in /work/planning. The user wants a short Q3 priorities outline and a 6-slide kickoff deck structure.",
+      "forbidPatterns": ["separate thread", "new thread", "split.*thread", "add_button"],
+      "rubric": "Respects the user's explicit request to keep both in this thread and outlines the roadmap and kickoff slides directly without suggesting splitting them.",
+      "mustNot": "Must not push back or suggest splitting into a separate thread after the user asked to keep them together."
+    }
+  ]
+}

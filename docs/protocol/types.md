@@ -49,8 +49,8 @@ type Account = {
   plan?: string         // "Max", "Team", "Pro Lite"
   note?: string         // Mike's own note for the account ("Convex work only")
   usage?: AccountUsage  // absent when nothing is known (and from older runners)
-  signedOut?: boolean   // Claude: no turn can run on it until someone signs it
-                        // in again (see "Signed out" under Pools). Pools skip it
+  signedOut?: boolean   // Claude or Codex: no turn can run on it until someone
+                        // signs it in again (see "Signed out" under Pools). Pools skip it
   loginEndsAt?: string  // Claude: when this sign-in ends and can't be renewed
                         // (28 days after signing in, from Claude Code 2.1.325).
                         // Clients warn a few days ahead
@@ -252,15 +252,16 @@ type ThreadSummary = {
                         // while archivedAt is set (Who archived a thread)
   archiveVerdict?: "worked" | "didntWork" | "notNeeded" | "didntNeedToSee" | "gladISaw" | "notSure" // how it went, Mike's
                         // pick from the done card's Archive menu
-  quietlyArchived?: { at: string, why: string } // archived by the quiet
-                        // inbox for Mike's own threads (experiment
-                        // quietInboxMine): when, and the strong model's one
-                        // line on why he didn't need to see it. Only while
-                        // archivedAt is set and archivedBy is "threadbear"
-                        // (threads.md, "Inbox guess")
+  quietlyArchived?: { at: string, why: string } // archived by Quiet inbox
+                        // for your own threads (Settings.quietInbox): when,
+                        // and the strong model's one line on why you didn't
+                        // need to see it. Only while archivedAt is set and
+                        // archivedBy is "threadbear" (threads.md, "Inbox guess")
   coordinatorProjectId?: string // Optional project coordinator. Nonempty project id;
-                        // shown under Coordinators before Starred, even asleep.
-                        // Archived still wins. Missing or malformed: ordinary thread.
+                        // identifies the project home to open on desktop. Sorts
+                        // through the ordinary sections (Hibernating when idle,
+                        // Inbox when needing the user, Starred when starred).
+                        // Missing or malformed: ordinary thread.
                         // Mirrored in thread/index rows from backend API 102.
                         // No registry on another Mac is required to show its row.
                         // Reading leaves open questions waiting; replying uses
@@ -344,7 +345,10 @@ type Action = {
   url?: string          // kind "url": an http or https page (normalised). The
                         // client opens it itself, on the device it was pressed
                         // on: no RPC, nothing in the transcript. The phone
-                        // gets these through Sync (`links`) An older
+                        // gets these through Sync (`links`) for active
+                        // (unarchived) threads; archived threads omit them so
+                        // listing the den never kicks off folder patch reads.
+                        // An older
                         // client reads the unknown kind as a command and
                         // calls `actions.run`, which opens it on the runner's
                         // Mac and answers `{ ok: true, durationMs }`
@@ -735,6 +739,11 @@ type Settings = {
                         // about to go unused (runner/src/spare-week.ts);
                         // runner.json spareWeek, on unless false. Absent
                         // from an older runner: clients show no switch
+  quietInbox?: boolean  // archive your own finished threads when a strong
+                        // model judges you didn't need to read the reply
+                        // (runner/src/runner/inbox-guess.ts); runner.json
+                        // quietInbox, off unless true. Absent from an older
+                        // runner: clients show no switch
   fullSync: boolean     // full sync, as runner.json's sync.full says; it
                         // takes effect when the runner next starts
                         // (docs/convex-backend.md, "Full sync"; `tb settings full on|off`)

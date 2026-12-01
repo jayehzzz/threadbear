@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { applyLive, findWorktreePatch, loadPatchSet, renderListPanel } from '../../src/patches.ts';
 import { PatchTrust } from '../../src/patch-trust.ts';
 import { clicksOnly, CLICKS_ONLY_NOTE } from '../../src/platform.ts';

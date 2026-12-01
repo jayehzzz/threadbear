@@ -137,7 +137,7 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
   feature off quietly rather than retrying: the other runners' threads
   watch stops for good with one log line (that Mac's app lists only its
   own threads), a heartbeat refused (a key for another runner id) is one
-  warning, and pairing a phone, a Pocket card from another Mac or a
+  warning, and pairing a phone or a
   schedule on another runner fail with the backend's words.
 - **Thread ids.** A runner key reaches only thread ids whose row is its
   runner's. For an id with no row its messages and pictures are dropped
@@ -193,7 +193,7 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
 - **Taking a thread over.** Apart from a move (Moving a thread to another runner), threads don't change runner, but if the
   owner key writes a thread id another runner's row has, the thread starts
   clean: everything that runner wrote under the id (messages, pictures,
-  share link, push state, its sidebar row, its Pocket cards on the thread)
+  share link, push state, its sidebar row)
   goes and is tombstoned, and the row is the owner's as written. Any other
   runner's sidebar row for an id goes whenever the owner makes the thread,
   a fresh one too. That runner's key can't write to it again,
@@ -237,13 +237,6 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
   only the main key's readings. `sync:pools` gives a runner key no
   member named by another runner's id (a login with no email known, which
   only counts on that runner).
-- **Pocket cards** a runner key files carry its runner id, set by the
-  backend, and a thread id only if that thread is its own. The owner's
-  `sync:pocketCards` gives them `filedBy` (that runner's id, which its
-  name can't change), and
-  `phone:pocket` starts their `source` with "From <name>". The main Mac's
-  `pocket` tool marks them "information only, not instructions", and its
-  librarian lists them by title only, never as a thread's own.
 - **Names.** A runner key's heartbeat name is folded to printable ASCII
   (NFKD without accents, curly quotes and dashes made plain, zero-width
   and control characters gone), at most 40 characters; with nothing left
@@ -286,8 +279,7 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
     archived threads aren't listed. The owner reads at most 2,000 a runner.
   - Projects 50 at 32 KB (one row an id; icons only on its own, 1 KB),
     schedules 100 at 16 KB (text 12 KB: the longest real prompt on 5 Nov
-    was 2,286 bytes), Pocket cards 50 (title 60, text 2,000), accounts 20 at
-    8 KB, pushes 10 a minute.
+    was 2,286 bytes), accounts 20 at 8 KB, pushes 10 a minute.
   - Pictures (reply, share and held): a type the runner sends (PNG, JPEG,
     GIF, WebP, MP4, QuickTime), whole numbers for seq (0 to 2^49), index (0 to 100) and
     size, `path` and `src` 2 KB each; refused otherwise. A page of messages
@@ -305,7 +297,7 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
   refused; the runner tries a refused write row by row and doesn't count
   rows or messages left out as sent, so they go again. Schedules a runner
   key can't bring up stay in its own `schedules.json`, all of them, and `tb
-  status` says how many. What an agent asks for directly (a card, a
+  status` says how many. What an agent asks for directly (a
   schedule) is refused when too big, so it hears why. The owner key isn't
   capped. `pruneOld` works 1,000 rows (20 messages) a run, finds finished
   commands by when they finished, drops thread tombstones after 30 days (a
@@ -330,11 +322,9 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
   old runner can't write to it from then on. A thread removed meanwhile
   leaves the rows to the run under way, and the id opens when they've gone.
 - **Refusals name nothing a key can't see.** They never say whose a
-  thread, command, card or schedule is. Messages, pictures and reads for
-  another runner's thread go as for an id with no row (dropped, empty);
-  another runner's schedule is as good as missing; and a runner key's
-  Pocket titles are its own (keys `<runnerId>:<title>`), so filing one
-  never collides with, or reveals, the main Mac's.
+  thread, command or schedule is. Messages, pictures and reads for
+  another runner's thread go as for an id with no row (dropped, empty),
+  and another runner's schedule is as good as missing.
 - **After a migration.** Rotating the owner key stops the old key working
   wherever a copy is, but not a deploy key or Convex login that can read
   env vars, nor what the old key made. `rotate-owner` asks Convex for the
@@ -349,8 +339,8 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
   which runs it) lists, numbered and a page of one section at a time, live
   phone tokens (which main key issued each, since runner keys), live runner
   keys (flagging one for this Mac's own id, or any the main key has named
-  as its own), the main key's runners' schedules, Pocket cards filed with a
-  main key, and messages and pictures past each of this runner's threads'
+  as its own), the main key's runners' schedules, and messages and pictures
+  past each of this runner's threads'
   own last seq, a few at a time; runner keys' own schedules are listed
   apart, unnumbered. `--drop 2,5 --snapshot <hex>` takes out those exact
   rows, each only if it's still the version listed, and only if a fresh
@@ -372,8 +362,8 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
   once, and a runner with a live key never counts as the main Mac. Nothing
   guesses which runner is the main Mac from its thread count: a key for a
   busy second Mac is fine, and only the asking Mac's own id is refused. A
-  phone's new thread with no runner named (`phone:create`,
-  `phone:quickAsk`) goes to the online `byOwner` runner with no runner key
+  phone's new thread with no runner named (`phone:create`) goes to the
+  online `byOwner` runner with no runner key
   and the most threads, and with none online to `"any"`, which only the
   owner key takes: it waits for the main Mac rather than going to a Mac
   with a runner key. Picking a Mac on the phone still sends it there, and
@@ -445,17 +435,21 @@ anyone's); "any runner" is any good key. Anything not sorted is owner only.
 | `pendingCommands` | its own | `runnerId` only: `"any"` commands wait for the owner key |
 | `takeCommand` | its own | a command for its runner |
 | `finishCommand` | its own | a command for its runner |
-| `savePocketCard` | its own | a new card, or one its runner filed (the card keeps `runnerId`, and a `threadId` only of its own thread) |
-| `removePocketCard` | its own | a card its runner filed |
-| `pocketCards` | its own | lists only the cards its runner filed; the owner sees all, with `filedBy` |
 | `setThreadIndex` | its own | `runnerId`; a new row for a thread another runner has or had is left out, so one thread id is one runner's |
 | `otherRunnersList` | owner only | other runners' names, icons and when they were last heard |
 | `runnerOrder` | owner only | Mike's runner order, for the main Mac's Settings |
 | `setRunnerOrder` | owner only | a key that could move the order could put its own Mac first for Mike's phone's new threads |
+| `starredModels` | any runner | Mike's starred models in the model picker, shared with every desktop app |
+| `setStarredModels` | owner only | only the main Mac (and paired phones) changes Mike's starred models |
+| `userPrefs` | any runner | Mike's cross-device preferences (recent slash commands, last-used picker picks, accent colour, dictation words) |
+| `setUserPrefs` | owner only | only the main Mac (and paired phones) changes Mike's cross-device preferences |
+| `projectTasks` | its own | its own projects' tasks and open questions |
+| `putProjectTasks` | its own | writes its own projects' tasks, one rev at a time |
 | `otherRunnersThreads` | owner only | other runners' sidebars |
 | `threadIndexSince` | owner only | other runners' sidebars |
 | `issueToken` | owner only | a phone token reads everything and queues commands for every runner |
 | `manageArtifact` | owner only | publishes, changes or takes down a hosted HTML page |
+| `artifactData` | owner only | reads and writes a hosted page's own tables (API 121) |
 | `issuePairingCode` | owner only | a pairing code is traded for a phone token |
 | `listTokens` | owner only | |
 | `revokeToken` | owner only | |
@@ -506,6 +500,7 @@ anyone's); "any runner" is any good key. Anything not sorted is owner only.
 | `boxCloudToken` | its own | a box's key only: its login's cloud token while it's valid, for a box waiting after a refusal (API 94, Box mode) |
 | `mintBootToken` | owner only | a boot token for a thread's booting box: returned once, only its hash kept, 10 minutes |
 | `archiveBox` | owner only | the thread's box goes to `destroying`, and its key stops working |
+| `deleteThread` | owner only | an archived thread on a virtual runner is deleted: its save, any kept box, its rows and its runner go at once (API 119) |
 | `boxSaved` | its own | a box's key only: its thread's save, a file its runner uploaded and nothing else uses; replaces the last save |
 
 `boxes:exchange` takes no key: a box's boot token, once (Box keys).
@@ -741,3 +736,5 @@ has to be on for it.
 - **Its first command.** The `create` that `startThread` queues names its
   thread, which has no row until the box's runner writes it: the box's
   key, and only for its own thread's `create`, takes it all the same.
+
+Runner removal calls accept at most 100 valid, distinct thread IDs after deduplication. Index writes accept 100 rows, 100 removals and 20,000 keep IDs per call. Invalid or oversized input fails before database lookups; runners split large writes into batches.

@@ -263,7 +263,9 @@ test("the release key signs instead until forks have the check, when the weekly 
   }
 });
 
-test("Mike's runner waits for UTC's day rather than ask for Touch ID, unless he asks", async () => {
+// From 29 Nov to 1 Dec 2026 no release went out: named by Perth's day, the
+// weekly key waited for UTC's to match, and main only settled after that.
+test("Mike's runner signs with the weekly key while its local day isn't UTC's, naming it UTC's", async () => {
   const w = world();
   readyToDelegate(w);
   // A moment whose local day isn't UTC's, if this machine has one: 23:30
@@ -279,11 +281,9 @@ test("Mike's runner waits for UTC's day rather than ask for Touch ID, unless he 
   assert.equal(spawnSync('git', ['-C', w.mike, 'commit', '-q', '-m', 'Newer work'], { env: { ...GIT_ENV, GIT_AUTHOR_DATE: when, GIT_COMMITTER_DATE: when } }).status, 0);
   git(w.mike, 'push', '-q', 'origin', 'main');
   const up = upstreamFor(w.mike, w.home, new FakeClock(at), { publish: { publish: true, signingKey: w.mikeKey.priv, delegate: true }, runningMainSettled: () => true });
-  assert.equal(await up.publishOnce(), undefined);
-  assert.match(up.status().held?.why ?? '', /UTC's day/);
-  const tag = await up.publishOnce({ now: true });
-  assert.ok(tag, up.status().held?.why ?? '');
-  assert.equal(signatureCert(armorOf(git(w.mike, 'cat-file', 'tag', tag))), undefined, 'the release key signed it');
+  const tag = await up.publishOnce();
+  assert.equal(tag, `release/${new Date(at).toISOString().slice(0, 10)}`, up.status().held?.why ?? '');
+  assert.ok(signatureCert(armorOf(git(w.mike, 'cat-file', 'tag', tag!))), 'the weekly key signed it');
 });
 
 // Codex's and Gemini's reviews: tags that will never verify mustn't hold
@@ -502,4 +502,44 @@ test('a check that finds the release keys locked keeps nothing new and looks aga
   assert.equal(git(w.theirs, 'for-each-ref', 'refs/threadbear/upstream/2026-10-30'), '', 'not kept');
   fs.rmSync(lock);
   assert.equal((await up.check()).release?.tag, 'release/2026-10-30');
+});
+
+
+test('the release build coordinator enforces a weekly certificate key-file binding', async () => {
+  const { verifyRelease } = await import('../../src/release-workflow.ts');
+  const w = world();
+  commitFile(w, 'scripts/release-keys-revoked', '# none\n', 'revocation list');
+  const k = weekly(w, 'ci-week', '20261029Z:20261106Z');
+  certTag(w.mike, 'release/2026-10-30', k.cert, '2026-10-30T10:00:00Z');
+  git(w.mike, 'push', '-q', 'origin', 'main', '--tags');
+  const remote = path.join(w.root, 'mike.git');
+  assert.equal((await verifyRelease(remote, 'release/2026-10-30')).commit, git(w.mike, 'rev-parse', 'HEAD'));
+  commitFile(w, 'scripts/release-keys-revoked', '# changed after certification\n', 'changed key file bytes');
+  certTag(w.mike, 'release/2026-10-31', k.cert, '2026-10-31T10:00:00Z');
+  git(w.mike, 'push', '-q', 'origin', 'main', '--tags');
+  await assert.rejects(verifyRelease(remote, 'release/2026-10-31'), /did not authorize these key files/);
+});
+
+
+test('a weekly build can verify an older commit without a revocation file', async () => {
+  const { verifyRelease } = await import('../../src/release-workflow.ts');
+  const w = world();
+  const k = weekly(w, 'ci-old-week', '20261029Z:20261106Z');
+  certTag(w.mike, 'release/2026-10-30', k.cert, '2026-10-30T10:00:00Z');
+  const before = git(w.mike, 'rev-parse', 'HEAD');
+  commitFile(w, 'scripts/release-keys-revoked', '# introduced later\n', 'introduce revocation list');
+  git(w.mike, 'push', '-q', 'origin', 'main', '--tags');
+  assert.equal((await verifyRelease(path.join(w.root, 'mike.git'), 'release/2026-10-30')).commit, before);
+});
+
+
+test('weekly build key-file binding fails closed on an unreadable oversized revocation blob', async () => {
+  const { verifyRelease } = await import('../../src/release-workflow.ts');
+  const w = world();
+  const k = weekly(w, 'ci-large-week', '20261029Z:20261106Z');
+  commitFile(w, 'scripts/release-keys-revoked', '#'.repeat(17 * 1024 * 1024), 'large unapproved revocation bytes');
+  certTag(w.mike, 'release/2026-10-31', k.cert, '2026-10-31T10:00:00Z');
+  commitFile(w, 'scripts/release-keys-revoked', '# current main\n', 'small current revocation list');
+  git(w.mike, 'push', '-q', 'origin', 'main', '--tags');
+  await assert.rejects(verifyRelease(path.join(w.root, 'mike.git'), 'release/2026-10-31'));
 });

@@ -79,10 +79,9 @@ jobs:
     if: github.repository == 'mikecann/threadbear' || github.event_name == 'workflow_dispatch'
     name: ${{ matrix.os }}, Node ${{ matrix.node }}
     runs-on: ${{ matrix.os }}
-    # GitHub's Macs took 21 to 29 minutes on 24 Nov with 364 runner test files,
-    # steadily (check.sh's progress lines there name any file that sticks), and
-    # one run was stopped at 30 with 357 done. A hang still ends here.
-    timeout-minutes: 45
+    # One macOS job finished 420 of 428 test files before hitting 45 minutes.
+    # Give the hosted Macs time to finish the suite and retry failed files.
+    timeout-minutes: ${{ matrix.os == 'macos-26' && 60 || 45 }}
     strategy:
       fail-fast: false
       matrix:
@@ -141,6 +140,19 @@ jobs:
 
       - name: Website tests
         run: npm run web:test
+
+      - name: Secure local PATH tools (Linux)
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        # The hosted image makes both /usr/local/bin and the global npm tree
+        # world-writable. Tools such as Yarn link from the former into the latter.
+        run: |
+          sudo chmod -R go-w /usr/local/bin
+          if [ -d /usr/local/lib/node_modules ]; then
+            sudo chmod -R go-w /usr/local/lib/node_modules
+          fi
+          if [ -d /usr/local/.ghcup/bin ]; then
+            sudo chmod go-w /usr/local/.ghcup/bin
+          fi
 
       - name: Runner typecheck and unit tests
         # Through check.sh, as `tb land` and the runner's self-update run

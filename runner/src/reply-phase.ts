@@ -17,6 +17,10 @@
 // The phases (docs/protocol/needs-you.md, "The reply phase", draws them):
 //
 //   working   no end_turn taken yet this turn. Its text is ordinary.
+//   yielding  an ACP end_turn was refused for a queued user message
+//             (nextPrompt): closing text, thinking and deltas written just to
+//             finish that prompt are dropped until the queued prompt rolls
+//             over (working) or a later end_turn is taken.
 //   ended     an end_turn accepted ("Noted: this thread ..."), with bullets
 //             or "your message above is the reply": text after it is dropped,
 //             but for the message a narration block only summarised (it takes
@@ -68,20 +72,20 @@
 import type { Turn } from './runner.ts';
 import {
   endTurnAccepted, endTurnAddedArchive, endTurnAddedSnooze, endTurnAsksForMessage, endTurnIsOneReply, endTurnMessageStands, endTurnOwesReply,
-  endTurnRefusedRepeat, endTurnRefusedUnread, endTurnTaken, endTurnWantsReply, needsFromText, needsFromTool, replyWithoutRepeat, splitReplySection,
+  endTurnRefusedAway, endTurnRefusedRepeat, endTurnRefusedUnread, endTurnRefusedUnreadNextPrompt, withoutAway, endTurnTaken, endTurnWantsReply, needsFromText, needsFromTool, replyWithoutRepeat, splitReplySection,
   summaryFromTool, summaryMarkdown, type Needs,
   askWhenFromTool,
 } from './needs.ts';
 
 export const REPLY_FIELDS = [
   'endTurn', 'endTurnBefore', 'endTurnBy', 'endTurnCall', 'lastText', 'narrationItem', 'summarized', 'headline', 'replyNeeds', 'endTurnNudged',
-  'tookEndTurn', 'ended', 'replyAfter', 'cardReopened', 'replyRewrite', 'owedReply', 'finalTexts',
+  'tookEndTurn', 'ended', 'replyAfter', 'cardReopened', 'replyRewrite', 'yielding', 'owedReply', 'finalTexts',
 ] as const;
 export type ReplyField = (typeof REPLY_FIELDS)[number];
 export type ReplyFields = Pick<Turn, ReplyField>;
 
 // The fields that make up the phase, kept as found on an odd one.
-type PhaseFlags = Pick<Turn, 'tookEndTurn' | 'ended' | 'replyAfter' | 'cardReopened' | 'replyRewrite' | 'owedReply' | 'finalTexts'>;
+type PhaseFlags = Pick<Turn, 'tookEndTurn' | 'ended' | 'replyAfter' | 'cardReopened' | 'replyRewrite' | 'yielding' | 'owedReply' | 'finalTexts'>;
 
 // The agent's latest end_turn call.
 export type Call = {
@@ -106,6 +110,7 @@ type Finals = { finals?: Map<string, string> };
 
 export type ReplyState =
   | ({ kind: 'working' } & Common)
+  | ({ kind: 'yielding' } & Common)
   | ({ kind: 'ended'; owed?: number } & Common & Finals)
   | ({ kind: 'replying' } & Common & Finals)
   | ({ kind: 'reopened'; rewrite?: true; owed?: number } & Common & Finals)
@@ -118,7 +123,7 @@ export type ReplyEvent =
   | { kind: 'result'; itemId: string; ok: boolean; text: string }
   | { kind: 'text'; itemId: string; text: string; narration?: true }
   | { kind: 'reasoning'; itemId: string }
-  | { kind: 'message' }
+  | { kind: 'message'; steered?: true }
   | { kind: 'wakeRead' }
   | { kind: 'nudge'; reopen: boolean; rewrite: boolean };
 
@@ -156,18 +161,19 @@ export function replyOf(t: ReplyFields): ReplyState {
   if (t.endTurnNudged) said.nudged = true;
   const c = { call, said };
   const took = Boolean(t.tookEndTurn), ended = Boolean(t.ended), after = Boolean(t.replyAfter);
-  const reopened = Boolean(t.cardReopened), rewrite = Boolean(t.replyRewrite), owed = t.owedReply;
+  const reopened = Boolean(t.cardReopened), rewrite = Boolean(t.replyRewrite), yielding = Boolean(t.yielding), owed = t.owedReply;
   const fin: Finals = t.finalTexts !== undefined ? { finals: t.finalTexts } : {};
   const ow = owed !== undefined ? { owed } : {};
-  if (!took && !ended && !after && !reopened && !rewrite && owed === undefined && t.finalTexts === undefined) return { kind: 'working', ...c };
-  if (took && ended && !after && !reopened && !rewrite) return { kind: 'ended', ...ow, ...c, ...fin };
-  if (took && ended && after && !reopened && !rewrite && owed === undefined) return { kind: 'replying', ...c, ...fin };
-  if (took && ended && !after && reopened) return { kind: 'reopened', ...(rewrite ? { rewrite: true } : {}), ...ow, ...c, ...fin };
-  if (took && !ended && owed === undefined && (reopened || !rewrite)) {
+  if (!took && !ended && !after && !reopened && !rewrite && !yielding && owed === undefined && t.finalTexts === undefined) return { kind: 'working', ...c };
+  if (!took && !ended && !after && !reopened && !rewrite && yielding && owed === undefined && t.finalTexts === undefined) return { kind: 'yielding', ...c };
+  if (took && ended && !after && !reopened && !rewrite && !yielding) return { kind: 'ended', ...ow, ...c, ...fin };
+  if (took && ended && after && !reopened && !rewrite && !yielding && owed === undefined) return { kind: 'replying', ...c, ...fin };
+  if (took && ended && !after && reopened && !yielding) return { kind: 'reopened', ...(rewrite ? { rewrite: true } : {}), ...ow, ...c, ...fin };
+  if (took && !ended && !yielding && owed === undefined && (reopened || !rewrite)) {
     return { kind: 'open', ...(after ? { replyAfter: true } : {}), ...(reopened ? { reopened: rewrite ? { rewrite: true } : {} } : {}), ...c, ...fin };
   }
   const flags: PhaseFlags = {};
-  for (const k of ['tookEndTurn', 'ended', 'replyAfter', 'cardReopened', 'replyRewrite', 'owedReply', 'finalTexts'] as const) {
+  for (const k of ['tookEndTurn', 'ended', 'replyAfter', 'cardReopened', 'replyRewrite', 'yielding', 'owedReply', 'finalTexts'] as const) {
     if (t[k] !== undefined) (flags as Record<string, unknown>)[k] = t[k];
   }
   return { kind: 'odd', flags, ...c };
@@ -189,6 +195,9 @@ export function replyFields(s: ReplyState): { [K in ReplyField]: ReplyFields[K] 
   out.endTurnNudged = s.said.nudged;
   switch (s.kind) {
     case 'working':
+      break;
+    case 'yielding':
+      out.yielding = true;
       break;
     case 'ended':
       out.tookEndTurn = out.ended = true;
@@ -236,7 +245,7 @@ function replyAfter(s: ReplyState): boolean {
 // dropped as they come, like the text they make up (onOutput's delta).
 export function dropsStream(t: ReplyFields): boolean {
   const s = replyOf(t);
-  return s.kind === 'odd' ? Boolean(t.ended && !t.replyAfter) : hasEnded(s) && !replyAfter(s);
+  return s.kind === 'odd' ? Boolean((t.ended && !t.replyAfter) || t.yielding) : s.kind === 'yielding' || (hasEnded(s) && !replyAfter(s));
 }
 
 // What a completed turn needs from Mike: the "What I need from you" its
@@ -262,13 +271,15 @@ export function moveReply(s: ReplyState, e: ReplyEvent): ReplyMove {
     case 'call':
       return ok({ ...s, call: { input: e.input, before: s.call.input, by: e.by, itemId: e.itemId } });
     case 'result':
-      // Only the latest call's result says anything.
-      if (e.itemId !== s.call.itemId) return ok(s);
+      // Only the latest call's result says anything — except an ACP nextPrompt
+      // unread refusal, whose steer() may have cleared endTurnCall while the
+      // call was in flight.
+      if (e.itemId !== s.call.itemId && !(!e.ok && endTurnRefusedUnreadNextPrompt({ text: e.text }))) return ok(s);
       return result(s, e);
     case 'text':
       return text(s, e);
     case 'reasoning':
-      return ok(s, { route: hasEnded(s) && !replyAfter(s) ? 'dropped' : 'kept' });
+      return ok(s, { route: s.kind === 'yielding' || (hasEnded(s) && !replyAfter(s)) ? 'dropped' : 'kept' });
     case 'message':
       // A new message (steered into the turn, or waiting for the next CLI
       // turn in it) starts a fresh reply phase: any end_turn, card, headline,
@@ -276,13 +287,15 @@ export function moveReply(s: ReplyState, e: ReplyEvent): ReplyMove {
       // earlier message and mustn't carry into the turn's end (otherwise an
       // answer without a new end_turn inherits needs: "nothing" and never
       // notifies Mike). Only `by` stays: the least access across this turn's
-      // end_turn calls.
+      // end_turn calls. A steered message arriving while an ACP prompt is
+      // already yielding stays in yielding until that prompt rolls over.
+      if (e.steered && s.kind === 'yielding') return ok({ kind: 'yielding', call: s.call.by ? { by: s.call.by } : {}, said: {} });
       return ok({ kind: 'working', call: s.call.by ? { by: s.call.by } : {}, said: {} });
     case 'wakeRead': {
       // Read a background job's notice after an end_turn: the work after it
       // is the turn's latest, so its text is kept and is the preview, and the
       // card taken stands only until the next end_turn.
-      if (s.kind === 'working') return ok(s);
+      if (s.kind === 'working' || s.kind === 'yielding') return ok(s);
       const { summarized: _s, headline: _h, narrationItem: _n, ...said } = s.said;
       const reopened = s.kind === 'reopened' ? { reopened: s.rewrite ? { rewrite: true as const } : {} } : s.kind === 'open' && s.reopened ? { reopened: s.reopened } : {};
       return ok({ kind: 'open', ...(replyAfter(s) ? { replyAfter: true } : {}), ...reopened, call: s.call, said, ...finals(s) });
@@ -306,13 +319,21 @@ export function moveReply(s: ReplyState, e: ReplyEvent): ReplyMove {
 
 function result(s: Exclude<ReplyState, { kind: 'odd' }>, e: Extract<ReplyEvent, { kind: 'result' }>): ReplyMove {
   const r = { ok: e.ok, text: e.text };
-  const took = s.kind !== 'working';
+  const took = s.kind !== 'working' && s.kind !== 'yielding';
+  // An ACP nextPrompt unread-message refusal tells the agent to end this
+  // prompt without replying so the queued message runs next. Enter yielding
+  // so any closing stub text it writes ("Yielding to read...") is dropped.
+  if (!e.ok && endTurnRefusedUnreadNextPrompt(r) && !took) return ok({ kind: 'yielding', call: { ...s.call, input: s.call.before }, said: s.said });
   // A refused repeat changes nothing: its archive once took effect under a
   // result saying it hadn't. Nor any refusal after one it took (a bad snooze
   // on a repeat once turned an ask into Done), nor one refused for a message
   // it was written without: its arguments are about the turn before that
   // message. A first call refused for anything else stands as the card of a
   // turn that ends with no other.
+  // One refused for putting the thread away while its own work runs stands
+  // without that, and so does the one before it, which the agent was just
+  // told to leave it out of (needs.ts, endTurnRefusedAway).
+  if (endTurnRefusedAway(r)) return ok({ ...s, call: { ...s.call, input: withoutAway(took ? s.call.before : s.call.input) } });
   if (endTurnRefusedRepeat(r) || endTurnRefusedUnread(r) || (!e.ok && took)) return ok({ ...s, call: { ...s.call, input: s.call.before } });
   // A repeat that only adds archive adds only that. Unless a message came
   // between the call and its result, which turned the archive off.
@@ -324,7 +345,7 @@ function result(s: Exclude<ReplyState, { kind: 'odd' }>, e: Extract<ReplyEvent, 
   // The card a reopened turn was sent back for, told "your message above is
   // the reply": the apps take a turn's reply from after its last card, so
   // the reply is written again under it, all of its blocks.
-  const fin = s.kind === 'working' ? undefined : s.finals;
+  const fin = s.kind === 'working' || s.kind === 'yielding' ? undefined : s.finals;
   if (s.kind === 'reopened' || (s.kind === 'open' && s.reopened)) {
     if (endTurnMessageStands(r) && fin?.size) out.restate = [...fin.values()].join('\n\n');
   }
@@ -341,7 +362,7 @@ function result(s: Exclude<ReplyState, { kind: 'odd' }>, e: Extract<ReplyEvent, 
     // Codex's bullets form, "Noted. Now write your final answer": text after
     // it is ordinary, and an accepted end_turn before it still stands.
     const c = { call: s.call, said };
-    if (s.kind === 'working' || s.kind === 'open') return ok({ kind: 'open', ...c, ...kept }, out);
+    if (s.kind === 'working' || s.kind === 'yielding' || s.kind === 'open') return ok({ kind: 'open', ...c, ...kept }, out);
     const owed = s.kind === 'replying' ? undefined : s.owed;
     return ok({ kind: 'ended', ...(owed !== undefined ? { owed } : {}), ...c, ...kept }, out);
   }
@@ -392,7 +413,7 @@ function text(s: Exclude<ReplyState, { kind: 'odd' }>, e: Extract<ReplyEvent, { 
     const { owed: _, ...rest } = s;
     next = rest;
     out.route = 'owedKept';
-  } else if (hasEnded(s)) {
+  } else if (s.kind === 'yielding' || hasEnded(s)) {
     return ok(s, { route: 'dropped' });
   } else out.route = 'kept';
   out.text = ev;

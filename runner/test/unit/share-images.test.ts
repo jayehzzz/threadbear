@@ -5,7 +5,8 @@ import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { imagesInEvent, localImagePath, markdownImages, PAGE_TYPE, PIN_TOOL, readReplyImage, readShareImage, replyImagesInEvent } from '../../src/share-images.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
+import { imageBudget } from '../../src/image-budget.ts';
 
 test('share images: Markdown pictures on this Mac, not on the web', () => {
   const home = '/Users/ann';
@@ -161,12 +162,32 @@ test('reply images: a video has to really be one, and says its size', () => {
 test('reply images: a GIF goes as it is, with all its frames', () => {
   const dir = tmpDir();
   const file = path.join(dir, 'a.gif');
-  const bytes = Buffer.concat([Buffer.from('GIF89a'), Buffer.from([0x20, 0x00, 0x10, 0x00]), Buffer.alloc(200, 7)]);
+  const bytes = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
   fs.writeFileSync(file, bytes);
   const read = readReplyImage(file);
   assert.ok(!('skip' in read));
   assert.equal(read.mediaType, 'image/gif');
   assert.deepEqual(Buffer.from(read.bytes), bytes);
+});
+
+test('compressed pictures have canvas, frame, aggregate-pixel and decode-rate limits', () => {
+  const gif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
+  assert.ok(imageBudget(gif));
+  assert.equal(imageBudget(pngHeader(65535, 65535)), null);
+  assert.ok(imageBudget(pngHeader(1200, 800)));
+  const animated = (frames: number, side = 1, delay = 10) => {
+    const header = Buffer.from(gif.subarray(0, 19));
+    header.writeUInt16LE(side, 6); header.writeUInt16LE(side, 8);
+    const frame = Buffer.from(gif.subarray(19, -1));
+    frame.writeUInt16LE(delay, 4);
+    frame.writeUInt16LE(side, 13); frame.writeUInt16LE(side, 15);
+    return Buffer.concat([header, ...Array(frames).fill(frame), Buffer.from([0x3b])]);
+  };
+  assert.ok(imageBudget(animated(120)));
+  assert.equal(imageBudget(animated(121)), null);
+  assert.equal(imageBudget(animated(8, 4096, 100)), null, 'full canvases count toward retained pixels');
+  assert.equal(imageBudget(animated(2, 4096, 1)), null, 'fast large frames exceed pixels per second');
+  assert.equal(imageBudget(gif.subarray(0, 30)), null, 'truncated metadata fails closed');
 });
 
 test('reply images: a file has to really be a picture', () => {
@@ -314,4 +335,30 @@ test("reply images: a pinned network path is no picture, and readReplyImage won'
   } else {
     assert.deepEqual(readReplyImage('//evil.example/s/a.png'), { skip: 'the file is gone' }, 'a Mac or Linux looks, as before');
   }
+});
+
+
+test('APNG and WebP animation metadata enforce the same limits', () => {
+  const chunk = (kind: string, data: Buffer, little = false) => {
+    const b = Buffer.alloc(data.length + (little ? 8 + (data.length & 1) : 12));
+    if (little) { b.write(kind, 0); b.writeUInt32LE(data.length, 4); } else { b.writeUInt32BE(data.length, 0); b.write(kind, 4); }
+    data.copy(b, 8); return b;
+  };
+  const apng = (count: number) => {
+    const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(1, 0); ihdr.writeUInt32BE(1, 4); ihdr[8] = 8; ihdr[9] = 6;
+    const ctl = Buffer.alloc(8); ctl.writeUInt32BE(count, 0);
+    const frame = Buffer.alloc(26); frame.writeUInt32BE(1, 4); frame.writeUInt32BE(1, 8); frame.writeUInt16BE(1, 20); frame.writeUInt16BE(10, 22);
+    return Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', ihdr), chunk('acTL', ctl), ...Array.from({ length: count }, () => chunk('fcTL', frame)), chunk('IEND', Buffer.alloc(0))]);
+  };
+  assert.ok(imageBudget(apng(120))); assert.equal(imageBudget(apng(121)), null);
+  const webp = (count: number, encodedSide = 1) => {
+    const vp8x = Buffer.alloc(10); vp8x[0] = 2;
+    const frame = Buffer.alloc(16); frame.writeUIntLE(100, 12, 3);
+    const image = Buffer.alloc(5); image[0] = 0x2f; image.writeUInt32LE((encodedSide - 1) | ((encodedSide - 1) << 14), 1);
+    const data = Buffer.concat([chunk('VP8X', vp8x, true), chunk('ANIM', Buffer.alloc(6), true), ...Array.from({ length: count }, () => chunk('ANMF', Buffer.concat([frame, chunk('VP8L', image, true)]), true))]);
+    const header = Buffer.alloc(12); header.write('RIFF', 0); header.writeUInt32LE(data.length + 4, 4); header.write('WEBP', 8);
+    return Buffer.concat([header, data]);
+  };
+  assert.ok(imageBudget(webp(120))); assert.equal(imageBudget(webp(121)), null);
+  assert.equal(imageBudget(webp(1, 8192)), null, 'encoded bitstream cannot contradict its small canvas');
 });

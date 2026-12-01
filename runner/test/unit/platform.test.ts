@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { dataDirFor, exeName, logFileFor } from '../../src/platform.ts';
-import { onPath } from '../../src/adapters/acp/agents.ts';
+import { onPath } from '../../src/platform.ts';
 
 test('the data dir and log keep the Mac names off Windows', () => {
   assert.equal(dataDirFor({ platform: 'darwin', home: '/Users/x' }), '/Users/x/Library/Application Support/Threadbear');

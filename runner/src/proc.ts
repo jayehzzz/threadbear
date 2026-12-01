@@ -21,7 +21,7 @@ type Group = { pgid: number; lstart: string } & Started;
 // been ended (a failure is tried again at the next start).
 // alsoJobs: a job a first try took the CLI into before failing (still the
 // thread's, for the RPC's look).
-type Entry = { pid: number; command: string; startedAt: string; lstart?: string; started?: string; groups?: Group[]; threadId?: string; job?: string; alsoJobs?: string[]; exited?: boolean };
+export type Entry = { pid: number; command: string; startedAt: string; lstart?: string; started?: string; groups?: Group[]; threadId?: string; job?: string; alsoJobs?: string[]; exited?: boolean };
 
 // Windows' stand-in for a CLI's process group: a Job Object, made by the
 // runner's helper (win32-helper.ps1) as the CLI starts. Ending it ends
@@ -85,6 +85,12 @@ export class ProcessRegistry {
   private entries = new Map<number, Entry>();
   private scanTimer?: NodeJS.Timeout;
   private scanning = false;
+  // Authorization entries come only from a live, challenge-authenticated peer.
+  foreignEntries?: (fresh?: boolean) => Promise<Entry[]>;
+
+  authorizationEntries(): Entry[] {
+    return structuredClone([...this.entries.values(), ...this.lingering]);
+  }
 
   // `name` is children.json for the runner that owns the data dir. A
   // draining runner (docs/protocol/updates.md, "Handovers") moves its list to
@@ -296,18 +302,12 @@ export class ProcessRegistry {
   // ended), or a draining runner's, from its list beside this one.
   // Everything a CLI starts is in its job and can't leave it, so this places
   // a process whatever its parents (Daybreak finding 177).
-  threadOfJob(name: string): string | undefined {
+  async threadOfJob(name: string): Promise<string | undefined> {
     for (const e of [...this.entries.values(), ...this.lingering]) if (e.threadId && (e.job === name || e.alsoJobs?.includes(name))) return e.threadId;
-    let names: string[];
-    try {
-      names = fs.readdirSync(path.dirname(this.file)).filter((n) => /^children-\d+\.json$/.test(n));
-    } catch {
-      return undefined;
-    }
-    for (const n of names) {
-      const entries = readJsonSync<Entry[]>(path.join(path.dirname(this.file), n));
-      const e = Array.isArray(entries) ? entries.find((x) => (x?.job === name || (Array.isArray(x?.alsoJobs) && x.alsoJobs.includes(name))) && typeof x.threadId === 'string') : undefined;
-      if (e?.threadId) return e.threadId;
+    for (const fresh of [false, true]) {
+      for (const e of await this.foreignEntries?.(fresh) ?? []) {
+        if (e.threadId && (e.lstart || e.started) && (e.job === name || e.alsoJobs?.includes(name))) return e.threadId;
+      }
     }
     return undefined;
   }
@@ -334,29 +334,22 @@ export class ProcessRegistry {
       }
       return own.threadId;
     }
-    let names: string[];
-    try {
-      names = fs.readdirSync(path.dirname(this.file)).filter((n) => /^children-\d+\.json$/.test(n));
-    } catch {
-      return undefined;
-    }
-    for (const n of names) {
-      const entries = readJsonSync<Entry[]>(path.join(path.dirname(this.file), n));
-      const e = Array.isArray(entries) ? entries.find((x) => x?.pid === pid) : undefined;
-      if (!e?.threadId) continue;
-      if (created) {
-        if ((await this.confirmStart(e, created)) !== false) return e.threadId;
-        throw new StaleProcess(pid);
-      } else if (!(e.lstart || e.started)) return e.threadId;
-      else {
-        // A recorded CLI whose start can't be read is no answer (the
-        // connection closes), not "some other process" (Codex's and
-        // Gemini's reviews of finding 175).
-        const info = processInfo(pid);
-        if (!info) throw new StaleProcess(pid);
-        if (sameStart(e, info)) return e.threadId;
+    let stale = false;
+    for (const fresh of [false, true]) {
+      stale = false;
+      for (const e of await this.foreignEntries?.(fresh) ?? []) {
+        if (e.pid !== pid || e.exited || !e.threadId || !(e.lstart || e.started)) continue;
+        if (created) {
+          if ((await this.confirmStart(e, created)) !== false) return e.threadId;
+        } else {
+          const info = processInfo(pid);
+          if (info && sameStart(e, info)) return e.threadId;
+        }
+        stale = true;
       }
     }
+    // A stale cache is refreshed once before closing a recycled PID.
+    if (stale) throw new StaleProcess(pid);
     return undefined;
   }
 

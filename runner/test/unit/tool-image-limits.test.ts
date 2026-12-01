@@ -5,7 +5,7 @@ import path from 'node:path';
 import { saveBase64Image, saveDataUrl } from '../../src/media.ts';
 import { fileContext } from '../../src/adapters/context.ts';
 import { makePng } from '../helpers/png.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 test('oversized or malformed image MIME metadata is refused before any file is created', () => {
   const dir = path.join(tmpDir(), 'media');

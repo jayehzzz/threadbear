@@ -126,6 +126,53 @@ Given('the runner also has logins outside any pool', async function (this: Threa
   assert.fail(`No pool tab didn't appear:\n${lines.join('\n')}`);
 });
 
+Given('the Claude pool has 10 logins', async function (this: ThreadbearWorld) {
+  const out = await this.app.do({ cmd: 'mock', method: 'accounts', params: {} });
+  type MockAccount = { id: string; provider: string; defaultModel?: string; models?: unknown[] };
+  type MockPool = { id: string; title: string; accountIds: string[] };
+  const { accounts, pools } = JSON.parse(out.slice(out.indexOf('{'))) as { accounts: MockAccount[]; pools: MockPool[] };
+  const claude = accounts.find((a) => a.provider === 'claude');
+  assert.ok(claude, 'expected a demo Claude account');
+  const readAt = new Date().toISOString();
+  const specs: Array<[string, string, number, boolean?]> = [
+    ['claude-10-1', 'gmail', 100],
+    ['claude-10-2', 'work-eu', 88],
+    ['claude-10-3', 'studio', 76],
+    ['claude-10-4', 'convex', 64],
+    ['claude-10-5', 'team-us', 52],
+    ['claude-10-6', 'gangbusters', 21],
+    ['claude-10-7', 'client-a', 14],
+    ['claude-10-8', 'client-b', 9],
+    ['claude-10-9', 'sandbox', 0, true],
+    ['claude-10-10', 'cannstudios', 0, true],
+  ];
+  const ten = specs.map(([id, name, room, blocked]) => ({
+    id,
+    provider: 'claude',
+    title: `${name}@example.com`,
+    email: `${name}@example.com`,
+    configDir: `~/.claude-${name}`,
+    defaultModel: claude.defaultModel,
+    models: claude.models,
+    usage: {
+      readAt,
+      source: 'live',
+      blocked: Boolean(blocked),
+      windows: [{ kind: 'weekly', title: 'Weekly', remainingPercent: room }],
+    },
+  }));
+  const nextAccounts = [...accounts.filter((a) => a.provider !== 'claude'), ...ten];
+  const nextPools = pools.map((p) => (p.id === 'claude' ? { ...p, accountIds: ten.map((a) => a.id) } : p));
+  await this.app.do({ cmd: 'mock', method: 'accounts', params: { accounts: nextAccounts, pools: nextPools } });
+  let lines: string[] = [];
+  for (let tries = 0; tries < 40; tries += 1) {
+    lines = await menuLines(this, 'model');
+    if (lines.some((l) => l.includes('client-b'))) return;
+    await sleep(150);
+  }
+  assert.fail(`10 Claude logins didn't arrive:\n${lines.join('\n')}`);
+});
+
 Given('the runner also has a Gemini login and an OpenCode login', async function (this: ThreadbearWorld) {
   const out = await this.app.do({ cmd: 'mock', method: 'accounts', params: {} });
   type MockAccount = { id: string; provider: string };

@@ -74,6 +74,10 @@ URL = re.compile(rb"https://(?:claude\.ai|claude\.com|platform\.claude\.com)/[A-
 # so far may be cut off mid-read (Codex's review, 19 Nov).
 TOKEN = re.compile(rb"sk-ant-oat01-[A-Za-z0-9_-]{40,}(?=[^A-Za-z0-9_-])")
 STATE = re.compile(rb"[?&]state=[A-Za-z0-9_-]{16,}(?:&|$)")
+# Since Claude Code 2.1.33x setup-token prints only a short link,
+# claude.ai/oauth/authorize?<id>, with no redirect_uri or state to read; it
+# still asks for the code the page shows (1 Dec, cloud runner).
+SHORT = re.compile(rb"https://claude\.ai/oauth/authorize\?[A-Za-z0-9_-]{16,256}(?=[^A-Za-z0-9%&=_.~+-])")
 captured = bytearray()
 said_url = False
 typed = 0
@@ -115,6 +119,11 @@ while not done:
                     say({"url": u.decode()})
                     said_url = True
                     break
+            if not said_url and b"Paste" in captured:
+                m = SHORT.search(bytes(captured))
+                if m:
+                    say({"url": m.group(0).decode()})
+                    said_url = True
         found = TOKEN.findall(bytes(captured))
         if found:
             finish_token(found[-1])
@@ -176,6 +185,10 @@ export type MakerOptions = {
   codeWaitSecs?: number;
 };
 
+// setup-token's short sign-in link (Claude Code 2.1.33x on), which has no
+// state in it.
+const SHORT_PAGE = /^https:\/\/claude\.ai\/oauth\/authorize\?[A-Za-z0-9_-]{16,256}$/;
+
 /** The url's own state, which a pasted code must end with. */
 export function urlState(url: string): string | undefined {
   try {
@@ -219,7 +232,7 @@ export class YearTokenMaker {
       if (s.state !== 'waiting') throw new RpcError(ErrorCode.badParams, "The sign-in page isn't ready yet.");
       const m = CODE.exec(p.code.trim());
       if (!m) throw new RpcError(ErrorCode.badParams, "That isn't a code from Claude's page: it looks like letters and digits, a #, then more.");
-      if (m[2] !== s.urlState) throw new RpcError(ErrorCode.badParams, "That code is from another sign-in page, not this login's.");
+      if (s.urlState !== undefined && m[2] !== s.urlState) throw new RpcError(ErrorCode.badParams, "That code is from another sign-in page, not this login's.");
       s.state = 'checking';
       s.child?.stdin?.write(`${m[0]}\n`);
       return this.answerSoon(s);
@@ -291,7 +304,9 @@ export class YearTokenMaker {
     if (s.endedAt !== undefined) return;
     if (typeof o.url === 'string' && s.state === 'starting') {
       const st = urlState(o.url);
-      if (!st || !/^https:\/\/(claude\.ai|claude\.com|platform\.claude\.com)\//.test(o.url)) return;
+      // A short link has no state to bind a code to; setup-token checks it.
+      if (!st && !SHORT_PAGE.test(o.url)) return;
+      if (!/^https:\/\/(claude\.ai|claude\.com|platform\.claude\.com)\//.test(o.url)) return;
       s.url = o.url;
       s.urlState = st;
       s.state = 'waiting';

@@ -22,6 +22,11 @@ pub struct PendingMessage {
     pub queued: bool,
     /// Held in the app until a restarting runner is back.
     pub waiting_for_runner: bool,
+    /// The runner's own id for it, when it gave one before the message
+    /// showed (a review's answer queued behind a turn): it lands on the
+    /// `user.message` of that turn, whatever its words, as the runner may
+    /// leave a picture out when it goes.
+    pub turn_id: Option<String>,
 }
 
 impl PendingMessage {
@@ -42,6 +47,10 @@ impl PendingMessage {
     pub fn is_landed_by(&self, event: &Event) -> bool {
         if event.seq <= self.after_seq {
             return false;
+        }
+        if let Some(turn) = &self.turn_id {
+            return matches!(event.payload, EventPayload::UserMessage { .. })
+                && event.turn_id.as_deref() == Some(turn.as_str());
         }
         match &event.payload {
             EventPayload::UserMessage {

@@ -1,5 +1,5 @@
 {
-  "about": "A sample of each row the backend's phone API returns (convex/phone.ts), and the fields each app's models must keep from it. input.kind says which row (thread, message, page, detail, runner, identity, project, counts, command, waiting, pocket, account, wake, schedule) and input.row is the row as the backend sends it; expect maps a field path (a.0.b for the first of a list, x.count for a list's length) to its value, with times as milliseconds since 1970 and null for one that must be absent. The iPhone (Models.swift and friends, WireRowsTests.swift) and Android (Models.kt and friends, WireRowsTest.kt) decode each with their own models. A field one app doesn't decode is a differs, not a fix: see docs/parity.md for what each app can do.",
+  "about": "A sample of each row the backend's phone API returns (convex/phone.ts), and the fields each app's models must keep from it. input.kind says which row (thread, message, page, detail, runner, identity, project, counts, command, waiting, account, wake, schedule) and input.row is the row as the backend sends it; expect maps a field path (a.0.b for the first of a list, x.count for a list's length) to its value, with times as milliseconds since 1970 and null for one that must be absent. The iPhone (Models.swift and friends, WireRowsTests.swift) and Android (Models.kt and friends, WireRowsTest.kt) decode each with their own models. A field one app doesn't decode is a differs, not a fix: see docs/parity.md for what each app can do.",
   "platforms": [
     "ios",
     "android"
@@ -1485,32 +1485,6 @@
         "text": "And the badge?",
         "photos": 2,
         "createdAt": 1795136400000
-      }
-    },
-    {
-      "name": "pocket card (phone:pocket)",
-      "input": {
-        "kind": "pocket",
-        "row": {
-          "id": "dentist",
-          "title": "Dentist",
-          "text": "Tue 3pm, 12 High St",
-          "place": "12 High St",
-          "icon": "tooth",
-          "threadId": "th-1",
-          "source": "Health",
-          "updatedAt": "2026-11-20T01:00:00.000Z"
-        }
-      },
-      "expect": {
-        "id": "dentist",
-        "title": "Dentist",
-        "text": "Tue 3pm, 12 High St",
-        "place": "12 High St",
-        "icon": "tooth",
-        "threadId": "th-1",
-        "source": "Health",
-        "updatedAt": "2026-11-20T01:00:00.000Z"
       }
     },
     {

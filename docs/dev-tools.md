@@ -145,9 +145,17 @@ the data dir (`<home>`, normally `~/Library/Application Support/Threadbear`):
   new one) and puts launch.mjs and the plist in
   place without stopping or loading anything, so it never waits for an
   idle moment; launchd picks them up the next time it starts the job (the
-  Mac restarting, logging in again). A full reinstall stops every runner
-  at once, handovers and all, and on Mike's Mac there was never a moment
-  with nothing busy (15 Nov). install-runner.sh refuses to run inside the
+  Mac restarting, logging in again). The swap helper takes the stage into
+  a fixed holding path and records its inode before atomically exchanging
+  it with the installed bundle. The next job start retries an interrupted
+  exchange or cleans up the displaced bundle if the exchange went through.
+  A full install keeps a private copy of the helper to roll back even if
+  the new launcher cannot start. For an earlier two-rename swap that left
+  the installed path empty, rerunning the installer restores the signed
+  `.<name>.old` bundle or a verified stage before validating the checkout.
+  A full reinstall stops every runner at once, handovers and all, and on
+  Mike's Mac there was never a moment with nothing busy (15 Nov).
+  install-runner.sh refuses to run inside the
   runner's process tree, so the script runs as a launchd job of its own,
   `<label>.reinstall`, from a one-shot plist in `<home>/runner/reinstall/`
   (a transient `systemd-run --user` unit on Linux), from the checkout the
@@ -281,7 +289,7 @@ rest, and `tb <command> --help` explains one.
   schedules, keeps the librarian off and forgets a copied `run/` rather
   than stopping the live runner's CLIs it names. `--home` on a folder
   holding a thread whose folder isn't under `$TMPDIR` is refused.
-  `test/unit/real-copy.test.ts` covers it.
+  `test/unit/runner-misc.test.ts` (`real-copy`) covers it.
 - `./check.sh [--quick | --app] [--all] [--fresh] [--e2e] [--shots DIR] [--only STEPS]` at the repo root:
   runner typecheck, unit tests and deploy tests, app `swift build` and
   `swift test` (with the mock runner's packages installed and its tests
@@ -356,7 +364,10 @@ rest, and `tb <command> --help` explains one.
   anyway), so build into those only through `desktop/scripts/remote.sh`.
   A host that stops answering partway is dropped for the
   next one; if none can be reached it runs here at low priority. `--e2e`
-  always runs here, as it needs the claude login.
+  always runs here, as it needs the claude login. A tool the checks need
+  that a host's system lacks (ImageMagick on a Linux box, installed without
+  sudo) goes in `~/.cache/threadbear-check/bin` there: a run's PATH has it
+  after the system's own folders.
 - Tinker Desk's GPUI build folder (`~/.cache/threadbear-check/gpui`) is a
   volume on its external SSD mounted there, not a link (remote.sh refuses
   links on that path). A `--desk` run that sits with no output may be waiting
@@ -374,6 +385,27 @@ rest, and `tb <command> --help` explains one.
   sim-shots.sh, install-phone.sh) take it themselves, and his hook puts a
   bare `swift build`/`swift test`/`xcodebuild` through it; a build that says
   it's waiting for another is that, so give it a longer timeout.
+
+#### Writing runner unit tests
+
+Keep the unit suite fast and cache-friendly (`scripts/check-cache.mjs`):
+- **Write unit tests where they pay off:** pure logic, protocol/security boundaries,
+  git/worktree/deploy invariants, and non-trivial state transitions. Don't add a new
+  `makeHarness` unit test for copy tweaks or UI wiring already covered by `features/`
+  or `runner/test/unit/scenarios.test.ts`.
+- **Add to an existing area file rather than spawning a 1-test `makeHarness` file:**
+  every standalone `makeHarness` file pays ~4–7 s of Node + TypeScript startup on
+  every runner commit. Put small runner tests in their area suite (or
+  `runner-misc.test.ts` / `runner-sync-misc.test.ts`). Conversely, if a single
+  shell/git test file grows past ~90 s on cloud, split it so parallel workers don't
+  sit behind one file.
+- **Keep helper imports narrow:** import `tmpDir`/`isMadeTmp` from
+  `runner/test/helpers/tmp.ts` (not `fakes.ts`) and pure-git helpers from
+  `runner/test/helpers/worktrees-git.ts` (not `worktrees-harness.ts`) whenever a test
+  doesn't need `Runner`, so unrelated `runner.ts` edits keep hitting the pass cache.
+- **Keep `git` reads scoped when checking specific paths:** pass explicit literal
+  pathspecs after `--` (and `-e <pattern>` for dynamic `git grep` patterns) so
+  `check-cache.mjs` hashes only those paths instead of the entire checkout.
 
 ### 5. Docs
 
@@ -624,10 +656,15 @@ rollback covers a release that doesn't come up.
   The check only runs here: a failure on a check host is treated as the
   code's, as before. The cloud box sat 13 hours behind main
   on 9 Nov after its watches had come back.
-- Nothing happens while a restart is pending, while `current` names a
-  release that hasn't started yet, from a runner run from a checkout, or
-  from a release built before `release.json` recorded its checkout (deploy
-  once by hand, or reinstall, to get one that does).
+- While `current` names a release that hasn't started, the updater waits
+  for its pending restart. The automatic deploy records `stagedUpdate` in
+  `<home>/runner/state.json` after the smoke test and backend deploy, just
+  before swapping `current`. If the deploy process stops after the swap,
+  the updater can finish recording the activation and request its restart
+  without rebuilding. A manually staged release waits for a restart to be
+  requested separately. The updater is off when run from a checkout or
+  a release built before `release.json` recorded its checkout (deploy once
+  by hand, or reinstall, to get one that does).
 - The updater passes `--follow <checkout>` to deploy.mjs, so each release
   it builds records the checkout it was following, not its own clone. A
   release that names the clone (built before 27 Oct's fix) can't see main

@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { denySecrets } from '../../src/secrets-guard.ts';
+import { denySecrets, unsafeSecretsSandbox } from '../../src/secrets-guard.ts';
 import { threadEnv } from '../../src/restart.ts';
 
 const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tb-guard-')));
@@ -131,4 +131,25 @@ test('a long command with an unclosed ${ is checked quickly', () => {
     const took = performance.now() - start;
     assert.ok(took < 500, `${command.length} characters took ${Math.round(took)} ms`);
   }
+});
+
+
+test('limited file tools cannot replace managed CLI bytes or authenticity records', () => {
+  for (const tool of ['Write', 'Edit', 'NotebookEdit']) {
+    assert.match(denySecrets(tool, { file_path: path.join(home, 'tools', 'codex', '1.2.3', 'verified-artifacts.json') }, home) ?? '', /data files/);
+  }
+});
+
+
+// Windows sends no native sandbox (Mike, 1 Dec), so this check never runs
+// there, and its backslash paths would all read as escapes.
+test('effective read exceptions must be provably disjoint from secrets', { skip: process.platform === 'win32' && 'no native sandbox on Windows' }, () => {
+  const settings = (allowRead: unknown[]) => ({ sandbox: { enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: false, allowUnsandboxedCommands: false, filesystem: { denyRead: [path.join(home, 'secrets')], denyWrite: [home], allowRead } } });
+  for (const p of [home, path.join(home, 'secrets'), path.join(home, 'secrets', 'runner-token'), path.join(home, 'SECRETS', 'nested'), '//host/share/data', '~/file', '/tmp/$HOME', '/tmp/%USERPROFILE%', '/tmp/*', '/tmp/[abc]', path.join(home, '{secrets,notes}'), path.join(home, '@(secrets)'), path.join(home, '!(threads)'), path.join(home, 'secr\\ets')]) assert.ok(unsafeSecretsSandbox(settings([p]), home), p);
+  assert.equal(unsafeSecretsSandbox(settings([path.join(home, 'threads')]), home), undefined);
+});
+
+test('a Monitor command naming the secrets is refused like a Bash one (Windows relies on this)', () => {
+  assert.ok(denySecrets('Monitor', { command: `tail -f ${path.join(home, 'secrets', 'runner-token')}`, description: 'watch' }, home));
+  assert.equal(denySecrets('Monitor', { command: 'tail -f build.log', description: 'watch' }, home), undefined);
 });

@@ -62,7 +62,12 @@ export function fallbackCodexPath(execPath: string = process.execPath, platform:
 // hand. Resolved again on every spawn, so a new process picks up a new
 // `current`. When the native binary can't be found, the launcher itself is
 // spawned (through Node, so it works without node on PATH).
+// What CliUpdates.codexBinary() names while Threadbear's own verified copy
+// isn't there yet. Never a program: a file planted at that path must not run.
+export const AWAITING_CODEX = '.awaiting-authenticated-install';
+
 export function resolveCodexBinary(start: string, execPath: string = process.execPath): CodexBinary {
+  if (path.basename(start) === AWAITING_CODEX) throw new Error("Threadbear's own Codex copy isn't installed and verified yet, so Codex can't start.");
   const launcher = findLauncher(start);
   if (launcher) {
     const native = nativeBinaryFor(launcher);

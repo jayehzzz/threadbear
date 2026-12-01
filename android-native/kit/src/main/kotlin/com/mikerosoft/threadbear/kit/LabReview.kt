@@ -95,14 +95,49 @@ object LabReviewText {
         return line
     }
 
+    private fun maxTurnSeq(item: ThreadItem, cardTurn: String): Int? = when (item) {
+        is ThreadItem.Message -> if (item.message.turn == cardTurn) item.message.seq else null
+        is ThreadItem.Tools -> item.items.filter { it.turn == cardTurn }.maxOfOrNull { it.seq }
+        is ThreadItem.Worked -> item.worked.items.mapNotNull { maxTurnSeq(it, cardTurn) }.maxOrNull()
+        is ThreadItem.Gap, is ThreadItem.Note -> null
+    }
+
     /**
-     * The seq of the reply the review goes over: the last assistant message
-     * of the turn the row says it's from. Null when that reply isn't
-     * loaded, or an older runner's row names no turn: not shown, rather
-     * than on the wrong reply.
+     * The seq of the reply the review goes over: the last visible assistant
+     * message of [cardTurn], or (when [items] is given and [cardTurn] was a
+     * quiet review round folded into `Worked for …`) the last visible reply in
+     * that stretch preceding [cardTurn] (else the first visible reply in that
+     * stretch). Null when that turn isn't loaded, or an older runner's row
+     * names no turn: not shown, rather than on the wrong reply.
      */
-    fun replySeq(messages: List<PhoneMessage>, cardTurn: String?): Int? {
+    fun replySeq(messages: List<PhoneMessage>, cardTurn: String?, items: List<ThreadItem>? = null): Int? {
         if (cardTurn == null) return null
+        if (items != null) {
+            for (item in items.asReversed()) {
+                if (item is ThreadItem.Message && item.message.role == Role.ASSISTANT && !item.message.plan && item.message.turn == cardTurn) {
+                    return item.message.seq
+                }
+            }
+            for (i in items.indices.reversed()) {
+                val item = items[i]
+                if (item !is ThreadItem.Worked) continue
+                val cardSeq = maxTurnSeq(item, cardTurn) ?: continue
+                var before: Int? = null
+                var first: Int? = null
+                for (j in (i + 1) until items.size) {
+                    val next = items[j]
+                    if (next is ThreadItem.Message) {
+                        if (next.message.role == Role.USER && next.message.origin != "runner") break
+                        if (next.message.role == Role.ASSISTANT && !next.message.plan) {
+                            if (first == null) first = next.message.seq
+                            if (next.message.seq < cardSeq) before = next.message.seq
+                        }
+                    }
+                }
+                return before ?: first
+            }
+            return null
+        }
         return messages.lastOrNull { it.role == Role.ASSISTANT && !it.plan && it.turn == cardTurn }?.seq
     }
 }

@@ -26,6 +26,11 @@ pub struct BuildInfo {
     /// Where its binaries were built: an ssh host, or "" for this Mac. None
     /// from a make-bundle.sh before 12 Nov 2026, or one not told.
     pub built_on: Option<String>,
+    /// The web runtime build the bundle has inside it (make-bundle.sh puts
+    /// it there after build.json is written, with its own marker), read
+    /// from that marker rather than build.json.
+    #[serde(skip)]
+    pub web_runtime: Option<String>,
 }
 
 impl BuildInfo {
@@ -35,7 +40,30 @@ impl BuildInfo {
 
     pub fn read(bundle: &Path) -> Option<BuildInfo> {
         let data = std::fs::read(Self::path_in(bundle)).ok()?;
-        serde_json::from_slice(&data).ok()
+        let mut info: BuildInfo = serde_json::from_slice(&data).ok()?;
+        info.web_runtime = crate::web_runtime::bundled_runtime(bundle);
+        Some(info)
+    }
+
+    /// Whether this staged bundle should go in over `running`: another tree,
+    /// or the same tree made again with a web runtime inside that the
+    /// running one hasn't (wants_runtime_in_bundle in
+    /// desktop/gpui/src/app_update.rs). Never the same tree with the runtime
+    /// gone: that would turn Chromium's sandbox off for nothing new
+    /// (Codex's and Gemini's third reviews).
+    pub fn replaces(&self, running: &BuildInfo) -> bool {
+        self.app_tree != running.app_tree
+            || (self.web_runtime.is_some() && self.web_runtime != running.web_runtime)
+    }
+
+    /// What the swap note names a bundle by: desktop/'s tree, and the web
+    /// runtime inside, so a crash in the middle of swapping two bundles of
+    /// one tree still tells which is which.
+    pub fn identity(&self) -> String {
+        match &self.web_runtime {
+            Some(runtime) => format!("{}+web-runtime:{runtime}", self.app_tree),
+            None => self.app_tree.clone(),
+        }
     }
 
     /// github.com/mikecann/threadbear, however the URL was written.
@@ -404,7 +432,7 @@ pub fn apply_staged(
     // move that fails, stops here, so a later launch still knows (Codex, 12 Nov).
     match std::fs::read_to_string(swapping) {
         Ok(incoming) => {
-            let at_next = BuildInfo::read(next).map(|b| b.app_tree);
+            let at_next = BuildInfo::read(next).map(|b| b.identity());
             if next.exists() && at_next.as_deref() != Some(incoming.trim()) {
                 std::fs::rename(next, old).map_err(|e| {
                     format!(
@@ -421,13 +449,12 @@ pub fn apply_staged(
     if !next.exists() {
         return Ok(None);
     }
-    let Some(staged) =
-        BuildInfo::read(next).filter(|s| running.is_none_or(|r| r.app_tree != s.app_tree))
+    let Some(staged) = BuildInfo::read(next).filter(|s| running.is_none_or(|r| s.replaces(r)))
     else {
         let _ = std::fs::remove_dir_all(next);
         return Ok(None);
     };
-    swap(install, next, old, swapping, &staged.app_tree)
+    swap(install, next, old, swapping, &staged.identity())
         .map_err(|e| format!("couldn't put {} in place: {e}", next.display()))?;
     Ok(Some(staged))
 }
@@ -573,9 +600,145 @@ pub fn build_command(
     }
 }
 
+/// What the failed build's own output says went wrong, for the Updates
+/// panel: `output` is what the update log gained during the build. Its last
+/// error line, or else its last line, without the terminal's colours, the
+/// app's own notes, or the "error: " in front, as the panel's sentence
+/// already says it failed. A compiler error beats cargo's closing "could not
+/// compile", which says nothing a person can act on. On 20 Nov 2026 Ville's
+/// app failed every update for a day on a missing cargo, and only the log
+/// said so.
+pub fn failure_reason(output: &str) -> Option<String> {
+    let lines: Vec<String> = output
+        .lines()
+        // A progress line redrawn with \r shows only its last state.
+        .map(|l| {
+            strip_ansi(l.rsplit('\r').next().unwrap_or(l))
+                .trim()
+                .to_owned()
+        })
+        .filter(|l| !l.is_empty() && !is_app_note(l))
+        .collect();
+    let tail = &lines[lines.len().saturating_sub(40)..];
+    let error = |l: &&String| {
+        l.starts_with("error")
+            || l.starts_with("fatal:")
+            || l.contains("command not found")
+            || l.contains("No such file or directory")
+            || l.contains("No space left on device")
+    };
+    let line = tail
+        .iter()
+        .rev()
+        .filter(error)
+        .find(|l| !l.contains("could not compile"))
+        .or_else(|| tail.iter().rev().find(error))
+        .or(tail.last())?;
+    // A script's "/path/stage-update.sh: line 236: cargo: command not found"
+    // reads as its end.
+    let line = line
+        .split_once(": line ")
+        .and_then(|(_, rest)| rest.split_once(": "))
+        .map_or(line.as_str(), |(_, why)| why);
+    // "error: x", "error[E0061]: x" and git's "fatal: x" are x.
+    let line = match line.split_once(": ") {
+        Some((head, why))
+            if head == "fatal"
+                || head == "error"
+                || (head.starts_with("error[") && head.ends_with(']')) =>
+        {
+            why
+        }
+        _ => line,
+    };
+    let mut why: String = line.chars().take(200).collect();
+    if line.chars().count() > 200 {
+        why.push('…');
+    }
+    Some(why)
+}
+
+/// A line the app wrote in the update log itself (`[<time>] app: …`).
+fn is_app_note(line: &str) -> bool {
+    line.starts_with('[')
+        && line
+            .split_once("] ")
+            .is_some_and(|(_, rest)| rest.starts_with("app: "))
+}
+
+/// The line without the terminal's escape sequences (colours, mostly).
+fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // ESC [ ... final letter; anything else after ESC is one character.
+            if chars.next() == Some('[') {
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() || c == '~' {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // What the panel says of a failed build is the line that says why, not
+    // the last line of the log (20 Nov 2026, a missing cargo).
+    #[test]
+    fn a_failed_build_says_the_line_that_says_why() {
+        let missing_cargo = "Staging main (abc1234) from /x into /y\n\
+            No update build hosts or check hosts in /r.json: building here.\n\
+            /Users/v/threadbear/desktop/scripts/stage-update.sh: line 236: cargo: command not found\n\
+            [2026-11-20T08:10:50.880Z] app: the update build failed (Some(127)); not tried again until main moves on\n";
+        assert_eq!(
+            failure_reason(missing_cargo).as_deref(),
+            Some("cargo: command not found")
+        );
+        // A remote build hands back cargo's last lines, in colour.
+        let remote = "Building on tinker-desk\n\
+            \u{1b}[1m\u{1b}[31merror[E0061]\u{1b}[0m: this function takes 2 arguments but 1 argument was supplied\n\
+            For more information about this error, try `rustc --explain E0061`.\n\
+            error: could not compile `threadbear-gpui` (bin \"threadbear-gpui\") due to 1 previous error\n\
+            The build on tinker-desk failed (exit 101).\n";
+        assert_eq!(
+            failure_reason(remote).as_deref(),
+            Some("this function takes 2 arguments but 1 argument was supplied")
+        );
+        let only_could_not = "error: could not compile `threadbear-gpui` due to 1 previous error\nThe build on tinker-desk failed (exit 101).\n";
+        assert_eq!(
+            failure_reason(only_could_not).as_deref(),
+            Some("could not compile `threadbear-gpui` due to 1 previous error")
+        );
+        // Nothing error-like: the last thing it said.
+        assert_eq!(
+            failure_reason(
+                "Building on tinker-desk\nThe build on tinker-desk didn't say where it built.\n"
+            )
+            .as_deref(),
+            Some("The build on tinker-desk didn't say where it built.")
+        );
+        assert_eq!(
+            failure_reason("fatal: not a git repository\n").as_deref(),
+            Some("not a git repository")
+        );
+        assert_eq!(
+            failure_reason("\n  \n[2026-11-20T08:10:50.880Z] app: building main\n"),
+            None
+        );
+        let long = format!("error: {}", "x".repeat(300));
+        let why = failure_reason(&long).unwrap_or_default();
+        assert_eq!(why.chars().count(), 201);
+        assert!(why.ends_with('…'));
+    }
 
     #[test]
     fn a_build_staged_by_hand_is_still_noticed_with_follow_main_off() {
@@ -1083,6 +1246,90 @@ mod tests {
         // exchange is one step, done or not.
         assert!(swap(&install, &dir.join("gone.app"), &old, &swapping, "t9").is_err());
         assert_eq!(marker(&install).as_deref(), Some("bbb"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The web runtime put in a bundle whole, as make-bundle.sh does.
+    fn put_runtime_in(bundle: &Path) {
+        let frameworks = bundle.join("Contents/Frameworks");
+        let framework = frameworks.join(crate::web_runtime::FRAMEWORK);
+        std::fs::create_dir_all(framework.join("Libraries")).unwrap();
+        std::fs::write(framework.join("Chromium Embedded Framework"), b"cef").unwrap();
+        std::fs::write(framework.join("Libraries/libcef_sandbox.dylib"), b"sb").unwrap();
+        for (suffix, _) in crate::web_runtime::HELPER_KINDS {
+            let name = format!("{}{suffix}", crate::web_runtime::HELPER_NAME);
+            let macos = frameworks.join(format!("{name}.app/Contents/MacOS"));
+            std::fs::create_dir_all(&macos).unwrap();
+            std::fs::write(macos.join(name), b"helper").unwrap();
+        }
+        std::fs::write(
+            bundle
+                .join("Contents/Resources")
+                .join(crate::web_runtime::IN_APP_MARKER),
+            crate::web_runtime::CEF_VERSION,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_bundle_made_again_to_take_in_the_web_runtime_is_swapped_in() {
+        let dir = temp("apply-runtime");
+        let install = bundle(&dir, "Threadbear GPUI.app", &build("aaa", "t1"));
+        let old = dir.join(".Threadbear GPUI.app.old");
+        let swapping = dir.join(".Threadbear GPUI.app.swapping");
+        let running = BuildInfo::read(&install).unwrap();
+        assert_eq!(running.web_runtime, None);
+        // A marker with parts missing counts as no runtime, as the app takes
+        // it (InApp).
+        let next = bundle(&dir, ".Threadbear GPUI.app.next", &build("aab", "t1"));
+        std::fs::write(
+            next.join("Contents/Resources")
+                .join(crate::web_runtime::IN_APP_MARKER),
+            crate::web_runtime::CEF_VERSION,
+        )
+        .unwrap();
+        assert_eq!(BuildInfo::read(&next).unwrap().web_runtime, None);
+        // The same tree, made again with the runtime whole inside it: it goes
+        // in, rather than being dropped as the build that's running.
+        put_runtime_in(&next);
+        let staged = BuildInfo::read(&next).unwrap();
+        assert_eq!(
+            staged.web_runtime.as_deref(),
+            Some(crate::web_runtime::CEF_VERSION)
+        );
+        assert_ne!(staged.identity(), running.identity());
+        assert_eq!(
+            apply_staged(&install, &next, &old, &swapping, Some(&running))
+                .unwrap()
+                .map(|b| b.short),
+            Some("aab".to_owned())
+        );
+        assert_eq!(marker(&install).as_deref(), Some("aab"));
+        // Made again with the same runtime as what's running now: dropped.
+        let running = BuildInfo::read(&install).unwrap();
+        let next = bundle(&dir, ".Threadbear GPUI.app.next", &build("aac", "t1"));
+        put_runtime_in(&next);
+        assert_eq!(
+            apply_staged(&install, &next, &old, &swapping, Some(&running)),
+            Ok(None)
+        );
+        assert!(!next.exists());
+        // The same tree without the runtime (it was deleted, then main was
+        // staged by hand): dropped, so Chromium's sandbox stays on.
+        let next = bundle(&dir, ".Threadbear GPUI.app.next", &build("aad", "t1"));
+        assert_eq!(
+            apply_staged(&install, &next, &old, &swapping, Some(&running)),
+            Ok(None)
+        );
+        assert_eq!(marker(&install).as_deref(), Some("aab"));
+        // Another tree without it (a CEF bump before its download): goes in.
+        let next = bundle(&dir, ".Threadbear GPUI.app.next", &build("bbb", "t2"));
+        assert_eq!(
+            apply_staged(&install, &next, &old, &swapping, Some(&running))
+                .unwrap()
+                .map(|b| b.short),
+            Some("bbb".to_owned())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

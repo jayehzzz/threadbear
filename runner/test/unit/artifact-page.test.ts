@@ -30,13 +30,17 @@ test('artifacts allow up to 10 MiB and run authored scripts inside an opaque off
   const html = '<!doctype html><title>Interactive</title><script>window.ok = true;</script><p>Hi</p>';
   const response = artifactPage(html);
   assert.equal(response.status, 200);
-  assert.equal(await response.text(), html);
+  const page = await response.text();
+  assert.ok(!page.includes(html));
+  assert.match(page, /sandbox="allow-scripts allow-downloads"/);
+  const encoded = [...page.matchAll(/parts.push\("([A-Za-z0-9+/=]+)"\)/g)].map((m) => Buffer.from(m[1], 'base64'));
+  assert.equal(Buffer.concat(encoded).toString('utf8'), html);
   assert.equal(response.headers.get('cache-control'), 'no-store');
   assert.equal(response.headers.get('content-type'), 'text/html; charset=utf-8');
   assert.equal(response.headers.get('x-frame-options'), 'DENY');
   const policy = response.headers.get('content-security-policy') ?? '';
   assert.equal(policy, ARTIFACT_CSP);
-  assert.match(policy, /(?:^|; )sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-downloads(?:;|$)/);
+  assert.match(policy, /(?:^|; )frame-src 'none'(?:;|$)/);
   assert.doesNotMatch(policy, /allow-same-origin/);
   assert.match(policy, /(?:^|; )default-src 'none'(?:;|$)/);
   assert.match(policy, /(?:^|; )connect-src 'none'(?:;|$)/);
@@ -46,12 +50,14 @@ test('artifacts allow up to 10 MiB and run authored scripts inside an opaque off
   assert.match(policy, /(?:^|; )media-src data: blob:(?:;|$)/);
 });
 
-test('artifactPage streams Blob bodies directly from file storage', async () => {
+test('artifactPage streams stored Blob content as inert base64 for the viewer', async () => {
   const blob = new Blob(['<h1>Stored</h1>'], { type: 'application/octet-stream' });
   const response = artifactPage(blob, { 'Set-Cookie': clearArtifactTicketCookie(slug, true) });
   assert.equal(response.status, 200);
   assert.equal(response.headers.get('content-type'), 'text/html; charset=utf-8');
-  assert.equal(await response.text(), '<h1>Stored</h1>');
+  const text = await response.text();
+  assert.ok(text.includes(Buffer.from('<h1>Stored</h1>').toString('base64')));
+  assert.ok(!text.includes('<h1>Stored</h1>'));
   assert.match(response.headers.get('set-cookie') ?? '', /Max-Age=0/);
 });
 
@@ -88,4 +94,14 @@ test('missing and unpublished links return an uncached 404', async () => {
   assert.equal(response.status, 404);
   assert.equal(response.headers.get('cache-control'), 'no-store');
   assert.equal(await response.text(), 'This artifact is unavailable.');
+});
+
+test('artifact viewer streams stop cleanly on a reader cancellation', async () => {
+  const response = artifactPage(new Blob(['x'.repeat(MAX_ARTIFACT_BYTES)]));
+  const reader = response.body!.getReader();
+  assert.equal((await reader.read()).done, false);
+  await reader.cancel();
+  const tooBig = artifactPage(new Blob(['x'.repeat(MAX_ARTIFACT_BYTES + 1)]), { 'Set-Cookie': 'cleared' });
+  assert.equal(tooBig.status, 413);
+  assert.equal(tooBig.headers.get('set-cookie'), 'cleared');
 });

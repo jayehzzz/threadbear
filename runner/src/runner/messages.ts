@@ -7,7 +7,7 @@ import type { DesignReview, EventBody, ImageRef, MessageOrigin, Question, Review
 import { ErrorCode, LIMITS, RpcError, sentByAgent } from '../protocol.ts';
 import type { QueuedSend } from '../store.ts';
 import type { SendOptions } from '../runner.ts';
-import { cutSafely, firstLineSafely, isSafeSlice } from '../safe-cut.ts';
+import { cutSafely, firstLineSafely, isSafeSlice, safeTransform } from '../safe-cut.ts';
 
 export function isAutomaticInput(q: Pick<QueuedSend, 'origin' | 'retryAfterInterrupt'>): boolean {
   return q.origin === 'schedule' || q.origin === 'runner' || q.retryAfterInterrupt === true;
@@ -34,6 +34,7 @@ export function userMessage(msg: QueuedSend): EventBody {
     type: 'user.message',
     text: msg.text,
     images: msg.images,
+    ...(msg.videos?.length ? { videos: msg.videos } : {}),
     ...(msg.origin ? { origin: msg.origin } : {}),
     ...(msg.wakeReason ? { wakeReason: msg.wakeReason } : {}),
     ...(msg.scheduleId ? { scheduleId: msg.scheduleId } : {}),
@@ -51,9 +52,209 @@ export function checkImages(images: ImageRef[]): void {
   }
 }
 
-export function titleFrom(text: string): string {
-  if (!(text ?? '').trim()) return 'Image';
-  return firstLineSafely(text, LIMITS.titleChars);
+export function checkVideos(videos: { path: string }[]): void {
+  for (const video of videos) {
+    if (!video || typeof video.path !== 'string' || !fs.existsSync(video.path)) {
+      throw new RpcError(ErrorCode.badParams, `Video not found: ${video?.path}`);
+    }
+  }
+}
+
+const INLINE_MEDIA = /\[(Picture|Video) ([1-9]\d{0,2})\]/g;
+const LEADING_INLINE_MEDIA = /^(?:\s*\[(?:Picture|Video) [1-9]\d{0,2}\])+\s*/;
+const MAX_CHIP_REWRITES = 64;
+
+function isSpaceChar(ch: number): boolean {
+  return (
+    (ch >= 0x09 && ch <= 0x0d) ||
+    ch === 0x20 ||
+    ch === 0x85 ||
+    ch === 0xa0 ||
+    ch === 0x1680 ||
+    (ch >= 0x2000 && ch <= 0x200a) ||
+    ch === 0x2028 ||
+    ch === 0x2029 ||
+    ch === 0x202f ||
+    ch === 0x205f ||
+    ch === 0x3000
+  );
+}
+
+function isLineBreakChar(ch: number): boolean {
+  return ch === 0x0a || ch === 0x0b || ch === 0x0c || ch === 0x0d || ch === 0x85 || ch === 0x2028 || ch === 0x2029;
+}
+
+function isIdChar(ch: number): boolean {
+  return (ch >= 0x30 && ch <= 0x39) || (ch >= 0x41 && ch <= 0x5a) || (ch >= 0x61 && ch <= 0x7a) || ch === 0x5f || ch === 0x2d;
+}
+
+function isHostChar(ch: number): boolean {
+  return (ch >= 0x30 && ch <= 0x39) || (ch >= 0x41 && ch <= 0x5a) || (ch >= 0x61 && ch <= 0x7a) || ch === 0x2d || ch === 0x2e;
+}
+
+function isNotionHost(host: string): boolean {
+  for (const top of ['notion.so', 'notion.site', 'notion.com']) {
+    if (host === top) return true;
+    if (host.endsWith(`.${top}`)) {
+      const labels = host.slice(0, -(top.length + 1));
+      if (labels.length > 0 && labels.split('.').every((part) => part.length > 0)) return true;
+    }
+  }
+  return false;
+}
+
+// `(https://…notion.so/…)` or `(thread:<id>)` at `at`: index just past `)`,
+// or -1. Mirrors desktop/core/src/chips.rs's linear-time scanner.
+function mentionDestinationEnd(text: string, at: number, stop?: Int32Array): number {
+  const n = text.length;
+  if (at >= n || text.charCodeAt(at) !== 0x28 /* ( */) return -1;
+  const begin = at + 1;
+  let k: number;
+  if (text.startsWith('thread:', begin)) {
+    k = begin + 7;
+    const idStart = k;
+    while (k < n && isIdChar(text.charCodeAt(k))) k++;
+    if (k === idStart) return -1;
+  } else if (text.startsWith('https://', begin) && stop) {
+    const hostStart = begin + 8;
+    k = hostStart;
+    while (k < n && isHostChar(text.charCodeAt(k))) k++;
+    if (k >= n || text.charCodeAt(k) !== 0x2f /* / */ || !isNotionHost(text.slice(hostStart, k))) return -1;
+    k = stop[k]!;
+  } else {
+    return -1;
+  }
+  return k < n && text.charCodeAt(k) === 0x29 /* ) */ ? k + 1 : -1;
+}
+
+function unescapeMentionLabel(raw: string): string {
+  if (!raw.includes('\\[') && !raw.includes('\\]')) return raw;
+  return raw.replace(/\\([[\]])/g, '$1');
+}
+
+// Unwraps `[title](thread:<id>)` and `[title](https://…notion.so/…)` mention
+// chips to their unescaped title, in O(n) time.
+function unwrapMentions(text: string, maxChars?: number): string {
+  const hasNotion = text.includes('notion.');
+  if (!hasNotion && !text.includes('](thread:')) return text;
+  const n = text.length;
+  let stop: Int32Array | undefined;
+  if (hasNotion) {
+    stop = new Int32Array(n + 1);
+    stop[n] = n;
+    for (let k = n - 1; k >= 0; k--) {
+      const ch = text.charCodeAt(k);
+      stop[k] = ch === 0x29 /* ) */ || isSpaceChar(ch) ? k : stop[k + 1]!;
+    }
+  }
+  const budget = maxChars !== undefined ? maxChars + 200 : undefined;
+  let out = '';
+  let cursor = 0;
+  let i = 0;
+  let rewrites = 0;
+  let seenNonSpace = 0;
+  while (i < n) {
+    if (rewrites >= MAX_CHIP_REWRITES || (budget !== undefined && seenNonSpace > budget)) break;
+    const ch0 = text.charCodeAt(i);
+    if (ch0 !== 0x5b /* [ */) {
+      if (!isSpaceChar(ch0)) seenNonSpace++;
+      i++;
+      continue;
+    }
+    let k = i + 1;
+    let end = -1;
+    while (k < n) {
+      const ch = text.charCodeAt(k);
+      if (ch === 0x5d /* ] */) {
+        end = k;
+        break;
+      }
+      if (isLineBreakChar(ch)) break;
+      if (ch === 0x5c /* \ */) {
+        if (k + 1 >= n || isLineBreakChar(text.charCodeAt(k + 1))) break;
+        k += 2;
+      } else {
+        k++;
+      }
+    }
+    if (end < 0) {
+      const next = Math.max(k, i + 1);
+      for (let p = i; p < next; p++) if (!isSpaceChar(text.charCodeAt(p))) seenNonSpace++;
+      i = next;
+      continue;
+    }
+    let start = -1;
+    for (let j = i; j < end - 1; j++) {
+      if (text.charCodeAt(j) === 0x5b /* [ */ && (j === 0 || text.charCodeAt(j - 1) !== 0x21 /* ! */)) {
+        start = j;
+        break;
+      }
+    }
+    const after = start >= 0 ? mentionDestinationEnd(text, end + 1, stop) : -1;
+    if (start >= 0 && after > 0) {
+      const label = unescapeMentionLabel(text.slice(start + 1, end));
+      out += text.slice(cursor, start) + label;
+      for (let p = i; p < start; p++) if (!isSpaceChar(text.charCodeAt(p))) seenNonSpace++;
+      for (let p = 0; p < label.length; p++) if (!isSpaceChar(label.charCodeAt(p))) seenNonSpace++;
+      cursor = after;
+      i = after;
+      rewrites++;
+    } else {
+      for (let p = i; p <= end; p++) if (!isSpaceChar(text.charCodeAt(p))) seenNonSpace++;
+      i = end + 1;
+    }
+  }
+  return cursor === 0 ? text : out + text.slice(cursor);
+}
+
+function stripLeadingMedia(s: string): string {
+  if (!s.includes('[Picture ') && !s.includes('[Video ')) return s;
+  const leading = LEADING_INLINE_MEDIA.exec(s);
+  return leading && leading[0].length > 0 ? s.slice(leading[0].length) : s;
+}
+
+// Strips Threadbear's wire chip syntax from user text for titles and one-line
+// previews: drops leading `[Picture N]` / `[Video N]` markers (before and after
+// unwrapping mentions so leading media never consumes the mention budget and a
+// referenced thread's leading `[Picture N]` goes too), unwraps thread/Notion
+// mention links, and turns mid-sentence markers into `Picture N` / `Video N`.
+// Run through safeTransform so no rewrite can ever expose a secret.
+function stripInlineChips(text: string, maxChars?: number): string {
+  let s = stripLeadingMedia(unwrapMentions(stripLeadingMedia(text), maxChars));
+  if (s.includes('[Picture ') || s.includes('[Video ')) {
+    const budget = maxChars !== undefined ? maxChars + 200 : undefined;
+    let out = '';
+    let cursor = 0;
+    let rewrites = 0;
+    INLINE_MEDIA.lastIndex = 0;
+    for (let m = INLINE_MEDIA.exec(s); m; m = INLINE_MEDIA.exec(s)) {
+      if (rewrites >= MAX_CHIP_REWRITES || (budget !== undefined && out.length + (m.index - cursor) > budget)) break;
+      const end = m.index + m[0].length;
+      out += s.slice(cursor, m.index) + `${m[1]} ${m[2]}`;
+      cursor = end;
+      rewrites++;
+    }
+    if (cursor > 0) s = out + s.slice(cursor);
+  }
+  return s;
+}
+
+export function plainMessageText(text: string, maxChars?: number): string {
+  return safeTransform(text ?? '', (s) => stripInlineChips(s, maxChars));
+}
+
+export function titleFrom(text: string, fallback = 'Image'): string {
+  const trimmed = (text ?? '').trim();
+  if (!trimmed) return fallback;
+  if (/^(?:`[^`\n]+\.(?:mp4|mov|m4v)`\s*)+$/i.test(trimmed)) return 'Video';
+  const cleaned = plainMessageText(text, LIMITS.titleChars);
+  const cleanedTrimmed = cleaned.trim();
+  if (!cleanedTrimmed) {
+    const onlyVideo = !trimmed.includes('[Picture ') && trimmed.includes('[Video ');
+    return onlyVideo ? 'Video' : fallback;
+  }
+  if (/^(?:`[^`\n]+\.(?:mp4|mov|m4v)`\s*)+$/i.test(cleanedTrimmed)) return 'Video';
+  return firstLineSafely(cleaned, LIMITS.titleChars);
 }
 
 // What the runner asks a small model for a thread's title. The examples
@@ -109,7 +310,7 @@ export function askedLine(m: { text: string; origin?: MessageOrigin; reviewId?: 
     const marks = Array.isArray(r.marks) ? r.marks.length : 0;
     text = words.length ? words.join(' ') : picked.length ? `Picked ${picked.join(' + ')}` : r.none ? 'None of them' : marks ? `Marked ${marks === 1 ? 'a part' : `${marks} parts`}` : '';
   }
-  return oneLine(text, max) || undefined;
+  return oneLine(plainMessageText(text, max), max) || undefined;
 }
 
 export function oneLine(text: string, max: number): string {

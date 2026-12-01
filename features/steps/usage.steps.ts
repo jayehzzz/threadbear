@@ -61,8 +61,11 @@ Then("the Usage chart's key names {string}", async function (this: ThreadbearWor
 });
 
 Then('the Usage panel has a card for each pool: {string}', async function (this: ThreadbearWorld, titles: string) {
-  const cards = await this.until('the Usage panel\'s cards', (d) => (usage(d)?.cards.length ? usage(d)?.cards : undefined));
-  assert.deepEqual(cards.map((c) => c.title), list(titles));
+  const expected = list(titles);
+  await this.until(`the Usage panel's cards in order: ${titles}`, (d) => {
+    const cards = usage(d)?.cards;
+    return cards?.length === expected.length && cards.every((card, index) => card.title === expected[index]);
+  });
 });
 
 Then('in the {string} card, {string} has {string}', async function (this: ThreadbearWorld, card: string, name: string, meters: string) {
@@ -97,6 +100,12 @@ Then('in the {string} card, {string} says why: {string}', async function (this: 
 When('a Grok login with no reading is added', async function (this: ThreadbearWorld) {
   const { accounts } = answer(await this.app.do({ cmd: 'mock', method: 'accounts', params: {} })) as { accounts: object[] };
   await this.app.do({ cmd: 'mock', method: 'accounts', params: { accounts: [...accounts, { id: 'grok-main', provider: 'grok', title: 'Grok', configDir: '~/.grok', models: [] }] } });
+});
+
+/** A Cursor login with no usage: what the runner lists when there's no Cursor API key. */
+When('a Cursor login with no reading is added', async function (this: ThreadbearWorld) {
+  const { accounts } = answer(await this.app.do({ cmd: 'mock', method: 'accounts', params: {} })) as { accounts: object[] };
+  await this.app.do({ cmd: 'mock', method: 'accounts', params: { accounts: [...accounts, { id: 'cursor-main', provider: 'cursor', title: 'Cursor', configDir: '~/.cursor', models: [] }] } });
 });
 
 Then("the {string} card names each login's provider: {string}", async function (this: ThreadbearWorld, card: string, logins: string) {

@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { alive, dumpText, pick, refuseHome, since, type Instance } from '../../../desktop/scripts/dev-app.ts';
 
 const DEV_APP = path.join(import.meta.dirname, '..', '..', '..', 'desktop', 'scripts', 'dev-app.sh');
@@ -102,6 +102,15 @@ function run(env: NodeJS.ProcessEnv, ...args: string[]) {
   return { status: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
 }
 
+// A stand-in tool node runs. Not a #! of node itself: a #! line ends at its
+// first space, and node under ~/Library/Application Support (fnm, the
+// runner's own releases) has one, so the real cargo further down PATH ran
+// instead (Vitaly Blinovskov, 20 Nov 2026).
+function nodeScript(file: string, js: string) {
+  fs.writeFileSync(`${file}.cjs`, js);
+  fs.writeFileSync(file, `#!/bin/sh\nexec '${process.execPath}' '${file}.cjs' "$@"\n`, { mode: 0o755 });
+}
+
 test('remote builds expose the full live log and still find the built binaries', () => {
   const tmp = tmpDir('gpui-remote-log-');
   const checkout = path.join(tmp, 'checkout');
@@ -121,8 +130,7 @@ test('remote builds expose the full live log and still find the built binaries',
   fs.writeFileSync(path.join(bin, 'ssh'), '#!/bin/sh\nprintf "Darwin\\n"\n', { mode: 0o755 });
   // Execute the actual remote build command, with a tiny stand-in for cargo.
   fs.writeFileSync(path.join(scripts, 'remote.sh'), '#!/bin/sh\ncd "$TEST_CHECKOUT" || exit 1\n# The host and any options (--build), up to --.\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n', { mode: 0o755 });
-  fs.writeFileSync(path.join(bin, 'cargo'), `#!${process.execPath}
-const fs = require('node:fs'), assert = require('node:assert/strict');
+  nodeScript(path.join(bin, 'cargo'), `const fs = require('node:fs'), assert = require('node:assert/strict');
 fs.writeSync(1, 'first stdout\\n');
 fs.writeSync(2, 'first stderr\\n');
 const live = fs.readFileSync(process.env.TEST_BUILD_LOG, 'utf8');
@@ -135,12 +143,11 @@ for (let i = 0; i < 100; i++) fs.writeSync(1, 'building ' + i + '\\n');
 for (let i = 0; i < 70; i++) fs.writeSync(2, 'warning: unused synthetic ' + i + '\\n');
 if (process.env.TEST_BUILD_CODE !== '0') fs.writeSync(2, 'error: forced remote compiler failure\\n');
 process.exit(Number(process.env.TEST_BUILD_CODE));
-`, { mode: 0o755 });
-  fs.writeFileSync(path.join(bin, 'scp'), `#!${process.execPath}
-require('node:fs').writeFileSync(process.env.TEST_COPY, JSON.stringify(process.argv.slice(2)));
+`);
+  nodeScript(path.join(bin, 'scp'), `require('node:fs').writeFileSync(process.env.TEST_COPY, JSON.stringify(process.argv.slice(2)));
 console.error('forced copy failure');
 process.exit(21);
-`, { mode: 0o755 });
+`);
   for (const code of ['7', '0']) {
     const id = `remote-${code}`;
     const log = path.join(fs.realpathSync(temp), 'threadbear-gpui-dev-app', 'build-logs', `${id}.log`);

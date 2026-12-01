@@ -3,7 +3,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeHarness, tick } from '../helpers/fakes.ts';
-import { ThreadIndex, toIndexRow, type RemoteThreads } from '../../src/thread-index.ts';
+import { INDEX_ROW_SHAPE, ThreadIndex, toIndexRow, writeKey, type IndexRow, type RemoteThreads } from '../../src/thread-index.ts';
+import { projectByShape } from '../../src/sync-cache.ts';
 import { nullLogger } from '../../src/log.ts';
 import type { Notification } from '../../src/runner.ts';
 
@@ -480,22 +481,26 @@ test('another runner’s row whose id isn’t a thread id’s shape is left out'
   index.stop();
 });
 
-test("a box's virtual runner, and its login when it has no usable cloud token, reach the app; nothing else of a bad shape does", async () => {
+test("a box's virtual runner and login reach the app even when healthy, while bad-shaped fields and loginless token warnings are dropped", async () => {
   const { index, heard, remote, h } = setup();
   index.start();
   const lastSeenAt = h.clock.now() - 60 * 60_000;
   remote({
     runners: [
+      { runnerId: 'b-healthy', name: 'Cloud (Fly)', lastSeenAt, box: { state: 'awake', service: 'runnerServices:1', login: 'other@example.com' } },
       { runnerId: 'b-wait', name: 'Cloud (Fly)', lastSeenAt: 0, box: { state: 'needsToken', service: 'runnerServices:1', token: 'none', login: 'me@example.com' } },
       { runnerId: 'b-dead', name: 'Cloud (Fly)', lastSeenAt, box: { state: 'awake', unreachable: true, service: 'runnerServices:1', token: 'dead', login: 'me@example.com' } },
-      { runnerId: 'b-odd', name: 'Cloud (Fly)', lastSeenAt, box: { state: 'asleep', service: 7, token: 'maybe', login: 'me@example.com' } },
+      { runnerId: 'b-odd', name: 'Cloud (Fly)', lastSeenAt, box: { state: 'asleep', service: 7, token: 'maybe', login: 42 } },
+      { runnerId: 'b-nologin', name: 'Cloud (Fly)', lastSeenAt, box: { state: 'needsToken', service: 'runnerServices:1', token: 'none', login: '' } },
     ],
     threads: [],
   });
   const boxes = Object.fromEntries(heard.at(-1)!.runners.map((r) => [r.id, r.box]));
+  assert.deepEqual(boxes['b-healthy'], { state: 'awake', service: 'runnerServices:1', login: 'other@example.com' });
   assert.deepEqual(boxes['b-wait'], { state: 'needsToken', service: 'runnerServices:1', token: 'none', login: 'me@example.com' });
   assert.deepEqual(boxes['b-dead'], { state: 'awake', unreachable: true, service: 'runnerServices:1', token: 'dead', login: 'me@example.com' });
   assert.deepEqual(boxes['b-odd'], { state: 'asleep' });
+  assert.deepEqual(boxes['b-nologin'], { state: 'needsToken', service: 'runnerServices:1' });
   assert.equal(heard.at(-1)!.runners.find((r) => r.id === 'b-wait')!.online, true, 'waiting for a token is reachable');
   index.stop();
 });
@@ -593,4 +598,97 @@ test('the sidebar keeps pool identity and omits it for older backends', () => {
   assert.equal(toIndexRow(pooled).poolId, 'personal');
   assert.equal(toIndexRow(pooled, true, true, true, true, true, true, false).poolId, undefined);
   assert.equal(toIndexRow({ ...pooled, poolId: undefined }).poolId, undefined);
+});
+
+test('a sidebar field upgrade updates active rows without rewriting archived rows', async () => {
+  const h = makeHarness();
+  const active = h.runner.create({ text: 'open', accountId: 'claude-3' }).thread;
+  const archived = h.runner.create({ text: 'done', accountId: 'claude-3' }).thread;
+  for (const id of [active.id, archived.id]) h.runner.threads.get(id)!.rec.poolId = 'personal';
+  h.runner.update({ threadId: archived.id, archived: true });
+  let takesPool = false;
+  const writes: { rows: IndexRow[] }[] = [];
+  const index = new ThreadIndex({
+    post: async (_kind, fn, args) => {
+      if (fn === 'sync:setThreadIndex') writes.push({ rows: args.rows as IndexRow[] });
+      return null;
+    },
+    runnerId: 'r1',
+    home: h.home,
+    host: h.runner,
+    clock: h.clock,
+    log: nullLogger,
+    takesPool: () => takesPool,
+  });
+  index.start();
+  h.clock.advance(2000);
+  await new Promise((r) => setImmediate(r));
+  const snap = index.snapshot()!;
+  assert.ok(snap.rows[archived.id]?.startsWith('a:'));
+
+  // Backend upgrades to accept poolId: only the active row rewrites.
+  writes.length = 0;
+  takesPool = true;
+  index.refresh();
+  h.clock.advance(2000);
+  await new Promise((r) => setImmediate(r));
+  const updatedIds = writes.flatMap((w) => w.rows.map((r) => r.threadId));
+  assert.deepEqual(updatedIds, [active.id]);
+
+  // Renaming or changing permissionMode / poolId on the archived row still writes it.
+  writes.length = 0;
+  h.runner.update({ threadId: archived.id, title: 'Renamed' });
+  h.clock.advance(2000);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(writes.flatMap((w) => w.rows.map((r) => r.threadId)), [archived.id]);
+
+  // Now archived is cached with takesPool=true and takesMode=true; changing
+  // permissionMode or poolId alone must still write.
+  writes.length = 0;
+  h.runner.update({ threadId: archived.id, permissionMode: 'ask' });
+  h.clock.advance(2000);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(writes.flatMap((w) => w.rows).at(-1)?.permissionMode, 'ask');
+
+  writes.length = 0;
+  const st = h.runner.threads.get(archived.id)!;
+  st.rec.poolId = 'work';
+  h.runner.markDirty(st);
+  h.runner.flush();
+  h.clock.advance(2000);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(writes.flatMap((w) => w.rows).at(-1)?.poolId, 'work');
+  index.stop();
+});
+
+test('INDEX_ROW_SHAPE preserves every populated sidebar field, and active rows hash the whole row', () => {
+  const full: IndexRow = {
+    threadId: 't1',
+    title: 'Title',
+    cwd: '/w',
+    accountId: 'claude-3',
+    poolId: 'personal',
+    provider: 'claude',
+    model: 'opus',
+    status: 'idle',
+    needsYou: false,
+    unread: false,
+    preview: 'ignored',
+    createdAt: '2026-11-30T00:00:00.000Z',
+    lastActivityAt: '2026-11-30T00:00:00.000Z',
+    snoozedUntil: '2026-12-01T00:00:00.000Z',
+    archivedAt: '2026-11-30T01:00:00.000Z',
+    starredAt: '2026-11-30T00:30:00.000Z',
+    coordinatorProjectId: 'p1',
+    startedBy: { kind: 'thread', label: 'Agent', icon: 'bolt', threadTitle: 'Parent', why: 'follow-up' },
+    asked: 'ship it',
+    keywords: 'sync',
+    permissionMode: 'ask',
+    waitState: 'done',
+  };
+  const { preview: _p, lastActivityAt: _l, ...rest } = full;
+  assert.deepEqual(projectByShape(rest, INDEX_ROW_SHAPE), rest);
+  const active: IndexRow = { ...full, archivedAt: undefined };
+  const withExtraNested = { ...active, startedBy: { ...active.startedBy!, futureField: 'v2' } } as IndexRow;
+  assert.notEqual(writeKey(active).entry, writeKey(withExtraNested).entry);
 });

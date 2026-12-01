@@ -22,6 +22,17 @@ enum Look {
     }
 }
 
+extension AccentChoice {
+    var swiftUIColor: Color? {
+        guard let rgb else { return nil }
+        return Color(
+            red: Double((rgb >> 16) & 0xFF) / 255.0,
+            green: Double((rgb >> 8) & 0xFF) / 255.0,
+            blue: Double(rgb & 0xFF) / 255.0
+        )
+    }
+}
+
 /// The user's bubble as the Mac draws it: a touch of the accent over a
 /// faint grey, rather than a solid grey block.
 struct BubbleBackground: View {

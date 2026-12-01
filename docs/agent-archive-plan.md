@@ -42,10 +42,10 @@ nothing to do with this.
      v                        v                         v
   +---------------------------------------------------------------+
   |  archive host (Bruce): SQLite + FTS5, LanceDB, files; 27 GB   |
-  |  daemon RPC   search   reader   Quick Ask                     |
+  |  daemon RPC   search   reader                                 |
   +---------------------------------------------------------------+
-     ^                  ^                         ^
-  agents' archive    the reader (browser,      phone Ask
+     ^                  ^
+  agents' archive    the reader (browser,
   tools (MCP)        later a Threadbear panel)
 ```
 
@@ -74,8 +74,7 @@ nothing to do with this.
 - **The Convex backend** (`convex/`): the old host, kept until stage 15 of
   `docs/bruce-migration.md` there. Its cloud project was deleted 29 Oct.
 - **On Threadbear's side**: `runner/src/redaction.ts` is a copy of the
-  archive's `shared/redaction.ts`; Ask on the phone talks to the host
-  (docs/ask-server.md); and `archivedMediaDays` (housekeeping.ts) only
+  archive's `shared/redaction.ts`, and `archivedMediaDays` (housekeeping.ts) only
   clears archived threads' pictures on Mike's runners, "as Agent Archive
   keeps its own copy", with strangers' kept "until archiving to their own
   storage is worked out". This plan is that.
@@ -88,7 +87,6 @@ nothing to do with this.
 | Host | Bruce, its own LaunchAgent and deployer | Bruce, started by Bruce's runner, updated with Threadbear's releases |
 | Agents' tools | the agent-archive MCP server, global config | the same seven tools, same names, from the runner's release |
 | Reader | `bruce.<tailnet>.ts.net:9443` | the same, plus an Archive panel in Threadbear and links both ways |
-| Quick Ask | the host's `/api/quick/ask` | unchanged |
 | The 27 GB | on Bruce | stays on Bruce. Nothing is copied |
 | Code | the agent-archive repo | Threadbear's repo, once Mike makes it public (stage 4) |
 
@@ -126,7 +124,7 @@ habits keep working. It's also a plain stdio command, so terminal Claude
 and Codex sessions can keep using it.
 
 **One host to keep.** Two host implementations means every change to
-search, the reader or Quick Ask made twice. The Node server is the
+search or the reader made twice. The Node server is the
 supported host. The contract is written down so anyone can point a runner
 at something else, and the Convex host goes with bruce-migration's stage 15
 unless Mike wants it kept.
@@ -273,10 +271,6 @@ Once the code is public, a stranger's runner can run the archive too.
   first backfill.
 - A switch for sessions run outside Threadbear (on by default, as it's
   their own Mac) and the archive's own exclude rules for folders.
-- Ask on the phone points at their host as it does at any Ask server
-  (docs/ask-server.md): Tailscale or their own address. Later, Ask could
-  go through Convex to the host's runner (small: a question in, an answer
-  out), so a phone without Tailscale works; not in this plan.
 - `archivedMediaDays` can then be offered to everyone with the archive on.
 
 ## Moving Mike's archive
@@ -294,7 +288,7 @@ tokens stay what they are, and their checkpoints carry on. In order:
    folders still hold (older history on them is gone where the CLIs
    cleaned it up).
 4. Stage 3 on Bruce: the runner watches the server and starts it again when
-   it stops (its deployer keeps the updates until stage 4), Quick Ask and the reader checked from the phone and the M5.
+   it stops (its deployer keeps the updates until stage 4), and the reader checked from the M5.
 
 Each step goes back by turning the experiment off (the services carry on
 as they are), or for a bad build, the archive's own rollback to its

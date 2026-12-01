@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { reachOf } from '../../src/script-trust.ts';
 import { followOptions } from '../../src/patch-trust.ts';
 import { IS_WINDOWS, skipOnWindows } from '../helpers/platform.ts';

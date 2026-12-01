@@ -40,6 +40,16 @@ Feature: Pull requests open beside the thread
     Then the PR's button "close" is busy
     And the PR's status reads "Closed"
 
+  # A draft can't be merged until it's marked ready, so the tab has GitHub's
+  # Ready for review where Merge would be (David Clark's fork, 25 Nov 2026).
+  @pane.prs @draft-pr @swift-pending
+  Scenario: A draft PR is marked ready for review from its tab, then reads open
+    When I follow the PR link "https://github.com/acme/app/pull/72" in the thread
+    Then the PR's status reads "Draft"
+    When I press the PR's button "Marks the draft ready for review on GitHub, so it can be merged"
+    Then the PR's button "ready" is busy
+    And the PR's status reads "Open"
+
   @pane.prs @swift-pending
   Scenario: A PR link in a reply shows whether it's open, and keeps up
     When a reply linking the PR "https://github.com/acme/app/pull/72" streams in

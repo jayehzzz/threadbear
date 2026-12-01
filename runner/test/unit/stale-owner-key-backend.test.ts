@@ -1,3 +1,4 @@
+import { scheduleAuthority } from '../../src/schedule-authority.ts';
 // An old copy of the main key left on a Mac that now has a runner key of its
 // own can't go on writing as that runner through the calls that name only a
 // thread, a command, a schedule or a request (Daybreak finding 178, 24 Nov
@@ -137,7 +138,7 @@ test("the main key can't record or let go of a keyed runner's schedule runs, and
   assert.equal(row.runs, 0);
   assert.equal(row.lastRun, undefined);
   // Asking it to run stays the main Mac's.
-  assert.equal(await s.fn(sync.requestScheduleRun, { key: OWNER, scheduleId: id, at: 'now' }), true);
+  assert.equal(await s.fn(sync.requestScheduleRun, { key: OWNER, scheduleId: id, at: 'now', authority: scheduleAuthority(row), by: 'full' }), true);
 });
 
 test("the main key can't close a keyed runner's request", async () => {

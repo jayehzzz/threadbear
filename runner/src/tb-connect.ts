@@ -6,14 +6,16 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { psTable } from './proc.ts';
+import { processInfo, psTable } from './proc.ts';
 import { DEFAULT_PORT, paths, readRunnerJson, readToken, runnerUrl, type Config } from './config.ts';
 import os from 'node:os';
-import { dataDirFor } from './platform.ts';
+import { IS_WINDOWS, dataDirFor } from './platform.ts';
 import { MARK_NAMES, procTable, psEnvLines, threadMarksIn } from './peer.ts';
 import { ErrorCode } from './protocol.ts';
-import { RunnerClient, type RunnerClientOptions } from './client.ts';
-import { isThreadId, isThreadKey, threadKey } from './rpc-auth.ts';
+import { AUTH_TIMEOUT_MS, RpcClientError, RunnerClient, type RunnerClientOptions } from './client.ts';
+import { RunnerNotProvedError, isThreadId, isThreadKey, threadKey } from './rpc-auth.ts';
+import { awakeTimeout } from './awake-timer.ts';
+import { isLockHeld } from './lock.ts';
 
 // Links followed: THREADBEAR_HOME through a link is still this runner. As
 // the disk spells it, so a Windows path's case or short name doesn't make
@@ -38,11 +40,200 @@ export function tbCredential(home: string, env: NodeJS.ProcessEnv = process.env)
 
 const options = (c: TbCredential, opts: RunnerClientOptions): RunnerClientOptions => ({ ...opts, ...(c.threadId ? { threadId: c.threadId } : {}) });
 
-export async function connectTb(cfg: Config, url: string = runnerUrl(cfg), opts: RunnerClientOptions = {}): Promise<RunnerClient> {
-  const why = await crossHomeRefusal(cfg.home);
+// Budget for retrying transient runner hiccups (a busy event loop stalling
+// past AUTH_TIMEOUT_MS, a 4-17 s handover/startup, a 503 pending-auth cap or
+// a 4503 slow process lookup on a loaded Mac).
+export const CONNECT_RETRY_MS = 25_000;
+const CONNECT_RETRY_DELAY_MS = 250;
+const CONNECT_RETRY_MAX_DELAY_MS = 2_000;
+// A genuine slow lsof/ps lookup takes LOOKUP_MS (6 s) before 4503, so 3 tries
+// cover ~19 s of load while a permanently broken lookup fails in under a second.
+const MAX_HELLO_ATTEMPTS = 3;
+// Longer than peer.ts's LOOKUP_MS (6 s) so slow lsof + ps lookups can finish
+// or close with 4503 cleanly instead of being cut short client-side.
+const HELLO_TIMEOUT_MS = 15_000;
+
+export type ConnectTbOptions = RunnerClientOptions & {
+  // Also send `hello`, so a 4503 (slow process lookup) or 1001 right after
+  // auth is retried here before the caller runs a command.
+  hello?: boolean;
+  // Total retry budget in ms (0 disables retries). Default: CONNECT_RETRY_MS.
+  retryMs?: number;
+  retryDelayMs?: number;
+  helloTimeoutMs?: number;
+};
+
+export type ConnectTbDeps = {
+  connect?: (url: string, token: string, opts: RunnerClientOptions) => Promise<RunnerClient>;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  restarting?: (home: string) => boolean;
+  env?: NodeJS.ProcessEnv;
+};
+
+// Whether a runner for `home` is starting up or handing over (so ECONNREFUSED
+// is brief rather than a stopped runner): runner.pid is held while the new
+// runner loads threads before listening, and drain-<pid>.json bridges the
+// handover gap before runner.pid is taken.
+export function runnerStartingOrDraining(home: string): boolean {
+  const runDir = paths.run(home);
+  if (isLockHeld(runDir)) return true;
+  let names: string[];
+  try {
+    names = fs.readdirSync(runDir);
+  } catch {
+    return false;
+  }
+  for (const n of names) {
+    if (!/^drain-\d+\.json$/.test(n)) continue;
+    try {
+      const d = JSON.parse(fs.readFileSync(path.join(runDir, n), 'utf8')) as { pid?: unknown };
+      if (typeof d?.pid !== 'number') continue;
+      const info = processInfo(d.pid);
+      if (info && (/main\.ts/.test(info.command) || (IS_WINDOWS && /^node(\.exe)?$/i.test(info.command.trim())))) return true;
+    } catch {
+      // gone or unreadable
+    }
+  }
+  return false;
+}
+
+function errorCodes(e: unknown): string[] {
+  const codes: string[] = [];
+  const code = (e as NodeJS.ErrnoException | null)?.code;
+  if (typeof code === 'string') codes.push(code);
+  if (e instanceof AggregateError) {
+    for (const inner of e.errors) {
+      const c = (inner as NodeJS.ErrnoException | null)?.code;
+      if (typeof c === 'string') codes.push(c);
+    }
+  }
+  return codes;
+}
+
+const TRANSIENT_CLOSE_CODES = new Set([1001, 1006, 4503]);
+const CLOSE_INFO_WAIT_MS = 500;
+
+function isTransientCloseMessage(e: unknown): boolean {
+  return e instanceof Error && /^connection closed \((1001|1006|4503)\)/.test(e.message);
+}
+
+function isTransientConnectError(e: unknown, canRetryRefused: () => boolean): boolean {
+  if (e instanceof RunnerNotProvedError) return e.timedOut;
+  if (e instanceof RpcClientError) return false;
+  if (e instanceof Error && /Unexpected server response: 503\b/.test(e.message)) return true;
+  if (isTransientCloseMessage(e)) return true;
+  if (errorCodes(e).some((c) => c === 'ECONNREFUSED' || c === 'ECONNRESET' || c === 'EPIPE')) return canRetryRefused();
+  return false;
+}
+
+function isTransientHelloError(e: unknown, closeCode?: number): boolean {
+  if (closeCode !== undefined) return TRANSIENT_CLOSE_CODES.has(closeCode);
+  if (e instanceof RunnerNotProvedError) return e.timedOut;
+  if (e instanceof RpcClientError) return false;
+  return isTransientCloseMessage(e);
+}
+
+// When the runner sends auth.prove's reply and a close frame (4503/1001/4403)
+// together, ws can enter CLOSING before emitting 'close', so hello rejects
+// with "connection not open (state 2)" while closeInfo is still unset. Wait
+// briefly for the close frame so 4503/1001 retry and 4403 still fails fast.
+async function resolveCloseCode(client: RunnerClient, e: unknown, waitMs: number): Promise<number | undefined> {
+  if (client.closeInfo?.code !== undefined) return client.closeInfo.code;
+  if (!(e instanceof Error) || !/^connection not open \(state [23]\)/.test(e.message)) return undefined;
+  if (typeof client.waitClosed !== 'function' || waitMs <= 0) return undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const info = await Promise.race([
+      client.waitClosed(),
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), waitMs);
+        timer.unref?.();
+      }),
+    ]);
+    return info?.code;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function isOwnRunnerUrl(cfg: Config, url: string, env: NodeJS.ProcessEnv): boolean {
+  try {
+    return url === runnerUrl(cfg, { ...env, THREADBEAR_URL: undefined });
+  } catch {
+    return false;
+  }
+}
+
+async function sayHello(client: RunnerClient, timeoutMs: number): Promise<void> {
+  const call = client.call('hello', { client: 'tb', version: '1' });
+  // Avoid unhandled rejection if the timeout wins and closing the client rejects `call`.
+  call.catch(() => {});
+  let timer: ReturnType<typeof awakeTimeout> | undefined;
+  try {
+    await Promise.race([
+      call,
+      new Promise<never>((_, reject) => {
+        timer = awakeTimeout(timeoutMs, () => reject(new RunnerNotProvedError("The runner didn't answer hello in time.", { timedOut: true })));
+      }),
+    ]);
+  } finally {
+    timer?.clear();
+  }
+}
+
+export async function connectTb(cfg: Config, url: string = runnerUrl(cfg), opts: ConnectTbOptions = {}, deps: ConnectTbDeps = {}): Promise<RunnerClient> {
+  const env = deps.env ?? process.env;
+  const why = await crossHomeRefusal(cfg.home, env);
   if (why) throw new Error(why);
-  const c = tbCredential(cfg.home);
-  return RunnerClient.connect(url, c.token, options(c, opts));
+  const c = tbCredential(cfg.home, env);
+  const { hello, retryMs = CONNECT_RETRY_MS, retryDelayMs = CONNECT_RETRY_DELAY_MS, helloTimeoutMs = HELLO_TIMEOUT_MS, ...clientBase } = opts;
+  const clientOpts = options(c, clientBase);
+  const baseAuthTimeoutMs = clientOpts.authTimeoutMs ?? AUTH_TIMEOUT_MS;
+  const connect = deps.connect ?? ((u, t, o) => RunnerClient.connect(u, t, o));
+  const sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const now = deps.now ?? Date.now;
+  const restarting = deps.restarting ?? runnerStartingOrDraining;
+  const ownUrl = isOwnRunnerUrl(cfg, url, env);
+  const bounded = retryMs > 0;
+  const deadline = now() + Math.max(0, retryMs);
+  let attempt = 0;
+  let helloAttempts = 0;
+  const nextDelay = () => Math.min(CONNECT_RETRY_MAX_DELAY_MS, retryDelayMs * 2 ** Math.min(attempt - 1, 4));
+  for (;;) {
+    attempt++;
+    const connectLeft = deadline - now();
+    const attemptOpts = bounded
+      ? { ...clientOpts, authTimeoutMs: Math.min(baseAuthTimeoutMs, Math.max(1, connectLeft)) }
+      : clientOpts;
+    let client: RunnerClient;
+    try {
+      client = await connect(url, c.token, attemptOpts);
+    } catch (e) {
+      const left = deadline - now();
+      const delay = nextDelay();
+      if (!bounded || left <= delay || !isTransientConnectError(e, () => ownUrl && restarting(cfg.home))) throw e;
+      await sleep(delay);
+      continue;
+    }
+    if (!hello) return client;
+    helloAttempts++;
+    try {
+      const helloLeft = deadline - now();
+      if (bounded && helloLeft <= 0) {
+        throw new RunnerNotProvedError("The runner didn't answer hello in time.", { timedOut: true });
+      }
+      await sayHello(client, bounded ? Math.min(helloTimeoutMs, helloLeft) : helloTimeoutMs);
+      return client;
+    } catch (e) {
+      const closeCode = await resolveCloseCode(client, e, bounded ? Math.min(CLOSE_INFO_WAIT_MS, Math.max(0, deadline - now())) : 0);
+      client.close();
+      const left = deadline - now();
+      const delay = nextDelay();
+      if (!bounded || left <= delay || helloAttempts >= MAX_HELLO_ATTEMPTS || !isTransientHelloError(e, closeCode)) throw e;
+      await sleep(delay);
+    }
+  }
 }
 
 // For a caller that drives `opened` itself, with its own timeout. Only ever

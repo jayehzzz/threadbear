@@ -3,6 +3,19 @@ import Testing
 @testable import ThreadbearKit
 
 @Suite struct MarkdownBlocksTests {
+    @Test func richViewsHaveOneBudgetAcrossQuotesAndLargePlans() {
+        for bytes in [10_000, 80_000] {
+            let fence = "```html\n<b>x</b>\n```\n\n"
+            let text = String(repeating: fence, count: bytes / fence.utf8.count)
+            let blocks = MarkdownBlock.parse(text)
+            #expect(blocks.filter { if case .rich = $0 { true } else { false } }.count == MarkdownBlock.maxRichBlocks)
+            #expect(blocks.filter { if case .code = $0 { true } else { false } }.count > 100)
+            let quoted = MarkdownBlock.parse(text.components(separatedBy: "\n").map { "> " + $0 }.joined(separator: "\n"))
+            guard case let .quote(inner) = quoted.first else { Issue.record("Missing quote"); continue }
+            #expect(inner.filter { if case .rich = $0 { true } else { false } }.count == MarkdownBlock.maxRichBlocks)
+        }
+    }
+
     @Test func aPictureOnItsOwnLineOrAmongWords() {
         #expect(MarkdownBlock.parse("![Back screws](/Users/m/guide/back.png)") == [.image(alt: "Back screws", src: "/Users/m/guide/back.png")])
         #expect(MarkdownBlock.parse("Before ![a](<~/a b.png> \"title\") after") == [

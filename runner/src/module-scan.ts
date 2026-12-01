@@ -126,14 +126,14 @@ export function scanModule(src: string, file: string): ModuleScan {
     }
     // A data: module's own imports are in a string, and `#x` maps through
     // package.json to a local file this doesn't follow.
-    else if (/^(data:|#)/i.test(value) || /^[a-z][a-z0-9+.-]*:/i.test(value) && !value.startsWith('node:') || LOADER_MODULES.includes(value)) refuse(at);
+    else if (/^(data:|#)/i.test(value) || (/^[a-z][a-z0-9+.-]*:/i.test(value) && !value.startsWith('node:')) || isLoaderSpecifier(value)) refuse(at);
     // A package: hashed only when the repo commits it (tracked-packages.ts).
     else {
       packages.add(value);
-      const bare = value.replace(/^node:/, '');
+      const bare = value.replace(/^node:/, '').replace(/[?#].*$/, '');
       // `import type` is gone before it runs.
       const typeOnly = at.importKind === 'type' || at.exportKind === 'type' || (Array.isArray(at.specifiers) && at.specifiers.length > 0 && at.specifiers.every((x: AstNode) => x.importKind === 'type' || x.exportKind === 'type'));
-      if (!typeOnly && LAUNCHER_PACKAGES.has(bare.split('/').slice(0, value.startsWith('@') ? 2 : 1).join('/'))) launch(at);
+      if (!typeOnly && isLauncherSpecifier(value)) launch(at);
       // node:process is the `process` object by another name: whole (a
       // default or namespace import, require, import()), it's read by
       // names this can't see, as `process` used as a value is; by name,
@@ -158,6 +158,90 @@ export function scanModule(src: string, file: string): ModuleScan {
   // `plain`: inside a function that isn't a method, where `this` in sloppy
   // mode is globalThis (Gemini's review of 165).
   let sloppyThis: number | undefined;
+  // Identifiers initialized to functions, arrows or classes (so `const f = () => {}; f[k]`
+  // cannot reach `Function` via a computed `'constructor'` key) and identifiers
+  // bound from a computed property read (so `const F = [].map[k]; F(code)()`
+  // cannot invoke a dynamically-fetched constructor: Codex R2 #1, Gemini R3 #1).
+  const fnNames = new Set<string>();
+  const computedRefs = new Set<string>();
+  const unwrapSimple = (n: AstNode | undefined): AstNode | undefined => {
+    let cur = n;
+    while (cur && (cur.type === 'ParenthesizedExpression' || cur.type === 'TSAsExpression' || cur.type === 'TSNonNullExpression' || cur.type === 'TSSatisfiesExpression')) cur = cur.expression;
+    return cur;
+  };
+  const isFnLike = (n: AstNode | undefined): boolean => {
+    const cur = unwrapSimple(n);
+    return Boolean(cur && (cur.type === 'FunctionExpression' || cur.type === 'ArrowFunctionExpression' || cur.type === 'ClassExpression'));
+  };
+  const isComputedRead = (n: AstNode | undefined): boolean => {
+    const cur = unwrapSimple(n);
+    return Boolean(cur && cur.type === 'MemberExpression' && propertyName(cur) === undefined);
+  };
+  const collectStack: AstNode[] = [parsed.program as unknown as AstNode];
+  while (collectStack.length) {
+    const cur = collectStack.pop()!;
+    if (TYPE_ONLY.has(cur.type)) continue;
+    if ((cur.type === 'FunctionDeclaration' || cur.type === 'ClassDeclaration') && cur.id?.type === 'Identifier') fnNames.add(cur.id.name);
+    if (cur.type === 'VariableDeclarator' && cur.id?.type === 'Identifier') {
+      if (isFnLike(cur.init)) fnNames.add(cur.id.name);
+      if (isComputedRead(cur.init)) computedRefs.add(cur.id.name);
+    }
+    // `const { [k]: F } = obj` binds `F` from a computed property read, so
+    // calling/constructing `F` is refused while harmless `const { [id]: _, ...rest } = obj` stays allowed.
+    if (cur.type === 'VariableDeclarator' && cur.id?.type === 'ObjectPattern') {
+      for (const p of cur.id.properties ?? []) {
+        if (p?.type === 'Property' && p.computed && plainString(p.key) === undefined && p.value?.type === 'Identifier') {
+          computedRefs.add(p.value.name);
+        }
+      }
+    }
+    if (cur.type === 'AssignmentExpression' && cur.left?.type === 'Identifier') {
+      if (isFnLike(cur.right)) fnNames.add(cur.left.name);
+      if (isComputedRead(cur.right)) computedRefs.add(cur.left.name);
+    }
+    for (const k of Object.keys(cur)) {
+      if (TYPE_KEYS.has(k)) continue;
+      const v = cur[k];
+      for (const child of Array.isArray(v) ? v : [v]) {
+        if (child && typeof child === 'object' && typeof child.type === 'string') collectStack.push(child as AstNode);
+      }
+    }
+  }
+  // Propagate `computedRefs` across simple aliases (`const G = F`) to a fixed point.
+  const aliasPairs: [string, string][] = [];
+  const aliasStack: AstNode[] = [parsed.program as unknown as AstNode];
+  while (aliasStack.length) {
+    const cur = aliasStack.pop()!;
+    if (TYPE_ONLY.has(cur.type)) continue;
+    if (cur.type === 'VariableDeclarator' && cur.id?.type === 'Identifier') {
+      const rhs = unwrapSimple(cur.init);
+      if (rhs?.type === 'Identifier') aliasPairs.push([cur.id.name, rhs.name]);
+    }
+    if (cur.type === 'AssignmentExpression' && cur.left?.type === 'Identifier') {
+      const rhs = unwrapSimple(cur.right);
+      if (rhs?.type === 'Identifier') aliasPairs.push([cur.left.name, rhs.name]);
+    }
+    for (const k of Object.keys(cur)) {
+      if (TYPE_KEYS.has(k)) continue;
+      const v = cur[k];
+      for (const child of Array.isArray(v) ? v : [v]) {
+        if (child && typeof child === 'object' && typeof child.type === 'string') aliasStack.push(child as AstNode);
+      }
+    }
+  }
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (const [dst, srcId] of aliasPairs) {
+      if (computedRefs.has(srcId) && !computedRefs.has(dst)) {
+        computedRefs.add(dst);
+        changed = true;
+      }
+      if (fnNames.has(srcId) && !fnNames.has(dst)) {
+        fnNames.add(dst);
+        changed = true;
+      }
+    }
+  }
   const stack: { node: AstNode; parent?: AstNode; key?: string; plain?: boolean }[] = [{ node: parsed.program as unknown as AstNode }];
   while (stack.length) {
     const { node, parent, key, plain } = stack.pop()!;
@@ -187,14 +271,35 @@ export function scanModule(src: string, file: string): ModuleScan {
       case 'TSImportEqualsDeclaration':
         if (node.moduleReference?.type === 'TSExternalModuleReference') named(node.moduleReference.expression, node);
         break;
+      case 'NewExpression':
       case 'CallExpression': {
-        const callee = node.callee;
-        const isRequire = (callee.type === 'Identifier' && callee.name === 'require') || (callee.type === 'MemberExpression' && propertyName(callee) === 'require');
-        const isResolve = callee.type === 'MemberExpression' && callee.object.type === 'MetaProperty' && propertyName(callee) === 'resolve';
-        if (isRequire || isResolve) {
-          handled.add(callee);
-          named(node.arguments[0], node);
+        const callee = unwrapSimple(node.callee) ?? node.callee;
+        // Calling or constructing a dynamically-indexed member (`x[k](...)`,
+        // `new F(...)`, `F.call(...)`) can invoke `Function` via
+        // `['con','structor'].join('')` (Codex R2 #1, Gemini R3/R4 #1).
+        if (callee.type === 'MemberExpression' && propertyName(callee) === undefined) refuse(node);
+        if (callee.type === 'Identifier' && computedRefs.has(callee.name)) refuse(node);
+        if (
+          callee.type === 'MemberExpression' &&
+          (propertyName(callee) === 'call' || propertyName(callee) === 'apply' || propertyName(callee) === 'bind')
+        ) {
+          const obj = unwrapSimple(callee.object);
+          if (obj && ((obj.type === 'Identifier' && computedRefs.has(obj.name)) || (obj.type === 'MemberExpression' && propertyName(obj) === undefined))) refuse(node);
         }
+        if (callee.type === 'CallExpression' && callee.callee?.type === 'MemberExpression' && propertyName(callee.callee) === undefined) refuse(node);
+        if (node.type === 'CallExpression') {
+          const isRequire = (callee.type === 'Identifier' && callee.name === 'require') || (callee.type === 'MemberExpression' && propertyName(callee) === 'require');
+          const isResolve = callee.type === 'MemberExpression' && callee.object.type === 'MetaProperty' && propertyName(callee) === 'resolve';
+          if (isRequire || isResolve) {
+            handled.add(callee);
+            named(node.arguments[0], node);
+          }
+        }
+        break;
+      }
+      case 'TaggedTemplateExpression': {
+        const tag = unwrapSimple(node.tag);
+        if (tag && ((tag.type === 'Identifier' && computedRefs.has(tag.name)) || (tag.type === 'MemberExpression' && propertyName(tag) === undefined))) refuse(node);
         break;
       }
       case 'Identifier':
@@ -213,9 +318,18 @@ export function scanModule(src: string, file: string): ModuleScan {
       case 'MemberExpression': {
         const name = propertyName(node);
         if (name === undefined) {
-          // `process[k]`: any property, so any loader, by a name worked out later.
-          const o = node.object;
-          if (o.type === 'MetaProperty' || riskyRef(o)) refuse(node);
+          // `process[k]`, `(() => {})[k]`, `f[k]` (reaches Function via computed
+          // 'constructor'): any property, so any loader, by a name worked out later.
+          let o = node.object;
+          while (o && (o.type === 'ParenthesizedExpression' || o.type === 'TSAsExpression' || o.type === 'TSNonNullExpression' || o.type === 'TSSatisfiesExpression')) o = o.expression;
+          if (
+            o.type === 'MetaProperty' ||
+            o.type === 'FunctionExpression' ||
+            o.type === 'ArrowFunctionExpression' ||
+            o.type === 'ClassExpression' ||
+            (o.type === 'Identifier' && fnNames.has(o.name)) ||
+            riskyRef(o)
+          ) refuse(node);
         } else if (!handled.has(node) && (LOADER_PROPERTIES.includes(name) || CODE_REACH.includes(name))) refuse(node);
         if ((name === 'execve' || name === 'Bun' || name === 'Deno') && riskyRef(node.object)) launch(node);
         // `process.mainModule`, `module.children`, `require.main`: a module,
@@ -240,11 +354,20 @@ export function scanModule(src: string, file: string): ModuleScan {
         if (parent?.type === 'ObjectPattern') {
           const name = propertyKey(node);
           // `{ ['eval']: run }` names it too (Codex's review).
-          // A worked-out key reads like `o[k]` (see CODE_REACH); a number reads no loader.
+          // `{ [k]: F } = () => {}` directly destructuring a function/class with
+          // a dynamic key is refused; `{ [id]: _, ...rest } = obj` stays allowed
+          // while any call/new on a destructured computed binding is refused via computedRefs.
           const read = name ?? plainString(node.key);
           if (read !== undefined && (LOADER_PROPERTIES.includes(read) || CODE_REACH.includes(read) || LOADER_NAMES.includes(read))) refuse(node);
           if (read === 'execve' || read === 'Bun' || read === 'Deno') launch(node);
           if (read !== undefined && PROCESS_WHOLE.includes(read)) refuse(node);
+        }
+        break;
+      case 'VariableDeclarator':
+        if (node.id?.type === 'ObjectPattern' && (isFnLike(node.init) || (unwrapSimple(node.init)?.type === 'Identifier' && fnNames.has(unwrapSimple(node.init)!.name)))) {
+          for (const p of node.id.properties ?? []) {
+            if (p?.type === 'Property' && p.computed && plainString(p.key) === undefined) refuse(p);
+          }
         }
         break;
     }
@@ -335,6 +458,21 @@ const LAUNCHER_PACKAGES = new Set([
   'nano-spawn', 'spawn-sync', 'cross-spawn-async', '@npmcli/promise-spawn', '@npmcli/run-script', '@expo/spawn-async', 'spawndamnit',
   'dax-sh', 'foreground-child', 'open', 'opn', 'node-cmd',
 ]);
+
+// Whether a bare module specifier names a direct process-launcher package or
+// builtin (Daybreak 205). Strips `node:` and any query/hash before matching
+// the package root (`@scope/pkg` or `pkg`).
+export function isLauncherSpecifier(specifier: string): boolean {
+  const bare = specifier.replace(/^node:/, '').replace(/[?#].*$/, '');
+  const root = bare.split('/').slice(0, bare.startsWith('@') ? 2 : 1).join('/');
+  return LAUNCHER_PACKAGES.has(root);
+}
+
+// Whether a bare module specifier names a dynamic code-loader builtin.
+export function isLoaderSpecifier(specifier: string): boolean {
+  const clean = specifier.replace(/[?#].*$/, '');
+  return LOADER_MODULES.includes(clean) || LOADER_MODULES.includes(clean.replace(/^node:/, ''));
+}
 // Objects a computed `[k]` on could reach a loader through.
 const RISKY_OBJECTS = ['globalThis', 'global', 'process', 'module', 'require', 'self', 'window'];
 // One of those, by its name or as a plain member of another

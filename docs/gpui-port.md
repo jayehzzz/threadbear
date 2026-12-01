@@ -592,18 +592,21 @@ specs; Rust builds stay on check hosts. Update this checked-date note.
   itself, from the bindings' own declarations, with a check the compiler
   makes that each one matches (`desktop/web/scripts/gen-loader.mjs`). The
   app builds as before, with no extra tools.
-- **Chromium's sandbox stays off, Mike's decision (13 Nov).** Downloading
-  CEF on first use keeps the app small. On a Mac the sandbox lets a helper
-  read only inside the bundle macOS started the app from; helpers couldn't
-  read the framework in the data folder. Enabling it would require the
-  framework inside the app bundle, option B. Ghostex also sets `no_sandbox:
-  1` on every platform (`apps/desktop/src/cef/shell/lifecycle.rs` in
-  [Ghostex](https://github.com/maddada/Ghostex)); its Linux build deliberately
-  omits chrome-sandbox. A page that exploits a Chromium bug can run code as
-  the user, so keeping the runtime current matters. Sealed pages still
-  forbid agent scripts, network and navigation, and panels start from the
-  sites a trusted patch or Convex names. These rules don't contain a
-  Chromium exploit.
+- **Chromium's sandbox: on once the runtime is in the app's bundle (1 Dec).**
+  Downloading CEF on first use keeps the app small, but on a Mac the
+  sandbox lets a helper read only inside the bundle macOS started the app
+  from, so with the framework in the data folder it had to be off (13 Nov,
+  as Ghostex has it everywhere). Live pages run agents' scripts, so Mike
+  asked for it on before making them standard: the Mac app is built on the
+  Mac that runs it, so `make-bundle.sh` clones the installed runtime into
+  `Contents/Frameworks` of each bundle it makes and signs it in, and the app
+  starts Chromium with `no_sandbox: 0` from there (`InApp` in
+  `desktop/core/src/web_runtime.rs`). Without it there (a cargo build, a
+  bundle made before the runtime was installed, CI's public zip) it runs
+  the data folder's copy unsandboxed, and live pages don't run.
+  `desktop/scripts/test-web-sandbox.sh` checks both ways on Tinker Desk; run
+  it after a CEF bump. The browser process is still the app's own,
+  unsandboxed, so keeping the runtime current still matters.
 - **Pages beside a thread.** A web panel's page is a native view over its
   panel's layout slot (`desktop/gpui/src/web_panels.rs`). The side pane is
   a cached view, redrawn only when it changes, so a page panel is drawn by

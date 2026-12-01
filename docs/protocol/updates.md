@@ -61,6 +61,15 @@ type RunnerUpdates = {
 }
 ```
 
+If an automatic build stops after selecting a verified release as `current`,
+the updater finishes recording that activation and asks for the usual idle
+restart. An existing request for the release stays in place. A restart
+requested without a release can pick up the update's target and its limit
+on waiting for background work, so cancelling it can restore the running
+release as `current`.
+The updater keeps checking main while a restart is pending. A manually
+staged release still starts on the next restart requested for that runner.
+
 ### Mike's releases
 
 A copy of Threadbear that's someone's fork follows Mike's releases
@@ -176,9 +185,8 @@ fork's own clock (as well as at the tag's time); once kept, it stays. So a
 weekly key that leaked is good for its week at most, however the tags
 upstream are arranged. One whose week ended before the fork saw it is
 passed over from then on, so older releases stay in reach. An older
-release read for its revocations never lets a waiting key in. Mike's runner waits for
-UTC's day only on its hourly look: `tb updates publish` signs with the
-release key then.
+release read for its revocations never lets a waiting key in. Mike's runner names
+its releases by UTC's day, so a weekly key can sign at any hour.
 `release.commit` is the commit
 the verified tag names, and that is what a bring-in merges. It never
 changes main: bringing a release in is a thread (docs/bringing-in-updates.md).
@@ -254,7 +262,7 @@ than one. What it last did is in `<home>/runner/bring-in.json`.
 
 Mike's runner makes the tags when runner.json has `"releases": { "publish":
 true, "signingKey": "~/.ssh/<key>" }`: once an hour it looks, and tags
-main's tip as `release/<local date>` (SSH-signed, its message the subjects
+main's tip as `release/<UTC date>` (SSH-signed, its message the subjects
 since the last release) and pushes it to origin, when there's no tag for
 today, main has moved since the last one, main's tip is an hour old, and the
 runner it's running is main's runner/, marked good and up for an hour.
@@ -615,7 +623,26 @@ restart wait for busy threads. It hands over instead:
   few seconds" error.
 - A `resume` for a kept thread is sent when the thread moves across,
   rather than when the new runner starts, and the 15-minute limit counts
-  from then.
+  from then. One that moves across while the primary is still starting
+  waits until it listens, and counts from when it came. The primary keeps
+  these resumes in `run/deferred-resumes.json` until their threads arrive
+  or are deleted, so another restart before then (a deploy, a crash, a
+  rollback) still sends them. If the thread comes across from disk at a
+  later start (its runner stopped), the limit counts from the later of the
+  restart and the thread's last event before that start. A resume a
+  runner has already dealt with (sent, queued, or noted as not carried on,
+  as a rollback to a release before this file does without updating it)
+  isn't sent again or noted twice, and a rollback's replay of a resume
+  still queued updates it rather than queueing a second (only on the start
+  that rolled back). Once a runner has begun restarting or handing over, it
+  leaves the file to the next one; a thread that comes across once it has
+  stopped taking turns is left to the next one too. A file it can't read
+  is read again before it's next written, and what it held kept.
+- When a restart stops a turn with messages still queued, recovery's
+  `system.note` listing them has `queuedUserInput: true` if any was
+  someone's own (not the runner's or a schedule's). That counts as a
+  message sent after the resume was asked for, so the resume isn't sent,
+  and the thread isn't carried on by itself either.
 - If a connection or setup call to a draining runner fails at startup, the
   primary retries while that process lives and its drain file is there, for
   up to 30 seconds across all draining runners (each gets 10 at least, and
@@ -629,9 +656,17 @@ restart wait for busy threads. It hands over instead:
 - A thread handed over while startup is still reaching draining runners is
   kept from start and taken in just after it, never if startup gives up; one
   handed over to an attempt that failed is left on disk for start to load.
-- If a draining runner dies, the primary takes its threads as after a
-  crash (a turn in flight ends as `stopped`) and stops the process groups
-  it left (`run/children-<pid>.json`).
+- If a draining runner dies or closes its socket with threads left, the primary
+  waits for it to exit (`SIGTERM`, then `SIGKILL` if it still lives) before
+  removing its drain file, sweeping `run/children-<pid>.json`, and taking its
+  threads as after a crash (a turn in flight ends as `stopped`). If the process
+  still hasn't exited after the `SIGKILL` wait, the primary keeps its drain file
+  untouched and retries until it exits before adopting its threads. On its own
+  side, a draining runner stops primary-only background timers (PR watches, CI
+  timers, snooze timer, recipes, clock-jump watch), keeps live patch polling
+  updating summaries only (never `thread.json`) for threads it still owns, and
+  if its `drain-<pid>.json` disappears while draining, abandons its kept threads
+  and exits without saving `thread.json`.
 - `runner.status` on the primary lists draining runners as `draining: {
   pid, version, release?, since, threads: string[] }[]`.
 - `when: "now"` restarts the primary straight away and tells each draining
@@ -894,3 +929,15 @@ dialogs, dialogsSince? }`, and `tb status` says so. What's been said is kept in
 `mac-screen.json` in the data dir, so a restart neither says it again nor starts
 the 5 minutes over. macOS has no way for a program to grant this itself, so
 it's a person's click in System Settings.
+
+Managed Codex archives are selected only from approved-main SHA-256 pins copied
+from OpenAI's GitHub release assets. A mutable npm version lookup never establishes
+trust for new bytes. Both wrapper and native archives must match before extraction;
+no lifecycle scripts run, and version/schema probes use an isolated home and minimal
+environment. A missing pin or failed digest leaves the prior version active.
+
+Existing unverified current copies are not executed or reported unchanged. They
+are reinstalled through the authenticated path before new managed sessions start.
+Each install keeps its pinned archives (`archives/<target>.tgz`). Before cached
+activation or schema probing, the archives are checked against the pins and every
+installed file against its archive's contents. There is no local signing key.

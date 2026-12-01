@@ -72,6 +72,7 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -81,11 +82,13 @@ import com.mikerosoft.threadbear.android.LocalModel
 import com.mikerosoft.threadbear.android.PhotoBox
 import com.mikerosoft.threadbear.android.PhotoDecoding
 import com.mikerosoft.threadbear.android.PickedPhoto
+import com.mikerosoft.threadbear.android.canSendVideos
 import com.mikerosoft.threadbear.android.knownThread
 import com.mikerosoft.threadbear.android.retryUpload
 import com.mikerosoft.threadbear.kit.CardMentions
 import com.mikerosoft.threadbear.kit.BackendApi
 import com.mikerosoft.threadbear.kit.PhotoUpload
+import com.mikerosoft.threadbear.kit.VideoPrep
 import java.io.File
 import kotlinx.coroutines.delay
 
@@ -123,6 +126,13 @@ fun rememberDictation(): Dictation {
 fun canSendPhotos(model: AppModel): Boolean {
     val identity by model.identity.collectAsStateWithLifecycle()
     return (identity?.apiVersion ?: 0) >= BackendApi.PHOTOS
+}
+
+/** Whether this backend takes videos, as Compose state (API 114). */
+@Composable
+fun canSendVideos(model: AppModel): Boolean {
+    val identity by model.identity.collectAsStateWithLifecycle()
+    return (identity?.apiVersion ?: 0) >= BackendApi.VIDEOS
 }
 
 /**
@@ -166,9 +176,10 @@ fun Composer(
                     ListeningBar(dictation, Modifier.weight(1f))
                 } else {
                     if (photosOn) {
+                        val videosOn = canSendVideos(model)
                         PhotoMenu(box) { open ->
                             IconButton(onClick = open, enabled = box.room > 0, modifier = Modifier.size(44.dp)) {
-                                Icon(ComposeLine.PlusCircle, "Add a photo", Modifier.size(24.dp), tint = colors.onSurfaceVariant)
+                                Icon(ComposeLine.PlusCircle, if (videosOn) "Add photo or video" else "Add a photo", Modifier.size(24.dp), tint = colors.onSurfaceVariant)
                             }
                         }
                     } else {
@@ -291,28 +302,35 @@ private fun receiver(onImages: (List<Uri>) -> Unit) = object : ReceiveContentLis
 }
 
 /**
- * The menu that adds a photo: take one or choose some. Android's photo
- * picker runs outside the app, so it needs no permission; the camera is
- * the system's own, given a file to write.
+ * The menu that adds a photo or video: take/record one or choose some.
+ * Android's visual media picker runs outside the app, so it needs no permission;
+ * the camera is the system's own, given a file to write.
  */
 @Composable
 fun PhotoMenu(box: PhotoBox, button: @Composable (open: () -> Unit) -> Unit) {
     val model = LocalModel.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val videosOn = canSendVideos(model)
     var open by remember { mutableStateOf(false) }
     val room = box.room
-    fun add(uris: List<Uri>) = box.add(uris.map { PhotoDecoding.fromUri(context, it) }, model, scope)
+    fun add(uris: List<Uri>) = box.addPickerUris(context, uris, model, scope)
     val one = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> uri?.let { add(listOf(it)) } }
     // As many as there's room for; the picker's own count needs at least two.
     val manyContract = remember(room) { ActivityResultContracts.PickMultipleVisualMedia(maxOf(2, room)) }
     val many = rememberLauncherForActivityResult(manyContract) { add(it) }
-    // A path, not a File, so it outlives the activity being recreated while the camera's up.
+    // Paths, not Files, so they outlive activity recreation while the camera's up.
     var shot by rememberSaveable { mutableStateOf<String?>(null) }
     val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
         val file = shot?.let(::File)
         shot = null
         if (ok && file != null) box.add(listOf(PhotoDecoding.fromFile(file)), model, scope) else file?.delete()
+    }
+    var clip by rememberSaveable { mutableStateOf<String?>(null) }
+    val videoCamera = rememberLauncherForActivityResult(ActivityResultContracts.CaptureVideo()) { ok ->
+        val file = clip?.let(::File)
+        clip = null
+        if (ok && file != null && file.length() > 0L) box.addVideoFile(context, file, "recording.mp4", model, scope) else file?.delete()
     }
     val hasCamera = remember { context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY) }
     Box {
@@ -331,10 +349,25 @@ fun PhotoMenu(box: PhotoBox, button: @Composable (open: () -> Unit) -> Unit) {
                         model.note("Couldn't open the camera.")
                     }
                 }
+                if (videosOn) {
+                    PhotoMenuItem("Record video", ComposeLine.Video) {
+                        open = false
+                        val file = File(context.cacheDir, "camera/clip-${System.currentTimeMillis()}.mp4").apply { parentFile?.mkdirs() }
+                        try {
+                            clip = file.path
+                            videoCamera.launch(FileProvider.getUriForFile(context, "${context.packageName}.photos", file))
+                        } catch (_: Exception) {
+                            clip = null
+                            file.delete()
+                            model.note("Couldn't open the camera.")
+                        }
+                    }
+                }
             }
-            PhotoMenuItem("Choose photo", ComposeLine.Photo) {
+            PhotoMenuItem(if (videosOn) "Choose photo or video" else "Choose photo", ComposeLine.Photo) {
                 open = false
-                val request = PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                val mediaType = if (videosOn) ActivityResultContracts.PickVisualMedia.ImageAndVideo else ActivityResultContracts.PickVisualMedia.ImageOnly
+                val request = PickVisualMediaRequest(mediaType)
                 if (box.room > 1) many.launch(request) else one.launch(request)
             }
         }
@@ -346,7 +379,7 @@ private fun PhotoMenuItem(text: String, icon: ImageVector, onClick: () -> Unit) 
     DropdownMenuItem(text = { Text(text) }, leadingIcon = { Icon(icon, null, Modifier.size(18.dp)) }, onClick = onClick)
 }
 
-/** The photos waiting to go, each with a button to take it out, and how far its upload's got. */
+/** The photos and videos waiting to go, each with a button to take it out, and how far its upload's got. */
 @Composable
 fun PhotoStrip(box: PhotoBox, modifier: Modifier = Modifier, enabled: Boolean = true) {
     Row(modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -365,12 +398,18 @@ private fun PhotoTile(photo: PickedPhoto, enabled: Boolean, remove: () -> Unit) 
     val model = LocalModel.current
     val shape = RoundedCornerShape(10.dp)
     Box(Modifier.size(64.dp).clip(shape)) {
-        Image(photo.thumbnail, "Photo to send", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        Image(photo.thumbnail, if (photo.isVideo) "Video to send" else "Photo to send", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
         when (photo.state) {
-            PhotoUpload.State.GOING -> Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.35f)), contentAlignment = Alignment.Center) {
-                val progress = photo.progress
-                if (progress <= 0f) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp, color = Color.White)
-                else CircularProgressIndicator(progress = { progress }, modifier = Modifier.size(22.dp), strokeWidth = 2.dp, color = Color.White, trackColor = Color.White.copy(alpha = 0.25f))
+            PhotoUpload.State.GOING -> Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.4f)), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    val progress = photo.progress
+                    if (progress <= 0f) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = Color.White)
+                    else CircularProgressIndicator(progress = { progress }, modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = Color.White, trackColor = Color.White.copy(alpha = 0.25f))
+                    val chunks = photo.chunksDone
+                    if (chunks != null && chunks.second > 1) {
+                        Text("${chunks.first}/${chunks.second}", color = Color.White, fontSize = 10.sp)
+                    }
+                }
             }
             // Its upload failed: tap to try it again.
             PhotoUpload.State.FAILED -> Box(
@@ -379,11 +418,21 @@ private fun PhotoTile(photo: PickedPhoto, enabled: Boolean, remove: () -> Unit) 
             ) { Icon(ComposeLine.Retry, "Upload failed, try again", Modifier.size(22.dp), tint = Color.White) }
             PhotoUpload.State.UP -> {}
         }
+        photo.durationSeconds?.let { duration ->
+            Row(
+                Modifier.align(Alignment.BottomStart).padding(3.dp).clip(RoundedCornerShape(6.dp)).background(Color.Black.copy(alpha = 0.65f)).padding(horizontal = 4.dp, vertical = 1.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Icon(Line.Play, null, Modifier.size(8.dp), tint = Color.White)
+                Text(VideoPrep.formatDuration(duration), color = Color.White, fontSize = 10.sp)
+            }
+        }
         if (enabled) {
             Box(
                 Modifier.align(Alignment.TopEnd).padding(3.dp).size(20.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.6f)).clickable(onClick = remove),
                 contentAlignment = Alignment.Center,
-            ) { Icon(Line.Close, "Remove photo", Modifier.size(12.dp), tint = Color.White) }
+            ) { Icon(Line.Close, if (photo.isVideo) "Remove video" else "Remove photo", Modifier.size(12.dp), tint = Color.White) }
         }
     }
 }

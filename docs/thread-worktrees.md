@@ -222,9 +222,10 @@ The runner, Convex and website tests (`runner.yml`), Android (`android.yml`)
 and the Xcode 26 builds (`xcode-26.yml`) are watched too since 19 Nov:
 `runner.yml` was red on Windows from 16 to 19 Nov, and as the daily release
 waits for every workflow to pass on one commit, none went out. And the
-TypeScript lint (`lint.yml`) since 22 Nov, and the repo guards
-(`guards.yml`) since 23 Nov. A workflow opts in with a line of its own in
-its file (the words are from when it held landings):
+TypeScript lint (`lint.yml`) since 22 Nov, the repo guards (`guards.yml`)
+since 23 Nov, and the box image (`box-image.yml`) since 1 Dec. A workflow
+opts in with a line of its own in its file (the words are from when it held
+landings):
 
 ```yaml
 # tb land: hold while red
@@ -576,7 +577,9 @@ ok    runner unit tests      94s  (skipped 301 test files that passed with what 
   a toolchain, and a pass isn't recorded under a version that couldn't be
   read). The TypeScript checks and lint read every code file, as
   tsc follows imports out of runner/ and lint's type-aware rules read what
-  a file imports.
+  a file imports. `desktop format`, `desktop lint` and the desktop check/build
+  steps key only on Rust and built-in assets (not `runner/src/`), while
+  `desktop core tests` keys on `mock-runner/*.mjs`'s actual closure.
 - A test file's key holds its imports, followed all the way, and what the
   code it reaches reads at run time: a folder or file beside it
   (`path.join(import.meta.dirname, 'experiments')`), a script it starts
@@ -586,8 +589,10 @@ ok    runner unit tests      94s  (skipped 301 test files that passed with what 
   (`path.join(ROOT, 'docs', 'protocol')`), the folders a test goes through
   by name, bare names in a script's loop, and the names in data a test
   reads (AGENTS.md's). A test that runs a command in the checkout itself
-  (`git grep` with `cwd: REPO`) reads everything. Comment lines, and
-  another test file named, don't count. Every key also holds the runner's
+  (`git grep` with `cwd: REPO`) reads everything, except literal `git`
+  `ls-files`/`ls-tree`/`grep` calls scoped to specific literal pathspecs after
+  `--`, which depend only on those paths. Comment lines, fixture strings, and
+  another test file named don't count. Every key also holds the runner's
   packages and lockfile, the test helpers every file loads, git's and npm's
   settings files, check.sh and check-cache.mjs: changing the check reruns
   everything. `import type` doesn't count: Node strips it, and the
@@ -631,11 +636,12 @@ ok    runner unit tests      94s  (skipped 301 test files that passed with what 
   them by name, and a long file late in the alphabet held the run up). A
   file's time only orders the run: it never skips anything.
 
-The runner's code imports itself densely (a test file reaches about 280
-files on median), so a change to `runner/src` still reruns about two
-thirds of the test files, and one to `convex/` most of them. A change to
-desktop/, features/ or the site reruns a few dozen, mostly the tooling
-tests whose scripts name those folders. This took the place of
+A runner unit test file reaches about 248 files on median (down from ~592
+before `release.ts`/`restart.ts`/`patches.ts` false edges and `tmp.ts` /
+`worktrees-git.ts` helper splits), so a typical commit reruns ~35% of runner
+unit tests rather than ~72%, and `convex/` edits no longer invalidate `runner.ts`
+tests. A change to desktop/, features/ or the site reruns a few dozen, mostly
+the tooling tests whose scripts name those folders. This took the place of
 `runner/test/tooling-tests.mjs`, which left the slow tooling tests out of
 `--quick` when nothing they read changed: a pass record covers that, once
 each has passed with those files on that machine.
@@ -802,12 +808,12 @@ With `keep`:
   again. Only while the folder is still the thread's own checkout, and only
   real folders inside it, never through a link; each is renamed aside right
   after that check, then deleted.
-- With the `buildCacheCleanup` experiment on (`runner/src/build-cache-cleanup.ts`),
-  an hourly sweep also clears git-ignored Cargo `CACHEDIR.TAG` build folders
-  (like `desktop/target`) not listed in `keep` from spare, kept-archived and
-  long-idle open worktrees (plus stale shared build caches under
-  `~/Library/Caches/Threadbear` and `~/.cache/threadbear-check/local-builds`),
-  and sweeps aggressively whenever free disk drops below 10 GiB.
+- An hourly sweep (`runner/src/build-cache-cleanup.ts`) also clears git-ignored
+  Cargo `CACHEDIR.TAG` build folders (like `desktop/target`) not listed in `keep`
+  from spare, kept-archived and long-idle open worktrees (plus stale shared build
+  caches under `~/Library/Caches/Threadbear` and
+  `~/.cache/threadbear-check/local-builds`), and sweeps aggressively whenever free
+  disk drops below 10 GiB.
 - The record keeps `keep`, and `spare: true` once it's set aside. What the
   record says of the worktree (held, cleanup owed, removed, handed on) is
   one state type in `runner/src/slot.ts`, with every write in its

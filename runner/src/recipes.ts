@@ -1,4 +1,4 @@
-// Recipes (docs/protocol/projects.md, "Recipes"; experiment `recipes`): techniques
+// Recipes (docs/protocol/projects.md, "Recipes"): techniques
 // worth keeping, written so an agent can set them up for anyone. Each is a
 // folder with a RECIPE.md (format: recipes/FORMAT.md) and maybe a header
 // picture. The ones that come with Threadbear are in src/recipes/, so a
@@ -37,7 +37,6 @@ import { atomicWriteFileSync } from './fsutil.ts';
 import { ErrorCode, RpcError, type Schedule, type ThreadSummary } from './protocol.ts';
 import type { UpdateScheduleParams } from './schedules.ts';
 
-export const RECIPES_EXPERIMENT = 'recipes';
 export const BUILTIN_RECIPES_DIR = path.join(import.meta.dirname, 'recipes');
 export const DEFAULT_RECIPES_FOLDER = '~/ThreadbearThreads/recipes';
 const STATE_FILE = 'recipes.json';
@@ -65,6 +64,8 @@ export type RecipeFile = {
   // count as its runs, as a schedule's threads do. The email watcher's is Email.
   runsFrom?: string;
   about: string;
+  // Plain list of what turning it on creates, reads or inserts (`## What it sets up`).
+  adds: RecipeSetupItem[];
   // Its made-up runs, drawn as a thread would be: the first is `example`.
   examples: RecipeExample[];
   example?: string;
@@ -86,6 +87,9 @@ export type RecipeFile = {
  * agent's reply, in Markdown.
  */
 export type RecipeExample = { title?: string; you?: string; reply: string; card?: { headline: string; options: string[] } };
+
+export type RecipeSetupKind = 'schedule' | 'folder' | 'reads' | 'habit' | 'feature' | 'safety' | 'info';
+export type RecipeSetupItem = { kind: RecipeSetupKind; title: string; detail?: string };
 
 export type RecipeState = 'add' | 'settingUp' | 'on' | 'off';
 
@@ -113,7 +117,15 @@ export type RecipeSummary = {
 };
 
 export type RecipeRun = { threadId: string; title: string; at: string; headline?: string; needsYou: boolean; seen: boolean; archived: boolean };
-export type RecipeDetail = RecipeSummary & { about: string; example?: string; examples: RecipeExample[]; file: string; runs: RecipeRun[] };
+export type RecipeDetail = RecipeSummary & {
+  about: string;
+  adds: RecipeSetupItem[];
+  folder?: string;
+  example?: string;
+  examples: RecipeExample[];
+  file: string;
+  runs: RecipeRun[];
+};
 
 // What recipes.json keeps for a recipe that's been added.
 type Kept = {
@@ -134,8 +146,6 @@ export type RecipesDeps = {
   folder: () => string;
   builtinDir?: string;
   now: () => number;
-  // The experiment's switch, read each time.
-  on: () => boolean;
   // An HMAC keyed by the runner's token, as it was at startup (instructions.ts).
   sign: (text: string) => string;
   publish: () => void;
@@ -194,12 +204,46 @@ export function parseRecipe(text: string, file: string): Omit<RecipeFile, 'id' |
     experiment: opt(fields.experiment),
     runsFrom: opt(fields.runsfrom),
     about: sections.about ?? '',
+    adds: parseAdds(sections['what it sets up']),
     examples,
     example: examples[0]?.reply,
     setup: opt(sections['setting it up']),
     eachRun: opt(sections['each run']),
     habit,
   };
+}
+
+const SETUP_KINDS: Record<string, { kind: RecipeSetupKind; title: string }> = {
+  schedule: { kind: 'schedule', title: 'Creates a recurring schedule' },
+  folder: { kind: 'folder', title: 'Creates a local folder' },
+  reads: { kind: 'reads', title: 'Reads' },
+  habit: { kind: 'habit', title: 'Adds an agent habit' },
+  feature: { kind: 'feature', title: 'Turns on a runner feature' },
+  safe: { kind: 'safety', title: 'Safe and reversible' },
+  safety: { kind: 'safety', title: 'Safe and reversible' },
+};
+
+function parseAdds(text: string | undefined): RecipeSetupItem[] {
+  if (!text) return [];
+  const out: RecipeSetupItem[] = [];
+  for (const raw of text.split('\n')) {
+    const line = raw.trim().replace(/^[-*]\s+/, '').trim();
+    if (!line) continue;
+    const m = line.match(/^([a-zA-Z ]{2,24}):\s+(.+)$/);
+    if (m) {
+      const key = m[1].trim().toLowerCase();
+      const body = m[2].trim();
+      const known = SETUP_KINDS[key];
+      if (known) {
+        out.push({ kind: known.kind, title: known.title, detail: body });
+      } else {
+        out.push({ kind: 'info', title: m[1].trim(), detail: body });
+      }
+    } else {
+      out.push({ kind: 'info', title: line });
+    }
+  }
+  return out;
 }
 
 function parseExample(text: string): RecipeExample {
@@ -285,13 +329,8 @@ export class Recipes {
     if (this.timer) clearInterval(this.timer);
   }
 
-  on(): boolean {
-    return this.deps.on();
-  }
-
   /** Says recipes.updated when what the list shows has changed. */
   look(): void {
-    if (!this.deps.on()) return;
     const now = JSON.stringify(this.list());
     if (now !== this.seen) {
       const first = this.seen === '';
@@ -312,7 +351,17 @@ export class Recipes {
     const f = this.file(id);
     const threads = this.recentThreads();
     const s = this.summary(f, threads);
-    return { ...s, about: f.about, ...(f.example ? { example: f.example } : {}), examples: f.examples, file: f.file, runs: this.runs(f, s, threads) };
+    const folder = instant(f) ? undefined : path.join(this.deps.folder(), f.id);
+    return {
+      ...s,
+      about: f.about,
+      adds: f.adds,
+      ...(folder ? { folder } : {}),
+      ...(f.example ? { example: f.example } : {}),
+      examples: f.examples,
+      file: f.file,
+      runs: this.runs(f, s, threads),
+    };
   }
 
   /**
@@ -323,7 +372,6 @@ export class Recipes {
    * review).
    */
   habits(): string {
-    if (!this.deps.on()) return '';
     const parts: string[] = [];
     // Only recipes whose file is still there and still has a habit.
     for (const f of this.files().sort((a, b) => a.id.localeCompare(b.id))) {
@@ -616,10 +664,6 @@ function setupBrief(f: RecipeFile, cwd: string): string {
 }
 
 export function recipeMethods(r: Recipes): Record<string, (p: Record<string, unknown>) => unknown> {
-  const gate = <T>(fn: (p: Record<string, unknown>) => T) => (p: Record<string, unknown>): T => {
-    if (!r.on()) throw new RpcError(ErrorCode.methodNotFound, `Recipes is an experiment that's off (${RECIPES_EXPERIMENT} in runner.json)`);
-    return fn(p);
-  };
   const id = (p: Record<string, unknown>) => {
     if (typeof p.id !== 'string' || !p.id) throw new RpcError(ErrorCode.badParams, 'id must be a string');
     return p.id;
@@ -631,19 +675,19 @@ export function recipeMethods(r: Recipes): Record<string, (p: Record<string, unk
     return v;
   };
   return {
-    'recipes.list': gate(() => ({ recipes: r.list() })),
-    'recipes.get': gate((p) => ({ recipe: r.get(id(p)) })),
-    'recipes.add': gate((p) => r.add(id(p), { name: optStr(p, 'name'), habit: optStr(p, 'habit') })),
-    'recipes.setOn': gate(async (p) => {
+    'recipes.list': () => ({ recipes: r.list() }),
+    'recipes.get': (p) => ({ recipe: r.get(id(p)) }),
+    'recipes.add': (p) => r.add(id(p), { name: optStr(p, 'name'), habit: optStr(p, 'habit') }),
+    'recipes.setOn': async (p) => {
       if (typeof p.on !== 'boolean') throw new RpcError(ErrorCode.badParams, 'on must be a boolean');
       return { recipe: await r.setOn(id(p), p.on, { name: optStr(p, 'name'), habit: optStr(p, 'habit') }) };
-    }),
-    'recipes.remove': gate((p) => r.remove(id(p))),
-    'recipes.link': gate((p) => {
+    },
+    'recipes.remove': (p) => r.remove(id(p)),
+    'recipes.link': (p) => {
       if (!Array.isArray(p.scheduleIds) || !p.scheduleIds.every((s) => typeof s === 'string')) throw new RpcError(ErrorCode.badParams, 'scheduleIds must be a list of schedule ids');
       return { recipe: r.link(id(p), p.scheduleIds as string[]) };
-    }),
-    'recipes.create': gate((p) => r.create({ text: optStr(p, 'text'), fromThreadId: optStr(p, 'fromThreadId'), editId: optStr(p, 'editId') })),
+    },
+    'recipes.create': (p) => r.create({ text: optStr(p, 'text'), fromThreadId: optStr(p, 'fromThreadId'), editId: optStr(p, 'editId') }),
   };
 }
 

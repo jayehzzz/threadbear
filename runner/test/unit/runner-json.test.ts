@@ -11,7 +11,7 @@ import { RunnerJsonError, loadConfig, peekRunnerJson, readRunnerJson, recordList
 import { ensureRunnerId } from '../../src/sync.ts';
 import { experimentOn } from '../../src/experiments.ts';
 import { markConfigStop } from '../../src/release.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 const RUNNER = path.resolve(import.meta.dirname, '..', '..');
 const BROKEN = '{\n  "sync": { "runnerId": "abc123def456", "url": "https://x.convex.cloud" },\n  "experiments": { "labReview": true },\n  "accounts": [{ "id": "claude-main" }],\n}\n';

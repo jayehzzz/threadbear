@@ -10,7 +10,7 @@ import { UsageStore } from '../../src/usage.ts';
 import { loginOk } from '../../src/pools.ts';
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 const T0 = Date.parse('2026-11-05T05:00:00.000Z');
 const iso = (mins: number) => new Date(T0 + mins * 60_000).toISOString();

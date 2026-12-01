@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { loadConfig } from '../../src/config.ts';
 import { discoverAccounts } from '../../src/accounts.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 test('account discovery keeps the HOME and PATH passed to loadConfig', () => {
   const home = tmpDir();

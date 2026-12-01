@@ -158,5 +158,24 @@ if [ -z "$identity" ]; then
   identity="-"
   requirements=(--requirements "=designated => identifier \"$bundle_id\"")
 fi
-codesign --force --timestamp=none --sign "$identity" ${requirements[@]+"${requirements[@]}"} "$bundle" >/dev/null 2>&1
+# The web runtime, if this Mac has it installed: into the bundle, where
+# Chromium's sandbox can reach it, so the app runs it sandboxed and runs
+# agents' live pages (desktop/core/src/web_runtime.rs, put_in_app). Clones on
+# APFS, so no extra disk. The app binary does it, as it knows the build it
+# pins. Its parts are signed first, inside out, so the bundle's own signature
+# takes them in. A public release (CI) has no runtime, and gets none.
+if [ "${THREADBEAR_PUBLIC_RELEASE:-}" != "1" ] && [ "$(uname -s)" = Darwin ]; then
+  THREADBEAR_MAKING_BUNDLE=1 "$bundle/Contents/MacOS/threadbear-gpui" --put-web-runtime-in "$bundle"
+  frameworks="$bundle/Contents/Frameworks"
+  if [ -d "$frameworks" ]; then
+    find "$frameworks" -name '*.dylib' -type f -print0 | while IFS= read -r -d '' lib; do
+      codesign --force --timestamp=none --sign "$identity" "$lib" >/dev/null
+    done
+    for part in "$frameworks"/*.framework "$frameworks"/*.app; do
+      [ -e "$part" ] || continue
+      codesign --force --timestamp=none --sign "$identity" "$part" >/dev/null
+    done
+  fi
+fi
+codesign --force --timestamp=none --sign "$identity" ${requirements[@]+"${requirements[@]}"} "$bundle" >/dev/null
 echo "Made $bundle ($short, signed: $identity)"

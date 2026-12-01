@@ -73,6 +73,7 @@ pub enum Intro {
     Scheduled,
     Projects,
     Librarian,
+    Recipes,
     Usage,
     Updates,
     Connectors,
@@ -80,10 +81,11 @@ pub enum Intro {
 }
 
 impl Intro {
-    pub const ALL: [Intro; 7] = [
+    pub const ALL: [Intro; 8] = [
         Intro::Scheduled,
         Intro::Projects,
         Intro::Librarian,
+        Intro::Recipes,
         Intro::Usage,
         Intro::Updates,
         Intro::Connectors,
@@ -95,6 +97,7 @@ impl Intro {
             Intro::Scheduled => "scheduled",
             Intro::Projects => "projects",
             Intro::Librarian => "librarian",
+            Intro::Recipes => "recipes",
             Intro::Usage => "usage",
             Intro::Updates => "updates",
             Intro::Connectors => "connectors",
@@ -113,6 +116,7 @@ impl Intro {
             Intro::Scheduled => (Target::MainPanel, "Scheduled", "Schedules send a message at a set time, once or on repeat, to a thread or a new one.", "schedules"),
             Intro::Projects => (Target::MainPanel, "Projects", "Projects group threads by what they're for, with goals and where each is up to.", "projects"),
             Intro::Librarian => (Target::MainPanel, "The librarian", "The librarian uses Haiku on your Claude login to file threads into projects.", "librarian"),
+            Intro::Recipes => (Target::MainPanel, "Recipes", "Routines and agent habits you can switch on, set up by an agent around your tools.", "recipes"),
             Intro::Usage => (Target::Panel("usage"), "Usage", "How much room each of your logins has left before it hits its limits.", "accounts"),
             Intro::Updates => (Target::Panel("updates"), "Updates", "What's on its way for the app, the runner and the agents' tools.", "changing-threadbear"),
             Intro::Connectors => (Target::Panel("connectors"), "Connectors", "The services your agents can use, and whether each is signed in.", "connectors"),

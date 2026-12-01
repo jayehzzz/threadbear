@@ -7,7 +7,6 @@ import type { UsageStore } from './usage.ts';
 import { resetHint } from './reset-hint.ts';
 import type { Config } from './config.ts';
 import { isDirectory } from './fsutil.ts';
-import { experimentOn } from './experiments.ts';
 import { claudeLoginsToAdd } from './claude-logins.ts';
 
 // What a .claude.json says about its login: oauthAccount's emailAddress,
@@ -147,9 +146,9 @@ export function discoverAccounts(cfg: DiscoveryConfig): Account[] {
     if (isCodexLogin(dir)) out.push(codexAccount(id, dir));
   }
   const acp = acpAccounts({ home: cfg.userHome, pathEnv: cfg.pathEnv, paths: { cursor: cfg.cursorPath, opencode: cfg.opencodePath, grok: cfg.grokPath, antigravity: cfg.antigravityPath } });
-  // Folders runner.json lists (claudeLogins experiment), after the Claude
+  // Folders runner.json's claudeLogins lists, after the Claude
   // logins found here, so one of those always wins a clash.
-  if (cfg.home && cfg.claudeLogins?.length && experimentOn(cfg.home, 'claudeLogins')) {
+  if (cfg.claudeLogins?.length) {
     const all = [...out, ...acp];
     const claudeCount = out.filter((a) => a.provider === 'claude').length;
     const added = claudeLoginsToAdd(

@@ -15,7 +15,7 @@
 // plan is there, and the tier are read.
 import type { UsageWindow, UsageWindowKind } from '../../protocol.ts';
 import type { AdapterOutput } from '../types.ts';
-import { isPlainObject } from './normalize.ts';
+import { isPlainObject } from './plain-object.ts';
 import { MIN_ROOM_PERCENT } from '../../usage.ts';
 
 export const GROK_BILLING_METHOD = '_x.ai/billing';

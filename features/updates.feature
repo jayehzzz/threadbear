@@ -113,6 +113,19 @@ Feature: The Updates panel
     When the app's next version, def5678, is ready
     Then the app menu has "Restart to Update to def5678"
 
+  # A failed build isn't tried again until main moves, so it wants whoever
+  # runs the app: on 20 Nov 2026 Ville's failed every build for a day on a
+  # missing cargo, with only a grey dot and a log to say so.
+  @system.selfupdate @swift-pending
+  Scenario: A failed app build says why, and Try Again builds it again at once
+    When the app's last build from main failed
+    Then the activity bar's "Updates" button has the accent dot
+    When I open the Updates panel
+    Then the Updates panel lists "The app's last build from main failed: cargo: command not found"
+    When I press "Build the app from main again now" in the Updates panel
+    Then the Updates panel lists "Building the app from main."
+    And the activity bar's "Updates" button has no accent dot
+
   # The Swift app builds where it is, so it never waits for a Mac.
   @system.selfupdate @swift-pending
   Scenario: A new version with no Mac to build it on says it's waiting for one
@@ -258,6 +271,14 @@ Feature: The Updates panel
     When the app's next version, def5678, is ready
     And I right-click the Updates icon
     Then the update popover says "A new version of the app is ready."
+
+  @updates.popover @swift-pending
+  Scenario: Right-clicking Updates after a failed build offers Try Again
+    When the app's last build from main failed
+    And I right-click the Updates icon
+    Then the update popover says "The app's last build failed."
+    When I press "Build the app from main again now" in the update popover
+    Then the update popover has closed, saying "Building the app's next version."
 
   @updates.popover
   Scenario: The update popover says when the app is up to date

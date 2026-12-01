@@ -8,15 +8,28 @@ import { webRuntime } from './web-runtime.steps.ts';
 
 const MERMAID = 'graph TD\n  A[Start] --> B{Is it working?}\n  B -->|Yes| C[Ship it]\n  B -->|No| D[Fix it]';
 const HTML = '<div style="padding:16px;border-radius:12px;background:#6366f1;color:white"><h2 style="margin:0">Hello from a page</h2><p>Drawn with no scripts and no network.</p></div>';
+const TALL_HTML = '<div style="padding:20px;border-radius:12px;background:#0f172a;color:#e2e8f0;min-height:520px"><h2 style="margin:0 0 12px">Beach Map</h2><div style="height:420px;background:#1e293b;border-radius:8px;padding:16px">Zoomable preview area</div></div>';
 
 // The replies these stream into the open thread (mock.stream with `text`).
 const replies: Record<string, string> = {
   'a mermaid diagram': `Here's the flow:\n\n\`\`\`mermaid\n${MERMAID}\n\`\`\`\n\nThat's it.`,
   'an html page': `A card:\n\n\`\`\`html\n${HTML}\n\`\`\`\n\nThere.`,
+  'a tall html page': `A map:\n\n\`\`\`html\n${TALL_HTML}\n\`\`\`\n\nThere.`,
   'an unfinished mermaid diagram': "Here's a start:\n\n```mermaid\ngraph TD\n  A --> B",
 };
 
-type RichInfo = { kind: string; shows: string; state: string; asks: boolean; copy: string; size?: string | null };
+type RichInfo = {
+  kind: string;
+  shows: string;
+  state: string;
+  asks: boolean;
+  copy: string;
+  size?: string | null;
+  zoom?: number | null;
+  wide?: boolean | null;
+  boxWidth?: number | null;
+  boxHeight?: number | null;
+};
 
 /** The streamed reply's row, once its turn has finished. */
 const streamed = (d: Dump): (Row & { rich?: RichInfo[] }) | undefined => {
@@ -54,8 +67,22 @@ When('a reply with an html page streams in', async function (this: ThreadbearWor
   await streamReply(this, 'an html page');
 });
 
+When('a reply with a tall html page streams in', async function (this: ThreadbearWorld) {
+  await streamReply(this, 'a tall html page');
+});
+
 When('a reply with an unfinished mermaid diagram streams in', async function (this: ThreadbearWorld) {
   await streamReply(this, 'an unfinished mermaid diagram');
+});
+
+When('a reply with twelve html pages streams in', async function (this: ThreadbearWorld) {
+  replies['twelve html pages'] = Array.from({ length: 12 }, (_, i) => `\`\`\`html\n<div>Card ${i + 1}</div>\n\`\`\``).join('\n\n');
+  await streamReply(this, 'twelve html pages');
+});
+
+Then('the reply has four rich blocks', async function (this: ThreadbearWorld) {
+  const row = await this.until('the streamed reply', streamed);
+  assert.equal(row.rich?.length, 4);
 });
 
 Then('the reply shows its {word} block drawn', async function (this: ThreadbearWorld, kind: string) {
@@ -99,6 +126,28 @@ When('I choose Not now on the box', async function (this: ThreadbearWorld) {
 Then("the clipboard holds the mermaid diagram's source", async function (this: ThreadbearWorld) {
   const held = JSON.parse(okValue(await this.app.do({ cmd: 'clipboard' }))) as string;
   assert.equal(held, MERMAID);
+});
+
+Then("the html block's zoom is greater than {int}", async function (this: ThreadbearWorld, minZoom: number) {
+  await this.until(`the html block zoom > ${minZoom}`, (d) => (box(d, 'html')?.zoom ?? 0) > minZoom);
+});
+
+Then("the html block's zoom is {int}", async function (this: ThreadbearWorld, expected: number) {
+  await this.until(`the html block zoom == ${expected}`, (d) => box(d, 'html')?.zoom === expected);
+});
+
+Then('the html block is wider than the reading column', async function (this: ThreadbearWorld) {
+  await this.until('the html block broken out wider', (d) => {
+    const b = box(d, 'html');
+    return b?.wide === true && (b.boxWidth ?? 0) > 780;
+  });
+});
+
+Then('the html block fits the reading column', async function (this: ThreadbearWorld) {
+  await this.until('the html block back in reading column', (d) => {
+    const b = box(d, 'html');
+    return b?.wide === false && (b.boxWidth ?? 0) <= 780;
+  });
 });
 
 Then('the diagram is open in a window of its own', async function (this: ThreadbearWorld) {

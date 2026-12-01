@@ -20,11 +20,15 @@ const LOCAL = `https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c&r
 const TOKEN = `sk-ant-oat01-${'Ab3_-'.repeat(20)}`;
 const CODE = `6rrspdXVUDGfsF4pr2VwiXJRNecXr1rliqAIdoQm#${STATE}`;
 
-function fakeClaude(dir: string, opts: { takes?: string; split?: boolean } = {}): string {
+const SHORT = 'https://claude.ai/oauth/authorize?IZi8ymi8wq3Qjif6cmdF3-P4FvgiV49F07dvKiAJZ0x8';
+
+function fakeClaude(dir: string, opts: { takes?: string; split?: boolean; short?: boolean } = {}): string {
   const file = path.join(dir, 'claude');
   // The localhost page first (what it opens in a browser), then the one to
   // copy, inside an OSC 8 link and again as text, words spaced by cursor moves.
-  fs.writeFileSync(path.join(dir, 'page.txt'), `Opening\x1b[1Cbrowser\n${LOCAL}\nBrowser\x1b[1Cdidn't\x1b[1Copen?\n\x1b]8;id=x;${PAGE}\x1b\\${PAGE.slice(0, 60)}\x1b]8;;\x1b\\\nPaste code here if prompted > `);
+  // Claude Code 2.1.333 prints only a short link, in the same places.
+  if (opts.short) fs.writeFileSync(path.join(dir, 'page.txt'), `Browser\x1b[1Cdidn't\x1b[1Copen?\n\x1b]8;id=x;${SHORT}\x07${SHORT}\x1b]8;;\x07\nPaste\x1b[1Ccode\x1b[1Chere\x1b[1Cif\x1b[1Cprompted\n\x1b[?25l`);
+  else fs.writeFileSync(path.join(dir, 'page.txt'), `Opening\x1b[1Cbrowser\n${LOCAL}\nBrowser\x1b[1Cdidn't\x1b[1Copen?\n\x1b]8;id=x;${PAGE}\x1b\\${PAGE.slice(0, 60)}\x1b]8;;\x1b\\\nPaste code here if prompted > `);
   // Split, the token comes in two reads, the first long enough to look whole.
   const cut = opts.split ? 13 + 50 : TOKEN.length;
   fs.writeFileSync(path.join(dir, 'token.txt'), `\nYour token:\n\n${TOKEN.slice(0, cut)}`);
@@ -53,7 +57,7 @@ fi
   return file;
 }
 
-function setUp(opts: { takes?: string; answerWaitMs?: number; split?: boolean } = {}) {
+function setUp(opts: { takes?: string; answerWaitMs?: number; split?: boolean; short?: boolean } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-yeartoken-'));
   const login = path.join(dir, 'claude-1');
   fs.mkdirSync(login);
@@ -69,11 +73,13 @@ function setUp(opts: { takes?: string; answerWaitMs?: number; split?: boolean } 
   return { dir, login, maker, account, logs, done: () => fs.rmSync(dir, { recursive: true, force: true }) };
 }
 
-async function until<T>(f: () => Promise<T>, ok: (t: T) => boolean, ms = 10_000): Promise<T> {
+// A 'failed' answer is final: return immediately with its message rather than
+// waiting out the deadline.
+async function until<T extends { state?: string }>(f: () => Promise<T>, ok: (t: T) => boolean, ms = 30_000): Promise<T> {
   const end = Date.now() + ms;
   for (;;) {
     const t = await f();
-    if (ok(t) || Date.now() > end) return t;
+    if (ok(t) || t.state === 'failed' || Date.now() > end) return t;
     await new Promise((r) => setTimeout(r, 200));
   }
 }
@@ -104,7 +110,8 @@ test("a code from the page makes the token in the login's folder, and no answer 
 test("a code setup-token doesn't take fails rather than waiting out the session", { skip: NO_PTY }, async () => {
   const s = setUp({ takes: 'something-else#nope', answerWaitMs: 500 });
   try {
-    await until(() => s.maker.step(s.account, {}), (a) => a.state === 'waiting');
+    const start = await until(() => s.maker.step(s.account, {}), (a) => a.state === 'waiting');
+    assert.equal(start.state, 'waiting', JSON.stringify(start));
     assert.equal((await s.maker.step(s.account, { code: CODE })).state, 'checking');
     await assert.rejects(s.maker.step(s.account, { code: CODE }), /already being checked/);
     const end = await until(() => s.maker.step(s.account, { check: true }), (a) => a.state !== 'checking', 15_000);
@@ -116,10 +123,11 @@ test("a code setup-token doesn't take fails rather than waiting out the session"
   }
 });
 
-test('cancel stops it, and nothing but a Claude login with a folder is taken', async () => {
+test('cancel stops it, and nothing but a Claude login with a folder is taken', { skip: NO_PTY }, async () => {
   const s = setUp();
   try {
-    await until(() => s.maker.step(s.account, {}), (a) => a.state === 'waiting');
+    const start = await until(() => s.maker.step(s.account, {}), (a) => a.state === 'waiting');
+    assert.equal(start.state, 'waiting', JSON.stringify(start));
     assert.deepEqual(await s.maker.step(s.account, { cancel: true }), { state: 'idle' });
     assert.deepEqual(await s.maker.step(s.account, { check: true }), { state: 'idle' });
     await assert.rejects(s.maker.step(s.account, { code: CODE }), /finished/);
@@ -128,6 +136,18 @@ test('cancel stops it, and nothing but a Claude login with a folder is taken', a
   } finally {
     s.done();
   }
+});
+
+test('a Windows runner says so rather than starting a pty', async () => {
+  const maker = new YearTokenMaker({
+    claudePath: 'claude',
+    platform: 'win32',
+    env: () => ({}),
+  });
+  const account = { id: 'claude-1', provider: 'claude', title: 'one', configDir: '/dir' } as Account;
+  const ans = await maker.step(account, {});
+  assert.equal(ans.state, 'failed');
+  assert.match(ans.message ?? '', /needs a Mac or Linux runner/);
 });
 
 test("a pasted code's state is the page's own", () => {
@@ -139,10 +159,26 @@ test("a pasted code's state is the page's own", () => {
 test('a token that comes in two reads is saved whole, not cut at the first', { skip: NO_PTY }, async () => {
   const s = setUp({ split: true });
   try {
-    await until(() => s.maker.step(s.account, {}), (a) => a.state === 'waiting');
+    const start = await until(() => s.maker.step(s.account, {}), (a) => a.state === 'waiting');
+    assert.equal(start.state, 'waiting', JSON.stringify(start));
     await s.maker.step(s.account, { code: CODE });
     const end = await until(() => s.maker.step(s.account, { check: true }), (a) => a.state === 'done' || a.state === 'failed');
     assert.equal(end.state, 'done');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(s.login, 'threadbear-token.json'), 'utf8')).token, TOKEN);
+  } finally {
+    s.done();
+  }
+});
+
+test("setup-token's short sign-in link (Claude Code 2.1.333) is offered, and its code still makes the token", { skip: NO_PTY }, async () => {
+  const s = setUp({ short: true });
+  try {
+    const first = await until(() => s.maker.step(s.account, {}), (a) => a.state !== 'starting');
+    assert.deepEqual(first, { state: 'waiting', url: SHORT });
+    await assert.rejects(s.maker.step(s.account, { code: 'no hash here at all' }), /isn't a code/);
+    assert.equal((await s.maker.step(s.account, { code: CODE })).state !== 'failed', true);
+    const last = await until(() => s.maker.step(s.account, { check: true }), (a) => a.state === 'done' || a.state === 'failed');
+    assert.equal(last.state, 'done', JSON.stringify(last));
     assert.equal(JSON.parse(fs.readFileSync(path.join(s.login, 'threadbear-token.json'), 'utf8')).token, TOKEN);
   } finally {
     s.done();

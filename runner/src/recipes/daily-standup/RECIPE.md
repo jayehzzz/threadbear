@@ -20,6 +20,13 @@ email, or even a post on X if you build in public. It only posts when you
 press Post, and it learns from what you change, so the drafts sound more like
 you over time.
 
+## What it sets up
+
+- Schedule: Weekdays at 8:00 (you pick the time and channel during setup)
+- Folder: Local folder for TASK.md and learnings.md to match your tone over time
+- Reads: Yesterday's Threadbear threads, calendar and recent commits or PRs
+- Safe: Drafts only; never posts anything unless you press Post on the draft you saw
+
 ## Example
 
 Title: Daily standup

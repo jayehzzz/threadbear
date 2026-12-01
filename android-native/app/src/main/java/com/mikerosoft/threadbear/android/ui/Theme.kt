@@ -78,8 +78,12 @@ private val light = lightColorScheme(
 val Mono = FontFamily.Monospace
 
 @Composable
-fun ThreadbearTheme(content: @Composable () -> Unit) {
+fun ThreadbearTheme(
+    accent: com.mikerosoft.threadbear.kit.AccentChoice = com.mikerosoft.threadbear.kit.AccentChoice.SYSTEM,
+    content: @Composable () -> Unit,
+) {
     val darkTheme = isSystemInDarkTheme()
+    val accentColor = accent.rgb?.let { Color(it) } ?: if (darkTheme) Color(0xFF0A84FF) else Color(0xFF007AFF)
     val base = Typography()
     val type = base.copy(
         titleLarge = base.titleLarge.copy(fontWeight = FontWeight.SemiBold, fontSize = 20.sp),
@@ -89,11 +93,15 @@ fun ThreadbearTheme(content: @Composable () -> Unit) {
         labelSmall = TextStyle(fontSize = 12.sp, lineHeight = 16.sp, fontWeight = FontWeight.Medium),
     )
     val signals = if (darkTheme) {
-        Signals(Color(0xFF0A84FF), Color(0xFFFF9F0A), Color(0xFFFF453A), Color(0xFF30D158), Color(0xFF6E6E75))
+        Signals(accentColor, Color(0xFFFF9F0A), Color(0xFFFF453A), Color(0xFF30D158), Color(0xFF6E6E75))
     } else {
-        Signals(Color(0xFF007AFF), Color(0xFFE68600), Color(0xFFFF3B30), Color(0xFF28A745), Color(0xFF9A9AA0))
+        Signals(accentColor, Color(0xFFE68600), Color(0xFFFF3B30), Color(0xFF28A745), Color(0xFF9A9AA0))
     }
+    val scheme = (if (darkTheme) dark else light).copy(
+        primary = accentColor,
+        inversePrimary = accentColor,
+    )
     androidx.compose.runtime.CompositionLocalProvider(LocalSignals provides signals) {
-        MaterialTheme(colorScheme = if (darkTheme) dark else light, typography = type, content = content)
+        MaterialTheme(colorScheme = scheme, typography = type, content = content)
     }
 }

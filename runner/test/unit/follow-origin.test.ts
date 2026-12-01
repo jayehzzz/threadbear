@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { NO_LINKS_ON_WINDOWS } from '../helpers/platform.ts';
 import { cleanGitError, followOrigin, ORIGIN_MAIN, oldestMissingAt, followOriginOn, landRefusal } from '../../src/follow-origin.ts';
 import { syncClone } from '../../src/update.ts';

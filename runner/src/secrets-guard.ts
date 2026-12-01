@@ -98,13 +98,39 @@ function commandSpellings(command: string): string[] {
   return [...new Set([command.replace(/\\(.)/g, '$1').replace(/["']/g, ''), unquoted, escapes, local(escapes)].flatMap((c) => [c, c.replace(/\\/g, '/')]))];
 }
 
+export function protectedRunnerPaths(home: string): { secrets: string[]; tools: string[]; home: string[] } {
+  const forms = (name: string) => [...new Set([path.resolve(home, name), resolved(path.join(home, name))])];
+  return { secrets: forms('secrets'), tools: forms('tools'), home: [...new Set([path.resolve(home), resolved(home)])] };
+}
+
+// The native CLI reports its final merged settings, including user and
+// policy exclusions that an empty flag-layer array cannot erase.
+export function unsafeSecretsSandbox(settings: unknown, home: string): string | undefined {
+  const fail = "Claude's effective sandbox cannot protect the runner's secrets. Use Full access for this command, or remove the sandbox exception in Claude settings.";
+  if (!settings || typeof settings !== 'object') return fail;
+  const sandbox = (settings as { sandbox?: Record<string, unknown> }).sandbox;
+  if (!sandbox || sandbox.enabled !== true || sandbox.failIfUnavailable !== true || sandbox.autoAllowBashIfSandboxed !== false || sandbox.allowUnsandboxedCommands !== false || sandbox.allowAppleEvents === true || sandbox.allowNestedUserNamespaces === true || sandbox.enableWeakerNestedSandbox === true) return fail;
+  if (sandbox.excludedCommands !== undefined && (!Array.isArray(sandbox.excludedCommands) || sandbox.excludedCommands.length > 0)) return "Claude's effective settings exclude commands from its sandbox. Restricted shell tools are blocked until those exclusions are removed or this thread uses Full access.";
+  const filesystem = sandbox.filesystem as Record<string, unknown> | undefined;
+  if (!filesystem || filesystem.disabled === true) return fail;
+  const protectedPaths = protectedRunnerPaths(home);
+  const reads = Array.isArray(filesystem.denyRead) ? filesystem.denyRead.filter((p): p is string => typeof p === 'string') : [];
+  const writes = Array.isArray(filesystem.denyWrite) ? filesystem.denyWrite.filter((p): p is string => typeof p === 'string') : [];
+  if (!protectedPaths.secrets.every((p) => reads.some((d) => inside(resolved(p), resolved(d))))) return fail;
+  if (![...protectedPaths.secrets, ...protectedPaths.tools, ...protectedPaths.home].every((p) => writes.some((d) => inside(resolved(p), resolved(d))))) return fail;
+  const allowed = Array.isArray(filesystem.allowRead) ? filesystem.allowRead : [];
+  if (allowed.some((p) => typeof p !== 'string' || !path.isAbsolute(p) || /^[/\\]{2}/.test(p) || /[*?[\]{}()!+@$%\\]/.test(p) || protectedPaths.secrets.some((s) => inside(resolved(s), resolved(p)) || inside(resolved(p), resolved(s))))) return fail;
+  return undefined;
+}
+
 // The reason a call is denied, or undefined if it's fine. `home` is the
 // runner's data dir.
 export function denySecrets(tool: string, input: Record<string, unknown>, home: string, cwd?: string): string | undefined {
   const secrets = path.join(home, 'secrets');
   // Claude on Windows can have a PowerShell tool as well as Bash; the runner
   // turns it off (adapter.ts), and if one gets through it's checked the same.
-  if (tool === 'Bash' || tool === 'PowerShell') {
+  // Monitor runs a shell command too (input.command), like Bash.
+  if (tool === 'Bash' || tool === 'PowerShell' || tool === 'Monitor') {
     const command = typeof input.command === 'string' ? input.command : '';
     const readings = commandSpellings(command);
     for (const c of readings) {
@@ -179,6 +205,17 @@ export function denySecrets(tool: string, input: Record<string, unknown>, home: 
     const dataDir = [...asPaths(home), ...given, 'Application Support/Threadbear', 'AppData/Local/Threadbear', 'AppData/Roaming/Threadbear', '%LOCALAPPDATA%/Threadbear', '$env:LOCALAPPDATA/Threadbear', '%APPDATA%/Threadbear', '$env:APPDATA/Threadbear'].map(slashed);
     if (wild && spellings.some((c) => dataDir.some((d) => c.includes(d)))) return REASON;
     return undefined;
+  }
+  if (['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(tool)) {
+    const tools = home;
+    for (const k of PATH_KEYS) {
+      const value = input[k];
+      if (typeof value !== 'string') continue;
+      // A share is refused below before anything resolves it: looking one
+      // up waits on the network and sends this machine's credentials.
+      if (path.sep === '\\' && plain(path.resolve(cwd ?? process.cwd(), expand(value))).startsWith('\\\\')) return SHARE_REASON;
+      if ((inside(resolved(value, cwd), resolved(tools)) || inside(path.resolve(cwd ?? process.cwd(), expand(value)), tools))) return "The runner's data files cannot be changed directly from a thread without Full access. Use Threadbear's tools to change its state.";
+    }
   }
   const target = resolved(secrets);
   for (const k of PATH_KEYS) {

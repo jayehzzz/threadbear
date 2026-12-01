@@ -119,6 +119,9 @@ function* boxes(buf: Buffer, from: number, to: number, type: string): Generator<
 
 // Biggest image file accepted from the app.
 const MAX_IMAGE_BYTES = 100 * 1024 * 1024;
+// Biggest assembled video accepted from the phone (12 chunks of 10 MB).
+export const MAX_PHONE_VIDEO_BYTES = 120 * 1024 * 1024;
+export type PhoneVideoInput = { path: string; name?: string };
 
 export function readImageInfo(file: string): ImageInfo | null {
   let fd: number | null = null;
@@ -317,6 +320,45 @@ export function copyImageInto(dir: string, src: string): ImageRef {
   if (info.width) ref.width = info.width;
   if (info.height) ref.height = info.height;
   return ref;
+}
+
+// Copies a validated video (MP4 or QuickTime) into a thread's media/ folder.
+// Extension comes strictly from the sniffed container type, never the client's name.
+export function copyVideoInto(dir: string, src: string, name?: string): ImageRef {
+  const st = fs.statSync(src);
+  if (!st.isFile() || st.size === 0 || st.size > MAX_PHONE_VIDEO_BYTES) throw new Error('Video file is empty or too big');
+  const info = readVideoInfo(src);
+  if (!info) throw new Error('Not a supported video');
+  const rawStem = (name ?? '').split(/[/\\]/).pop()?.replace(/\.[^.]+$/, '') ?? '';
+  const stem = rawStem.replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'video';
+  const ext = info.mediaType === 'video/quicktime' ? 'mov' : 'mp4';
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `${stem}-${crypto.randomUUID().slice(0, 8)}.${ext}`);
+  fs.copyFileSync(src, file);
+  const ref: ImageRef = { path: file, mediaType: info.mediaType };
+  if (info.width) ref.width = info.width;
+  if (info.height) ref.height = info.height;
+  return ref;
+}
+
+const VIDEO_MARKER = /\[Video (\d{1,3})\]/g;
+
+// Places each saved video's backticked local path where its first `[Video N]`
+// marker sits, or after the message text when unplaced (so the agent and Mac
+// file-chip renderer see it the same way as a dropped video on the Mac).
+export function placeVideoPaths(text: string, videos: ImageRef[]): string {
+  if (!videos.length) return text;
+  const placed = new Set<number>();
+  const replaced = text.replace(VIDEO_MARKER, (full, num: string) => {
+    const idx = Number(num) - 1;
+    if (idx < 0 || idx >= videos.length || placed.has(idx)) return full;
+    placed.add(idx);
+    return `\`${videos[idx]!.path}\``;
+  });
+  const unplaced = videos.filter((_, i) => !placed.has(i)).map((v) => `\`${v.path}\``);
+  if (!unplaced.length) return replaced;
+  const suffix = unplaced.join(' ');
+  return replaced.trim() ? `${replaced.trimEnd()}\n\n${suffix}` : suffix;
 }
 
 // copyImageInto for a thread's media.import (Daybreak finding 157), in two

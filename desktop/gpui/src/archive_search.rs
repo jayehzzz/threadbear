@@ -585,7 +585,9 @@ impl Threadbear {
                 continue;
             };
             let rendered = doc.read(cx).rendered_text();
-            if item.marked.as_ref() == Some(&rendered) || rendered.as_str().is_empty() {
+            if item.marked.as_ref() == Some(&rendered)
+                || !archive_doc_parsed(&item.item.text, &rendered)
+            {
                 continue;
             }
             let marks: Vec<RangeHighlight> = core::marks(rendered.as_str(), &query)
@@ -936,4 +938,27 @@ impl Threadbear {
 /// The list's key for a session's row.
 pub(crate) fn row_key(thread_id: &str) -> String {
     format!("archive:{thread_id}")
+}
+
+/// Whether a reply's Markdown parse has landed, even when its rendered plain
+/// text is empty (e.g. a horizontal rule `---` or an unlabelled image).
+fn archive_doc_parsed(raw: &str, rendered: &RenderedText) -> bool {
+    raw.is_empty() || !rendered.source().is_empty()
+}
+
+#[cfg(all(test, feature = "automation"))]
+mod archive_settle_tests {
+    use super::archive_doc_parsed;
+    use gpui_kit::base::TextViewState;
+    use gpui_kit::prelude::*;
+    use gpui_kit::TestAppContext;
+
+    #[gpui_kit::test]
+    fn non_text_markdown_still_counts_as_parsed_for_scroll_settlement(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let doc = cx.new(|cx| TextViewState::markdown("---", cx));
+        let rendered = cx.read_entity(&doc, |state, _| state.rendered_text());
+        assert!(rendered.as_str().is_empty());
+        assert!(archive_doc_parsed("---", &rendered));
+    }
 }

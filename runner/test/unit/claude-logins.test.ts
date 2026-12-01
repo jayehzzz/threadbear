@@ -1,4 +1,4 @@
-// runner.json's claudeLogins (the claudeLogins experiment): Claude config
+// runner.json's claudeLogins: Claude config
 // folders people already sign in to by hand, as logins, their path kept as
 // written so Claude Code finds the same Keychain item.
 import { test } from 'node:test';
@@ -95,12 +95,10 @@ test('a repeated id or folder, however spelled, keeps only the first', () => {
   assert.match(r.errors[1]!, /^b .*earlier entry lists that folder/);
 });
 
-function setup(opts: { experiment?: boolean; claudeJson?: string } = {}) {
+function setup(opts: { claudeJson?: string } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-claude-logins-'));
   const home = path.join(root, 'data');
   fs.mkdirSync(home);
-  const experiments = opts.experiment === undefined ? {} : { experiments: { claudeLogins: opts.experiment } };
-  fs.writeFileSync(path.join(home, 'runner.json'), JSON.stringify(experiments));
   const userHome = path.join(root, 'user');
   const dir = path.join(userHome, '.claude-personal');
   fs.mkdirSync(dir, { recursive: true });
@@ -122,7 +120,7 @@ function setup(opts: { experiment?: boolean; claudeJson?: string } = {}) {
 }
 
 test('a listed folder is a Claude login with its email, run with its path as written', () => {
-  const { cfg, dir } = setup({ experiment: true });
+  const { cfg, dir } = setup();
   const accounts = discoverAccounts(cfg);
   const a = accounts.find((x) => x.id === 'claude-personal');
   assert.ok(a);
@@ -136,35 +134,26 @@ test('a listed folder is a Claude login with its email, run with its path as wri
 });
 
 test('a trailing slash reaches the CLI unchanged', () => {
-  const { cfg, dir } = setup({ experiment: true });
+  const { cfg, dir } = setup();
   const a = discoverAccounts({ ...cfg, claudeLogins: [{ id: 'p', dir: dir + '/' }] }).find((x) => x.id === 'p');
   assert.equal(a?.configDir, dir + '/');
   assert.equal(cliEnv(a!, {}).CLAUDE_CONFIG_DIR, dir + '/');
 });
 
-test('with the experiment off or unset, the list changes nothing', () => {
-  for (const experiment of [false, undefined]) {
-    const { cfg } = setup({ experiment });
-    const without = { ...cfg };
-    delete without.claudeLogins;
-    assert.deepEqual(discoverAccounts(cfg), discoverAccounts(without), String(experiment));
-  }
-});
-
 test('a missing, broken or emailless .claude.json still gives the login, titled by its id', () => {
   for (const claudeJson of ['{not json', '', '[]', JSON.stringify({ oauthAccount: null })]) {
-    const { cfg } = setup({ experiment: true, claudeJson });
+    const { cfg } = setup({ claudeJson });
     const a = discoverAccounts(cfg).find((x) => x.id === 'claude-personal');
     assert.equal(a?.title, 'claude-personal', claudeJson);
     assert.equal(a?.email, undefined);
   }
-  const { cfg, dir } = setup({ experiment: true });
+  const { cfg, dir } = setup();
   fs.rmSync(path.join(dir, '.claude.json'));
   assert.equal(discoverAccounts(cfg).find((x) => x.id === 'claude-personal')?.title, 'claude-personal');
 });
 
 test('an id or folder another login has is skipped; notes and hiddenLogins apply', () => {
-  const { cfg, dir, root } = setup({ experiment: true });
+  const { cfg, dir, root } = setup();
   fs.mkdirSync(path.join(cfg.accountsDir!, 'claude-1'), { recursive: true });
   fs.mkdirSync(cfg.claudeMainDir, { recursive: true });
   const codexMain = path.join(cfg.userHome, '.codex');
@@ -191,7 +180,7 @@ test('an id or folder another login has is skipped; notes and hiddenLogins apply
 });
 
 test('a link made after the list was read still cannot lead home, to ~/.claude or into an accounts folder', () => {
-  const { cfg, root } = setup({ experiment: true });
+  const { cfg, root } = setup();
   fs.mkdirSync(cfg.claudeMainDir, { recursive: true });
   const inAccounts = path.join(cfg.accountsDir!, 'personal');
   fs.mkdirSync(inAccounts, { recursive: true });
@@ -214,7 +203,7 @@ test('a link made after the list was read still cannot lead home, to ~/.claude o
   assert.deepEqual(found, []);
 });
 
-test('runner.json: with the experiment off the key is not read at all', () => {
+test('runner.json: the list is read with its paths expanded, and a bad one warns', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-claude-logins-cfg-'));
   const load = (json: object) => {
     fs.writeFileSync(path.join(root, 'runner.json'), JSON.stringify(json));
@@ -227,14 +216,13 @@ test('runner.json: with the experiment off the key is not read at all', () => {
       console.warn = warn;
     }
   };
-  for (const experiments of [{}, { claudeLogins: false }]) {
-    for (const claudeLogins of ['not a list', [{ dir: '~/.claude-personal' }]]) {
-      const r = load({ experiments, claudeLogins });
-      assert.equal(r.cfg.claudeLogins, undefined);
-      assert.deepEqual(r.warned, []);
-    }
-  }
-  const on = load({ experiments: { claudeLogins: true }, claudeLogins: [{ dir: '~/.claude-personal' }, { id: 'claude-1', dir: '~/.x' }] });
+  const none = load({});
+  assert.equal(none.cfg.claudeLogins, undefined);
+  assert.deepEqual(none.warned, []);
+  const bad = load({ claudeLogins: 'not a list' });
+  assert.equal(bad.cfg.claudeLogins, undefined);
+  assert.equal(bad.warned.length, 1);
+  const on = load({ claudeLogins: [{ dir: '~/.claude-personal' }, { id: 'claude-1', dir: '~/.x' }] });
   assert.deepEqual(on.cfg.claudeLogins, [{ id: 'claude-personal', dir: `${H}/.claude-personal` }]);
   assert.equal(on.warned.length, 1);
 });

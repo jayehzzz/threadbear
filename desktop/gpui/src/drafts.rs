@@ -306,7 +306,13 @@ impl Threadbear {
             }
         }
         self.drafts.failed = write(&path, &all)
-            .inspect_err(|e| eprintln!("threadbear: couldn't save the drafts: {e}"))
+            .inspect_err(|e| {
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "threadbear: couldn't save the drafts: {e}"
+                );
+            })
             .is_err();
         set_saved(&all);
         self.drafts.saved = all;

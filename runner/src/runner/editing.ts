@@ -103,6 +103,8 @@ export const editingPart = {
       delete rec.contextUsage;
       // The cut may undo what the session was told about them (Codex review).
       if (!cut.fresh && rec.instructionsTold !== undefined) rec.instructionsTold = INSTRUCTIONS_REWOUND;
+      // Vault memory a cut message carried too: the whole brief goes again.
+      if (!cut.fresh && typeof rec.vaultNewsAt === 'number' && rec.vaultNewsAt >= seq) delete rec.vaultTold;
       // And what it was told of reply button presses (Codex review).
       this.retellPressesFrom(rec, seq, Boolean(cut.fresh));
       (rec.rewinds ??= []).push({ from: seq, to: toSeq });

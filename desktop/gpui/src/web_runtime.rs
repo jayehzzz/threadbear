@@ -67,6 +67,9 @@ pub(crate) fn init(cx: &mut App) {
     let layout = Layout::default_root().map(Layout::new);
     let state = match (core::this_archive(), &layout) {
         (Some(archive), Some(layout)) if core::is_installed(layout, &archive.pin()) => State::Ready,
+        // The bundle's own copy runs without the data folder's (it only
+        // needs the profile and log there, made as it starts).
+        (Some(_), Some(_)) if in_app().is_some() => State::Ready,
         // A runtime only exists for the Mac so far.
         (Some(_), Some(_)) if cfg!(target_os = "macos") => State::Missing,
         _ => State::Unavailable,
@@ -86,6 +89,140 @@ pub(crate) fn init(cx: &mut App) {
 
 pub(crate) fn runtime(cx: &App) -> Option<Entity<WebRuntime>> {
     cx.try_global::<Shared>().map(|s| s.0.clone())
+}
+
+/// This build's runtime in the app's own bundle, where Chromium's sandbox
+/// can reach it (threadbear_core::web_runtime::InApp), looked for once: the
+/// bundle doesn't change under a running app (an update swaps it on quit).
+pub(crate) fn in_app() -> Option<&'static core::InApp> {
+    static IN_APP: std::sync::OnceLock<Option<core::InApp>> = std::sync::OnceLock::new();
+    IN_APP
+        .get_or_init(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| core::InApp::for_exe(&exe))
+        })
+        .as_ref()
+}
+
+/// Whether an agent's live page may run: only with Chromium sandboxed, as
+/// its scripts are the agent's (docs/live-pages-design/README.md). A scripted
+/// app (the specs, dev-app.sh) is a cargo build with no bundle, so it runs
+/// them anyway, on a test copy's fixtures.
+pub(crate) fn pages_may_run() -> bool {
+    in_app().is_some() || crate::scripted::scripted()
+}
+
+/// What a page's card or the side pane says when its scripts can't run as
+/// Chromium isn't sandboxed here: when that changes, for a copy that follows
+/// main, or what to do about it.
+pub(crate) fn not_sealed_words() -> &'static str {
+    let follows = crate::installed::launch().installed
+        && crate::installed::launch()
+            .build
+            .as_ref()
+            .is_some_and(|b| !b.checkout.is_empty());
+    if follows {
+        "Pages run once Threadbear's web engine is inside the app, so it's fully sealed. The app puts it there at its next update."
+    } else {
+        "Pages run only in a copy of Threadbear with its web engine inside the app, so it's fully sealed. A copy installed from source with desktop/scripts/install-app.sh puts it there."
+    }
+}
+
+/// The installed app should be made again so its bundle takes in the
+/// runtime: this build's runtime is installed in the data folder but isn't
+/// in the bundle (it was installed after the bundle was made, or a CEF bump
+/// came before its download). app_update.rs builds main again for it.
+pub(crate) fn wants_runtime_in_bundle() -> bool {
+    in_app().is_none()
+        && core::this_archive().is_some_and(|archive| {
+            Layout::default_root()
+                .map(Layout::new)
+                .is_some_and(|layout| core::can_go_in_app(&layout, &archive.pin()))
+        })
+}
+
+/// `threadbear-gpui --put-web-runtime-in <bundle>`: make-bundle.sh's step
+/// that puts the installed runtime into a bundle it's making, before it signs
+/// it (threadbear_core::web_runtime::put_in_app). Prints what it did; exits 0
+/// whether or not the runtime is installed, 1 if putting it in failed.
+pub(crate) fn put_in_bundle_if_asked() {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(std::ffi::OsStr::new("--put-web-runtime-in")) {
+        return;
+    }
+    let Some(bundle) = args.next().map(std::path::PathBuf::from) else {
+        say(true, "usage: threadbear-gpui --put-web-runtime-in <bundle>");
+        std::process::exit(2);
+    };
+    let code = (|| {
+        // Only the bundle this binary is in (make-bundle.sh runs it from
+        // there), so the argument can't be pointed at another app.
+        let own = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.ancestors().nth(3).map(std::path::Path::to_owned))
+            .and_then(|b| b.canonicalize().ok());
+        if own.is_none() || own != bundle.canonicalize().ok() {
+            return Err("it only puts the runtime in the bundle it's run from".to_owned());
+        }
+        // And only while make-bundle.sh is making it, before it's signed:
+        // run on an installed app, it would leave its signature broken.
+        if std::env::var_os("THREADBEAR_MAKING_BUNDLE").is_none() {
+            return Err("only make-bundle.sh does this, as it makes a bundle".to_owned());
+        }
+        let layout = Layout::default_root()
+            .map(Layout::new)
+            .ok_or("no data folder to find the web runtime in")?;
+        let helper = bundle
+            .join("Contents")
+            .join("MacOS")
+            .join("threadbear-web-helper");
+        let id = plist_identifier(&bundle.join("Contents").join("Info.plist"))
+            .ok_or("the bundle's Info.plist has no CFBundleIdentifier")?;
+        let Some(archive) = core::this_archive() else {
+            return Ok(false);
+        };
+        core::put_in_app(&layout, &archive.pin(), &bundle, &helper, &id)
+    })();
+    match code {
+        Ok(true) => {
+            say(
+                false,
+                &format!("Put the web runtime ({}) in the bundle.", core::CEF_VERSION),
+            );
+            std::process::exit(0)
+        }
+        Ok(false) => {
+            say(false, "The web runtime isn't installed, so the bundle has none: live pages won't run until it's installed and the app is made again.");
+            std::process::exit(0)
+        }
+        Err(why) => {
+            say(
+                true,
+                &format!("Couldn't put the web runtime in the bundle: {why}"),
+            );
+            std::process::exit(1)
+        }
+    }
+}
+
+/// A line for make-bundle.sh's output.
+fn say(error: bool, line: &str) {
+    use std::io::Write as _;
+    let _ = if error {
+        writeln!(std::io::stderr(), "{line}")
+    } else {
+        writeln!(std::io::stdout(), "{line}")
+    };
+}
+
+/// The CFBundleIdentifier in an Info.plist make-bundle.sh wrote (one
+/// `<key>CFBundleIdentifier</key><string>…</string>` line).
+fn plist_identifier(plist: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(plist).ok()?;
+    let after = text.split("<key>CFBundleIdentifier</key>").nth(1)?;
+    let value = after.split("<string>").nth(1)?.split("</string>").next()?;
+    (!value.trim().is_empty()).then(|| value.trim().to_owned())
 }
 
 /// The helper Chromium's processes run as: beside the app's own binary, in
@@ -233,18 +370,32 @@ impl WebRuntime {
                 return false;
             }
         }
-        let started = helper_binary().and_then(|helper| {
-            let bundle = threadbear_web::bundle_identifier()
-                .unwrap_or_else(|| "threadbear.desktop.dev".into());
-            let helper = core::make_helpers(&layout, &helper, &bundle)?;
-            threadbear_web::start(threadbear_web::Launch {
-                bundle: layout.runtime_bundle(),
-                framework: layout.framework(),
-                helper,
+        // The runtime inside the app's bundle runs sandboxed (in_app); a
+        // build without it there (a cargo build, a bundle made before the
+        // runtime was installed) runs the data folder's copy, unsandboxed.
+        let started = match in_app() {
+            Some(in_app) => threadbear_web::start(threadbear_web::Launch {
+                bundle: in_app.bundle.clone(),
+                framework: in_app.framework(),
+                helper: in_app.helper_executable(),
                 profile: layout.profile(),
                 log_file: layout.log_file(),
-            })
-        });
+                sandboxed: true,
+            }),
+            None => helper_binary().and_then(|helper| {
+                let bundle = threadbear_web::bundle_identifier()
+                    .unwrap_or_else(|| "threadbear.desktop.dev".into());
+                let helper = core::make_helpers(&layout, &helper, &bundle)?;
+                threadbear_web::start(threadbear_web::Launch {
+                    bundle: layout.runtime_bundle(),
+                    framework: layout.framework(),
+                    helper,
+                    profile: layout.profile(),
+                    log_file: layout.log_file(),
+                    sandboxed: false,
+                })
+            }),
+        };
         match started {
             Ok(()) => {
                 self.engine = Engine::Starting;
@@ -377,6 +528,10 @@ impl WebRuntime {
             "cancelling": self.cancelling,
             "restarting": self.restarting,
             "retryHere": self.retry_here(),
+            // The runtime is inside the app's bundle, so Chromium runs with
+            // its own sandbox (in_app), and live pages may run.
+            "sandboxed": in_app().is_some(),
+            "pagesMayRun": pages_may_run(),
             "engine": match &self.engine {
                 Engine::Off => "off".to_owned(),
                 Engine::Waiting(pid) => format!("waiting for pid {pid}"),

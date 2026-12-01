@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { loadPatchSet } from '../../src/patches.ts';
 import { PatchTrust, patchHash } from '../../src/patch-trust.ts';
 import { slashes } from '../../src/platform.ts';

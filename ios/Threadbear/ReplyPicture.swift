@@ -51,6 +51,16 @@ nonisolated final class LoadedPicture: Sendable {
 actor PictureLoader {
     static let shared = PictureLoader()
 
+    private let moving: MediaFileCache
+
+    init() {
+        let fm = FileManager.default
+        let root = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        moving = MediaFileCache(folder: root.appendingPathComponent("Moving pictures", isDirectory: true))
+        // The former unaccounted cache is disposable; never migrate its files.
+        try? fm.removeItem(at: fm.temporaryDirectory.appendingPathComponent("Moving pictures", isDirectory: true))
+    }
+
     private let session: URLSession = {
         let config = URLSessionConfiguration.default
         let folder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?.appendingPathComponent("Pictures")
@@ -70,7 +80,7 @@ actor PictureLoader {
     /// PictureLimits.maxFullScreenSide.
     func picture(_ url: URL, maxPixels: Int?) async throws -> LoadedPicture {
         let key = "\(maxPixels ?? 0) \(url.absoluteString)"
-        if let picture = decoded.value(for: key) { return picture }
+        if let picture = decoded.value(for: key), picture.file.map({ moving.touch($0) }) ?? true { return picture }
         // The address is whatever an agent wrote, so the server is anyone's:
         // read with a byte cap, never the whole response (Daybreak finding 8).
         let session = session
@@ -113,12 +123,8 @@ actor PictureLoader {
     }
 
     private func saved(_ data: Data, url: URL, ext: String) throws -> URL {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Moving pictures", isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let name = SHA256.hash(data: Data(url.absoluteString.utf8)).map { String(format: "%02x", $0) }.joined()
-        let file = folder.appendingPathComponent(name).appendingPathExtension(ext)
-        if !FileManager.default.fileExists(atPath: file.path) { try data.write(to: file, options: .atomic) }
-        return file
+        return try moving.save(data, key: name, ext: ext)
     }
 }
 

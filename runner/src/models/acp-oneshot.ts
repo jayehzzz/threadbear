@@ -15,7 +15,7 @@ import type { Logger } from '../log.ts';
 import type { ProcessRegistry } from '../proc.ts';
 import { cliEnv } from '../adapters/claude/adapter.ts';
 import type { AcpAgent } from '../adapters/acp/agents.ts';
-import { AcpProcess, AcpRpcError, AUTH_REQUIRED, failureNote, genericRpcMessage, laterFailure, outOfUsage, type AcpTimings, type InitializeResult } from '../adapters/acp/connection.ts';
+import { AcpProcess, AcpRpcError, AUTH_REQUIRED, failureNote, genericRpcMessage, laterFailure, outOfUsage, usageLimitReply, type AcpTimings, type InitializeResult } from '../adapters/acp/connection.ts';
 import { isPlainObject } from '../adapters/acp/normalize.ts';
 import { providerInfo, providerName } from '../providers.ts';
 import type { CliResponse } from './claude-pool.ts';
@@ -138,6 +138,8 @@ export function acpAsker(deps: AcpAskerDeps): Asker {
       const r = await proc.request<{ stopReason?: string }>('session/prompt', { sessionId, prompt: promptBlocks(req) }, null);
       if (r?.stopReason === 'error' && failure && outOfUsage(failure)) return { ok: false, timedOut: false, limit: true, message: `${req.account.id} is out of ${name} usage (${failure.message}).` };
       if (r?.stopReason !== 'end_turn' && r?.stopReason !== undefined) return fail(`${name} stopped early (${failure?.message ?? r.stopReason}).`);
+      const limitText = usageLimitReply(text);
+      if (limitText) return { ok: false, timedOut: false, limit: true, message: `${req.account.id} is out of ${name} usage (${limitText}).` };
       return { ok: true, text };
     };
     try {

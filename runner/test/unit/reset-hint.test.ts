@@ -10,7 +10,7 @@ import { RESET_EXPIRING_MS, resetHint, resetHintWords } from '../../src/reset-hi
 import { UsageStore } from '../../src/usage.ts';
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 const T0 = Date.parse('2026-11-26T05:00:00.000Z');
 const DAY = 86_400_000;

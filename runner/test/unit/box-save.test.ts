@@ -20,6 +20,9 @@ import { spawn, spawnSync } from 'node:child_process';
 import { PatchTrust, patchHash } from '../../src/patch-trust.ts';
 import { SHELL } from '../helpers/platform.ts';
 import { LIVE_POLL_MS, LIVE_SHARE_MS } from '../../src/runner.ts';
+import { toMessageDoc } from '../../src/sync.ts';
+import { BOX_THREAD_LOST_NOTE } from '../../src/runner/new-threads.ts';
+import { reviewPrompt } from '../../src/runner/card-review.ts';
 
 const THREAD = 'b0c0ffee-1111-4222-8333-444455556666';
 const KEY = crypto.randomBytes(32);
@@ -694,4 +697,93 @@ test("a save's hold stops a patch's live poll from running its functions and the
   if (reading) assert.equal(quiesced, false);
   await q;
   assert.equal(h.runner['patchReads'].size, 0, 'no read of its patches outlives the stop');
+});
+
+// A box started for a thread its last box never saved: nothing to restore,
+// and the create was the last box's. Before, every save it was asked for
+// failed ("The box's thread isn't here"), so it never slept and ran until its
+// day's hours were up. The thread is made again, under its title, with a
+// note; it saves, and the next box restores it.
+test("a box whose thread never reached it makes it again, so it saves and the next box has it", async () => {
+  const origin = originRepo();
+  const a = await boxOn(origin, null);
+  assert.throws(() => a.h.runner.get(THREAD));
+  a.h.runner.boxThreadLost({ id: THREAD, cwd: a.folder.cwd, title: 'Test message', permissionMode: 'full' });
+  const t = a.h.runner.get(THREAD);
+  assert.equal(t.title, 'Test message');
+  assert.equal(t.cwd, a.folder.cwd);
+  assert.equal(a.h.adapter.sessions.length, 0, 'no turn runs');
+  const backend = fakeBackend();
+  await save(a.h, a, backend);
+  assert.deepEqual(backend.calls.map((c) => c.fn), ['sync:iconUploadUrl', 'boxes:boxSaved']);
+  const [url, sealed] = [...backend.stored][0]!;
+  const b = await boxOn(origin, { url, at: Date.now(), bytes: sealed.length }, backend.stored);
+  assert.equal(b.folder.restored, true);
+  assert.equal(b.h.runner.get(THREAD).title, 'Test message');
+  const events = b.h.runner.events(THREAD, {}).events as { type: string; text?: string }[];
+  assert.ok(events.some((e) => e.type === 'system.note' && /earlier messages are gone/.test(e.text ?? '')), 'it says what was lost');
+});
+
+test('boxThreadLost fails closed to ask when permissionMode is unknown, preserves plan, seeds seqs past mirrored history, and mirrors the loss note', async () => {
+  const origin = originRepo();
+  // Omitted permissionMode fails closed to 'ask', never escalating to 'full'.
+  const closed = await boxOn(origin, null);
+  const tClosed = closed.h.runner.boxThreadLost({ id: THREAD, cwd: closed.folder.cwd, title: 'Unknown mode' });
+  assert.equal(tClosed.permissionMode, 'ask', 'missing permissionMode fails closed to ask');
+
+  // Explicit 'plan' is preserved, and seeding afterSeq starts new events above mirrored seqs.
+  const a = await boxOn(origin, null);
+  const t = a.h.runner.boxThreadLost({ id: THREAD, cwd: a.folder.cwd, title: 'Plan thread', permissionMode: 'plan', afterSeq: 25 });
+  assert.equal(t.permissionMode, 'plan');
+  assert.equal(t.lastSeq, 26);
+
+  // Reading with afterSeq: 0 and a small limit still finds the seeded events (doesn't stop at 1..10).
+  const page = a.h.runner.events(THREAD, { afterSeq: 0, limit: 10 });
+  assert.equal(page.events.length, 1);
+  assert.equal(page.events[0]!.seq, 26);
+  assert.equal(page.events[0]!.type, 'system.note');
+  // The loss warning mirrors as a note row for Mac/phone transcripts.
+  const doc = toMessageDoc(THREAD, page.events[0]!);
+  assert.ok(doc, 'loss note produces a mirrored message doc');
+  assert.equal(doc.role, 'note');
+  assert.equal(doc.seq, 26);
+  assert.equal(doc.text, BOX_THREAD_LOST_NOTE);
+
+  // After save and restore on a new box, seq numbering stays above 26.
+  const backend = fakeBackend();
+  await save(a.h, a, backend);
+  const [url, sealed] = [...backend.stored][0]!;
+  const b = await boxOn(origin, { url, at: Date.now(), bytes: sealed.length }, backend.stored);
+  assert.equal(b.h.runner.get(THREAD).permissionMode, 'plan');
+  assert.equal(b.h.runner.get(THREAD).lastSeq, 26);
+  const restored = b.h.runner.events(THREAD, { afterSeq: 0, limit: 10 }).events;
+  assert.equal(restored.length, 1);
+  assert.equal(restored[0]!.seq, 26);
+  // A subsequent message on the restored box gets seq 27, never colliding with 1..25.
+  b.h.runner.send(THREAD, 'carry on', []);
+  const afterSend = b.h.runner.events(THREAD, { afterSeq: 26, limit: 10 }).events;
+  assert.ok(afterSend.some((e) => e.type === 'user.message' && e.seq === 27), 'next message starts at seq 27');
+});
+
+test('opening() and Auto card review find the first user message after a log is seeded past seq 500', async () => {
+  const origin = originRepo();
+  const a = await boxOn(origin, null);
+  a.h.runner.boxThreadLost({ id: THREAD, cwd: a.folder.cwd, title: 'High-seq thread', permissionMode: 'auto', afterSeq: 1000 });
+  a.h.runner.send(THREAD, 'Check the deployment config only', []);
+  await until(() => a.h.adapter.sessions.length === 1, 'the CLI to start');
+  a.h.adapter.last.init();
+  a.h.adapter.last.text('m1', 'Inspecting the config now.');
+  a.h.adapter.last.result();
+
+  const log = a.h.runner.store.log(THREAD);
+  assert.equal(log.firstSeq, 1001);
+  assert.ok(log.lastSeq > 1001);
+
+  const open = a.h.runner.opening(THREAD, a.h.runner.threads.get(THREAD)!.rec);
+  assert.equal(open.text, 'Check the deployment config only');
+  assert.equal(open.reply, 'Inspecting the config now.');
+
+  const st = a.h.runner.threads.get(THREAD)!;
+  const prompt = reviewPrompt(a.h.runner, st, { name: 'Bash', title: 'Run ls', input: { command: 'ls' } }, '{"command":"ls"}');
+  assert.ok(prompt && prompt.includes('Check the deployment config only'), 'Auto review prompt includes the seeded opening brief');
 });

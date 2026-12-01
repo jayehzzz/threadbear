@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { capture, commit, makeBranch, makeRepo, sh } from '../helpers/worktrees-harness.ts';
+import { capture, commit, makeBranch, makeRepo, sh } from '../helpers/worktrees-git.ts';
 import { land } from '../../src/worktrees.ts';
 import { carryAcross, crossings, mergeAcross, parseFormatList, remakeOwn, TreeFormatter } from '../../src/format-replay.ts';
 

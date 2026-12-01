@@ -89,20 +89,8 @@ Feature: The open card in the composer
   # The runner's loose-ends check (protocol "Loose ends") comes on the
   # thread's summary: the GPUI app dropped it, so its done card never said
   # "Still open" when the Swift app's did (12 Nov).
-  # Experiment inboxGuess (docs/protocol/threads.md, "Inbox guess"): the GPUI app
-  # only. The Swift app is frozen and archives straight off.
-  @card.done @planned.exp.inboxguess @inbox-guess @swift-pending
-  Scenario: Archive on the done card asks whether I needed to see the thread
-    When I open the thread "Tidy the imports in the uploader"
-    And I press "archive" on the card
-    Then the Archive menu offers "Didn't need this | Glad I saw this | Not sure"
-    And the "Inbox" section lists "Tidy the imports in the uploader"
-    When I pick "Didn't need this" from the Archive menu
-    Then the "Archived" section lists "Tidy the imports in the uploader"
-    And the runner was told I archived "Tidy the imports in the uploader" as "didntNeedToSee"
-
-  @card.done @planned.exp.inboxguess @swift-pending
-  Scenario: Without the experiment, Archive on the done card archives straight off
+  @card.done @swift-pending
+  Scenario: Archive on the done card archives straight off
     When I open the thread "Tidy the imports in the uploader"
     And I press "archive" on the card
     Then the "Archived" section lists "Tidy the imports in the uploader"

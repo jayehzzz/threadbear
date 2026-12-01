@@ -7,6 +7,7 @@
 // deleteAfterDays again; then it goes with its thread and runner.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { call, load, memoryBackend, THREAD_BASICS } from '../helpers/convex-memory.ts';
 
 const boxService = load('boxService');
@@ -131,4 +132,274 @@ test('nothing expired, nothing scheduled', async () => {
   await purgeAll(w);
   assert.equal(w.scheduled.length, 0);
   assert.equal(w.rows('boxes').length, 1);
+});
+
+// Deleting an archived thread on a virtual runner from the app (boxes.ts
+// deleteThread): before, Delete was greyed out for it ("Delete it on the Mac
+// it runs on", and there's no such Mac), so it stayed in Archived for its
+// virtual runner's deleteAfterDays twice over.
+// world()'s sidebar rows carry a thread row's fields; one that's patched must fit the schema.
+async function fitIndex(w: Awaited<ReturnType<typeof world>>) {
+  for (const r of w.rows('threadIndex')) await w.ctx.db.patch(r._id, { lastActivityMs: undefined, needsYou: false, unread: false } as never);
+}
+
+const DELETE_RUNS = /deleteNow|purgeDeleted|purgeBox|forgetBox|dropThreadRows|failExpired/;
+
+async function deleteAll(w: Awaited<ReturnType<typeof world>>) {
+  w.destroys = [];
+  for (let runs = 0; runs < 200; runs++) {
+    for (const x of w.scheduled as { fn: string; args: Record<string, unknown> }[]) if (/destroyBox/.test(x.fn)) w.destroys.push(x.args.boxId as string);
+    const queued = w.scheduled as { fn: string }[];
+    for (let j = queued.length - 1; j >= 0; j--) if (/destroyBox/.test(queued[j]!.fn)) queued.splice(j, 1);
+    const i = queued.findIndex((x) => DELETE_RUNS.test(x.fn));
+    if (i < 0) return runs;
+    const [next] = w.scheduled.splice(i, 1) as { fn: string; args: Record<string, unknown> }[];
+    await call(w.ctx, fnFor(next!.fn), next!.args);
+  }
+  throw new Error('the delete never finished');
+}
+
+test('deleting an archived thread on a virtual runner takes its rows and runner at once, and no other', async () => {
+  process.env.RUNNER_KEY = 'owner-key';
+  const w = await world();
+  const now = Date.now();
+  const mine = await w.box(1, { kind: 'gone', at: now - 60_000 });
+  const other = await w.box(2, { kind: 'gone', at: now - 60_000 });
+  await fitIndex(w);
+  w.scheduled.length = 0;
+  await call(w.ctx, boxes.deleteThread, { key: 'owner-key', threadId: mine.threadId });
+  // Its sidebar row is a tombstone at once, so the app drops it before the rest goes.
+  assert.equal(w.rows('threadIndex').find((r) => r.threadId === mine.threadId)?.deleted, true);
+  await deleteAll(w);
+  assert.deepEqual(w.rows('boxes').map((r) => r._id), [other.id]);
+  assert.deepEqual(w.rows('runners').map((r) => r.runnerId).sort(), ['mac000000001', other.runnerId].sort());
+  for (const table of ['threads', 'threadIndex', 'messages'] as const) {
+    assert.ok(!w.rows(table).some((r) => r.runnerId === mine.runnerId), `its ${table} went`);
+    assert.ok(w.rows(table).some((r) => r.runnerId === other.runnerId), `the other thread's ${table} stayed`);
+  }
+});
+
+test('a deleted thread whose box was kept has that box deleted first', async () => {
+  process.env.RUNNER_KEY = 'owner-key';
+  const w = await world();
+  const kept = await w.box(1, { kind: 'shelved', at: Date.now() - 60_000 }, { providerBoxId: 'm-kept' });
+  await fitIndex(w);
+  w.scheduled.length = 0;
+  await call(w.ctx, boxes.deleteThread, { key: 'owner-key', threadId: kept.threadId });
+  await deleteAll(w);
+  assert.ok(w.destroys.includes(kept.id), 'the provider is asked to delete its box');
+  assert.equal(w.rows('boxes')[0]?.boxState.kind, 'expired');
+  // The provider says it's gone (DESTROYED clears providerBoxId): the next look purges it.
+  await w.ctx.db.patch(kept.id, { providerBoxId: undefined });
+  await call(w.ctx, boxService.purgeDeleted, { boxId: kept.id, tries: 1 });
+  await deleteAll(w);
+  assert.equal(w.rows('boxes').length, 0);
+});
+
+test("a thread that isn't archived, or another key's ask, deletes nothing", async () => {
+  process.env.RUNNER_KEY = 'owner-key';
+  const w = await world();
+  const asleep = await w.box(1, { kind: 'asleep', since: Date.now() });
+  const gone = await w.box(2, { kind: 'gone', at: Date.now() });
+  const t = w.rows('threads').find((r) => r.threadId === asleep.threadId)!;
+  await w.ctx.db.patch(t._id, { view: 'inbox' });
+  w.scheduled.length = 0;
+  await assert.rejects(call(w.ctx, boxes.deleteThread, { key: 'owner-key', threadId: asleep.threadId }), (e: { data?: { message?: string } }) => /Archive it first/.test(e?.data?.message ?? ''));
+  await assert.rejects(call(w.ctx, boxes.deleteThread, { key: 'not-the-owner', threadId: gone.threadId }));
+  assert.equal(w.scheduled.length, 0);
+  assert.equal(w.rows('boxes').length, 2);
+});
+
+test("a thread whose unarchive failed is archived, then deleted, and what waited for its box fails", async () => {
+  process.env.RUNNER_KEY = 'owner-key';
+  const w = await world();
+  const failed = await w.box(1, { kind: 'failed', at: Date.now(), error: 'No box image has been promoted' });
+  await fitIndex(w);
+  w.scheduled.length = 0;
+  await call(w.ctx, boxes.deleteThread, { key: 'owner-key', threadId: failed.threadId });
+  assert.equal(w.rows('boxes')[0]?.boxState.kind, 'destroying');
+  assert.equal(w.rows('threadIndex').find((r) => r.threadId === failed.threadId)?.deleted, true);
+  // It waits while the box is put away, then carries on once it's gone.
+  await deleteAll(w);
+  assert.equal(w.rows('boxes')[0]?.boxState.kind, 'destroying');
+  await w.ctx.db.patch(failed.id, { boxState: { kind: 'gone', at: Date.now() } });
+  await call(w.ctx, boxService.deleteNow, { boxId: failed.id, tries: 1 });
+  await deleteAll(w);
+  assert.equal(w.rows('boxes').length, 0);
+  assert.ok(!w.rows('threads').some((r) => r.runnerId === failed.runnerId));
+});
+
+test("a failed box whose thread isn't archived is left alone", async () => {
+  process.env.RUNNER_KEY = 'owner-key';
+  const w = await world();
+  const failed = await w.box(1, { kind: 'failed', at: Date.now(), error: 'x' });
+  const t = w.rows('threads').find((r) => r.threadId === failed.threadId)!;
+  await w.ctx.db.patch(t._id, { view: 'inbox' });
+  w.scheduled.length = 0;
+  await assert.rejects(call(w.ctx, boxes.deleteThread, { key: 'owner-key', threadId: failed.threadId }), (e: { data?: { message?: string } }) => /Archive it first/.test(e?.data?.message ?? ''));
+  assert.equal(w.rows('boxes')[0]?.boxState.kind, 'failed');
+});
+
+for (const [state, after] of [
+  [{ kind: 'awake', since: Date.now(), leaseUntil: Date.now() + 60_000 }, 'archiving'],
+  [{ kind: 'asleep', since: Date.now() }, 'destroying'],
+] as const) {
+  test(`deleting an archived thread while its box is still ${state.kind} puts the box away and purges it`, async () => {
+    process.env.RUNNER_KEY = 'owner-key';
+    const w = await world();
+    const b = await w.box(1, { ...state });
+    await fitIndex(w);
+    w.scheduled.length = 0;
+    await call(w.ctx, boxes.deleteThread, { key: 'owner-key', threadId: b.threadId });
+    assert.equal(w.rows('boxes')[0]?.boxState.kind, after);
+    assert.equal(w.rows('threadIndex').find((r) => r.threadId === b.threadId)?.deleted, true);
+    await deleteAll(w);
+    await w.ctx.db.patch(b.id, { boxState: { kind: 'gone', at: Date.now() } });
+    await call(w.ctx, boxService.deleteNow, { boxId: b.id, tries: 1 });
+    await deleteAll(w);
+    assert.equal(w.rows('boxes').length, 0);
+  });
+}
+
+test('deleting a shelved thread whose mirror row is still inbox moves it out of inbox and purges it', async () => {
+  process.env.RUNNER_KEY = 'owner-key';
+  const w = await world();
+  const shelved = await w.box(1, { kind: 'shelved', at: Date.now() - 60_000 }, { providerBoxId: 'm-shelved' });
+  await fitIndex(w);
+  const t = w.rows('threads').find((r) => r.threadId === shelved.threadId)!;
+  await w.ctx.db.patch(t._id, { view: 'inbox' });
+  w.scheduled.length = 0;
+  await call(w.ctx, boxes.deleteThread, { key: 'owner-key', threadId: shelved.threadId });
+  assert.equal(w.rows('threads').find((r) => r.threadId === shelved.threadId)?.view, 'den');
+  assert.equal(w.rows('threadIndex').find((r) => r.threadId === shelved.threadId)?.deleted, true);
+  await deleteAll(w);
+  assert.ok(w.destroys.includes(shelved.id), 'the kept box is deleted');
+  await w.ctx.db.patch(shelved.id, { providerBoxId: undefined });
+  await call(w.ctx, boxService.purgeDeleted, { boxId: shelved.id, tries: 1 });
+  await deleteAll(w);
+  assert.equal(w.rows('boxes').length, 0);
+  assert.ok(!w.rows('threads').some((r) => r.threadId === shelved.threadId));
+});
+
+test('a stale scheduled wakeFor, wakeWaiting, or wakePastHours cannot resurrect a deleted thread', async () => {
+  process.env.RUNNER_KEY = 'owner-key';
+  const w = await world();
+  const gone = await w.box(1, { kind: 'gone', at: Date.now() - 60_000 }, { wantsWakeAt: Date.now() - 1000, waitsForHours: '2020-01-01' });
+  await fitIndex(w);
+  // Simulate a command queued just before delete that scheduled wakeFor(runnerId, commandId).
+  const cmdId = await w.ctx.db.insert('commands', {
+    runnerId: gone.runnerId,
+    threadId: gone.threadId,
+    kind: 'send',
+    args: { threadId: gone.threadId, text: 'hello' },
+    state: 'pending',
+    createdAt: Date.now(),
+    commandState: { kind: 'pending' },
+    commandStateTimers: [],
+  } as never);
+  w.scheduled.length = 0;
+  await call(w.ctx, boxes.deleteThread, { key: 'owner-key', threadId: gone.threadId });
+  assert.ok(w.rows('boxes')[0]?.deletedAt !== undefined, 'deletedAt persisted on box row');
+  assert.equal((await w.ctx.db.get(cmdId))?.state, 'failed', 'pending command failed by deleteThread');
+
+  // Stale wakeFor with commandId or without commandId must NOT transition to waking.
+  assert.equal(await call(w.ctx, boxes.wakeFor, { runnerId: gone.runnerId, commandId: cmdId }), false);
+  assert.equal(await call(w.ctx, boxes.wakeFor, { runnerId: gone.runnerId }), false);
+  assert.equal(await call(w.ctx, boxes.wakeWaiting, { serviceId: w.serviceId }), 0);
+  await assert.rejects(call(w.ctx, boxes.wakePastHours, { key: 'owner-key', threadId: gone.threadId }), /deleted/);
+  assert.equal(w.rows('boxes')[0]?.boxState.kind, 'gone', 'box was never resurrected to waking');
+
+  // Normal delete completion still purges everything.
+  await deleteAll(w);
+  assert.equal(w.rows('boxes').length, 0);
+});
+
+test('a deleted thread whose archive hits the 10-minute save timeout still expires and purges via deletedAt', async () => {
+  process.env.RUNNER_KEY = 'owner-key';
+  const w = await world();
+  const now = Date.now();
+  const b = await w.box(1, { kind: 'awake', since: now - 60_000, leaseUntil: now + 60_000 }, { providerBoxId: 'm-stuck' });
+  await fitIndex(w);
+  w.scheduled.length = 0;
+  await call(w.ctx, boxes.deleteThread, { key: 'owner-key', threadId: b.threadId });
+  assert.equal(w.rows('boxes')[0]?.boxState.kind, 'archiving');
+  // Simulate deleteNow exhausting all retries while still archiving, then the box
+  // hitting SAVE_TIMEOUT -> shelved (as happens after 10 min) and pruneSaves / shelve picking it up.
+  w.scheduled.length = 0;
+  await w.ctx.db.patch(b.id, { boxState: { kind: 'shelved', at: Date.now() }, boxStateTimers: [] });
+  // pruneSaves expires a shelved box with deletedAt immediately, even within deleteAfterDays.
+  const pruned = await call(w.ctx, boxService.pruneSaves, { kind: 'shelved' });
+  assert.equal(pruned, 1, 'pruneSaves expired the deleted shelved box without waiting deleteAfterDays');
+  assert.equal(w.rows('boxes')[0]?.boxState.kind, 'expired');
+  // Once provider clears providerBoxId, purgeExpiredBoxes (or purgeDeleted) purges it immediately via deletedAt.
+  await w.ctx.db.patch(b.id, { providerBoxId: undefined });
+  await deleteAll(w);
+  assert.equal(w.rows('boxes').length, 0);
+});
+
+test('a late box sync (setThreadIndex / upsertThreads) while archiving after deleteThread cannot undo the deletion tombstone', async () => {
+  process.env.RUNNER_KEY = 'owner-key';
+  const w = await world();
+  const now = Date.now();
+  const boxKey = `tbb_${'a'.repeat(64)}`;
+  const boxKeyHash = crypto.createHash('sha256').update(boxKey).digest('hex');
+  const b = await w.box(1, { kind: 'awake', since: now - 60_000, leaseUntil: now + 60_000 }, { boxKeyHash, keyAttempt: 1 });
+  await fitIndex(w);
+  w.scheduled.length = 0;
+
+  await call(w.ctx, boxes.deleteThread, { key: 'owner-key', threadId: b.threadId });
+  assert.equal(w.rows('boxes')[0]?.boxState.kind, 'archiving');
+  assert.ok(w.rows('boxes')[0]?.deletedAt !== undefined);
+  assert.equal(w.rows('threadIndex').find((r) => r.threadId === b.threadId)?.deleted, true);
+
+  // While archiving, the box's key is still valid and does a final save-time sync.
+  const indexRow = {
+    threadId: b.threadId,
+    title: 'Resurrected?',
+    cwd: '/work/x',
+    accountId: 'claude-main',
+    provider: 'claude',
+    status: 'idle',
+    needsYou: true,
+    unread: true,
+    preview: 'final sync',
+    createdAt: '2026-12-01T00:00:00.000Z',
+    lastActivityAt: '2026-12-01T00:01:00.000Z',
+  };
+  await call(w.ctx, sync.setThreadIndex, { key: boxKey, runnerId: b.runnerId, rows: [indexRow], removed: [] });
+  const afterIndex = w.rows('threadIndex').find((r) => r.threadId === b.threadId);
+  assert.equal(afterIndex?.deleted, true, 'tombstone stays deleted after late setThreadIndex');
+  const since = await call(w.ctx, sync.threadIndexSince, { key: 'owner-key', runners: [{ runnerId: b.runnerId }] });
+  assert.equal(since.find((r: { threadId: string }) => r.threadId === b.threadId)?.deleted, true);
+
+  // Even if no threadIndex row existed yet, a deleted box must not insert a live one.
+  await w.ctx.db.delete(afterIndex!._id);
+  await call(w.ctx, sync.setThreadIndex, { key: boxKey, runnerId: b.runnerId, rows: [indexRow], removed: [] });
+  assert.equal(w.rows('threadIndex').find((r) => r.threadId === b.threadId), undefined, 'no live index row inserted for deleted box');
+
+  // Late upsertThreads must also skip rather than moving the mirrored thread back to inbox.
+  const upsertRes = await call(w.ctx, sync.upsertThreads, {
+    key: boxKey,
+    threads: [{
+      ...THREAD_BASICS,
+      threadId: b.threadId,
+      runnerId: b.runnerId,
+      title: 'Resurrected?',
+      cwd: '/work/x',
+      accountId: 'claude-main',
+      provider: 'claude',
+      status: 'idle',
+      needsYou: true,
+      unread: true,
+      preview: 'final sync',
+      createdAt: '2026-12-01T00:00:00.000Z',
+      lastActivityAt: '2026-12-01T00:01:00.000Z',
+      lastActivityMs: now,
+      view: 'inbox',
+    }],
+  });
+  assert.deepEqual(upsertRes.skipped, [b.threadId], 'upsertThreads skips the deleted box thread cleanly');
+  const mirrored = w.rows('threads').find((r) => r.threadId === b.threadId);
+  assert.equal(mirrored?.view, 'den', 'mirrored thread stays in den');
+  assert.equal(mirrored?.needsYou, false, 'mirrored thread does not flip needsYou back on');
 });

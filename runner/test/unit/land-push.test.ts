@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { land, pushLimits } from '../../src/worktrees.ts';
 import { pushAfterLanding } from '../../src/follow-origin.ts';
-import { capture, commit, makeBranch, makeRepo, sh, write } from '../helpers/worktrees-harness.ts';
+import { capture, commit, makeBranch, makeRepo, sh, write } from '../helpers/worktrees-git.ts';
 
 // A repo with a bare "GitHub" as origin, main pushed there, and another
 // clone of it to make commits on GitHub's side.

@@ -8,7 +8,7 @@ import path from 'node:path';
 import { FarReports, farReportText, replyOf, turnsOf, type FarRow } from '../../src/far-reports.ts';
 import { AGENT_MESSAGE_PREFIX, sentByAgent } from '../../src/protocol.ts';
 import { senderPrefix } from '../../src/runner/nested.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 const START = Date.parse('2026-11-20T10:00:00Z');
 const MIN = 60_000;

@@ -21,11 +21,14 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::{json, Value};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use threadbear_core::rich_block::{
-    self as rich, png_cost, FrameBudget, PictureBudget, RichBlock, RichKind,
+    self as rich, png_cost, FrameBudget, PictureBudget, RichBlock, RichKind, RichViewState,
+    INLINE_PAD,
 };
 use threadbear_core::web_runtime::State;
 
@@ -34,10 +37,14 @@ const NODE: &str = "rich-box";
 
 /// The box's measures, in points at 100% (RichBlockCell's).
 const HEADER: f32 = 34.;
-const PAD: f32 = 12.;
+const PAD: f32 = INLINE_PAD;
 const RADIUS: f32 = 8.;
-/// The tallest a picture is drawn in the reply; full size shows all of it.
-const MAX_BODY: f32 = 560.;
+/// Height of the bottom drag-to-resize handle.
+const RESIZE_BAR: f32 = 14.;
+/// Minimum card height at which the floating zoom pill shows even without hover.
+const ALWAYS_SHOW_PILL_HEIGHT: f32 = 220.;
+/// Wheel lines converted to points when panning with a notched scroll wheel.
+const WHEEL_LINE: f32 = 16.;
 
 /// A drawing given up on after this, its pages dropped (RichRenderer.timeout).
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -47,7 +54,7 @@ const COPIED_FOR: Duration = Duration::from_millis(1500);
 /// what they take up (`PictureBudget`).
 const STATES_KEPT: usize = 2000;
 /// The biggest picture file read back from the disk cache: a page's look is
-/// at most 1440 by 3200 pixels, under 20 MB even as noise.
+/// at most ~4.6 million pixels, under 20 MB even as noise.
 const PICTURE_FILE_MAX: u64 = 40 * 1024 * 1024;
 
 /// The buttons' tips (RichBlockCell.Action.tip), which scripts find them by.
@@ -60,12 +67,20 @@ pub(crate) fn drawn_tip(block: &RichBlock) -> &'static str {
 pub(crate) const SOURCE_TIP: &str = "Show the source";
 pub(crate) const COPY_TIP: &str = "Copy the source";
 pub(crate) const OPEN_TIP: &str = "Open it full size in its own window";
+pub(crate) const WIDEN_TIP: &str = "Make wider than the reading column";
+pub(crate) const NARROW_TIP: &str = "Fit to the reading column";
+pub(crate) const ZOOM_OUT_TIP: &str = "Zoom out";
+pub(crate) const ZOOM_IN_TIP: &str = "Zoom in";
+pub(crate) const FIT_TIP: &str = "Reset zoom and position";
+pub(crate) const FIT_ALL_TIP: &str = "Fit entire page in view";
+pub(crate) const RESIZE_TIP: &str = "Drag to resize height, double-click to reset";
 
 // ---------------------------------------------------------------- the plugin
 
 /// The kit's block plugin: a closed ```mermaid or ```html fence is drawn as
 /// its box; anything else, or one still streaming in, stays the kit's own.
-pub(crate) struct RichBoxes;
+#[derive(Default)]
+pub(crate) struct RichBoxes(std::sync::Mutex<HashSet<usize>>);
 
 #[derive(Clone)]
 struct RichRef(RichBlock);
@@ -85,6 +100,13 @@ impl MarkdownPlugin for RichBoxes {
         cx: &MarkdownParseContext<'_>,
     ) -> Option<MarkdownNode> {
         let block = closed_rich(node, cx.source())?;
+        let at = node.position()?.start.offset + cx.offset();
+        let mut accepted = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !accepted.contains(&at) && accepted.len() >= 4 {
+            return None;
+        }
+        accepted.insert(at);
+        drop(accepted);
         let source = cx.node_source(node).unwrap_or_default().to_owned();
         // A selection across the reply copies the block as its fenced source,
         // as the Swift box's copy text is.
@@ -98,6 +120,7 @@ impl MarkdownPlugin for RichBoxes {
             MarkdownNode::new(NODE, RichRef(block.clone()))
                 .text(fenced)
                 .markdown(source)
+                .wide(true)
                 .accessibility_label(format!("{} block", block.label())),
         )
     }
@@ -136,6 +159,9 @@ pub(crate) fn blocks_in(text: &str) -> Vec<RichBlock> {
 }
 
 fn collect(node: &markdown::mdast::Node, text: &str, found: &mut Vec<RichBlock>) {
+    if found.len() >= 4 {
+        return;
+    }
     if let Some(block) = closed_rich(node, text) {
         found.push(block);
         return;
@@ -163,6 +189,23 @@ pub(crate) enum Drawing {
     Failed(String),
 }
 
+/// Active pointer drag inside a rich block: panning the image or dragging
+/// the bottom resize handle.
+#[derive(Clone, Debug)]
+enum BoxDrag {
+    Pan {
+        id: String,
+        kind: RichKind,
+        natural: (f32, f32),
+        last: Point<Pixels>,
+    },
+    Resize {
+        id: String,
+        start_y: Pixels,
+        start_height: f32,
+    },
+}
+
 /// Every block's state, its pictures, the queue of those still to draw, and
 /// the full-size windows. One per app.
 pub(crate) struct RichStore {
@@ -170,6 +213,20 @@ pub(crate) struct RichStore {
     state_order: VecDeque<String>,
     /// Blocks showing their source, by id (RichBlocks.showingSource).
     showing_source: HashSet<String>,
+    /// Per-block inline pan/zoom/resize/wide state, by block id.
+    views: HashMap<String, RichViewState>,
+    /// Live viewport bounds in window points, updated during paint.
+    viewport_bounds: HashMap<String, Rc<Cell<Option<Bounds<Pixels>>>>>,
+    /// Live card bounds in window points, for click-outside deactivation.
+    card_bounds: HashMap<String, Rc<Cell<Option<Bounds<Pixels>>>>>,
+    /// Block currently hovered by the pointer (for revealing the zoom pill on
+    /// short boxes).
+    hovered: Option<String>,
+    /// Block activated by a click or zoom so two-finger scroll pans inside it
+    /// without trapping normal transcript scrolling on untouched boxes.
+    active: Option<String>,
+    /// In-progress pan or height-resize drag.
+    drag: Option<BoxDrag>,
     pictures: PictureBudget<(Arc<Image>, Arc<Image>)>,
     /// Pictures that just left `pictures`, for `release` to take out of
     /// gpui's caches.
@@ -229,6 +286,12 @@ pub(crate) fn init(cx: &mut App) {
             states: HashMap::new(),
             state_order: VecDeque::new(),
             showing_source: HashSet::new(),
+            views: HashMap::new(),
+            viewport_bounds: HashMap::new(),
+            card_bounds: HashMap::new(),
+            hovered: None,
+            active: None,
+            drag: None,
             pictures: PictureBudget::new(PictureBudget::<(Arc<Image>, Arc<Image>)>::BYTES),
             let_go: Vec::new(),
             textures: HashMap::new(),
@@ -294,6 +357,14 @@ impl RichStore {
         } else {
             self.showing_source.remove(&block.id)
         };
+        if show {
+            if self.active.as_deref() == Some(block.id.as_str()) {
+                self.active = None;
+            }
+            if self.is_dragging(&block.id) {
+                self.drag = None;
+            }
+        }
         if changed {
             cx.notify();
         }
@@ -314,6 +385,16 @@ impl RichStore {
         let ready = web_runtime::runtime(cx).is_some_and(|r| r.read(cx).state == State::Ready);
         if !ready {
             self.asked.insert(key);
+            return;
+        }
+        if self.queue.len() >= 16 {
+            self.remember(
+                key,
+                Drawing::Failed(
+                    "Too many previews are waiting; show the source instead.".to_owned(),
+                ),
+                cx,
+            );
             return;
         }
         self.remember(key.clone(), Drawing::Queued, cx);
@@ -552,6 +633,320 @@ impl RichStore {
                 .map(|page| rich::fitted_to_window(&page)),
         }
     }
+
+    fn view(&self, id: &str) -> RichViewState {
+        self.views.get(id).cloned().unwrap_or_default()
+    }
+
+    fn viewport_slot(&mut self, id: &str) -> Rc<Cell<Option<Bounds<Pixels>>>> {
+        self.viewport_bounds
+            .entry(id.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    fn card_slot(&mut self, id: &str) -> Rc<Cell<Option<Bounds<Pixels>>>> {
+        self.card_bounds.entry(id.to_owned()).or_default().clone()
+    }
+
+    fn is_dragging(&self, id: &str) -> bool {
+        matches!(
+            &self.drag,
+            Some(BoxDrag::Pan { id: d, .. } | BoxDrag::Resize { id: d, .. }) if d == id
+        )
+    }
+
+    fn is_panning(&self, id: &str) -> bool {
+        matches!(&self.drag, Some(BoxDrag::Pan { id: d, .. }) if d == id)
+    }
+
+    fn measured_view(&self, id: &str, kind: RichKind, natural: (f32, f32)) -> (f32, f32) {
+        if let Some(bounds) = self.viewport_bounds.get(id).and_then(|c| c.get()) {
+            let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+            if w > 1. && h > 1. {
+                return (w, h);
+            }
+        }
+        let view = self.view(id);
+        let tw = view.target_width(
+            kind,
+            natural,
+            style::MAX_CONTENT_WIDTH,
+            style::MAX_WIDE_WIDTH,
+        );
+        let vh = view.viewport_height(kind, natural, tw, style::MAX_CONTENT_WIDTH);
+        (style::zoomed(tw), style::zoomed(vh))
+    }
+
+    fn local_cursor(
+        &self,
+        id: &str,
+        kind: RichKind,
+        natural: (f32, f32),
+        at: Point<Pixels>,
+    ) -> (f32, f32) {
+        if let Some(bounds) = self.viewport_bounds.get(id).and_then(|c| c.get()) {
+            return (
+                f32::from(at.x - bounds.origin.x),
+                f32::from(at.y - bounds.origin.y),
+            );
+        }
+        let (vw, vh) = self.measured_view(id, kind, natural);
+        (vw * 0.5, vh * 0.5)
+    }
+
+    fn natural_window(natural: (f32, f32)) -> (f32, f32) {
+        (style::zoomed(natural.0), style::zoomed(natural.1))
+    }
+
+    fn set_hovered(&mut self, id: &str, on: bool, cx: &mut Context<Self>) {
+        let changed = if on {
+            self.hovered.as_deref() != Some(id) && {
+                self.hovered = Some(id.to_owned());
+                true
+            }
+        } else if self.hovered.as_deref() == Some(id) {
+            self.hovered = None;
+            true
+        } else {
+            false
+        };
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn set_active(&mut self, id: Option<&str>, cx: &mut Context<Self>) {
+        if self.active.as_deref() == id {
+            return;
+        }
+        self.active = id.map(str::to_owned);
+        cx.notify();
+    }
+
+    fn zoom_by_center(
+        &mut self,
+        id: &str,
+        kind: RichKind,
+        natural: (f32, f32),
+        factor: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let vp = self.measured_view(id, kind, natural);
+        let nat = Self::natural_window(natural);
+        let pad = style::zoomed(PAD);
+        let view = self.views.entry(id.to_owned()).or_default();
+        view.zoom_at(kind, nat, vp, pad, factor, (vp.0 * 0.5, vp.1 * 0.5));
+        self.active = Some(id.to_owned());
+        cx.notify();
+    }
+
+    fn zoom_at_point(
+        &mut self,
+        id: &str,
+        kind: RichKind,
+        natural: (f32, f32),
+        factor: f32,
+        at: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let vp = self.measured_view(id, kind, natural);
+        let cursor = self.local_cursor(id, kind, natural, at);
+        let nat = Self::natural_window(natural);
+        let pad = style::zoomed(PAD);
+        let view = self.views.entry(id.to_owned()).or_default();
+        view.zoom_at(kind, nat, vp, pad, factor, cursor);
+        self.active = Some(id.to_owned());
+        cx.notify();
+    }
+
+    fn fit_view(&mut self, id: &str, kind: RichKind, natural: (f32, f32), cx: &mut Context<Self>) {
+        let vp = self.measured_view(id, kind, natural);
+        let nat = Self::natural_window(natural);
+        let pad = style::zoomed(PAD);
+        let view = self.views.entry(id.to_owned()).or_default();
+        view.fit(kind, nat, vp, pad);
+        cx.notify();
+    }
+
+    fn toggle_wide(
+        &mut self,
+        id: &str,
+        kind: RichKind,
+        natural: (f32, f32),
+        cx: &mut Context<Self>,
+    ) {
+        let view = self.views.entry(id.to_owned()).or_default();
+        let wide = view.is_wide(
+            kind,
+            natural,
+            style::MAX_CONTENT_WIDTH,
+            style::MAX_WIDE_WIDTH,
+        );
+        view.wide = Some(!wide);
+        cx.notify();
+    }
+
+    fn start_pan(
+        &mut self,
+        id: &str,
+        kind: RichKind,
+        natural: (f32, f32),
+        at: Point<Pixels>,
+        clicks: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.active = Some(id.to_owned());
+        if clicks == 2 {
+            let is_default = self.view(id).is_default_transform();
+            if is_default {
+                self.zoom_at_point(id, kind, natural, 1.5, at, cx);
+            } else {
+                self.fit_view(id, kind, natural, cx);
+            }
+            return;
+        }
+        let vp = self.measured_view(id, kind, natural);
+        let placed =
+            self.view(id)
+                .place(kind, Self::natural_window(natural), vp, style::zoomed(PAD));
+        if placed.overflows_x || placed.overflows_y {
+            self.drag = Some(BoxDrag::Pan {
+                id: id.to_owned(),
+                kind,
+                natural,
+                last: at,
+            });
+        }
+        cx.notify();
+    }
+
+    fn start_resize(
+        &mut self,
+        id: &str,
+        start_y: Pixels,
+        start_height: f32,
+        clicks: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if clicks == 2 {
+            if let Some(view) = self.views.get_mut(id) {
+                view.reset_height();
+                if view.wide.is_none() {
+                    view.pan_x = 0.;
+                    view.pan_y = 0.;
+                }
+            }
+            self.drag = None;
+            cx.notify();
+            return;
+        }
+        self.drag = Some(BoxDrag::Resize {
+            id: id.to_owned(),
+            start_y,
+            start_height,
+        });
+        cx.notify();
+    }
+
+    fn drag_moved(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if ev.pressed_button != Some(MouseButton::Left) {
+            if self.drag.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+        let Some(drag) = self.drag.clone() else {
+            return;
+        };
+        match drag {
+            BoxDrag::Pan {
+                id,
+                kind,
+                natural,
+                last,
+            } => {
+                let (dx, dy) = (
+                    f32::from(ev.position.x - last.x),
+                    f32::from(ev.position.y - last.y),
+                );
+                let vp = self.measured_view(&id, kind, natural);
+                let nat = Self::natural_window(natural);
+                let pad = style::zoomed(PAD);
+                self.views
+                    .entry(id.clone())
+                    .or_default()
+                    .pan_by(kind, nat, vp, pad, dx, dy);
+                self.drag = Some(BoxDrag::Pan {
+                    id,
+                    kind,
+                    natural,
+                    last: ev.position,
+                });
+                cx.notify();
+            }
+            BoxDrag::Resize {
+                id,
+                start_y,
+                start_height,
+            } => {
+                let dy = f32::from(ev.position.y - start_y) / style::zoom_scale().max(0.1);
+                self.views
+                    .entry(id)
+                    .or_default()
+                    .set_custom_height(start_height + dy);
+                cx.notify();
+            }
+        }
+    }
+
+    fn drag_ended(&mut self, cx: &mut Context<Self>) {
+        if self.drag.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Handles scroll wheel / trackpad scroll over the viewport. Returns `true`
+    /// when the event was consumed and should not scroll the transcript.
+    fn handle_scroll(
+        &mut self,
+        id: &str,
+        kind: RichKind,
+        natural: (f32, f32),
+        ev: &ScrollEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if ev.modifiers.platform || ev.modifiers.control {
+            let factor = match ev.delta {
+                ScrollDelta::Pixels(d) => (f32::from(d.y) * 0.008).exp(),
+                ScrollDelta::Lines(l) => (l.y * 0.12).exp(),
+            };
+            self.zoom_at_point(id, kind, natural, factor, ev.position, cx);
+            return true;
+        }
+        let is_active = self.active.as_deref() == Some(id);
+        let is_zoomed = self.view(id).is_zoomed();
+        if !is_active && !is_zoomed {
+            return false;
+        }
+        let (dx, dy) = match ev.delta {
+            ScrollDelta::Pixels(d) => (f32::from(d.x), f32::from(d.y)),
+            ScrollDelta::Lines(l) => (l.x * WHEEL_LINE, l.y * WHEEL_LINE),
+        };
+        let vp = self.measured_view(id, kind, natural);
+        let nat = Self::natural_window(natural);
+        let pad = style::zoomed(PAD);
+        let moved = self
+            .views
+            .entry(id.to_owned())
+            .or_default()
+            .pan_by(kind, nat, vp, pad, dx, dy);
+        if moved {
+            cx.notify();
+            return true;
+        }
+        is_zoomed
+    }
 }
 
 /// One block drawn, given up on after TIMEOUT (when the shared pages go too,
@@ -739,21 +1134,42 @@ fn orange(cx: &App) -> Hsla {
     }
 }
 
-/// The box (RichBlockCell): a header with the language, the switch, Copy and
-/// full size, and under it the picture or the source.
+/// Per-box layout and interaction values gathered once per render.
+struct BoxRender {
+    natural: (f32, f32),
+    clipped: bool,
+    view: RichViewState,
+    target_width: f32,
+    viewport_height: f32,
+    is_wide: bool,
+    is_active: bool,
+    is_hovered: bool,
+    is_panning: bool,
+    is_dragging: bool,
+    vp_slot: Rc<Cell<Option<Bounds<Pixels>>>>,
+    card_slot: Rc<Cell<Option<Bounds<Pixels>>>>,
+}
+
+/// The box (RichBlockCell): a header with the language, the switch, Copy,
+/// widen toggle and full size, and under it the interactive picture or source.
 fn rich_box(block: &RichBlock, window: &mut Window, cx: &mut App) -> AnyElement {
     let Some(store) = store(cx) else {
         return div().child(block.source.clone()).into_any_element();
     };
     let zoom = style::zoom_percent();
     let key = block.key(zoom);
-    let (state, shows_source, copied, asked) = {
+    let (state, shows_source, copied, asked, view, is_active, is_hovered, is_panning, is_dragging) = {
         let s = store.read(cx);
         (
             s.state(block, zoom).cloned(),
             s.shows_source(block),
             s.just_copied(block),
             s.asked.contains(&key),
+            s.view(&block.id),
+            s.active.as_deref() == Some(block.id.as_str()),
+            s.hovered.as_deref() == Some(block.id.as_str()),
+            s.is_panning(&block.id),
+            s.is_dragging(&block.id),
         )
     };
     if state.is_none() && !asked {
@@ -776,55 +1192,11 @@ fn rich_box(block: &RichBlock, window: &mut Window, cx: &mut App) -> AnyElement 
         let store = store.clone();
         window.on_next_frame(move |_, cx| store.update(cx, |s, cx| s.end_frame(cx)));
     }
-    let (fill, edge, hairline, secondary) = (
-        style::code_background(cx),
-        style::card_border(cx),
-        style::hairline(cx),
-        style::secondary_label(cx),
-    );
-    let id = block.id.clone();
-    let header = h_flex()
-        .h(px(HEADER))
-        .flex_none()
-        .items_center()
-        .pl(px(PAD))
-        .pr(px(8.))
-        .gap(px(2.))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_size(px(size::DETAIL))
-                .text_color(secondary)
-                .child(block.label()),
-        )
-        .child(switch(block, shows_source, &store, cx))
-        .child(div().w(px(6.)))
-        .child(icon_button(
-            format!("rich-copy-{id}"),
-            if copied { "checkmark" } else { "doc.on.doc" },
-            COPY_TIP,
-            copied,
-            cx,
-            {
-                let (store, block) = (store.clone(), block.clone());
-                move |_, cx| store.update(cx, |s, cx| s.copy(&block, cx))
-            },
-        ))
-        .child(icon_button(
-            format!("rich-open-{id}"),
-            "arrow.up.left.and.arrow.down.right",
-            OPEN_TIP,
-            false,
-            cx,
-            {
-                let block = block.clone();
-                move |window, cx| crate::rich_window::open(&block, window, cx)
-            },
-        ));
-    let body = match (&state, pictures) {
+
+    let (vp_slot, card_slot) = store.update(cx, |s, _| {
+        (s.viewport_slot(&block.id), s.card_slot(&block.id))
+    });
+    let drawn = match (&state, pictures) {
         (
             Some(Drawing::Drawn {
                 width,
@@ -844,25 +1216,280 @@ fn rich_box(block: &RichBlock, window: &mut Window, cx: &mut App) -> AnyElement 
                     store.update(cx, |s, _| s.textures.insert(picture.id(), texture));
                 }
             }
-            picture_body(block, (*width, *height), *clipped, picture, cx)
+            let natural = (*width, *height);
+            let target_width = view.target_width(
+                block.kind,
+                natural,
+                style::MAX_CONTENT_WIDTH,
+                style::MAX_WIDE_WIDTH,
+            );
+            let measured_w = vp_slot
+                .get()
+                .map(|b| (f32::from(b.size.width) / style::zoom_scale().max(0.1)).round())
+                .filter(|w| *w > 32.);
+            let effective_w = measured_w.map_or(target_width, |mw| mw.min(target_width));
+            let viewport_height =
+                view.viewport_height(block.kind, natural, effective_w, style::MAX_CONTENT_WIDTH);
+            let is_wide = view.is_wide(
+                block.kind,
+                natural,
+                style::MAX_CONTENT_WIDTH,
+                style::MAX_WIDE_WIDTH,
+            );
+            Some((
+                picture,
+                BoxRender {
+                    natural,
+                    clipped: *clipped,
+                    view,
+                    target_width,
+                    viewport_height,
+                    is_wide,
+                    is_active,
+                    is_hovered,
+                    is_panning,
+                    is_dragging,
+                    vp_slot,
+                    card_slot: card_slot.clone(),
+                },
+            ))
         }
-        _ => source_body(block, &state, cx),
+        _ => None,
     };
-    v_flex()
+
+    let (fill, edge, hairline) = (
+        style::code_background(cx),
+        style::card_border(cx),
+        style::hairline(cx),
+    );
+    let active_edge = drawn
+        .as_ref()
+        .is_some_and(|(_, info)| info.is_active)
+        .then(|| style::accent(cx).opacity(0.65));
+    let target_width = drawn
+        .as_ref()
+        .map_or(style::MAX_CONTENT_WIDTH, |(_, info)| info.target_width);
+    let header = box_header(
+        block,
+        shows_source,
+        copied,
+        drawn.as_ref().map(|(_, info)| info),
+        &store,
+        cx,
+    );
+    let id = block.id.clone();
+    let hover_store = store.clone();
+    let hover_id = id.clone();
+    let watch = drawn
+        .as_ref()
+        .filter(|(_, info)| info.is_dragging || info.is_active)
+        .map(|(_, info)| {
+            interaction_watch(
+                store.clone(),
+                id.clone(),
+                info.is_dragging,
+                info.card_slot.clone(),
+            )
+        });
+    let card_slot_paint = card_slot;
+    let (body, resize) = match drawn {
+        Some((picture, info)) => {
+            let resize = resize_bar(block, info.viewport_height, &store, cx);
+            let body = picture_body(block, &info, picture, &store, cx);
+            (body, Some(resize))
+        }
+        None => (source_body(block, &state, cx), None),
+    };
+    let card = v_flex()
         .id(SharedString::from(format!("rich-box-{id}")))
+        .relative()
         .w_full()
+        .max_w(px(target_width))
         .my(px(4.))
         .rounded(px(RADIUS))
         .bg(fill)
-        .border(gpui_kit::px(0.5))
-        .border_color(edge)
+        .border(gpui_kit::px(if active_edge.is_some() { 1. } else { 0.5 }))
+        .border_color(active_edge.unwrap_or(edge))
         .overflow_hidden()
+        .on_hover(move |on, _, cx| {
+            hover_store.update(cx, |s, cx| s.set_hovered(&hover_id, *on, cx))
+        })
         // Not the start of a selection in the reply around it.
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            canvas(
+                move |bounds, _, _| card_slot_paint.set(Some(bounds)),
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0()
+            .size_full(),
+        )
+        .children(watch)
         .child(header)
         .child(div().h(gpui_kit::px(0.5)).w_full().bg(hairline))
         .child(body)
+        .children(resize);
+    h_flex()
+        .w_full()
+        .justify_center()
+        .child(card)
         .into_any_element()
+}
+
+/// The box's header: language, subtle interaction hint when relevant, the
+/// Preview/Source switch, Copy, Widen toggle, and Open full size.
+fn box_header(
+    block: &RichBlock,
+    shows_source: bool,
+    copied: bool,
+    info: Option<&BoxRender>,
+    store: &Entity<RichStore>,
+    cx: &App,
+) -> AnyElement {
+    let secondary = style::secondary_label(cx);
+    let accent = style::accent(cx);
+    let id = block.id.clone();
+    let hint = info.and_then(|i| {
+        if i.is_active || i.view.is_zoomed() {
+            Some(("Drag to pan · Pinch or ⌘-scroll to zoom", true))
+        } else {
+            let vp = i
+                .vp_slot
+                .get()
+                .map(|b| (f32::from(b.size.width), f32::from(b.size.height)))
+                .filter(|(w, h)| *w > 1. && *h > 1.)
+                .unwrap_or((
+                    style::zoomed(i.target_width),
+                    style::zoomed(i.viewport_height),
+                ));
+            let placed = i.view.place(
+                block.kind,
+                RichStore::natural_window(i.natural),
+                vp,
+                style::zoomed(PAD),
+            );
+            (placed.overflows_x || placed.overflows_y || i.clipped)
+                .then_some(("Drag to pan · Drag bottom edge to resize", false))
+        }
+    });
+    let wide_btn = info.map(|i| {
+        let store = store.clone();
+        let id = id.clone();
+        let kind = block.kind;
+        let natural = i.natural;
+        icon_button(
+            format!("rich-wide-{id}"),
+            "arrow.left.and.right",
+            if i.is_wide { NARROW_TIP } else { WIDEN_TIP },
+            i.is_wide,
+            cx,
+            move |_, cx| store.update(cx, |s, cx| s.toggle_wide(&id, kind, natural, cx)),
+        )
+    });
+    h_flex()
+        .h(px(HEADER))
+        .flex_none()
+        .items_center()
+        .pl(px(PAD))
+        .pr(px(8.))
+        .gap(px(4.))
+        .child(
+            div()
+                .flex_none()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_size(px(size::DETAIL))
+                .text_color(secondary)
+                .child(block.label()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .pl(px(6.))
+                .truncate()
+                .text_size(px(11.))
+                .text_color(match hint {
+                    Some((_, true)) => accent,
+                    _ => secondary,
+                })
+                .when_some(hint, |d, (text, _)| d.child(text)),
+        )
+        .child(switch(block, shows_source, store, cx))
+        .child(div().w(px(4.)))
+        .child(icon_button(
+            format!("rich-copy-{id}"),
+            if copied { "checkmark" } else { "doc.on.doc" },
+            COPY_TIP,
+            copied,
+            cx,
+            {
+                let (store, block) = (store.clone(), block.clone());
+                move |_, cx| store.update(cx, |s, cx| s.copy(&block, cx))
+            },
+        ))
+        .children(wide_btn)
+        .child(icon_button(
+            format!("rich-open-{id}"),
+            "arrow.up.left.and.arrow.down.right",
+            OPEN_TIP,
+            false,
+            cx,
+            {
+                let block = block.clone();
+                move |window, cx| crate::rich_window::open(&block, window, cx)
+            },
+        ))
+        .into_any_element()
+}
+
+/// Tracks window-level pointer moves/releases while panning or resizing, and
+/// deactivates an active box when clicking anywhere outside its card.
+fn interaction_watch(
+    store: Entity<RichStore>,
+    id: String,
+    dragging: bool,
+    card_slot: Rc<Cell<Option<Bounds<Pixels>>>>,
+) -> AnyElement {
+    canvas(
+        |_, _, _| (),
+        move |_, _, window, _| {
+            if dragging {
+                let moving = store.clone();
+                window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                    if phase.bubble() {
+                        moving.update(cx, |s, cx| s.drag_moved(ev, cx));
+                    }
+                });
+                let ending = store;
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                    if phase.bubble() {
+                        ending.update(cx, |s, cx| s.drag_ended(cx));
+                    }
+                });
+            } else {
+                let outside = store;
+                let active_id = id;
+                let card = card_slot;
+                window.on_mouse_event(move |ev: &MouseDownEvent, phase, _, cx| {
+                    if phase.capture()
+                        && card
+                            .get()
+                            .is_some_and(|bounds| !bounds.contains(&ev.position))
+                    {
+                        outside.update(cx, |s, cx| {
+                            if s.active.as_deref() == Some(active_id.as_str()) {
+                                s.set_active(None, cx);
+                            }
+                        });
+                    }
+                });
+            }
+        },
+    )
+    .absolute()
+    .size_0()
+    .into_any_element()
 }
 
 /// The Diagram (or Preview) / Source switch.
@@ -919,7 +1546,7 @@ fn switch(
         .into_any_element()
 }
 
-/// A grey glyph button in the header: Copy and full size.
+/// A grey glyph button in the header: Copy, widen and full size.
 fn icon_button(
     id: String,
     symbol: &'static str,
@@ -934,7 +1561,11 @@ fn icon_button(
         cx.theme().foreground,
     );
     let color = if lit {
-        rgb(if dark(cx) { 0x30d158 } else { 0x34c759 }).into()
+        if symbol == "checkmark" {
+            rgb(if dark(cx) { 0x30d158 } else { 0x34c759 }).into()
+        } else {
+            style::accent(cx)
+        }
     } else {
         secondary
     };
@@ -956,67 +1587,326 @@ fn icon_button(
     crate::highlights::tipped(button, tip).into_any_element()
 }
 
-/// The picture: a diagram at its own size or smaller, centred with room
-/// round it; a page filling the width, cut and faded past MAX_BODY.
+/// Interactive pan & zoom viewport for drawn HTML pages and Mermaid diagrams.
 fn picture_body(
     block: &RichBlock,
-    natural: (f32, f32),
-    clipped: bool,
+    info: &BoxRender,
     picture: Arc<Image>,
+    store: &Entity<RichStore>,
     cx: &App,
 ) -> AnyElement {
-    let (width, height) = natural;
+    let (width, height) = info.natural;
     let ratio = if height > 0. { width / height } else { 1. };
-    // The picture fills a frame whose height follows its width: the image's
-    // own size is its pixels', which would make the frame twice as tall.
     let image = img(ImageSource::Image(picture))
         .size_full()
         .object_fit(ObjectFit::Fill);
-    match block.kind {
-        RichKind::Mermaid => {
-            // No wider than it was drawn, nor taller than the box allows.
-            let widest = width.min((MAX_BODY - PAD * 2.) * ratio);
-            div()
+
+    let measured = info
+        .vp_slot
+        .get()
+        .map(|b| (f32::from(b.size.width), f32::from(b.size.height)))
+        .filter(|(w, h)| *w > 1. && *h > 1.);
+    let vp_win = measured.unwrap_or((
+        style::zoomed(info.target_width),
+        style::zoomed(info.viewport_height),
+    ));
+    let nat_win = RichStore::natural_window(info.natural);
+    let placed = info
+        .view
+        .place(block.kind, nat_win, vp_win, style::zoomed(PAD));
+    let overflows = placed.overflows_x || placed.overflows_y;
+
+    let stage = if measured.is_none()
+        && info.view.is_default_transform()
+        && info.view.custom_height.is_none()
+    {
+        match block.kind {
+            RichKind::Mermaid => {
+                let widest = width.min((info.viewport_height - PAD * 2.).max(1.) * ratio);
+                div()
+                    .size_full()
+                    .p(px(PAD))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(widest))
+                            .max_w_full()
+                            .aspect_ratio(ratio)
+                            .child(image),
+                    )
+                    .into_any_element()
+            }
+            RichKind::Html => div()
                 .w_full()
-                .p(px(PAD))
+                .aspect_ratio(ratio)
+                .child(image)
+                .into_any_element(),
+        }
+    } else {
+        div()
+            .absolute()
+            .left(gpui_kit::px(placed.left))
+            .top(gpui_kit::px(placed.top))
+            .w(gpui_kit::px(placed.width))
+            .h(gpui_kit::px(placed.height))
+            .child(image)
+            .into_any_element()
+    };
+
+    let show_fade = block.kind == RichKind::Html
+        && (placed.bottom_hidden > 2. || info.clipped)
+        && !info.is_panning;
+    let fade = linear_gradient(
+        180.,
+        linear_color_stop(box_fill_opaque(cx).opacity(0.), 0.),
+        linear_color_stop(box_fill_opaque(cx), 1.),
+    );
+    let show_pill = info.viewport_height >= ALWAYS_SHOW_PILL_HEIGHT
+        || info.is_hovered
+        || info.is_active
+        || !info.view.is_default_transform();
+    let fit_tip = if info.view.is_default_transform() && placed.overflows_y {
+        FIT_ALL_TIP
+    } else {
+        FIT_TIP
+    };
+    let pill = show_pill.then(|| zoom_pill(block, info, fit_tip, store, cx));
+
+    let vp_slot = info.vp_slot.clone();
+    let (id, kind, natural) = (block.id.clone(), block.kind, info.natural);
+    let (pan_store, pan_id) = (store.clone(), id.clone());
+    let (scroll_store, scroll_id) = (store.clone(), id.clone());
+    let (pinch_store, pinch_id) = (store.clone(), id.clone());
+
+    div()
+        .id(SharedString::from(format!("rich-viewport-{id}")))
+        .relative()
+        .w_full()
+        .h(px(info.viewport_height))
+        .overflow_hidden()
+        .cursor(if info.is_panning {
+            CursorStyle::ClosedHand
+        } else if overflows {
+            CursorStyle::OpenHand
+        } else {
+            CursorStyle::Arrow
+        })
+        .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
+            cx.stop_propagation();
+            pan_store.update(cx, |s, cx| {
+                s.start_pan(&pan_id, kind, natural, ev.position, ev.click_count, cx)
+            });
+        })
+        .on_scroll(move |ev: &ScrollEvent, _, cx| {
+            let handled = scroll_store.update(cx, |s, cx| {
+                s.handle_scroll(&scroll_id, kind, natural, ev, cx)
+            });
+            if handled {
+                cx.stop_propagation();
+            }
+        })
+        .on_pinch(move |ev: &PinchEvent, _, cx| {
+            let factor = (1. + ev.delta).clamp(0.25, 4.);
+            pinch_store.update(cx, |s, cx| {
+                s.zoom_at_point(&pinch_id, kind, natural, factor, ev.position, cx)
+            });
+            cx.stop_propagation();
+        })
+        .child(
+            canvas(
+                move |bounds, _, _| vp_slot.set(Some(bounds)),
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0()
+            .size_full(),
+        )
+        .child(stage)
+        .when(show_fade, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(28.))
+                    .bg(fade),
+            )
+        })
+        .children(pill)
+        .into_any_element()
+}
+
+/// Floating frosted zoom pill anchored in the viewport's bottom-right corner.
+fn zoom_pill(
+    block: &RichBlock,
+    info: &BoxRender,
+    fit_tip: &'static str,
+    store: &Entity<RichStore>,
+    cx: &App,
+) -> AnyElement {
+    let (pill_bg, pill_border, pill_fg, pill_muted, pill_sep): (Hsla, Hsla, Hsla, Hsla, Hsla) =
+        if dark(cx) {
+            (
+                hsla(0., 0., 0.11, 0.90),
+                hsla(0., 0., 1., 0.14),
+                rgb(0xe5e5e7).into(),
+                rgb(0xd1d1d6).into(),
+                hsla(0., 0., 1., 0.14),
+            )
+        } else {
+            (
+                hsla(0., 0., 1., 0.92),
+                hsla(0., 0., 0., 0.12),
+                rgb(0x1d1d1f).into(),
+                rgb(0x48484a).into(),
+                hsla(0., 0., 0., 0.12),
+            )
+        };
+    let (id, kind, natural) = (block.id.clone(), block.kind, info.natural);
+    let (out_store, out_id) = (store.clone(), id.clone());
+    let (in_store, in_id) = (store.clone(), id.clone());
+    let (fit_store, fit_id) = (store.clone(), id.clone());
+    h_flex()
+        .id(SharedString::from(format!("rich-zoom-pill-{id}")))
+        .absolute()
+        .right(px(10.))
+        .bottom(px(10.))
+        .h(px(28.))
+        .px(px(4.))
+        .gap(px(2.))
+        .items_center()
+        .rounded_full()
+        .bg(pill_bg)
+        .border(gpui_kit::px(0.5))
+        .border_color(pill_border)
+        .shadow_md()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(pill_button(
+            format!("rich-zout-{id}"),
+            "−",
+            ZOOM_OUT_TIP,
+            pill_fg,
+            cx,
+            move |cx| {
+                out_store.update(cx, |s, cx| {
+                    s.zoom_by_center(&out_id, kind, natural, 0.8, cx)
+                })
+            },
+        ))
+        .child(
+            div()
+                .min_w(px(38.))
                 .flex()
                 .justify_center()
-                .child(
-                    div()
-                        .w(px(widest))
-                        .max_w_full()
-                        .aspect_ratio(ratio)
-                        .child(image),
-                )
-                .into_any_element()
-        }
-        RichKind::Html => {
-            let fade = linear_gradient(
-                180.,
-                linear_color_stop(box_fill_opaque(cx).opacity(0.), 0.),
-                linear_color_stop(box_fill_opaque(cx), 1.),
-            );
-            div()
-                .relative()
-                .w_full()
-                .max_h(px(MAX_BODY))
-                .overflow_hidden()
-                .child(div().w_full().aspect_ratio(ratio).child(image))
-                // Cut off: faded into the box, so it's clear there's more.
-                .when(clipped || height > MAX_BODY, |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .bottom_0()
-                            .h(px(48.))
-                            .bg(fade),
-                    )
+                .text_size(px(11.5))
+                .text_color(pill_muted)
+                .child(format!("{}%", info.view.zoom_percent())),
+        )
+        .child(pill_button(
+            format!("rich-zin-{id}"),
+            "+",
+            ZOOM_IN_TIP,
+            pill_fg,
+            cx,
+            move |cx| {
+                in_store.update(cx, |s, cx| {
+                    s.zoom_by_center(&in_id, kind, natural, 1.25, cx)
                 })
-                .into_any_element()
-        }
-    }
+            },
+        ))
+        .child(div().w(gpui_kit::px(1.)).h(px(14.)).mx(px(2.)).bg(pill_sep))
+        .child(pill_button(
+            format!("rich-zfit-{id}"),
+            "Fit",
+            fit_tip,
+            pill_fg,
+            cx,
+            move |cx| fit_store.update(cx, |s, cx| s.fit_view(&fit_id, kind, natural, cx)),
+        ))
+        .into_any_element()
+}
+
+fn pill_button(
+    id: String,
+    label: &'static str,
+    tip: &'static str,
+    fg: Hsla,
+    cx: &App,
+    action: impl Fn(&mut App) + 'static,
+) -> AnyElement {
+    let hover = style::primary_opacity(cx, 0.12);
+    let btn = div()
+        .id(SharedString::from(id))
+        .role(Role::Button)
+        .h(px(22.))
+        .min_w(px(24.))
+        .px(px(6.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .hover(move |s| s.bg(hover))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, cx| action(cx))
+        .child(label);
+    crate::highlights::tipped(btn, tip).into_any_element()
+}
+
+/// Bottom drag handle to resize the viewport height (and grow wider
+/// symmetrically past the reading column when dragged taller).
+fn resize_bar(
+    block: &RichBlock,
+    viewport_height: f32,
+    store: &Entity<RichStore>,
+    cx: &App,
+) -> AnyElement {
+    let (bar_bg, bar_hover, grip, hairline): (Hsla, Hsla, Hsla, Hsla) = if dark(cx) {
+        (
+            rgb(0x232325).into(),
+            rgb(0x2d2d30).into(),
+            hsla(0., 0., 1., 0.28),
+            style::hairline(cx),
+        )
+    } else {
+        (
+            rgb(0xf0f0f2).into(),
+            rgb(0xe5e5ea).into(),
+            hsla(0., 0., 0., 0.24),
+            style::hairline(cx),
+        )
+    };
+    let id = block.id.clone();
+    let store = store.clone();
+    let bar = div()
+        .id(SharedString::from(format!("rich-resize-{id}")))
+        .role(Role::Splitter)
+        .aria_label("Resize height")
+        .h(px(RESIZE_BAR))
+        .w_full()
+        .flex_none()
+        .bg(bar_bg)
+        .border_t(gpui_kit::px(0.5))
+        .border_color(hairline)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorStyle::ResizeUpDown)
+        .hover(move |s| s.bg(bar_hover))
+        .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _, cx| {
+            cx.stop_propagation();
+            store.update(cx, |s, cx| {
+                s.start_resize(&id, ev.position.y, viewport_height, ev.click_count, cx)
+            });
+        })
+        .child(div().w(px(36.)).h(px(3.)).rounded(px(2.)).bg(grip));
+    crate::highlights::tipped(bar, RESIZE_TIP).into_any_element()
 }
 
 /// The source, under why it couldn't be drawn or the question about the
@@ -1092,7 +1982,26 @@ pub(crate) fn dump(text: &str, cx: &App) -> Option<Value> {
                 "copy": if s.just_copied(block) { "Copied" } else { "Copy" },
             });
             if let Some(Drawing::Drawn { width, height, .. }) = state {
+                let view = s.view(&block.id);
+                let natural = (*width, *height);
+                let target_w = view.target_width(
+                    block.kind,
+                    natural,
+                    style::MAX_CONTENT_WIDTH,
+                    style::MAX_WIDE_WIDTH,
+                );
+                let vp_h =
+                    view.viewport_height(block.kind, natural, target_w, style::MAX_CONTENT_WIDTH);
                 item["size"] = json!(format!("{}x{}", width.round(), height.round()));
+                item["zoom"] = json!(view.zoom_percent());
+                item["wide"] = json!(view.is_wide(
+                    block.kind,
+                    natural,
+                    style::MAX_CONTENT_WIDTH,
+                    style::MAX_WIDE_WIDTH,
+                ));
+                item["boxWidth"] = json!(target_w.round() as u32);
+                item["boxHeight"] = json!(vp_h.round() as u32);
             }
             item
         })

@@ -74,7 +74,9 @@ target="$HOME/Applications/Threadbear GPUI.app"
 rm -rf "$HOME/Applications/.Threadbear GPUI.app.next" "$HOME/Applications/.Threadbear GPUI.app.next.making" "$HOME/Applications/.Threadbear GPUI.app.swapping"
 [ ! -e "$HOME/Applications/.Threadbear GPUI.app.next" ] || { echo "Couldn't remove the staged update at $HOME/Applications/.Threadbear GPUI.app.next; remove it and run this again." >&2; exit 1; }
 rm -rf "$target"
-ditto "$bundle" "$target"
+# A clone where it can be (the bundle can hold the 300 MB web runtime,
+# make-bundle.sh), a copy where it can't.
+cp -cR "$bundle" "$target" 2>/dev/null || { rm -rf "$target"; ditto "$bundle" "$target"; }
 echo "Installed $target"
 if [ -n "$links" ]; then
   # Not fatal: the app's in, and the links can be moved later.

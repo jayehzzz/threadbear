@@ -51,7 +51,11 @@ impl Threadbear {
         column = column
             .child(self.render_text_section(&project, TextField::Goals, window, cx))
             .child(self.render_text_section(&project, TextField::State, window, cx))
-            .child(self.render_tasks_section(&project, cx))
+            .child(if self.project_tasks_on() {
+                self.render_project_tasks_section(&project.id, window, cx)
+            } else {
+                self.render_tasks_section(&project, cx)
+            })
             .child(self.render_text_section(&project, TextField::Notes, window, cx))
             .child(self.render_folders_section(&project, cx))
             .child(self.render_threads_section(&project, &threads, cx))

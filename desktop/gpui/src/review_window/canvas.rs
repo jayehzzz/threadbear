@@ -126,6 +126,15 @@ pub(crate) struct CanvasState {
     /// A sound's bar starts paused (the pane's): set by Play, so the first
     /// frame with it up presses its play.
     start_sound: bool,
+    /// Sealed macOS WKWebView hosting the shared HTML comparison board.
+    #[cfg(target_os = "macos")]
+    html: Option<Rc<std::cell::RefCell<super::html_canvas::HtmlCanvas>>>,
+    #[cfg(target_os = "macos")]
+    html_task: Option<Task<()>>,
+    #[cfg(target_os = "macos")]
+    html_snapshot: Option<super::html_canvas::HtmlCanvasSnapshot>,
+    #[cfg(target_os = "macos")]
+    html_failed: bool,
 }
 
 impl CanvasState {
@@ -147,6 +156,14 @@ impl CanvasState {
             want: None,
             playing: board::Playback::default(),
             start_sound: false,
+            #[cfg(target_os = "macos")]
+            html: None,
+            #[cfg(target_os = "macos")]
+            html_task: None,
+            #[cfg(target_os = "macos")]
+            html_snapshot: None,
+            #[cfg(target_os = "macos")]
+            html_failed: false,
         }
     }
 
@@ -722,7 +739,9 @@ impl ReviewWindow {
         let laid = board::layout(self.session.review(), &measured);
         canvas.stops = board::stops(&laid);
         canvas.board = Some(laid);
-        if let Some((option, shot)) = canvas.want.take() {
+        // Keep the requested picture for the HTML board too: laying out the
+        // native fallback does not mean WebKit has received its first sync.
+        if let Some((option, shot)) = canvas.want {
             canvas.stop = stop_of(&canvas.stops, option, shot).unwrap_or(0);
         }
     }
@@ -733,6 +752,13 @@ impl ReviewWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.ensure_board(window);
+        #[cfg(target_os = "macos")]
+        if let Some(el) = self.render_html_canvas(window, cx) {
+            return el;
+        }
+        if let Some(canvas) = self.canvas.as_mut() {
+            canvas.want = None;
+        }
         let review = self.session.review().clone();
         let draft_marks = self.session.draft().marks.clone();
         let Some(scene) = self.scene(window, cx) else {
@@ -1063,7 +1089,7 @@ impl ReviewWindow {
 
     /// The tools at the top of the canvas: move, circle, highlight, pin, then
     /// the switch for the agent's notes and Fit everything.
-    fn render_canvas_tools(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_canvas_tools_pill(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some(canvas) = self.canvas.as_ref() else {
             return div().into_any_element();
         };
@@ -1094,105 +1120,106 @@ impl ReviewWindow {
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_tool(t, cx)))
             };
         h_flex()
+            .gap(px(2.))
+            .p(px(4.))
+            .rounded(px(11.))
+            .bg(cx.theme().background.opacity(0.94))
+            .border_1()
+            .border_color(style::hairline(cx))
+            .shadow_md()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(tool_button(Tool::Move, "\u{270B}", "Move and zoom (V)", cx))
+            .child(tool_button(
+                Tool::Circle,
+                "\u{25EF}",
+                "Circle a part (O)",
+                cx,
+            ))
+            .child(tool_button(
+                Tool::Highlight,
+                "\u{1F58D}",
+                "Highlight a part (H)",
+                cx,
+            ))
+            .child(tool_button(Tool::Pin, "\u{1F4CD}", "Drop a pin (P)", cx))
+            .child(
+                div()
+                    .w(px(1.))
+                    .h(px(20.))
+                    .mx(px(4.))
+                    .bg(style::hairline(cx)),
+            )
+            .child(
+                crate::highlights::tipped(
+                    h_flex()
+                        .id("canvas-notes")
+                        .h(px(32.))
+                        .px(px(8.))
+                        .gap(px(7.))
+                        .items_center()
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .text_size(px(13.))
+                        .text_color(label)
+                        .hover(|d| d.bg(style::hover_fill(cx)))
+                        .child(
+                            div()
+                                .w(px(28.))
+                                .h(px(16.))
+                                .rounded(px(8.))
+                                .bg(if notes_on {
+                                    rgb(0xF3B01C).into()
+                                } else {
+                                    style::primary_opacity(cx, 0.2)
+                                })
+                                .child(
+                                    div()
+                                        .mt(px(2.))
+                                        .ml(px(if notes_on { 14. } else { 2. }))
+                                        .size(px(12.))
+                                        .rounded(px(6.))
+                                        .bg(white()),
+                                ),
+                        )
+                        .child("Notes"),
+                    if notes_on {
+                        "Hide the agent's notes (N)"
+                    } else {
+                        "Show the agent's notes (N)"
+                    },
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_notes(cx))),
+            )
+            .child(
+                crate::highlights::tipped(
+                    div()
+                        .id("canvas-fit")
+                        .h(px(32.))
+                        .px(px(10.))
+                        .rounded(px(8.))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_size(px(13.))
+                        .text_color(label)
+                        .hover(|d| d.bg(style::hover_fill(cx)))
+                        .child("See everything"),
+                    "See everything (0)",
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.canvas_everything(cx))),
+            )
+            .into_any_element()
+    }
+
+    fn render_canvas_tools(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        h_flex()
             .id("canvas-tools")
             .absolute()
             .top(px(12.))
             .left_0()
             .right_0()
             .justify_center()
-            .child(
-                h_flex()
-                    .gap(px(2.))
-                    .p(px(4.))
-                    .rounded(px(11.))
-                    .bg(cx.theme().background.opacity(0.94))
-                    .border_1()
-                    .border_color(style::hairline(cx))
-                    .shadow_md()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(tool_button(Tool::Move, "\u{270B}", "Move and zoom (V)", cx))
-                    .child(tool_button(
-                        Tool::Circle,
-                        "\u{25EF}",
-                        "Circle a part (O)",
-                        cx,
-                    ))
-                    .child(tool_button(
-                        Tool::Highlight,
-                        "\u{1F58D}",
-                        "Highlight a part (H)",
-                        cx,
-                    ))
-                    .child(tool_button(Tool::Pin, "\u{1F4CD}", "Drop a pin (P)", cx))
-                    .child(
-                        div()
-                            .w(px(1.))
-                            .h(px(20.))
-                            .mx(px(4.))
-                            .bg(style::hairline(cx)),
-                    )
-                    .child(
-                        crate::highlights::tipped(
-                            h_flex()
-                                .id("canvas-notes")
-                                .h(px(32.))
-                                .px(px(8.))
-                                .gap(px(7.))
-                                .items_center()
-                                .rounded(px(8.))
-                                .cursor_pointer()
-                                .text_size(px(13.))
-                                .text_color(label)
-                                .hover(|d| d.bg(style::hover_fill(cx)))
-                                .child(
-                                    div()
-                                        .w(px(28.))
-                                        .h(px(16.))
-                                        .rounded(px(8.))
-                                        .bg(if notes_on {
-                                            rgb(0xF3B01C).into()
-                                        } else {
-                                            style::primary_opacity(cx, 0.2)
-                                        })
-                                        .child(
-                                            div()
-                                                .mt(px(2.))
-                                                .ml(px(if notes_on { 14. } else { 2. }))
-                                                .size(px(12.))
-                                                .rounded(px(6.))
-                                                .bg(white()),
-                                        ),
-                                )
-                                .child("Notes"),
-                            if notes_on {
-                                "Hide the agent's notes (N)"
-                            } else {
-                                "Show the agent's notes (N)"
-                            },
-                        )
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_notes(cx))),
-                    )
-                    .child(
-                        crate::highlights::tipped(
-                            div()
-                                .id("canvas-fit")
-                                .h(px(32.))
-                                .px(px(10.))
-                                .rounded(px(8.))
-                                .flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .text_size(px(13.))
-                                .text_color(label)
-                                .hover(|d| d.bg(style::hover_fill(cx)))
-                                .child("See everything"),
-                            "See everything (0)",
-                        )
-                        .on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.canvas_everything(cx)),
-                        ),
-                    ),
-            )
+            .child(self.render_canvas_tools_pill(cx))
             .into_any_element()
     }
 
@@ -1291,6 +1318,7 @@ impl ReviewWindow {
             let next = (c.stop as i32 + by).clamp(0, last) as usize;
             c.go(next);
         }
+        self.html_canvas_command(serde_json::json!({ "kind": "step", "by": by }));
         cx.notify();
     }
 
@@ -1322,6 +1350,9 @@ impl ReviewWindow {
                 c.go(i);
             }
         }
+        self.html_canvas_command(
+            serde_json::json!({ "kind": "goOption", "option": option, "shot": shot }),
+        );
         cx.notify();
     }
 
@@ -1331,6 +1362,7 @@ impl ReviewWindow {
             let last = c.stops.len().saturating_sub(1);
             c.go(last);
         }
+        self.html_canvas_command(serde_json::json!({ "kind": "seeAll" }));
         cx.notify();
     }
 
@@ -1391,6 +1423,7 @@ impl ReviewWindow {
                 c.fly_to(around, board::STOP_ZOOM);
             }
         }
+        self.html_canvas_command(serde_json::json!({ "kind": "showMark", "n": n }));
         cx.notify();
     }
 
@@ -1410,6 +1443,9 @@ impl ReviewWindow {
         if let Some(point) = point {
             self.canvas_look_closer(point, cx);
         }
+        self.html_canvas_command(
+            serde_json::json!({ "kind": "lookCloser", "option": option, "shot": shot }),
+        );
     }
 
     /// What the board shows, for scripts and specs.
@@ -1420,7 +1456,25 @@ impl ReviewWindow {
             c.flight = None;
             c.roaming = true;
         }
+        self.html_canvas_command(serde_json::json!({ "kind": "zoomBy", "factor": factor }));
         cx.notify();
+    }
+
+    /// Mouse-wheel notches on the live board at a point (fractions of it).
+    #[cfg(all(feature = "automation", target_os = "macos"))]
+    pub(super) fn script_canvas_wheel(&mut self, fx: f64, fy: f64, notches: i32) {
+        if let Some(html) = self.canvas.as_ref().and_then(|c| c.html.as_ref()) {
+            html.borrow().debug_wheel(fx, fy, notches);
+        }
+    }
+
+    /// How far each live HTML card's own page has scrolled, for specs.
+    fn script_card_scrolls(&self) -> serde_json::Value {
+        #[cfg(all(feature = "automation", target_os = "macos"))]
+        if let Some(html) = self.canvas.as_ref().and_then(|c| c.html.as_ref()) {
+            return serde_json::json!(html.borrow().debug_card_scrolls());
+        }
+        serde_json::Value::Null
     }
 
     #[cfg(feature = "automation")]
@@ -1430,6 +1484,7 @@ impl ReviewWindow {
             c.flight = None;
             c.roaming = true;
         }
+        self.html_canvas_command(serde_json::json!({ "kind": "panBy", "dx": dx, "dy": dy }));
         cx.notify();
     }
 
@@ -1445,6 +1500,30 @@ impl ReviewWindow {
             .flat_map(|o| o.all_shots())
             .map(|s| s.marks.len())
             .sum();
+        #[cfg(target_os = "macos")]
+        if let Some(snap) = c.html_snapshot.as_ref() {
+            return serde_json::json!({
+                "on": self.on_canvas(),
+                "engine": "webkit",
+                "stop": snap.stop,
+                "stops": snap.stops,
+                "lit": snap.lit,
+                "notesOn": c.notes_on,
+                "camera": snap.camera,
+                "flying": snap.flying,
+                "stopRect": c.stops.get(snap.stop.saturating_sub(1)).map(|s| [s.rect.x, s.rect.y, s.rect.w, s.rect.h]),
+                "peek": c.stops.get(snap.stop.saturating_sub(1)).and_then(|s| s.peek),
+                "agentMarks": notes,
+                "tool": c.tool.name(),
+                "activeCard": snap.active_card,
+                "liveCards": snap.live_cards,
+                "pageBounds": serde_json::Value::Null,
+                "mediaNotice": self.stage.notice,
+                "playing": snap.playing,
+                "marks": self.session.draft().marks.iter().map(|m| format!("{} {} {} {}", m.n, m.kind.name(), m.option_id, m.shot)).collect::<Vec<_>>(),
+                "cardScrolls": self.script_card_scrolls(),
+            });
+        }
         serde_json::json!({
             "on": self.on_canvas(),
             "stop": c.stop + 1,
@@ -1452,6 +1531,8 @@ impl ReviewWindow {
             "lit": c.stops.get(c.stop).map(|s| format!("{:?}", s.lit)).unwrap_or_default(),
             "notesOn": c.notes_on,
             "camera": [c.camera.s, c.camera.tx, c.camera.ty],
+            // A fly still under way, by the clock (camera_now lands it on the next frame).
+            "flying": c.flight.as_ref().is_some_and(|f| f.start.elapsed().as_secs_f32() * 1000. < FLIGHT_MS),
             "stopRect": c.stops.get(c.stop).map(|s| [s.rect.x, s.rect.y, s.rect.w, s.rect.h]),
             "peek": c.stops.get(c.stop).and_then(|s| s.peek),
             "agentMarks": notes,
@@ -1522,12 +1603,25 @@ impl ReviewWindow {
     /// "3 of 8", for the stepper under the canvas.
     pub(super) fn canvas_where(&self) -> Option<(usize, usize)> {
         let c = self.canvas.as_ref()?;
+        #[cfg(target_os = "macos")]
+        if let Some(snap) = c.html_snapshot.as_ref() {
+            if snap.stops > 0 {
+                return Some((snap.stop, snap.stops));
+            }
+        }
         Some((c.stop + 1, c.stops.len()))
     }
 
     /// The option the tour is on, for the tabs.
     pub(super) fn canvas_option(&self) -> Option<usize> {
         let c = self.canvas.as_ref()?;
+        #[cfg(target_os = "macos")]
+        if let Some(snap) = c.html_snapshot.as_ref() {
+            let idx = snap.stop.saturating_sub(1);
+            if let Some(stop) = c.stops.get(idx) {
+                return stop.lit.option();
+            }
+        }
         c.stops.get(c.stop)?.lit.option()
     }
 
@@ -1707,7 +1801,19 @@ impl ReviewWindow {
             cx.notify();
             return;
         };
-        let cut_from = review
+        self.accept_user_mark(mark, window, cx);
+    }
+
+    fn accept_user_mark(
+        &mut self,
+        mark: threadbear_core::reducer::UserMark,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let n = mark.n;
+        let cut_from = self
+            .session
+            .review()
             .options
             .iter()
             .find(|o| o.id == mark.option_id)
@@ -2201,6 +2307,271 @@ impl ReviewWindow {
                 None
             }
         }
+    }
+
+    // ------------------------------------------------------------ embedded HTML canvas (macOS WKWebView)
+
+    #[cfg(target_os = "macos")]
+    fn render_html_canvas(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        use futures::StreamExt as _;
+        if !super::html_canvas::supported() {
+            return None;
+        }
+        if self.canvas.as_ref().is_some_and(|c| c.html_failed) {
+            return None;
+        }
+        let needs_open = self.canvas.as_ref().is_some_and(|c| c.html.is_none());
+        if needs_open {
+            let parent = crate::web_panels::native_view(window)?;
+            let review = self.session.review().clone();
+            let Some((host, mut events)) = super::html_canvas::HtmlCanvas::open(parent, &review)
+            else {
+                if let Some(c) = self.canvas.as_mut() {
+                    c.html_failed = true;
+                }
+                return None;
+            };
+            let handle = self.handle;
+            let task = cx.spawn(async move |this, cx| {
+                while let Some(ev) = events.next().await {
+                    let ok = cx
+                        .update_window(handle, |_, window, cx| {
+                            this.update(cx, |this, cx| {
+                                this.handle_html_canvas_event(ev, window, cx)
+                            })
+                            .ok();
+                        })
+                        .is_ok();
+                    if !ok {
+                        break;
+                    }
+                }
+            });
+            if let Some(c) = self.canvas.as_mut() {
+                c.html = Some(Rc::new(std::cell::RefCell::new(host)));
+                c.html_task = Some(task);
+            }
+        }
+        let dark = cx.theme().is_dark();
+        let review = self.session.review().clone();
+        let draft = self.session.draft().clone();
+        let (html, bounds_cell, tool_name, notes_on, want) = {
+            let c = self.canvas.as_mut()?;
+            let want = c.want;
+            (
+                c.html.clone()?,
+                c.bounds.clone(),
+                c.tool.name(),
+                c.notes_on,
+                want,
+            )
+        };
+        if html
+            .borrow_mut()
+            .sync(&review, &draft, dark, tool_name, notes_on, want)
+        {
+            self.canvas.as_mut()?.want = None;
+        }
+        let hidden = self.more_open || self.viewer.is_open();
+        let html_for_paint = html;
+        let slot = canvas(
+            move |bounds, _, _| {
+                bounds_cell.set(Some(bounds));
+                let w = f32::from(bounds.size.width);
+                let h = f32::from(bounds.size.height);
+                html_for_paint.borrow().place(
+                    f32::from(bounds.origin.x),
+                    f32::from(bounds.origin.y),
+                    w,
+                    h,
+                    hidden || w < 2. || h < 2.,
+                );
+            },
+            |_, _, _, _| {},
+        )
+        .size_full();
+        let tools_bar = h_flex()
+            .id("canvas-tools")
+            .flex_none()
+            .w_full()
+            .py(px(6.))
+            .justify_center()
+            .bg(if dark {
+                rgb(CANVAS_DARK)
+            } else {
+                rgb(CANVAS_LIGHT)
+            })
+            .border_b_1()
+            .border_color(style::hairline(cx))
+            .child(self.render_canvas_tools_pill(cx));
+        Some(
+            gpui_kit::component::v_flex()
+                .id("review-canvas")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(tools_bar)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .bg(if dark {
+                            rgb(CANVAS_DARK)
+                        } else {
+                            rgb(CANVAS_LIGHT)
+                        })
+                        .child(slot),
+                )
+                .into_any_element(),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn handle_html_canvas_event(
+        &mut self,
+        event: super::html_canvas::CanvasEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use super::html_canvas::CanvasEvent;
+        match event {
+            CanvasEvent::Ready => {
+                if let Some(html) = self.canvas.as_ref().and_then(|c| c.html.as_ref()) {
+                    html.borrow_mut().mark_ready();
+                }
+                cx.notify();
+            }
+            CanvasEvent::TogglePick(option_id) => {
+                self.pick(&option_id, cx);
+            }
+            CanvasEvent::AddMark(req) => {
+                let n = board::next_mark_number(&self.session.draft().marks);
+                let mark = threadbear_core::reducer::UserMark {
+                    n,
+                    kind: req.kind,
+                    option_id: req.option_id,
+                    shot: req.shot,
+                    bbox: req.bbox,
+                    path: req.path,
+                    image: None,
+                };
+                self.accept_user_mark(mark, window, cx);
+            }
+            CanvasEvent::Snapshot(snap) => {
+                if let Some(c) = self.canvas.as_mut() {
+                    if snap.stop > 0 {
+                        c.stop = snap.stop - 1;
+                    }
+                    c.roaming = snap.roaming;
+                    c.camera = Camera {
+                        s: snap.camera[0],
+                        tx: snap.camera[1],
+                        ty: snap.camera[2],
+                    };
+                    if let Some(at) = snap.active_card {
+                        c.playing.activate(at);
+                    } else {
+                        c.playing.stop();
+                    }
+                    c.html_snapshot = Some(snap);
+                }
+                cx.notify();
+            }
+            CanvasEvent::SetTool(name) => {
+                let tool = match name.as_str() {
+                    "circle" => Tool::Circle,
+                    "highlight" => Tool::Highlight,
+                    "pin" => Tool::Pin,
+                    _ => Tool::Move,
+                };
+                self.set_tool(tool, cx);
+            }
+            CanvasEvent::Key(key) => {
+                if self.canvas_key(&key, cx) {
+                    cx.notify();
+                }
+            }
+            CanvasEvent::Focused(focused) => {
+                if focused {
+                    self.release_reply_keys(window, cx);
+                }
+            }
+        }
+    }
+
+    pub(super) fn html_canvas_command(&mut self, cmd: serde_json::Value) {
+        #[cfg(target_os = "macos")]
+        if let Some(html) = self.canvas.as_ref().and_then(|c| c.html.as_ref()) {
+            html.borrow_mut().command(cmd);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = cmd;
+    }
+
+    pub(super) fn canvas_has_keys(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.canvas
+                .as_ref()
+                .and_then(|c| c.html.as_ref())
+                .is_some_and(|h| h.borrow().has_keyboard())
+        }
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+
+    pub(super) fn canvas_edit_command(&self, command: &str) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.canvas
+                .as_ref()
+                .and_then(|c| c.html.as_ref())
+                .is_some_and(|h| h.borrow().edit(command))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = command;
+            false
+        }
+    }
+
+    pub(super) fn canvas_focus_html(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(html) = self.canvas.as_ref().and_then(|c| c.html.as_ref()) {
+            html.borrow().focus();
+        }
+    }
+
+    pub(super) fn canvas_close_html(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(c) = self.canvas.as_mut() {
+            c.html_task = None;
+            c.html = None;
+        }
+    }
+
+    pub(super) fn canvas_check_changed(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        {
+            let changed = self
+                .canvas
+                .as_ref()
+                .and_then(|c| c.html.as_ref())
+                .and_then(|h| h.borrow_mut().check_changed_cards());
+            if let Some(name) = changed {
+                self.stage.notice = Some(format!(
+                    "{name}: the page changed on disk, so it returned to its snapshot."
+                ));
+                cx.notify();
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = cx;
     }
 }
 

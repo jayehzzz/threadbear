@@ -93,7 +93,7 @@ struct Composer: View {
                             }
                             // A menu's label takes the accent otherwise, and only Send should have it.
                             .tint(.secondary)
-                            .accessibilityLabel("Add a photo")
+                            .accessibilityLabel(model.canSendVideos ? "Add a photo or video" : "Add a photo")
                         }
                         field
                         // Grey like Add a photo, as only Send has the accent; red while listening.

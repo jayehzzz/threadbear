@@ -55,7 +55,7 @@ Feature: Project coordinators
     And the coordinator's "Conversation" tab is open
     And the transcript shows a reply starting "The project home is taking shape."
     And the coordinator shows no Done card
-    And the coordinator is listed once in its own sidebar section
+    And the coordinator is listed once under Hibernating when idle
 
   @coordinators.home @coordinators @swift-pending
   Scenario: A project home opens its real coordinator conversation
@@ -63,7 +63,7 @@ Feature: Project coordinators
     Then the coordinator's "Conversation" tab is open
     And the transcript shows a reply starting "The project home is taking shape."
     And the coordinator shows no Done card
-    And the coordinator is listed once in its own sidebar section
+    And the coordinator is listed once under Hibernating when idle
     And the coordinator's document contains "Two helpers are working"
     When I open the coordinator's "Tasks" tab
     Then the coordinator's "Tasks" tab is open
@@ -79,7 +79,7 @@ Feature: Project coordinators
     When the coordinator checks and accepts the helper result
     Then the coordinator's document contains "The project home is ready"
     And the coordinator has the to-do "Build the project home" in "Done"
-    And the coordinator is listed once in its own sidebar section
+    And the coordinator is listed once under Hibernating when idle
 
   @coordinators.home @coordinators @swift-pending
   Scenario: A conflicting document edit keeps the draft until the current version is reviewed

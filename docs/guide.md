@@ -80,7 +80,7 @@ it to another login; it carries on by itself when the limit resets.
 
 To keep a thread at the very top, star it: hover its row and press the star,
 or use its right-click or ... menu. Starred threads sit in a Starred section
-at the top by default (above Coordinators and Inbox), whatever they're doing,
+at the top by default (above Inbox), whatever they're doing,
 hibernating ones too, in the order you starred them, so they don't jump around.
 Archiving one moves it to Archived; bring it back and it's starred again.
 You can drag any section heading up or down to rearrange the sidebar's
@@ -187,12 +187,16 @@ block shows as the diagram (drawn with [Pele](https://pele.run/), in
 Threadbear's colours, light or dark), and an ```` ```html ```` block as the
 page, each in a box with the language on the left. Its Diagram / Source
 switch (Preview / Source for a page) flips it to the code, the copy button
-copies the code, and the arrows open it full size in a window of its own. A
-diagram that can't be drawn says why above its code. A page is only shown,
+copies the code, the horizontal arrows widen the box past the reading column
+(or fit it back), and the diagonal arrows open it full size in a window of its
+own. Inside the box, drag to pan, pinch or ⌘-scroll (or use the floating zoom
+pill) to zoom, click to scroll a tall page with the trackpad, and drag the
+bottom handle to resize its height (dragging taller also widens it past the
+reading column; double-click the handle to reset). A diagram that can't be
+drawn says why above its code. A page is only shown,
 never run: its scripts are off, it can't reach the internet or your files,
 and it can't open anything, so only its own styles, SVG and `data:`
-pictures appear. Your phone draws them the same way, with the arrows
-opening it full screen. The new desktop app draws
+pictures appear. Your phone draws up to four rich blocks per message; further blocks show their source. The phone captures each preview into a static image and releases its browser within three seconds, with at most two drawing at once. Embedded raster pictures pass the phone’s size and frame checks and become still thumbnails; embedded fonts use the system font. The arrows open a preview full screen. The new desktop app draws
 them with Chromium, which it downloads the first time one needs it: the box
 asks "Show this diagram? It needs the web runtime, a 135 MB download, once."
 with Install web runtime and Not now, and shows the code until then (or
@@ -202,6 +206,21 @@ web panel and that row say why, with Try again, or Restart Threadbear when
 only a new run of the app can try again (Chromium starts once per run);
 the window and what you've typed stay. Its own log is `web-runtime.log` in
 the `web-runtime` folder of Threadbear's data folder.
+
+For something that moves or that you can turn around (a 3D model, an
+animation, a small simulation), an agent can show a **live page**: one
+self-contained HTML file it puts in its reply like a picture,
+`![Garden lights](/path/garden.html)`. The thread shows it as a card with
+Run, on the Mac and on the iPhone (it goes up the way pictures in replies
+do, at most 10 MB; the Android app and the website don't run them yet). Run
+starts it there in the card, for that version of the page; on the Mac it
+shows while the whole card is in view, and Full size moves it into the side
+pane, which you can widen. It stays sealed off: it can't reach the internet
+or read any file but its own, and it can't open anything. On the Mac it runs
+only once the web runtime is inside the app, where macOS seals Chromium off
+from your files too: the app puts it there at its next update after you
+install the runtime, and until then the card says so. A page an agent only
+pins stays on the Mac.
 
 The installed Mac runner checks the web runtime's CEF pin daily while a
 runtime is installed. Updates and
@@ -353,7 +372,8 @@ you want the pictures clean.
 
 Next and Back take a tour through every picture, then show everything.
 The mouse wheel or a pinch zooms at the pointer; drag the background to
-move around. A clip or sound plays where it sits: press Play or double-click
+move around. Over a scrollable live HTML option the mouse wheel scrolls that page
+instead, if the page can scroll the way the wheel turns (otherwise it zooms the board); hold ⌘ or Ctrl, or pinch, to zoom there. A clip or sound plays where it sits: press Play or double-click
 it. Sounds show a waveform with a play bar.
 
 HTML options start as static snapshots. Double-click to look closer with
@@ -375,8 +395,11 @@ write what you think, and Send takes it back to the thread. Pasting with
 the keyboard outside the reply box puts the words in it and moves the
 cursor there, so you can dictate just after ticking an option.
 
-Short tables in replies stay as wide as their words need. Wide tables fit or
-scroll inside the reply, and list items have space between their lines.
+Short tables in replies stay aligned with the prose and as wide as their words
+need. Wide tables, wide Mermaid diagrams, and wide or expanded HTML pages grow
+symmetrically past the reading column when the window has room, and wide tables
+scroll sideways inside the reply on narrower panes so words don't snap
+mid-word. List items have space between their lines.
 
 Inside a thread, rest the pointer on a link for a moment, in a reply or on a
 Needs you card's buttons, to see where it goes: a picture of the file, or
@@ -503,10 +526,13 @@ it: Run them turns them on for that page, still kept off the internet,
 until the file changes, when it asks again. Open the file in your
 browser to see it with everything. The GPUI app shows these pages with its
 web runtime: until that's installed, the pane asks for it where the page
-would be.
+would be. A page's scripts, there, on a live page's card or in a design
+review, run only once the runtime is inside the app itself, where macOS
+seals Chromium off from your files too: the app puts it there at its next
+update after you install it, and until then the bar says "Can't run yet".
 
-With the **Publish HTML previews** experiment on, opening a local HTML preview
-uploads it automatically to your Threadbear deployment's file storage (UTF-8, up
+When your Threadbear deployment is connected, opening a local HTML preview
+uploads it automatically to your deployment's file storage (UTF-8, up
 to 10 MB) as a **Private** link that only you can open when signed in to
 Threadbear in your browser. Choose **Open on web** to open it in your browser,
 **Copy link** to copy the address, or switch the visibility menu between
@@ -515,6 +541,38 @@ lets you **Update web copy** after local edits or **Remove web copy** to take
 the link down. The hosted page keeps inline styles, embedded media and inline
 scripts inside a sandbox isolated from your Threadbear sign-in, with background
 requests, subresources and forms blocked. Files beside the page stay on your Mac.
+
+#### Pages with data
+
+A hosted page can keep data of its own, such as RSVPs, votes or a running
+log, in tables stored in your deployment apart from Threadbear's own data.
+Declare them once in the page:
+
+```html
+<script id="threadbear-tables" type="application/json">
+{ "rsvps": { "access": "public-write", "maxRows": 200,
+             "fields": { "name": "string", "coming": "boolean" } } }
+</script>
+```
+
+and the page's scripts get `window.threadbear.data` on the web copy:
+`list(table, {limit, order})`, `add(table, data, {id})`, `update(table, id,
+patch)` and `remove(table, id)`, each a promise. `list` returns the newest 100 rows unless `limit` (up to 200) and `order: 'asc'` say otherwise. An `id` makes a repeated add
+a no-op, and works on tables the caller can list; `null` in a patch clears
+that field. `window.threadbear` is missing in the app's own preview, so a
+page should check for it.
+
+Each table has an `access`: `owner` (only you), `public-read` (anyone with
+the link can list), `public-write` (anyone can add, only you can list) or
+`public-read-write`. Anyone else only reaches a table while the page is
+**Anyone with link**; you always can. On a public page, **Owner sign-in** in
+its header opens it with your access, for reading the RSVPs, say. A table
+holds at most `maxRows` rows (500 unless set, 1000 at most) of up to 8 KB
+each, and `fields`, when given, fixes each row's fields and their types
+(`string`, `number`, `boolean` or `any`). Taking a table out of the
+declaration deletes its rows, but only when the page names `threadbear-tables` in just that one declaration (or nowhere): anything less clear keeps the stored tables and says why. **Remove web copy** deletes them all.
+
+In the Mac app, a page with tables gets a **Data** button beside **Copy link**, with how many rows it holds. It swaps the page for its saved rows: a tab per table, newest first, **Export CSV** (every row, to Downloads), **Refresh**, and the bin on a row to delete it (a second click confirms).
 
 To share a file somewhere else, drag it out of the app: a file link in a
 reply, a picture in the transcript, a file in Highlights, a row in a folder
@@ -542,8 +600,8 @@ shown on the composer (the box you type in) and changed by clicking it.
   Deny. Always allow only lasts for that thread. A Codex thread in this mode
   can read files but not change them unless you agree. It also asks before
   it does anything to Threadbear itself: messaging or starting another
-  thread, changing this one, schedules, projects, pins, panels and the
-  Pocket. Reading threads, asking you for a secret and ending its turn
+  thread, changing this one, schedules, projects, pins and panels.
+  Reading threads, asking you for a secret and ending its turn
   never ask. When a Claude agent sends several things that ask at once
   (say four edits), they come on one card, each with a tick and a cross:
   Allow lets through the ticked ones and refuses the rest, and Deny all
@@ -683,7 +741,13 @@ the list), type a message and press Return.
 New threads start in the `ThreadbearThreads` folder in your home folder
 (`~/ThreadbearThreads`), which setup makes for you. You can pick another folder for
 one thread from the composer's + menu, or change the default in Settings
-(⌘,).
+(⌘,). If a thread's folder is deleted later, its next message moves it to the
+default folder and the transcript says so; the agent is told it's in a different
+folder, and nothing that was in the old one comes with it. It doesn't move, and
+asks you to pick a folder, when the folder was its own worktree, is on a disk
+that isn't plugged in, or the default folder is inside a git checkout. A thread
+whose agent is still running when the folder goes carries on there until it
+stops for being idle; the move comes with the message after that.
 
 The agent starts while you write that first message, so its first reply
 comes about half a second sooner. If you change the folder, login, model,
@@ -698,7 +762,9 @@ it appear in `~/ThreadbearThreads`.
 
 Return sends and Shift-Return (or Option-Return) adds a new line. In a list, Shift-Return
 starts the next item ("2. " after "1. milk", "- " after "- milk"), and
-Shift-Return on an empty item ends the list. You can paste or drop images
+Shift-Return on an empty item ends the list. On a Mac, ↑ on the box's first
+line goes to the start of what you've typed and ↓ on its last line to the
+end, as in other Mac apps. You can paste or drop images
 into the composer, or add them with + (⇧⌘A in the new desktop app). Each one goes in where the cursor
 is as a small chip, "Picture 1", "Picture 2", with
 its thumbnail, which drops into a strip over your words as the box opens
@@ -793,7 +859,8 @@ them. Windows and Linux have no spell checker here.
 A message shows in the thread as soon as you send it, faded, with a
 spinner beside it until the runner has it (a busy Mac can hold the runner
 up for a few seconds). A clock instead means it's waiting for the turn
-that's running to finish, and it starts its own turn then. If it can't be
+that's running to finish, and it starts its own turn then. Either way the
+thread moves out of the Inbox to Running at once. If it can't be
 sent, it goes and its text is back in the composer. Starting a new thread
 keeps your message in the composer, greyed, with a spinner in place of
 Send, until the thread exists.
@@ -899,7 +966,9 @@ if there's more to say: "Hibernated by you on Tue 24 Nov, 3:32 pm, until
 Wed 25 Nov, 9:00 am." A thread that's done with a check-in booked moves
 under Hibernating by itself, with no snooze, and its line says so and
 names the check-in; it goes back to the Inbox, saying so, if the check-in
-is deleted or paused. A thread Quiet inbox archived says so, with the
+is deleted or paused. Idle project coordinators rest quietly under Hibernating
+until they need you or a check-in wakes them; pause a coordinator first (from
+its header or right-click menu) to archive it. A thread Quiet inbox archived says so, with the
 model's reason, and hovering the line says what Quiet inbox is; one brought
 back because Quiet inbox shouldn't have hidden it says that, and whether you
 or an agent brought it back. These lines never fold into the turn's work
@@ -930,6 +999,11 @@ runner's trash folder, with no Undo in the app. Another Mac's thread can
 only be deleted on that Mac, so there the trash is greyed out and its tip
 names the Mac.
 
+To rename a thread, click its title in the panel's bar, or choose Rename
+from its ... menu or by right-clicking its row: that asks for the new name
+in a small box and leaves you on whatever you were reading. Return saves
+and Escape cancels; the new name shows straight away.
+
 A thread another thread's agent started archives itself when it finishes
 with nothing left for you: nothing asked, no follow-ups suggested, nothing
 uncommitted, unlanded or unmerged, no background job running and no
@@ -941,20 +1015,22 @@ out of the archive, and so does one that failed or was stopped. So does one
 you asked for as its own thread, rather than as part of the work that
 started it: the reply is often what you wanted to read. Threads you
 started, and ones a tool or a schedule started, don't archive this way,
-unless you've turned on the experiment Quiet inbox for your threads.
+unless you turn on Settings > General > Quiet inbox (`"quietInbox": true`
+in `runner.json`, off by default).
 
-With that on (and Inbox guess, which it builds on), one of your own threads
-that finishes with nothing for you is archived too when a model judges you
-didn't need to read the reply, with a note in the thread giving its reason.
-Not one with follow-ups, anything left open or a design review waiting for
-you, one you've starred, one you
-had open as it finished, one you've brought back out of the archive
-before, or one you asked for as its own thread. To check what it hid, a
-daily thread lists the ones it archived the day before, each with the model's
-reason: tell it which you should have seen, and it brings them back and
-writes the misses down. Or right-click an
-archived thread and pick Should Have Shown Me, which brings it straight
-back to your inbox and tells the model it got that one wrong.
+With Quiet inbox on, one of your own threads that finishes with nothing for
+you is archived too when a strong model (Opus, or Codex when your pool's
+Claude logins are out of room) judges you didn't need to read the reply, with
+a note in the thread giving its reason. Not one with anything left
+open, a design review waiting for you, a pinned preview or visuals made in the
+turn (diagrams, HTML previews, generated or embedded images), one you've starred, one you had open
+as it finished, one you've brought back out of the archive before, one you
+asked for as its own thread, or a reminder you set yourself (a thread an X
+bookmark started). Right-click an archived thread and pick Should Have Shown
+Me (or run `tb unarchive <id> --wrong-hide`) to bring it straight back to your
+inbox and record that Quiet inbox got that one wrong. Its decisions,
+corrections and revives (when you write to an archived or hibernating thread)
+are written to `inbox-guess.jsonl` in the runner's data folder.
 
 Back and Forward (⌘[ and ⌘], in the Go menu, or the ‹ and › beside the share
 icon at the top right of a thread) step through the threads and
@@ -986,7 +1062,9 @@ then goes, with a note in the thread saying when it'll be back. A time
 works, or words like "until the phone arrives", read the same way as Wake
 when…. When the words are something to happen ("until the GPUI app
 replaces the Swift app"), the librarian wakes it once another thread shows
-it has, not just when it's talked about, and the thread gets a turn to
+it has, not just when it's talked about (a second, stronger model checks
+that thread's messages against the wait first, so an unrelated thread
+can't wake it), and the thread gets a turn to
 check for itself: if it hasn't really happened, it goes back to sleep.
 While it checks it isn't marked unread and nothing notifies you or your
 phone, so a wrong guess passes unnoticed. It comes to your inbox, unread,
@@ -1128,6 +1206,19 @@ in a panel of its own, as the Terminal shows the main panel's thread's
 shell: open the thread in the main panel to use it. It's on the Mac app only.
 A block with control or invisible characters in it has no play icon.
 
+A message that starts with `!` is a command for the Terminal, not the
+agent, as in Claude Code's bash mode. Type `!npm test` in the message box
+and press Return: the Terminal opens, the command runs in the thread's
+shell straight away, and the keyboard goes there. The agent never sees it,
+and a card of questions waiting for you stays as it was. Only what you type
+yourself runs like this: a command from a reply's play icon still waits for
+your Return. If the shell is busy, or another command is waiting there for
+Return, the command goes back in the box and the bar at the top says why.
+It works where the play icon does (a thread on this Mac, open in the main
+panel); anywhere else the words stay in the box and the bar says so. A
+message with a picture in it, or one that starts with a markdown picture
+(`![...](...)`), goes to the agent as usual.
+
 A link in the Terminal (one a program prints, or a path you click) opens
 the way a link in a reply does: a web page in your browser, a document in
 its app, and anything that would run something, or start another app,
@@ -1151,9 +1242,12 @@ From the top, and only when there's something to show:
   brief: the project's live state, its open questions and tasks (coordinator
   tasks and decisions together with open Needs you asks from other open
   threads in the project), other open threads in the project, and its links
-  in a compact row (see [Projects](#projects)). Click any open question, task or thread to jump
-  straight to it; for a coordinated project, **Coordinator →** opens its
-  project home and **All tasks →** opens its Tasks view. When a thread is in
+  in a compact row (see [Projects](#projects)). The state shows its first two
+  lines; click it for the rest. Each question and task is one line, open
+  questions first with a question mark and never hidden behind Show all;
+  hover one for what's happening with it. Click any open question, task or
+  thread to jump straight to it; for a coordinated project, **Coordinator →**
+  opens its project home and **All →** opens its Tasks view. When a thread is in
   more than one project, secondary projects start folded to a one-line
   summary until clicked. The ⓘ beside a project's name says who put the
   thread there and why ("Shortlists photos for the calendar entry"). If the
@@ -1163,15 +1257,15 @@ From the top, and only when there's something to show:
   say), but never one you named or renamed yourself.
 - **Scheduled**: messages booked to come to this thread. Click one to
   change it.
-- **Sub-agents**: helpers the agent started, with how each is getting on.
-  Click one to read what it did.
+- **Sub-agents**: helpers the agent started, one line each. Hover one for
+  what it's doing or found; click it to read what it did.
 - **Threads it started**: other threads its agent started, and any it's
   waiting on, each with where it's up to: the ones that need you first,
   then failed, working, hibernating, done and archived. Click one to open
   it. Their questions still come to your inbox like any thread's.
 - **Pinned**: what the agent pinned for you (below).
 - **Files**: documents, pages, pictures and videos the thread wrote, opened
-  or mentioned, each with a small preview: the picture itself, a frame of
+  or mentioned, one line each (hover for its folder), with a small preview: the picture itself, a frame of
   a video or a PDF's first page, or a document's first lines. Dotfiles,
   hidden folders in your home folder (`~/.convex`, `~/.ssh`) and files
   named like they hold a key show their icon instead, as the previews are
@@ -1238,7 +1332,9 @@ GitHub sit at the right end of the panel's bar.
 
 Review approves it or asks for changes, with what you typed in the comment
 box. Merge merges it the way its menu's Default says (rebase, squash or a
-merge commit, whichever the repo allows). Close without merging is at the
+merge commit, whichever the repo allows). A draft has Ready for review in
+Merge's place: it marks the draft ready on GitHub, and Merge shows once the
+PR is read again. Close without merging is at the
 bottom. Every button spins until GitHub has answered, then the PR is read
 again. Start a thread puts the PR in a new thread's message box in the same
 folder (keeping the PR panel open beside it); Ask Claude to review starts a
@@ -1266,7 +1362,8 @@ made for you to check, a preview address, a pull request. It can also
 open the pin in the panel beside the thread: straight away if you're
 looking at that thread, or else when you next open it. Files it
 writes and links it mentions show up by themselves, so pins are for the
-few things that matter most. To have something pinned, ask the thread
+few things that matter most. Each pin is one line; hover it for the note
+and where it is. To have something pinned, ask the thread
 ("pin the mockup for me"). Pinned shows the five newest pins; the
 others wait behind Show all, as in Links and Changes, and Show fewer
 folds them away again. Pinning the same file or link again moves it to
@@ -1304,6 +1401,18 @@ it out for good.
 When a project update needs your approval, its details show the current
 project name and ID alongside the proposed changes.
 
+With the Project tasks experiment on, every project keeps its own list of
+tasks and open questions. Its page lists them under Tasks, grouped by where
+they're up to (Needs you, In progress, Waiting, To do, then Done folded
+away), each with its number, a short title, the thread working on it and who
+it's on; subtasks sit under their task. Type in New task and press Return to
+add one, click a task's circle to tick it off (or back on), and click the
+row to open its thread. Agents add and move them as they work, and open
+questions about where a project goes next fill in by themselves as you talk
+them through in its threads, then tick themselves off once you've answered.
+They're kept in your Convex deployment, so the phone and the website have
+the same list. With it on, the Notion board below isn't shown.
+
 A project can show a task board from Notion. Give it a Notion page with a
 Tasks database on it (a board grouped by Status): Add Notion page… under
 Tasks on its page, Notion Page… when you right-click it in Projects, or ask
@@ -1321,9 +1430,13 @@ With the **Project coordinators** experiment enabled, a project's page offers
 its model or provider at any time from the composer. A thread can do the same
 for you: ask it to make a project and hand it to a coordinator, and it starts one
 with a charter, starting to-dos and a note on where things stand (a thread that
-asks before edits puts up a card first). It runs on this Mac; its
-conversation stays in a Coordinators section below Starred by default, while routine helpers
-run as hidden sessions out of the inbox and appear on the Activity tab.
+asks before edits puts up a card first). It runs on this Mac as a quiet
+background sweeper: there is no pinned Coordinators section, so it rests under
+Hibernating whenever nothing needs you, pops into Inbox when it has a decision
+or check-in for you, and stays in Starred if you star it. Routine work runs in
+normal parallel threads in the project, which show in Running, auto-archive via
+Quiet inbox when they finish cleanly, and ask you directly in Inbox when they
+need your input.
 The project home has **Conversation**, **Activity**, **Tasks** and **Threads**
 tabs. On a narrow window the tabs move below the bar. **Tasks** shows a
 Linear-style list grouped by urgency (**Needs you**, **In progress**,
@@ -1343,14 +1456,18 @@ another thread changed a field while you were editing, your draft stays open so
 you can merge it. Helpers report to the coordinator, which checks their results
 and brings you decisions it cannot settle. Ask it for a side job that isn't part of the
 project and it offers a button in its reply that starts a new thread for it,
-only when you press it, rather than filing the job under the project. Pause stops it and its helpers, and
-Resume reconciles interrupted work first. Other Macs, the phones and the
+only when you press it, rather than filing the job under the project. An
+active coordinator rests under Hibernating when idle and can be snoozed like
+any other thread; pause it first (from its header or right-click menu) to
+archive it. When paused, the composer shows a banner with Resume. Resume
+reconciles interrupted work first. Other Macs, the phones and the
 website show the coordinator's
 conversation and questions, while setup and the living document are desktop
-controls in this version. The coordinator can follow project-thread completions,
-literal interest keywords and times it schedules itself; automatic email, Slack
-and Sentry routing is not part of this first experiment. Account usage remains
-in Usage.
+controls in this version. The coordinator wakes on your messages, scheduled
+check-ins and deadlines, direct messages from other threads, and when threads it
+started finish cleanly or fail (rather than waking on every unrelated thread in
+the project); automatic email, Slack and Sentry routing is not part of this
+experiment. Account usage remains in Usage.
 
 ## The librarian
 <!-- slug: librarian -->
@@ -1361,9 +1478,8 @@ The librarian reads your threads as they go and keeps your projects tidy.
 It files each thread in a project, making one when none fits, keeps each
 project's state up to date, adds a repo to a project's folders once its
 threads work there, and renames threads that have wandered off from their
-title (never one you named). It also looks after the Pocket cards threads
-filed. Its picture, and the one on the Scheduled page, say something if you
-poke them.
+title (never one you named). Its picture, and the one on the Scheduled page,
+say something if you poke them.
 
 It looks after a thread's first message and when a turn ends, then catches
 up at most every 20 minutes while the thread keeps going. A catch-up after
@@ -1415,7 +1531,9 @@ whichever of that pool's logins it would pick then; ask an agent to put
 it on another pool or one login. Its model and effort start as the
 composer's too, and you can change them in the schedule's editor (click it
 in the list). In a pool with logins of several kinds, each run starts on
-the kind you picked its model under. Tick **Star each new thread** in its
+the kind you picked its model under. For a schedule with a named pool and
+model, an agent can let it fall back to another model in that pool when
+the selected model runs out of room. Tick **Star each new thread** in its
 editor (or ask the agent setting it up) and each thread it starts lands in
 Starred, above the Inbox, as a daily brief might. Click a heading to fold it away (Done starts folded); a
 folded one shows how many are under it. Its page
@@ -1507,7 +1625,7 @@ fingerprint) and `ssh-copy-id` it if it wants a password. If ssh fails,
 an older setup or an earlier `npx convex login` left a deploy key or Convex
 login behind. Revoke and remove them, then rotate the main key unless that
 Mac has only just joined, never had the main key and has run no threads yet.
-That key only reaches its own Mac's threads, schedules and Pocket cards: it
+That key only reaches its own Mac's threads and schedules: it
 can't pair a phone or put a schedule on another Mac, and that Mac's app
 doesn't list the other Macs' threads. Only the first Mac's key can. A new
 thread from your phone goes to your first Mac, and waits for it while it's
@@ -1517,7 +1635,7 @@ key, `tb runner rotate-owner` on your first Mac changes the main key (it
 won't while another runner it has seen lately is still on the main key:
 it names each one with the `tb runner add` that gives it its own, or
 `--lock-out` cuts it off on purpose), and
-`tb runner audit` lists the phone tokens, schedules, cards and messages the
+`tb runner audit` lists the phone tokens, schedules and messages the
 old one could have made, to take out any you don't recognise.
 An agent on one of those other Macs can still ask for a thread on this
 one (to try something only your Mac can, say): a card in its thread shows
@@ -1667,14 +1785,13 @@ get the same instructions, hooks, skills and settings as `~/.codex`: the
 runner links them in before its first thread starts.
 
 Already have a Claude folder you sign in to by hand, such as
-`~/.claude-personal`? With the Existing Claude folders experiment on
-(`claudeLogins`), list it in `runner.json` rather than moving it:
+`~/.claude-personal`? List it in `runner.json` rather than moving it:
 `"claudeLogins": [{ "id": "claude-personal", "dir": "~/.claude-personal" }]`.
 The id is optional (it defaults to the folder's name without the dot).
 Write the path exactly as you do when you sign in (`~` is fine), trailing
 slash or not: Claude names its Keychain item from that exact string, so
-another spelling reads as signed out. Restart the runner after turning the
-experiment on or editing the list.
+another spelling reads as signed out. Restart the runner after editing
+the list; a folder that doesn't exist yet appears once it does.
 
 To drop a login you no longer use, such as one whose plan has lapsed, add
 its id to `hiddenLogins` in `runner.json` (`"hiddenLogins": ["claude-main"]`)
@@ -1760,10 +1877,15 @@ OpenCode, Cursor, Antigravity and Grok, and other agent CLIs that speak the Agen
 Protocol, get threads of their own too. If one is installed and logged in
 it turns up as a login and a pool, with its models in the picker. In the model picker, pools sit across the top, the chosen pool's providers down
 the left, and that provider's models on the right (search looks across
-every provider in the chosen pool). When any login isn't in a pool, a **No pool**
+every provider in the chosen pool). Hover any model and click its star to keep
+your favourites under the ★ tab at the top of the provider rail, across all
+providers in the active pool (synced across your Mac and phones, along with
+your last-used pool/model picks, recent slash commands, accent colour and
+dictation words); each provider's default model is marked Default.
+When any login isn't in a pool, a **No pool**
 tab appears after a divider so you can still pick its models and pin the thread
-directly to it (or choose a specific unpooled login from the Login line at the
-foot). OpenCode's
+directly to it (or choose a specific login from the inline pills at the foot,
+which stay on one row with `+N` to expand when a pool has many logins). OpenCode's
 free models work with no login; Cursor needs `agent login` first, and Grok
 `grok login`.
 Gemini on a Google AI plan (Pro or Ultra) runs through Google's own
@@ -1781,7 +1903,12 @@ first, and reads inside the thread's folder go ahead.
 Everything the agent wants to do comes through Threadbear first: on Ask and
 Plan first you get the usual cards, Auto sends cards whose full action is
 shown past the card reviewer first, and Full access goes ahead without them. A folder's own OpenCode config and plugins aren't
-read in these threads. Cursor can't be told to always ask, so its Ask, Auto
+read in these threads. These threads end with the same Done and Needs you
+cards as Claude's: a turn that finishes without calling `end_turn` is sent
+back once, in the same turn, to call it, so its follow-ups and task list
+reach the card. Codex threads get the same follow-up (not after `/compact`
+or `/review`). An agent that doesn't take MCP servers over HTTP never gets `end_turn`, so
+its card is still read from the reply. Cursor can't be told to always ask, so its Ask, Auto
 and Plan first threads run in its read-only modes and can't change
 anything; to let Cursor change files, use Full access. Grok's own settings
 (including your `~/.claude/settings.json`, which it reads) can tell it to
@@ -1807,9 +1934,9 @@ of balance, the thread says so in plain words ("grok-main is out of Grok
 usage...") and is treated like a Claude login at its limit: the login
 counts as out until its week resets or a recheck finds room again (every
 10 minutes, so a top-up is seen), and a pool thread moves to another login
-with room in its own pool, or waits for room. OpenCode and Cursor have no
-usage readings. None of these have a sandbox or
-going back to an earlier message yet. Use the Updates panel for agents with
+with room in its own pool, or waits for room. The Usage panel shows
+OpenCode's estimated spend and Cursor's plan usage. These agents cannot go
+back to an earlier message yet. Use the Updates panel for agents with
 an updater; Gemini updates are a new download.
 
 Titles, the librarian and Wake when… run on any small-job provider in the
@@ -1907,7 +2034,11 @@ no honey. The tooltip distinguishes a short block from an empty week and
 uses reset times from the provider, without burn-rate predictions.
 
 Threadbear learns these numbers from the threads it runs, so a login's bars
-fill in once it has run something.
+fill in once it has run something. When the newest reading behind a row is
+more than fifteen minutes old, the row says when it was taken ("Numbers from
+11:55 am"). Without Token Stats polling in the background, a reading only
+moves when one of the login's own turns runs, so usage spent in other apps
+shows up here only at the next one.
 
 At the top, each active quota forecast shows past readings and projects
 your current pace to the time it runs out or resets. Windows with little
@@ -1944,10 +2075,20 @@ windows for the Gemini models, which Threadbear reads from Gemini's own
 the plan's Claude and GPT models' week as a meter of its own that never makes
 the login look full.
 
-A login with no number yet says why on its card, with a dashed ring: a Claude
-or Codex login that hasn't run a turn here yet; a Grok login
+A Cursor login shows how much of its plan's included usage is used this
+period (weekly or monthly, as Cursor says), read from Cursor every 10 minutes
+and after each Cursor turn, with its account's email as its name. It needs a Cursor API key, as Cursor's CLI
+doesn't say: make a User API key at cursor.com/dashboard/integrations, and
+save it in a file named `cursor-api-key` in the `secrets` folder of
+Threadbear's data folder (`~/Library/Application Support/Threadbear/secrets/`
+on a Mac), readable only by you. Threadbear only uses it to read your usage.
+Without one, the Cursor row says "Needs a Cursor API key".
+
+A login with no number yet says why on its row, with a dashed ring: a
+Claude or Codex login that hasn't run a turn here yet; a Grok login
 Threadbear hasn't read yet (it reads one a minute after it starts); Gemini,
-before its first reading; or OpenCode, before any spend is recorded. Once
+before its first reading; Cursor, with no API key; or OpenCode, before any
+spend is recorded. Once
 OpenCode has run turns, its row replaces the dashed ring with today's
 rounded dollar badge, shows today's and this week's estimated API spend
 inline, and opens to a 7-day daily dollar bar chart with a breakdown by
@@ -2013,19 +2154,20 @@ its severity dot, clickable file and line, and claim (click a row for the
 reviewer's case and what the agent did about it, and Full reply for the
 reviewer's own words). Your thread can't finish until it has answered each one,
 and anything left for you comes as a question. Anything it fixed gets reviewed
-again, just the new change, until a round finds nothing. Once the turn finishes,
-the round checklists fold into `Worked for …` (expanding it shows each round's
-checklist with Fixed, Disputed or Left in place), leaving one quiet line over
-the reply saying who reviewed and how it came out (how many are still open);
-click it to see every finding. Either way it stays
-off the done card, as it happens in the background. The review thread is archived when it's
+again, just the new change, until a round finds nothing. Once the review rounds
+finish, any round that ended quietly (nothing asked of you and no error) folds
+into `Worked for …`, including its wait and wake lines, checklist, tool steps,
+and fix reply (expanding `Worked for …` shows each round's checklist with Fixed,
+Disputed or Left in place), leaving one quiet line over the reply saying who
+reviewed and how it came out (how many are still open); click it to see every
+finding. A round that asks you something or hits an error stays visible. Either
+way it stays off the done card, as it happens in the background. The review thread is archived when it's
 done, so it stays out of your inbox. That holds however the review ends:
 if it gives no verdict, asks you something or stops with an error, your
 thread still wakes with whatever it said, and carries on. A thread gets at most three reviews
 between your messages, and if the last one's fixes weren't looked at, the
-card says so. For now the findings only show on the Mac whose runner ran
-the thread; the phone, the website and your other Macs see the agent's
-reply, which says the same in words.
+card says so. The iPhone, the Android app and the website show the same
+line, folded the same way: tap it for the findings.
 
 With no login of another provider, a fresh session of the same one
 reviews, and the note says it isn't another lab. A folder a pool is kept
@@ -2059,6 +2201,125 @@ shows what the file holds so you can keep it or clear it. Agents can't
 change it for you, so ask one to draft some and paste them in yourself. On
 Full access an agent that goes after the runner's own key could still get
 past this, as it could with anything on your Mac.
+
+## Recipes
+<!-- slug: recipes -->
+
+<!-- picture: /docs-img/recipes.webp alt: The Recipes view: each recipe with its picture, its switch, what it does and how often it has run -->
+
+A recipe is a way of using your agents that's worth keeping: a note each
+morning, a draft of your standup, a look back each night at what you had to
+correct. Someone has already worked out how it should go and written it down,
+so you switch it on and an agent sets it up around your calendar, email and
+other tools. Switch it off and on whenever you like.
+
+The book icon in the left rail opens Recipes. Each card has the recipe's
+picture, its switch (or **+ Add**), what it does, and how often it has run in
+the last 30 days and how many of those runs needed you. The sidebar lists the
+ones you've added under **Active** and **Paused**.
+
+There are two kinds:
+
+- **Scheduled recipes** run on a timer. Each run is a new thread, started by
+  the recipe's schedule, that does its job and ends with a card: it lands in
+  your Inbox when it needs you, and the rest you can read when you like.
+- **Habits** are a way of working rather than a job. While one is on, every
+  thread's agent is told its few lines, beside your
+  [standing instructions](#instructions). It starts no threads of its own.
+
+What every agent should do to use Threadbear well is built in, so a new
+thread gets it without you switching anything on. Recipes are the extras that
+not everyone wants.
+
+### The recipes that come with it
+
+- **Daily brief** (every day at 6:30): a short note with today's calendar, the
+  emails that need you, the threads waiting on you and a few headlines.
+- **Daily standup** (weekdays at 8:00): a draft of your standup from what you
+  actually did yesterday, for Slack, Discord, Teams, email or X. You check it
+  and post it.
+- **Email watcher** (every few minutes): a new email wakes the thread that was
+  waiting on it, or goes on a list of emails to look at twice a day. It's the
+  email watcher [experiment](#experiments), so its switch is that
+  experiment's.
+- **Nightly retro** (every night at 21:30): reads what you told your agents
+  that day, finds where you had to correct or repeat yourself, and fixes the
+  instruction or memory that should have caught it.
+- **Weekly step back** (Sundays at 19:00, on a stronger model): looks over
+  the whole week for problems that keep coming back, fixes that didn't hold,
+  and things that have stopped being worth having.
+- **Birthday reminders** (Mondays at 8:00): the birthdays coming up, family
+  three weeks out with gift ideas, friends that week.
+- **Stay in touch** (Saturdays at 9:00): picks a friend you haven't spoken to
+  in a while and drafts a short message, with a photo or two. You send it.
+- **Show a few options** (a habit): when you're exploring something new
+  (a design, a name, an approach), agents show you about three directions
+  that really differ and say which they'd pick, rather than one polished
+  answer.
+- **Split separate threads** (a habit): when a message mixes two jobs that
+  don't depend on each other, the agent offers a button that starts the side
+  job in a thread of its own.
+
+None of them send, post or buy anything by themselves. The standup, the
+birthday and stay in touch messages are drafts for you to send.
+
+### A recipe's page
+
+<!-- picture: /docs-img/recipe-page.webp alt: A recipe's page: what it's for, what turning it on sets up, and made-up examples of its runs -->
+
+Click a card to open its page. It says what the recipe is for, what turning it
+on sets up (its schedule, its folder, what it reads, and what it will never
+do), and shows two or three made-up runs as their threads would look, so you
+can see what you'd get on a busy day and a quiet one. Once it's added, the
+page also has its runs over the last 30 days and a log of them: click one to
+open that thread.
+
+### Adding one
+
+<!-- picture: /docs-img/recipe-habit.webp alt: A habit's page: switched on, with the exact words every thread's agent is told -->
+
+- **A scheduled recipe:** **Add recipe** starts a thread in the recipe's own
+  folder, `~/ThreadbearThreads/recipes/<recipe>`. Its agent asks what it needs
+  to know (what time, which calendar, which Slack channel), checks the
+  [connectors](#connectors) and tools it will use are signed in, writes down
+  what each run should do in that folder's `TASK.md`, and makes the
+  [schedule](#schedules). The recipe shows as setting up until that schedule
+  exists. Later runs keep notes in the same folder (a `memory.md`, say), so
+  they get better at what you want.
+- **A habit:** its page shows the exact words agents will be told and how
+  much they add to each thread. **Add recipe** switches it on at once, with
+  no setup thread, and every thread hears it from its next message. Nothing
+  is written to your `CLAUDE.md` or `AGENTS.md`. If the recipe's wording
+  changes later (you edit it, or an update changes a built-in one), agents
+  keep getting the words you agreed to until you take the new ones on its
+  page.
+
+The switch on a card pauses and resumes a scheduled recipe's schedule, or
+stops and starts a habit. **More > Remove recipe** on its page deletes the
+schedule it made and forgets it, leaving its folder and notes in place in
+case you add it again.
+
+Each run is an ordinary thread on your logins, so a scheduled recipe uses
+tokens each time it runs, and a habit adds its few lines to every thread.
+
+### Your own recipes
+
+**New recipe** at the top of the Recipes view starts a thread that writes one
+with you: say what you'd like done and how often, and it asks the rest. It
+writes the file and, if it can, a header picture. **Customise** at the top of a recipe's page
+changes one; for a built-in recipe that makes your own copy, which is used in
+its place.
+
+Your recipes live in `~/ThreadbearThreads/recipes`, a folder each, beside the
+working folders of the ones you've set up (`"recipes": { "folder": "..." }`
+in `runner.json` moves it). A recipe is one `RECIPE.md`: a few lines on top
+for its name, icon, card text and how often it runs, then sections for what
+it's for, what it sets up, a few made-up example runs, how to set it up and
+what each run does, or for a habit, the few lines agents are told.
+[FORMAT.md](https://github.com/mikecann/threadbear/blob/main/runner/src/recipes/FORMAT.md)
+has the whole format, and the built-in ones in
+[runner/src/recipes](https://github.com/mikecann/threadbear/tree/main/runner/src/recipes)
+are worked examples to copy from.
 
 ## Open Anything
 <!-- slug: open-anything -->
@@ -2095,7 +2356,8 @@ too. The Mac app hasn't got it.
 
 Hold ⌘ to see the keys beside the buttons that have them. Settings (⌘,) >
 Keyboard lists every command in the menus that can have a key, and you can
-change any of them there. Click a command's key and press the new one. Esc
+change any of them there. On Windows and Linux there's no menu bar, so **About
+Threadbear** sits at the bottom of Settings' list of sections. Click a command's key and press the new one. Esc
 cancels, and Delete removes the key. A command with no key has an Add button,
 and one you've changed has Reset beside it.
 
@@ -2211,6 +2473,43 @@ so: those are anyone's words, so a "sign in again" in them asks nothing. claude.
 connectors are signed in on claude.ai (Settings > Connectors), on the login
 the thread runs on.
 
+## Agent plugins
+<!-- slug: agent-plugins -->
+
+Agent plugins let you load portable [agent-plugins.org](https://agent-plugins.org/) v1.0.0 folders into Threadbear once and use their skills and MCP servers across Claude Code, Codex and OpenCode threads.
+
+This feature is currently an experiment, so it starts off. Turn on **Agent plugins** in **Settings > General > Experiments** to add **Settings > Plugins** (⌘,).
+
+### What a plugin folder looks like
+
+An Agent Plugins v1.0.0 package is a local folder with a root `plugin.json` manifest, plus optional skills and MCP servers in fixed locations:
+
+```text
+my-plugin/
+├── plugin.json
+├── skills/
+│   └── billing/
+│       └── SKILL.md
+└── mcp.json
+```
+
+- `plugin.json` declares the v1.0.0 `$schema` (`https://agent-plugins.org/schemas/1.0.0/plugin.schema.json`), `name`, optional metadata (`version`, `description`, `author`), and any client-specific `extensions` namespaces (which Threadbear ignores safely).
+- `skills/` holds immediate child folders with a `SKILL.md` file whose frontmatter `name` matches its folder name.
+- `mcp.json` declares `stdio`, `streamable-http` or `sse` MCP servers using the v1.0.0 MCP schema (`https://agent-plugins.org/schemas/1.0.0/mcp.schema.json`). Threadbear expands `${PLUGIN_ROOT}` and `${PLUGIN_DATA}` and keeps every path contained inside the plugin root.
+
+### Adding and trusting a plugin
+
+1. Open **Settings > Plugins** (⌘,) and click **Add folder…** to pick a local plugin directory.
+2. Expand the plugin's row to inspect its skills, MCP servers, ignored client extensions and any validation warnings.
+3. Skills-only plugins turn on straight away. A plugin that declares MCP servers starts off until you click **Trust & turn on**, which shows the exact commands or URLs you are approving.
+4. Click **Reload** after editing `plugin.json`, `mcp.json` or a skill on disk. If `mcp.json` or a bundled local script changes after you trusted it, Threadbear stops injecting its MCP servers until you review and click **Trust changes**.
+
+### How plugins bridge across harnesses
+
+- **Skills** from enabled plugins are symlinked into your Claude Code (`~/.claude/skills`), Codex (`~/.codex/skills`) and OpenCode (`~/.config/opencode/skills`) skills folders. Threadbear records the exact links it created in `agent-plugins-links.json` inside its data folder, never overwrites a skill you already have, and removes its own links when you turn a plugin or the experiment off.
+- **MCP servers** from enabled, trusted plugins are passed into new sessions on Claude Code, Codex and OpenCode, with each plugin given its own writable `PLUGIN_DATA` folder.
+- **Safety boundaries:** Read-only project coordinators never receive plugin MCP servers, and agent threads cannot add, trust, enable, reload or remove plugins over RPC. Only you can manage plugins in **Settings > Plugins**.
+
 ## The prompts macOS shows you
 <!-- slug: macos-prompts -->
 
@@ -2272,7 +2571,7 @@ swipe. The search at the top of the inbox finds any thread, hibernating
 and archived ones too, by its title, last reply, project, the librarian's
 search words for it, or a word said anywhere in it. What a thread needs from you shows under its reply with the
 likely answers as buttons (type in the box to say something else; the one you tap spins until the runner has it, and the card comes back if it's refused). To add details to an answer, write them in the card's Add details box under the answers before you tap one: they go after your pick in the same message, as words typed in the Mac's message box do. On the website, pick on the card and write in the message box, and Send takes both.
-A thread that's done offers its suggested next steps and Archive, which takes you back to the inbox as its row slides away. Hibernate from a thread's ... menu does the same, with its row sinking towards the Hibernating heading. Clear the last thread from the inbox and the bear waves at you, the once. Pull the inbox down and let go to reconnect to your Mac's mirror, if the list ever looks stuck. A new thread from the phone or the website starts in your default folder; pick its model and effort under the message, or leave them on Default. With more than one runner it starts on the first one that's online in your order, so a sleeping Mac doesn't hold it up; pick another under Runner, or change the order in Settings > Runners > Change the order. The sheet closes as soon as you tap Start, and a row at the top of the inbox says Starting until that Mac has made the thread, which then opens. If it couldn't start, the row says why; tap it to open it again as you left it, photos and choices too. While a thread is working and nothing's typed, Send turns into Stop, as on the Mac, here and on the website; it spins until the turn has stopped. Anything typed while it works goes into that turn instead. Paste a photo straight into any message box, or add one with the photo button: it goes in where the cursor is as a chip, "Picture 1", as on the Mac, and pictures in your messages show as chips too. The photos you sent show over your message, where the Mac uploaded them for your website (on unless `"sync": { "pastedPictures": false }`); one that stayed on the Mac leaves a "[1 picture]" line instead. Pictures an agent puts in its reply or pins show in the thread, and animated GIFs play (one of hundreds of frames, or too big or fast to keep decoding, shows its first frame still, and Android plays four at once at most); tap one to see it full screen and pinch to zoom. An MP4 or MOV video an agent pins shows its first frame with a play button, and plays when you tap it. Anything over 10 MB, or from a thread that's been quiet for over two weeks, says it's on your Mac. Rename a thread from its ... menu or the menu when you press and hold its row: the new title shows straight away, and goes back with the error if your Mac can't take it. To point one thread at another, use Copy Thread ID in the same menus, and paste it into a message, here or on the Mac: it goes in as a link to that thread, with its title. When the Mac a thread runs on is asleep or offline, its message box says so, and what you send waits for it: each message shows faded with a Cancel under it until that Mac takes it, and Cancel puts its words back in the box. It can send notifications too,
+A thread that's done offers its suggested next steps and Archive, which takes you back to the inbox as its row slides away. Hibernate from a thread's ... menu does the same, with its row sinking towards the Hibernating heading. Archiving or hibernating a thread pops a short toast at the bottom with Undo (for six seconds, or swipe it away). Clear the last thread from the inbox and the bear waves at you, the once. Pull the inbox down and let go to reconnect to your Mac's mirror, if the list ever looks stuck. A new thread from the phone or the website starts in your default folder; pick its model and effort under the message, or leave them on Default. With more than one runner it starts on the first one that's online in your order, so a sleeping Mac doesn't hold it up; pick another under Runner, or change the order in Settings > Runners > Change the order. The sheet closes as soon as you tap Start, and a row at the top of the inbox says Starting until that Mac has made the thread, which then opens. If it couldn't start, the row says why; tap it to open it again as you left it, photos and choices too. While a thread is working and nothing's typed, Send turns into Stop, as on the Mac, here and on the website; it spins until the turn has stopped. Anything typed while it works goes into that turn instead. Paste a photo straight into any message box, or add a photo or video with the `+` button: it goes in where the cursor is as a chip, "Picture 1" or "Video 1", as on the Mac, and pictures and videos in your messages show as chips too. Videos are compressed on the phone to MP4 with location metadata stripped; clips up to 10 MB upload in one go, and longer clips up to 108 MB split into 9 MB chunks that your Mac stitches back into the thread's `media/` folder. The photos (and videos up to 10 MB) you sent show over your message, where the Mac uploaded them for your website (on unless `"sync": { "pastedPictures": false }`); one that stayed on the Mac leaves a "[1 picture]" line or video file chip instead. Pictures an agent puts in its reply or pins show in the thread, and animated GIFs play (one of hundreds of frames, or too big or fast to keep decoding, shows its first frame still, and Android plays four at once at most); tap one to see it full screen and pinch to zoom. An MP4 or MOV video an agent pins shows its first frame with a play button, and plays when you tap it. Anything over 10 MB, or from a thread that's been quiet for over two weeks, says it's on your Mac. Rename a thread from its ... menu or the menu when you press and hold its row: the new title shows straight away, and goes back with the error if your Mac can't take it. To point one thread at another, use Copy Thread ID in the same menus, and paste it into a message, here or on the Mac: it goes in as a link to that thread, with its title. When the Mac a thread runs on is asleep or offline, its message box says so, and what you send waits for it: each message shows faded with a Cancel under it until that Mac takes it, and Cancel puts its words back in the box. It can send notifications too,
 though you don't need them for any of that. It pairs with your Mac by scanning a
 QR code: on the Mac, Settings (⌘,) > Phone & browser > Show the code, then
 scan it with Scan the code in the iPhone or Android app (not the Camera app:
@@ -2298,46 +2597,6 @@ you open it on the phone, deal with it on the Mac, or archive or hibernate
 it. A thread you've archived or hibernated sends none, even one held back
 while you were at the Mac; a hibernated one that still needs you when it
 wakes sends one then.
-
-Ask on the iPhone: press the Action button, say a question, and hear the
-answer from an archive server of your own, one that knows your past
-threads. Mike's is Agent Archive, which isn't public yet: he'll be talking
-about it soon and releasing it then. Until then, any server that speaks
-[Ask's small protocol](https://github.com/mikecann/threadbear/blob/main/docs/ask-server.md)
-works. Set it up in the iPhone's Settings > Ask: Scan the code reads a
-setup code your server shows (Agent Archive's
-`npm run phone-token -- issue --bruce --qr`), or type in the server's
-address and a token from it. The phone has to be able to reach the server,
-over Tailscale for one on your own Mac. Then set the Action button to
-Threadbear's Ask shortcut. The waveform button in the inbox does the same.
-Each answer is kept as a thread in your default folder, with the question,
-the answer and a note that Ask answered it. It shows as done and already
-read. Once it's kept, the phone opens that thread with a big mic at the
-bottom: tap it and say a follow-up, which goes to the agent as an ordinary
-reply on a small fast model (Haiku, or GPT-6-Luna with no Claude login; change
-it in the thread if it needs more), and its answer is read out when it's done. The keyboard button
-beside the mic brings back the text box. The agent is told the thread
-started with Ask and picks up from there.
-
-The Pocket is for what you'll want while you're out. Tell a thread you're
-heading to the post office and its agent can file a card with the address and
-what to take; the wallet button at the top of the inbox opens the deck, and
-its badge says how many cards there are, in colour when one's been filed or
-changed since you last opened it. The
-cards are saved on the phone, so they open straight away with no signal. Tap
-a card to bring it forward, then tap it again to fill the screen, black on
-white, for reading out or holding up at a counter. Swipe a card left to remove
-it, with a few seconds to Undo, or press and hold to copy it, open its thread
-or remove it. Each card has its own icon and colour, chosen by whoever filed it. A card can name a place: while the app's
-open the phone checks where you are, marks that card "here" and brings it to
-the front (it asks first, and only the phone and Apple's map search see your
-location). Agents replace or remove cards too, and the pencil
-starts a thread to add one. The librarian looks after them as well: it updates
-a thread's card when the facts change, takes it out once the thread says it's
-done, and files one when you say you're going somewhere and the agent didn't.
-It only touches cards from the thread it's looking at, adds at most one per
-thread, and won't put an address or code on a card unless the thread said it.
-The Librarian view lists what it did.
 
 Your threads also have a website, on your own Convex deployment. To sign a
 browser in, Settings > Phone & browser > Open signed in opens it in your
@@ -2365,7 +2624,11 @@ app can start a thread for you with `threadbear://new?text=<words>`, plus
 box opens with the words in it, in that project and folder if this Mac has
 them, and nothing is sent until you press Send. The iPhone app takes the same
 link and opens its New thread sheet with the words (Earshot's Ask Claude
-button uses it to start a thread that works out who a voice was). With
+button uses it to start a thread that works out who a voice was). The desktop
+app also takes `threadbear://settings`, which opens Settings on General, and
+`threadbear://settings/<section>`, which opens the section it names (`general`,
+`models`, `pools`, `runners`, `devices` or `keyboard`), both from outside the
+app and from links inside a thread. With
 the new desktop app installed beside the Mac app, those links open the new
 one; `desktop/scripts/thread-links.sh swift` sends them back to the Mac app.
 
@@ -2796,6 +3059,13 @@ landed are listed in the panel's App section, each saying whether its fix
 is in the version that's building, in the one that's ready, or still to
 come in the next build; click one to open it.
 
+If the app's build of a new version fails, it isn't tried again by itself
+until something else lands on `main`, so the icon gets the coloured dot and
+the panel says what went wrong (the line in the build's output that says
+why, like `cargo: command not found`). Try Again builds it again straight
+away, turning while it builds, and Show the Log opens the whole build log.
+Right-clicking the icon offers Try Again too.
+
 A few parts of the runner (the program that keeps it going, and the small
 Threadbear Runner app macOS names in its privacy prompts) don't come with
 its updates. When one of them is behind, the runner updates it by itself,
@@ -2804,6 +3074,17 @@ take over the next time your Mac restarts or you log in again, and until
 then the Updates panel says they're waiting for that. If it doesn't work,
 the panel says why, with Try again and the log. A failed one isn't tried
 again by itself until a newer version comes along.
+
+Threadbear also clears its own stale build caches automatically so a full
+disk doesn't break saves, checks or runner updates. Every hour it removes
+git-ignored Cargo build folders (such as `desktop/target`) from spare and
+kept-archived worktrees, and from open threads idle for two days, plus
+week-old update, check and non-App-Store iOS build caches. When free space
+drops below 10 GiB (checked every ten minutes and before each runner update
+build), it clears non-busy build caches (including open worktrees idle for
+two hours) until 20 GiB is free. Anything with an active build lock, a live
+process inside it or a write in the last 30 minutes is skipped, and main
+checkouts, borrowed worktrees and your own files are never touched.
 
 ### Mike's updates
 

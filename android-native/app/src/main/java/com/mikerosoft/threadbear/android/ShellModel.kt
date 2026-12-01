@@ -12,17 +12,12 @@ import com.mikerosoft.threadbear.kit.NotifyMode
 import com.mikerosoft.threadbear.kit.PhoneBackend
 import com.mikerosoft.threadbear.kit.PhoneRunner
 import com.mikerosoft.threadbear.kit.PhoneThread
-import com.mikerosoft.threadbear.kit.PocketCard
-import com.mikerosoft.threadbear.kit.PocketDeck
-import com.mikerosoft.threadbear.kit.PocketStore
 import com.mikerosoft.threadbear.kit.RunnerOrder
 import com.mikerosoft.threadbear.kit.ScheduleWake
 import com.mikerosoft.threadbear.kit.StartingThread
 import com.mikerosoft.threadbear.kit.ThreadChange
 import com.mikerosoft.threadbear.kit.ThreadsView
-import com.mikerosoft.threadbear.kit.TransportError
 import com.mikerosoft.threadbear.kit.Tucks
-import java.io.File
 import java.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -33,12 +28,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.emptyFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -48,8 +41,8 @@ import kotlinx.coroutines.launch
  * The inbox's and the app shell's own state, beside AppModel (the iPhone's
  * AppModel keeps these in one class; here they're apart so the screens other
  * work adds to AppModel merge cleanly): archives and hibernates that show at
- * once, the Pocket, the new threads on their way, the runner order and when
- * this phone is notified.
+ * once, the new threads on their way, the runner order and when this phone is
+ * notified.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class ShellModel(private val app: AppModel, context: Context, private val scope: CoroutineScope) {
@@ -174,65 +167,6 @@ class ShellModel(private val app: AppModel, context: Context, private val scope:
     val searchHibernating = putAwayForSearch(ThreadsView.HIBERNATING)
     val searchArchived = putAwayForSearch(ThreadsView.DEN)
 
-    // The Pocket
-
-    private val pocketStore = PocketStore(File(context.noBackupFilesDir, "pocket.json"))
-    /** Swiped away here, hidden until the backend's list agrees (or back if it refused). */
-    private val removing = MutableStateFlow<Set<String>>(emptySet())
-
-    /**
-     * The Pocket's cards: from the file until the backend answers, so they
-     * show with no signal, and saved each time they change.
-     */
-    private val pocketCards: StateFlow<List<PocketCard>> = app.identity.flatMapLatest { me ->
-        val b = app.backend.value
-        when {
-            // Unpaired: nothing of the last server's stays on show.
-            b == null -> flowOf(emptyList<PocketCard>())
-            // Not known yet (offline at launch), or an older backend: the cards from the file.
-            me == null || (me.apiVersion ?: 0) < BackendApi.POCKET -> emptyFlow<List<PocketCard>>()
-            else -> b.pocket().retryWhen { cause, _ -> if (cause is TransportError.Unauthorized) false else { delay(2000); true } }.catch { }
-        }
-    }.onEach { cards ->
-        pocketStore.save(cards)
-        val ids = cards.map { it.id }.toSet()
-        removing.update { it intersect ids }
-    }.stateIn(scope, SharingStarted.WhileSubscribed(5000), pocketStore.load())
-
-    val pocket: StateFlow<List<PocketCard>> = combine(pocketCards, removing) { cards, gone -> cards.filter { it.id !in gone } }
-        .stateIn(scope, SharingStarted.WhileSubscribed(5000), pocketStore.load())
-
-    /**
-     * The newest card's time when the Pocket was last open, for the badge on
-     * its button. Kept on this phone only: it's about what this phone has shown.
-     */
-    val pocketSeenUpTo = MutableStateFlow(prefs.getString("pocketSeenUpTo", null))
-
-    fun pocketHasNew(cards: List<PocketCard>, seen: String?) = PocketDeck.hasNew(cards, seen)
-
-    fun markPocketSeen(cards: List<PocketCard>) {
-        val seen = PocketDeck.seenUpTo(cards, pocketSeenUpTo.value)
-        if (seen == pocketSeenUpTo.value) return
-        pocketSeenUpTo.value = seen
-        prefs.edit().putString("pocketSeenUpTo", seen).apply()
-    }
-
-    /** Gone at once, and back if the backend wouldn't have it. */
-    fun removePocketCard(card: PocketCard) {
-        val b = app.backend.value ?: return
-        removing.update { it + card.id }
-        scope.launch {
-            try {
-                b.removePocketCard(card.id)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                removing.update { it - card.id }
-                app.report(e)
-            }
-        }
-    }
-
     // New threads on their way
 
     /**
@@ -249,11 +183,6 @@ class ShellModel(private val app: AppModel, context: Context, private val scope:
     val retryDraft = MutableStateFlow<NewThreadDraft?>(null)
     /** Each start's screen as it was, by its command id, for trying again. */
     private val drafts = HashMap<String, NewThreadDraft>()
-    /**
-     * Words for New thread to open with, as the iPhone's model.composeText:
-     * the Pocket's "Add to my pocket: ". New thread reads it and sets it back to null.
-     */
-    val composeText = MutableStateFlow<String?>(null)
 
     /** Call once phone:create has answered with its command id; New thread can close then. */
     fun started(commandId: String, message: String, runnerId: String? = null, photos: Int = 0, draft: NewThreadDraft? = null) {
@@ -263,37 +192,45 @@ class ShellModel(private val app: AppModel, context: Context, private val scope:
         watchStarting(commandId)
     }
 
-    /** Gone from the list: a failed one dismissed, or tapped to try again. */
-    fun dropStarting(id: String) {
+    /** Gone from the list: a failed one dismissed, finished, or tapped to try again. */
+    fun dropStarting(id: String, keepFiles: Boolean = false) {
         startingJobs.remove(id)?.cancel()
-        drafts.remove(id)
+        val removed = drafts.remove(id)
+        if (!keepFiles) removed?.photos?.forEach { it.deleteLocalFile() }
         starting.update { list -> list.filter { it.id != id } }
     }
 
     /** A failed one back in New thread as it was. */
     fun retryStarting(row: StartingThread) {
         val draft = drafts[row.id] ?: NewThreadDraft(row.message, emptyList(), row.runnerId)
-        dropStarting(row.id)
+        dropStarting(row.id, keepFiles = true)
+        retryDraft.value?.photos?.forEach { it.deleteLocalFile() }
         retryDraft.value = draft
     }
 
     private fun watchStarting(id: String) {
         startingJobs[id]?.cancel()
         startingJobs[id] = scope.launch {
-            while (true) {
-                val b = app.backend.value ?: return@launch
-                try {
-                    b.command(id).collect { status -> if (startingChanged(id, status)) throw Done() }
-                    // The subscription ended: the command's gone.
-                    startingChanged(id, null)
-                    return@launch
-                } catch (_: Done) {
-                    return@launch
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    delay(2000)
+            try {
+                app.backend.collectLatest { b ->
+                    if (b == null) return@collectLatest
+                    while (true) {
+                        try {
+                            b.command(id).collect { status -> if (startingChanged(id, status)) throw Done() }
+                            // The subscription ended: the command's gone.
+                            startingChanged(id, null)
+                            throw Done()
+                        } catch (e: Done) {
+                            throw e
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            delay(2000)
+                        }
+                    }
                 }
+            } catch (_: Done) {
+                Unit
             }
         }
     }
@@ -307,7 +244,7 @@ class ShellModel(private val app: AppModel, context: Context, private val scope:
             is StartingThread.Outcome.Started -> {
                 starting.update { list -> list.filter { it.id != id } }
                 startingJobs.remove(id)
-                drafts.remove(id)
+                drafts.remove(id)?.photos?.forEach { it.deleteLocalFile() }
                 if (id == latestStart && Instant.now() < row.startedAt.plus(StartingThread.OPENS_WITHIN)) justStarted.value = o.threadId
                 true
             }
@@ -315,13 +252,13 @@ class ShellModel(private val app: AppModel, context: Context, private val scope:
                 starting.update { list -> list.map { if (it.id == id) it.copy(failed = o.note) else it } }
                 startingJobs.remove(id)
                 // The backend deleted its copies with the failed command: a retry uploads them again.
-                drafts[id]?.photos?.forEach { it.attach(null) }
+                drafts[id]?.photos?.forEach { if (it.isVideo) it.attachVideo(null) else it.attach(null) }
                 true
             }
             StartingThread.Outcome.Gone -> {
                 starting.update { list -> list.filter { it.id != id } }
                 startingJobs.remove(id)
-                drafts.remove(id)
+                drafts.remove(id)?.photos?.forEach { it.deleteLocalFile() }
                 true
             }
             StartingThread.Outcome.Waiting -> false
@@ -394,14 +331,12 @@ class ShellModel(private val app: AppModel, context: Context, private val scope:
 
     /** Unpaired: nothing of the last server's is kept. */
     fun clear() {
-        pocketStore.clear()
-        prefs.edit().remove("pocketSeenUpTo").apply()
-        pocketSeenUpTo.value = null
-        removing.value = emptySet()
         startingJobs.values.forEach { it.cancel() }
         startingJobs.clear()
         starting.value = emptyList()
+        drafts.values.forEach { d -> d.photos.forEach { it.deleteLocalFile() } }
         drafts.clear()
+        retryDraft.value?.photos?.forEach { it.deleteLocalFile() }
         retryDraft.value = null
         tucks.value = Tucks()
         pendingRunnerOrder.value = null

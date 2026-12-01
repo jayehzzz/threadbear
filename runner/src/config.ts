@@ -12,8 +12,7 @@ import type { ArchiveSettings } from './agent-archive.ts';
 import { credentialUrlProblem, websiteUrl } from './secure-url.ts';
 import { reviewerLists, type LabReviewer } from './lab-reviewers.ts';
 import { findGatewayClient } from './notion-tasks.ts';
-import { onPath } from './adapters/acp/agents.ts';
-import { dataDirFor, exeName, logFileFor } from './platform.ts';
+import { dataDirFor, exeName, logFileFor, onPath } from './platform.ts';
 import { PROVIDER_INFO } from './providers.ts';
 import { CLI_POLICIES, isEffortLevel, isProvider, type CliPolicy, type EffortLevel, type PermissionMode, type Provider } from './protocol.ts';
 
@@ -125,7 +124,7 @@ export type Config = {
   // Usage row (and its sign-in warning dot) sit there for good.
   hiddenLogins?: string[];
   // Claude config folders runner.json lists as logins of their own
-  // (claudeLogins experiment, claude-logins.ts), each dir as written.
+  // (claude-logins.ts), each dir as written.
   claudeLogins?: ClaudeLogin[];
   poolFolders?: Record<string, string[]>;
   // The folders runner.json's `sandbox` named, from the sandboxed-threads
@@ -265,6 +264,10 @@ export type RunnerJson = {
   // spareWeek: false stops the runner starting a thread by itself when a
   // login's week is about to go unused (spare-week.ts). On when absent.
   spareWeek?: boolean;
+  // quietInbox: true lets a strong model quietly archive your own finished
+  // threads when you didn't need to read the reply (runner/inbox-guess.ts).
+  // Off unless true.
+  quietInbox?: boolean;
   // bringIn: how often a fork's runner starts a thread to bring in Mike's
   // releases (bring-in.ts): every so many days, 'important' or 'off'.
   // checkup: false stops that thread offering Mike a check-up (checkup.ts).
@@ -294,7 +297,11 @@ export type RunnerJson = {
   mailWatch?: MailWatchSettings;
   // Agent Archive through Threadbear (agent-archive.ts): its repo and the machines its sync is pushed to.
   archive?: ArchiveSettings;
-  // Recipes (experiment recipes, recipes.ts): where the user's own recipes
+  // The memory vault (experiment memoryVault, memory-vault.ts): renamed
+  // repos, old path to new ({"~/dev/old-name": "~/dev/new-name"}), whose
+  // memory under the old name is merged into the new one's.
+  memoryVaultAliases?: Record<string, string>;
+  // Recipes (recipes.ts): where the user's own recipes
   // and set-up recipes' working files go. Default ~/ThreadbearThreads/recipes.
   recipes?: { folder?: string };
 };
@@ -534,12 +541,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: { readOnl
     ...((h) => (h.length ? { hiddenLogins: h } : {}))(
       Array.isArray(json.hiddenLogins) ? json.hiddenLogins.filter((x): x is string => typeof x === 'string' && x !== '') : [],
     ),
-    // Read only with the claudeLogins experiment on (it starts off), so with
-    // it off the key does nothing at all; discovery checks it again each scan.
     ...((c) => {
       if (!opts.readOnly) for (const e of c.errors) console.warn('runner.json claudeLogins: ' + e);
       return c.logins.length ? { claudeLogins: c.logins } : {};
-    })(json.experiments?.claudeLogins === true ? parseClaudeLogins(json.claudeLogins, userHome) : { logins: [], errors: [] }),
+    })(parseClaudeLogins(json.claudeLogins, userHome)),
     poolFolders: folderMap(json.poolFolders) ?? { ...DEFAULT_POOL_FOLDERS },
     ...((f) => (f.length ? { retiredSandboxFolders: f } : {}))(retiredSandboxFolders(json.sandbox, expand)),
     ...(Array.isArray(json.pools) && json.pools.length ? { pools: json.pools } : {}),
@@ -718,6 +723,52 @@ export function ensureHome(home: string): void {
     fs.writeFileSync(tokenPath, crypto.randomBytes(32).toString('base64url') + '\n', { mode: 0o600 });
   }
   fs.chmodSync(tokenPath, 0o600);
+}
+
+// Separate from the RPC bearer: possession of that token must not let a
+// caller forge another runner's in-memory process attribution.
+export function readRegistryKey(home: string): string {
+  const dir = paths.secrets(home);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = path.join(dir, 'process-registry-key');
+  const tmpPrefix = 'process-registry-key.';
+  if (!fs.existsSync(file)) {
+    // Written whole to a temporary name, then linked into place, so a
+    // second runner starting at the same moment never reads a half-written
+    // key: the link either lands or finds the other runner's.
+    const tmp = path.join(dir, `${tmpPrefix}${process.pid}.${crypto.randomBytes(6).toString('hex')}`);
+    fs.writeFileSync(tmp, crypto.randomBytes(32).toString('base64url') + '\n', { flag: 'wx', mode: 0o600 });
+    try {
+      fs.linkSync(tmp, file);
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      // A filesystem without hard links: claim the name directly instead.
+      if (code === 'EPERM' || code === 'ENOTSUP' || code === 'EOPNOTSUPP' || code === 'ENOSYS' || code === 'EINVAL') {
+        try { fs.copyFileSync(tmp, file, fs.constants.COPYFILE_EXCL); } catch (c) { if ((c as NodeJS.ErrnoException).code !== 'EEXIST') throw c; }
+      } else if (code !== 'EEXIST') throw e;
+    } finally {
+      fs.rmSync(tmp, { force: true });
+    }
+  }
+  // Temporary names left by a runner that stopped mid-way (or another one
+  // starting now) still count as links to the key: drop them. Removing
+  // one another runner is about to remove itself is harmless.
+  const key = fs.lstatSync(file, { bigint: true });
+  for (const name of key.nlink > 1n && key.ino !== 0n ? fs.readdirSync(dir) : []) {
+    if (!name.startsWith(tmpPrefix)) continue;
+    try {
+      const other = fs.lstatSync(path.join(dir, name), { bigint: true });
+      if (other.ino === key.ino && other.dev === key.dev) fs.rmSync(path.join(dir, name), { force: true });
+    } catch { /* gone already */ }
+  }
+  const stat = fs.lstatSync(file);
+  // One link only: a hard link elsewhere would let whoever made it read or
+  // replace the key from outside the secrets folder.
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > 128) throw new Error('Invalid process registry signing-key file');
+  fs.chmodSync(file, 0o600);
+  const value = fs.readFileSync(file, 'utf8').trim();
+  if (!/^[A-Za-z0-9_-]{43}$/.test(value)) throw new Error('Invalid process registry signing key');
+  return value;
 }
 
 export function readToken(home: string): string {

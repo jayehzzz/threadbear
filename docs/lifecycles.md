@@ -105,8 +105,13 @@ memory only: `session`, `spare`, `generation`, `closing`, `releasedGen`,
 step that waited on one carry its generation, and an older one's are dropped
 there (which fixed a refused setting restarting the CLI after it). Drawn in docs/protocol/updates.md, "A thread's CLI".
 
-Next on the runner, most worth it first: sync's command intake and the
-worktree slot.
+**A thread's worktree slot & runtime** (`runner/src/slot.ts`, 21 Nov 2026; `runner/src/worktree-runtime.ts`, 30 Nov 2026): the persisted `WorktreeRecord` fields (`removedAt`, `cleanupOwed`, `spare`, `tornDownAt`) move only through `writeSlot` (`none`, `held`, `owed`, `removed`, `handedOn`), on-disk checkouts are classified once by `slotOnDisk` (`readSlots`), and the in-memory Runtime operation guards (`preparing`, `cleaning`, `archivePending`, `trashed`) move only through `worktreeRuntime` (`idle`, `preparing`, `cleaning`), held by `slot.test.ts` and `worktree-runtime.test.ts`.
+
+**Borrow reclaim** (`runner/src/borrow-machine.ts`, 30 Nov 2026): `evaluateBorrowEligibility` classifies candidate borrows cleanly, and `moveBorrowReclaim` + `rollbackPlanOf` track every side effect (`detached`, `branchDeleted`, `recordRemoved`) so any abort while the checkout is still exclusively ours restores `threadbear-borrow` and a deleted borrow branch (failing closed if another sweeper/borrower took ownership or moved `HEAD`).
+
+**Sync command intake** (`runner/src/command-intake.ts`, 30 Nov 2026): replaces five parallel collections (`inFlight`, `untaken`, `attempts`, `unfinished`, `finishing`) in `ConvexSync` with one per-command state (`taking`, `retryTake`, `running`, `deferredFinish`, `finishing`, `retryFinish`).
+
+**Relayed field overrides** (`runner/src/relay-overrides.ts`, 30 Nov 2026): tracks per-`(threadId, field)` overrides in `Relay` (`idle`, `pending`, `settling`) with monotonic `opToken`s and fallback restoration.
 
 ## Moving them onto @convex-dev/state-machines
 

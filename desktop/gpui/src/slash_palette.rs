@@ -269,10 +269,25 @@ impl Composer {
         cx: &mut Context<Self>,
     ) {
         if let Some(app) = self.app.upgrade() {
-            app.update(cx, |app, _| {
-                app.new_thread.prefs.recent_slash =
-                    slash::used(&command.name, &app.new_thread.prefs.recent_slash);
+            app.update(cx, |app, cx| {
+                use threadbear_core::user_prefs::UserPrefsPatch;
+                let before = app.new_thread.prefs.recent_slash.clone();
+                let next = slash::used(&command.name, &before);
+                app.new_thread.prefs.recent_slash = next.clone();
                 prefs::save(&app.new_thread.prefs);
+                if next != before {
+                    app.save_user_prefs(
+                        UserPrefsPatch {
+                            recent_slash: Some(next),
+                            ..Default::default()
+                        },
+                        UserPrefsPatch {
+                            recent_slash: Some(before),
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                }
             });
         }
         self.palette = PaletteState::default();

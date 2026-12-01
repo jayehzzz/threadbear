@@ -239,6 +239,7 @@ function fakeQuery() {
         }
       },
       interrupt: async () => undefined,
+      applyFlagSettings: async () => undefined,
       // Held until the test lets it finish, when it asks to (state.hold).
       setPermissionMode: async (m: string) => {
         state.modes.push(m);
@@ -265,7 +266,7 @@ function session(mode: PermissionMode, runsAsCode?: (file: string) => CodeWrite)
     exited: () => {},
   };
   const dir = tmpDir();
-  const s = new ClaudeAdapter({ claudePath: '/nonexistent', registry: new ProcessRegistry(dir, nullLogger), log: nullLogger, queryFn: fn }).start(
+  const s = new ClaudeAdapter({ claudePath: '/nonexistent', registry: new ProcessRegistry(dir, nullLogger), log: nullLogger, queryFn: fn, sandboxProblem: () => undefined }).start(
     {
       threadId: 't1',
       cwd: dir,
@@ -321,12 +322,17 @@ test("F1: the adapter sends each write with the mode it went through on, recorde
   a.state.hold = true;
   const toFull = a.s.setPermissionMode('full');
   const toAsk = a.s.setPermissionMode('ask');
+  // The sandbox change goes first, so wait for the mode change it holds.
+  while (!a.state.held.length) await new Promise((r) => setImmediate(r));
   a.state.held.shift()!();
   await toFull;
   const patch = path.join(a.dir, '.threadbear', 'patches', 'p.ts');
   const out = await a.hook('w6', patch, 'bypassPermissions');
   assert.equal(out.hookSpecificOutput?.permissionDecision, 'ask', 'still Ask: the code write asks');
-  a.state.held.shift()!();
+  // With the native sandbox, switches are serialized and the overtaken Full
+  // one is never sent at all; without it (Windows) both were sent.
+  await new Promise((r) => setImmediate(r));
+  if (a.state.held.length) a.state.held.shift()!();
   await toAsk;
   assert.equal((await a.wrote('w6', patch))?.mode, 'ask');
   a.state.close!();

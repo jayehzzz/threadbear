@@ -60,8 +60,7 @@ what the iPhone has.
 | SlashCommands.swift (the palette's logic) | `SlashCommands.kt` | 4 |
 | AgentHeader.swift, CardMentions.swift, ReviewAnswer.swift | same names, `.kt` | 4 |
 | PageSwipes.swift, Plans.swift | `PageSwipes.kt`, `Plans.kt` | 4 |
-| PhotoUpload | | 4 |
-| Pocket.swift, PocketIcon.swift | `Pocket.kt` | 5 |
+| PhotoUpload, VideoPrep, VideoUpload | `PhotoUpload.kt`, `VideoPrep.kt` | 4, API 114 |
 | InboxMoves.swift, Tucks.swift | `InboxMoves.kt`, `Tucks.kt` | 5 |
 | ThreadSearch (Inbox.swift) | `Search.kt` | 5 |
 | NotifyMode, AppModel's runner order and offline line | `Settings.kt` | 5 |
@@ -73,8 +72,7 @@ what the iPhone has.
 Dictation uses Android's own SpeechRecognizer (on-device where the phone
 has it), not Whisper; there's one recognizer, so no "Dictate with" choice.
 
-Not ported: Quick Ask (Mike, 11 Nov: not needed), Whisper, the bear and pull-peek, the
-Pocket's "here" mark (it needs location and a map search), the rows flying
+Not ported: Whisper, the bear and pull-peek, the rows flying
 between headings (RowFlight), the demo's sample data beyond what tests need.
 
 Behind the iPhone, and written down where a test keeps it true: the backend APIs
@@ -193,7 +191,7 @@ for them to be built from source in the recipe.
    Mac's one-use code for a token (`tokens:claim`) and checking it with
    `phone:me`. No `threadbear://pair` link opens the app: any app can
    claim the scheme (Daybreak 127), so one sent to it outright is refused.
-2. Inbox: Coordinators (when enabled), Starred, Inbox, Running, Hibernating, Archived headings (the last
+2. Inbox: Starred, Inbox, Running, Hibernating, Archived headings (the last
    three folded at first), rows like the iPhone's: project tile, title,
    place, status word or time, unread dot. Swipe to archive, long-press for
    Star/Hibernate. Offline/connection line at the top.
@@ -221,9 +219,7 @@ for them to be built from source in the recipe.
 5. Settings (the bar's menu): paired server, phone, token expiry, runners
    and their order (drag by the handles), Notify me once push is on, the
    self-hosted note, Unpair with a confirm.
-6. Pocket (the wallet button, with its count): the deck, a card full screen,
-   swipe a card away with Undo, open its thread, "Add to my pocket".
-7. Design reviews (backend API 86; the bar's Reviews button while one is
+6. Design reviews (backend API 86; the bar's Reviews button while one is
    pending, or a `review:` link): the list, then the Mac's comparison board
    in Compose (`ReviewBoard.kt`): pinch and drag, tap a picture to fly to it
    and again to look closer, the tour's ‹ n of m ›, the agent's marks with

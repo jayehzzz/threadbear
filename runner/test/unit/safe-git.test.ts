@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { claudeCommands } from '../../src/claude-trust.ts';
 import { trackedNodeModules } from '../../src/tracked-packages.ts';
 import { git as worktreeGit } from '../../src/worktrees.ts';
@@ -318,6 +318,14 @@ test('settings tools write go through; ones that could run a program or redirect
   for (const key of ['core.gitproxy', 'remote.origin.vcs', 'fetch.bundleuri', 'transfer.bundleuri', 'pager.log', 'some.thing.command', 'notes.displayref.helper', 'web.browser', 'sendemail.smtpserver', 'alias.st', 'merge.x.recursive']) {
     assert.throws(() => repoProofConfig([local(key)]), /must move/, key);
   }
+});
+
+test("GitButler's own settings go through, unless one names a program", () => {
+  const local = (key: string, value = 'x') => ({ scope: 'local', key, value });
+  for (const key of ['gitbutler.project.targetref', 'gitbutler.project.targetcommitid', 'gitbutler.project.portedmeta']) {
+    assert.doesNotThrow(() => repoProofConfig([local(key)]), key);
+  }
+  assert.throws(() => repoProofConfig([local('gitbutler.project.command')]), /must move/);
 });
 
 // Git for Windows starts helpers by name (ssh, git merge-file), and a script

@@ -1,4 +1,4 @@
-// The quiet inbox for Mike's own threads (experiment quietInboxMine;
+// Quiet inbox for your own threads (`quietInbox` setting;
 // docs/protocol/threads.md, "Inbox guess"): the runner archives a finished
 // thread of his when a model judges he didn't need to see it. A list of them
 // at the foot of the Inbox came and went on 23 Nov 2026: Mike didn't want it

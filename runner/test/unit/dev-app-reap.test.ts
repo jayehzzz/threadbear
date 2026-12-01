@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 // dev-app.sh runs the Mac app's debug build, and its reap reads a process's
 // start time with ps -o lstart, which Windows has no counterpart to here.
 import { macOnlyTest as test } from '../helpers/platform.ts';

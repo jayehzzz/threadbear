@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { KnownValues, looksRandom, parseEnvFile, REFRESH_MS, valuesOfSecretFile, valuesOfVariable } from '../../src/secret-values.ts';
 import { Scrubber } from '../../src/scrub.ts';
 import { HELD_BACK } from '../../src/redaction.ts';

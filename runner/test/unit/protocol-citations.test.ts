@@ -52,9 +52,9 @@ test('the forms a citation takes: comma, colon, a bracket, backticks, across a c
 
 test('an old citation is pointed at the file its section went to, a heading before a label of the same name', () => {
   const map = pc.sections(ROOT);
-  const before = '// (docs/protocol.md, "Patches") and (protocol.md, "Warm start") and docs/protocol.md, Sync, "quickAsk" and (docs/protocol.md, "Older and newer clients")';
+  const before = '// (docs/protocol.md, "Patches") and (protocol.md, "Warm start") and docs/protocol.md, Sync, "Full sync" and (docs/protocol.md, "Older and newer clients")';
   assert.equal(
     pc.rewrite(before, map, ROOT),
-    '// (docs/protocol/patches.md, "Patches") and (protocol/connection.md, "Warm start") and docs/protocol/moves.md, Sync, "quickAsk" and (docs/protocol.md, "Older and newer clients")',
+    '// (docs/protocol/patches.md, "Patches") and (protocol/connection.md, "Warm start") and docs/protocol/moves.md, Sync, "Full sync" and (docs/protocol.md, "Older and newer clients")',
   );
 });

@@ -51,7 +51,7 @@ export const commandsPart = {
     const { rec, rt } = st;
     const turn = rt.turn!;
     // A move to another login or provider is waiting, or the thread's
-    // worktree has gone: the agent is told in words put in front of the
+    // worktree or folder has gone: the agent is told in words put in front of the
     // message, which would turn the command into words too. It needs a
     // message first.
     const name = msg.text.trim().split(/\s/)[0];
@@ -59,6 +59,8 @@ export const commandsPart = {
       plan = { kind: 'note', text: `This thread has just moved to ${this.modelLabel(rec)}, and the agent catches up on the conversation with your next message. Send one first, then ${name} again.` };
     } else if (plan.kind === 'cli' && !rt.session && (this.leavesRemovedWorktree(rec) || typeof rec.agentNotice === 'string')) {
       plan = { kind: 'note', text: `This thread's worktree has gone, so it carries on in a fresh one and the agent hears about the move with your next message. Send one first, then ${name} again.` };
+    } else if (plan.kind === 'cli' && !rt.session && this.missingFolderMove(rec)) {
+      plan = { kind: 'note', text: `This thread's folder ${rec.cwd} isn't there, so it moves to the default folder with your next message. Send one first, then ${name} again.` };
     }
     if (plan.kind === 'cli') return false;
     // Settings changed here apply to the next turn, which is the one
@@ -117,8 +119,13 @@ export const commandsPart = {
           // Nor is it told what came before on another login: clear means clear.
           delete rec.handoff;
           rt.carried = undefined;
-          // The new session hears about the thread's projects again.
+          // The new session hears about the thread's projects again, and its
+          // vault memory comes with its own brief.
           delete rec.projectsTold;
+          delete rec.vaultTold;
+          delete rec.vaultViews;
+          delete rec.vaultNewsAt;
+          delete rec.vaultInFlight;
           say('Cleared the conversation. The agent starts fresh from your next message; the transcript above stays here for you.');
           break;
         case 'status':

@@ -37,7 +37,9 @@
 // to -06 went out not building on Xcode 26.6, and people installing it
 // found out before Mike did (PR #1, Maroš's fork).
 // When the tip is red, the newest older commit that passes the same checks
-// goes out instead (newestGreen).
+// goes out instead (newestGreen). So does one when main or the runner hasn't
+// sat still for an hour, if its runner build has run here an hour
+// (runnerProven, proven-runners.ts): a quiet hour came only at night.
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -46,6 +48,7 @@ import path from 'node:path';
 import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
 import { IS_WINDOWS } from './platform.ts';
+import { atomicWriteFileSync } from './fsutil.ts';
 import { killGroup } from './proc.ts';
 import { delegatePaths, readDelegateState, usableCert, REMIND_AHEAD_MS, RENEW_AHEAD_MS, renewDelegate, SIGN_MARGIN_MS, writeDelegateState } from './release-delegate.ts';
 import { ADD_DELAY_MS, applyKeyChanges, certVerifyArgs, KeysBusy, keysIn, readWeeklyRevoked, revokedPath, REVOKED_FILE, keyFilesHash, KEYS_EXTENSION, signatureCert, signedWithCert, signerKey, SIGNERS_FILE, weeklyRevokedPath, withAuthorities } from './release-keys.ts';
@@ -66,6 +69,8 @@ export const FIRST_LOOK_MS = 2 * 60_000;
 // Mike's runner tags it.
 export const SETTLE_MS = 60 * 60_000;
 export const TAG_PREFIX = 'release/';
+// pushMain's answer when it has just pushed main, so its checks have only started.
+const JUST_PUSHED = 'just pushed main to GitHub, so its checks have only started';
 // A runner from before 7 Nov fetched every tag here, unchecked; anything
 // left is deleted (checkNow). Now they're staged outside the checkout, in
 // STAGED_NS of a folder of their own (stageReleases).
@@ -80,7 +85,7 @@ const STAGED_MAIN = 'refs/incoming-main/main';
 export const UPSTREAM_REFS = 'refs/threadbear/upstream/';
 const REF_NS = UPSTREAM_REFS;
 const MAX_SUBJECTS = 50;
-// What a release's name is after release/: the local date it was tagged
+// What a release's name is after release/: the UTC date it was tagged
 // (tagFor). Nothing else is ever looked at.
 // A month 01-12 and a day 01-31: names like 2026-11-99 would otherwise sort
 // above every real release in their month (Gemini's review, 25 Nov 2026).
@@ -187,6 +192,11 @@ export type UpstreamDeps = {
   // Whether main's tip is what this runner runs, and it has been marked
   // good and up for SETTLE_MS (main.ts). Only asked when publishing.
   runningMainSettled?: () => boolean;
+  // Whether this commit's runner build has run here, marked good, for
+  // SETTLE_MS at some point (main.ts, proven-runner-trees.json), whatever
+  // runs now. With it, a main that never sits still for an hour still
+  // releases its newest such commit that's green (publishNow).
+  runnerProven?: (commit: string) => Promise<boolean>;
   // Whether Mike is at this Mac (presence.ts): a release signed with a
   // Touch ID key is only tried then, so the prompt never sits on an empty
   // desk. Only asked for such a key.
@@ -210,6 +220,7 @@ export type UpstreamDeps = {
   // much it may bring (STAGE_MAX_BYTES). Tests.
   fetchTimeoutMs?: number;
   stageMaxBytes?: number;
+  requestReleaseBuilds?: (repo: string, tag: string) => Promise<void>;
   // The Actions runs on a commit, from GitHub (githubRuns). Replaced in tests.
   ciRuns?: (repo: string, commit: string) => Promise<CiRun[]>;
   // One workflow's latest push runs on main, newest first, from GitHub
@@ -650,10 +661,13 @@ export function cleanNotes(text: string | undefined): string[] {
     .slice(0, MAX_NOTE_LINES);
 }
 
-// release/2026-10-30 for a local date.
+// release/2026-10-30 for a UTC date. UTC, not this Mac's day: forks take a
+// weekly key's tag only on the UTC day its name says, and named by Perth's
+// day the weekly key could sign only from 8 am to midnight there, while
+// Mike lands all day and main never settled; so from 29 Nov to 1 Dec 2026
+// no release went out at all.
 export function tagFor(d: Date): string {
-  const p = (n: number) => String(n).padStart(2, '0');
-  return `${TAG_PREFIX}${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  return TAG_PREFIX + d.toISOString().slice(0, 10);
 }
 
 export class Upstream {
@@ -1382,6 +1396,15 @@ export class Upstream {
       this.deps.log.warn('releases.publish is on but releases.signingKey is missing', { signingKey: publish.signingKey });
       return undefined;
     }
+    const retried = new Set<string>();
+    const pendingRequests = Object.entries(this.releaseBuildRequests()).filter(([, state]) => state === 'pending');
+    if (pendingRequests.length) {
+      this.origin = this.url(await this.configuredUrl(checkout, 'origin'));
+      for (const [pending] of pendingRequests) {
+        await this.requestReleaseBuilds(pending);
+        retried.add(pending);
+      }
+    }
     this.renewMissed = false;
     if (publish.delegate && touchKey(publish.signingKey)) {
       await this.keepDelegate(checkout, asked).catch((e: unknown) => {
@@ -1389,11 +1412,19 @@ export class Upstream {
         this.set({ ...this.st, weeklyKey: { ...this.st.weeklyKey, error: String((e as Error).message ?? e).slice(0, 200) } });
       });
     }
-    if (!asked && !(this.deps.runningMainSettled?.() ?? false)) return undefined;
+    // Main busy (it lands all day, and the runner restarts onto most
+    // landings): without runnerProven that waits for a quiet hour, which
+    // came only at night (none from 29 Nov to 1 Dec 2026). With it, the
+    // newest older commit that's green and whose runner ran here an hour
+    // goes out instead (below).
+    const proven = this.deps.runnerProven;
+    const runnerSettled = asked || (this.deps.runningMainSettled?.() ?? false);
+    if (!runnerSettled && !proven) return undefined;
     const now = this.deps.clock.now();
     const tip = await this.git(checkout, ['rev-parse', 'refs/heads/main']);
     const committed = Number(await this.git(checkout, ['log', '-1', '--format=%ct', tip])) * 1000;
-    if (!asked && now - committed < SETTLE_MS) return undefined;
+    const settled = runnerSettled && (asked || now - committed >= SETTLE_MS);
+    if (!settled && !proven) return undefined;
     // What it tags and signs is read as its ids name it, or not at all.
     const substituted = await this.substitutes(checkout);
     if (substituted) {
@@ -1426,7 +1457,10 @@ export class Upstream {
     // Named as forks take them (RELEASE_NAME): a release/latest isn't one.
     const tags = local.filter((t) => pushed.has(t) && RELEASE_NAME.test(t.slice(TAG_PREFIX.length)));
     this.pushedTags = new Set(tags);
-    if (tags.includes(tag)) return this.hold(undefined);
+    if (tags.includes(tag)) {
+      if (!retried.has(tag)) await this.requestReleaseBuilds(tag);
+      return this.hold(undefined);
+    }
     if (local.includes(tag)) {
       const oid = await this.git(checkout, ['rev-parse', '--verify', '--quiet', `refs/tags/${tag}`]).catch(() => '');
       if (oid && !(await this.dropTag(checkout, tag, oid))) {
@@ -1441,9 +1475,56 @@ export class Upstream {
     // it can take (Codex's and Gemini's reviews).
     // Only main's tip itself, never one behind it (a tag made on another
     // Mac): that would take forks back (Gemini's review).
+    let reissue = false;
     if (last && (await this.isAncestor(checkout, tip, last))) {
       const same = tip === (await this.git(checkout, ['rev-parse', `refs/tags/${last}^{commit}`]).catch(() => ''));
       if (!same || !(await this.lastLapsing(checkout, last, now))) return this.hold(undefined);
+      reissue = true;
+    }
+    if (!settled) {
+      const busy = runnerSettled ? "main's newest commit landed within the hour" : 'the runner restarted onto main within the hour';
+      const held = (why: string) => this.hold({ commit: tip, why: `${busy}, and ${why}`, at: new Date(now).toISOString() });
+      // Main goes up first if tb land's push didn't, as checksSay does
+      // when it has settled: else nothing here gets checks (OpenCode's review).
+      let pushed: string | undefined;
+      try {
+        pushed = await this.pushMain(checkout, tip);
+      } catch (e) {
+        return held(`main couldn't be pushed to GitHub (${String((e as Error).message ?? e).slice(0, 200)})`);
+      }
+      if (pushed && pushed !== JUST_PUSHED) return held(pushed);
+      // The runner restarts many times an hour and each start looks two
+      // minutes in: GitHub's 60 an hour without a token would run out
+      // (Codex's and Gemini's reviews), so at most one look an hour that
+      // asks GitHub, across restarts, and only once a candidate's runner
+      // has run here an hour (OpenCode's review).
+      let throttled = false;
+      const due = () => this.busyLookDue(now) || ((throttled = true), false);
+      let target: string | undefined;
+      let why = 'no commit since the last release is both green on GitHub and one whose runner ran here for an hour';
+      if (reissue) {
+        // A weekly key's lapsing release goes out again (above): its own
+        // commit, if it's still green and its runner ran here an hour.
+        if (!(await proven!(tip))) why = "the last release's runner hasn't run here for an hour, so its weekly key's release can't go out again yet";
+        else if (due()) {
+          const said = await this.checksSay(checkout, tip);
+          if (said) why = said;
+          else target = tip;
+        }
+      } else {
+        target = await this.newestGreen(checkout, tip, last, now, SETTLE_MS, { includeTip: true, proven, due }).catch((e: unknown) => {
+          why = `GitHub's checks couldn't be read (${String((e as Error).message ?? e).slice(0, 200)})`;
+          return undefined;
+        });
+      }
+      if (throttled) return held('GitHub was asked less than an hour ago, so the next look asks again');
+      // Its proof read again: an uncaught error while GitHub answered
+      // takes it back (Codex's review).
+      if (target && !(await proven!(target))) return undefined;
+      if (!target) return held(why);
+      this.deps.log.info("main hasn't settled, so the newest commit that's green and ran here an hour goes out", { tip, commit: target });
+      this.hold(undefined);
+      return this.tagRelease(checkout, target, last, tag, now, asked);
     }
     const why = await this.checksSay(checkout, tip);
     // The tip held by a red check: the newest settled commit since the last
@@ -1451,7 +1532,7 @@ export class Upstream {
     // Not the last release's commit again while main is red: that would trust
     // a tag nobody checked here, and could take today's name from a commit
     // about to go green (Codex's and Gemini's reviews, 25 Nov 2026).
-    const target = !why ? tip : this.lastSaid ? await this.newestGreen(checkout, tip, last, now, asked ? 0 : SETTLE_MS).catch(() => undefined) : undefined;
+    const target = !why ? tip : this.lastSaid ? await this.newestGreen(checkout, tip, last, now, asked ? 0 : SETTLE_MS, { proven: asked ? undefined : proven }).catch(() => undefined) : undefined;
     if (why && !target) {
       this.hold({ commit: tip, why, at: new Date(now).toISOString() });
       return undefined;
@@ -1485,12 +1566,7 @@ export class Upstream {
     // Or the weekly key, when it has time left and the last release has
     // the check that takes it, so forks on that release already do.
     // Mike asking (tb updates publish) doesn't wait: the release key signs.
-    const maybe = await this.weeklyKey(checkout, tip, last, tag, now);
-    if (maybe === 'later' && !asked) {
-      this.hold({ commit: tip, why: "waiting for UTC's day to be today's, so the weekly key can sign it", at: new Date(now).toISOString() });
-      return undefined;
-    }
-    const weekly = maybe === 'later' ? undefined : maybe;
+    const weekly = await this.weeklyKey(checkout, tip, last, now);
     const touch = !weekly && touchKey(publish.signingKey);
     if (touch && !asked && !(await (this.deps.atMac?.() ?? Promise.resolve(false)))) {
       this.hold({ commit: tip, why: 'waiting for you at the Mac to sign it with Touch ID', at: new Date(now).toISOString() });
@@ -1536,26 +1612,80 @@ export class Upstream {
     }
     this.deps.log.info('tagged a release', { tag, commit: tip });
     this.set({ ...this.st, published: { tag, at: new Date(now).toISOString() } });
+    await this.requestReleaseBuilds(tag);
     return tag;
+  }
+
+  // Dispatch only main's reviewed workflow definitions. A tag no longer starts
+  // a job holding signing secrets or a write token. Failed requests retry on
+  // the next hourly look; partial retries are safe (assets are skipped).
+  private async requestReleaseBuilds(tag: string): Promise<void> {
+    if (this.deps.localRemotes && !this.deps.requestReleaseBuilds) return;
+    const repo = repoKey(this.origin ?? "").replace(/^github\.com\//, "");
+    if (repo !== "mikecann/threadbear") return;
+    const file = path.join(this.deps.home, 'release-builds-requested.json');
+    const requested = this.releaseBuildRequests();
+    if (requested[tag] === 'requested') return;
+    requested[tag] = 'pending';
+    atomicWriteFileSync(file, JSON.stringify(requested), 0o600);
+    try {
+      if (this.deps.requestReleaseBuilds)
+        await this.deps.requestReleaseBuilds(repo, tag);
+      else {
+        for (const workflow of ["mac-release.yml"]) {
+          await new Promise<void>((resolve, reject) => {
+            execFile(
+              "gh",
+              [
+                "workflow",
+                "run",
+                workflow,
+                "--repo",
+                repo,
+                "--ref",
+                "main",
+                "-f",
+                `tag=${tag}`,
+              ],
+              { cwd: os.tmpdir(), env: { ...process.env, GH_PROMPT_DISABLED: '1' }, timeout: 30_000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024 },
+              (err) => (err ? reject(err) : resolve()),
+            );
+          });
+        }
+      }
+      requested[tag] = 'requested';
+      atomicWriteFileSync(file, JSON.stringify(Object.fromEntries(Object.entries(requested).slice(-32))), 0o600);
+      this.deps.log.info("requested release builds from main", { tag });
+    } catch (error) {
+      this.deps.log.warn(
+        "release builds could not be requested; retrying next look",
+        { tag, error: String(error).slice(0, 200) },
+      );
+    }
+  }
+
+  private releaseBuildRequests(): Record<string, 'pending' | 'requested'> {
+    try {
+      const raw: unknown = JSON.parse(fs.readFileSync(path.join(this.deps.home, 'release-builds-requested.json'), 'utf8'));
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+      return Object.fromEntries(Object.entries(raw).filter(([tag, state]) => /^release\/\d{4}-\d{2}-\d{2}$/.test(tag) && (state === 'pending' || state === 'requested')).slice(-32)) as Record<string, 'pending' | 'requested'>;
+    } catch { return {}; }
   }
 
   // The weekly key's certificate file to sign with (release-delegate.ts),
   // or undefined to sign with the release key itself.
   // Not for a release whose key files its certificate doesn't vouch for
   // (a key change since it was made): then it's renewed, with a touch.
-  // Nor while this Mac's day isn't UTC's (Perth's first eight hours): forks
-  // take a weekly key's tag only on the UTC day its name says.
-  // 'later' then, when the weekly key could otherwise sign.
-  private async weeklyKey(checkout: string, tip: string, last: string | undefined, tag: string, now: number): Promise<string | 'later' | undefined> {
+  // Its tag is named by UTC's day (tagFor), the day forks check it on.
+  private async weeklyKey(checkout: string, tip: string, last: string | undefined, now: number): Promise<string | undefined> {
     const { publish, home } = this.deps;
     if (!publish?.delegate || !publish.signingKey || !last) return undefined;
-    const utcDay = tag === `${TAG_PREFIX}${new Date(now).toISOString().slice(0, 10)}`;
     const read = (rev: string, file: string) => this.committedFile(checkout, rev, file).catch(() => undefined);
     const [signersAt, revoked, forks] = await Promise.all([read(tip, SIGNERS_FILE), read(tip, REVOKED_FILE), read(`refs/tags/${last}`, 'runner/src/release-keys.ts')]);
     if (signersAt === undefined || revoked === undefined || !forks?.includes(KEYS_EXTENSION)) return undefined;
     const cert = usableCert(home, publish.signingKey, signersAt, revoked);
     if (!cert || cert.validAfter > now || cert.validBefore - now < SIGN_MARGIN_MS) return undefined;
-    return utcDay ? delegatePaths(home).cert : 'later';
+    return delegatePaths(home).cert;
   }
 
   // Renews the weekly key when it's near its end and Mike is at the Mac
@@ -1702,7 +1832,7 @@ Don't run anything yet: the renewal pops up a Touch ID prompt that only works wh
     if (theirs && !(await this.isAncestor(checkout, theirs, tip))) return "main here and GitHub's main have gone different ways";
     await this.git(checkout, ['push', '-q', '--no-recurse-submodules', RECEIVE_PACK, this.origin!, `${tip}:refs/heads/main`], this.remote({ owner: true, timeoutMs: this.fetchTimeoutMs }));
     this.deps.log.info('pushed main for its checks', { commit: tip });
-    return 'just pushed main to GitHub, so its checks have only started';
+    return JUST_PUSHED;
   }
 
   // Why GitHub's checks hold this commit back, or undefined when they
@@ -1759,16 +1889,25 @@ Don't run anything yet: the renewal pops up a Touch ID prompt that only works wh
   // It's the same bar the Xcode 26 lesson set (release/2026-11-04 to -06
   // went out unchecked), only on an older commit. One GitHub request a
   // workflow, as the hourly look's are counted (60 an hour without a token).
-  private async newestGreen(checkout: string, tip: string, last: string | undefined, now: number, settle = SETTLE_MS): Promise<string | undefined> {
+  // With `proven`, only a commit whose runner build ran here for an hour
+  // (runnerProven); with `includeTip`, the tip itself can be the one.
+  private async newestGreen(checkout: string, tip: string, last: string | undefined, now: number, settle = SETTLE_MS, opts: { includeTip?: boolean; proven?: (commit: string) => Promise<boolean>; due?: () => boolean } = {}): Promise<string | undefined> {
     const key = repoKey(this.origin ?? '');
     if (!key.startsWith('github.com/')) return undefined;
     const repo = key.slice('github.com/'.length);
     const line = (await this.git(checkout, ['log', '--first-parent', `--max-count=${GREEN_LOOKBACK}`, '--format=%H %ct', tip, ...(last ? [`^${last}`] : [])]))
       .split('\n')
       .map((l) => l.trim().split(' '))
-      .filter((p): p is [string, string] => p.length === 2 && p[0] !== tip)
+      .filter((p): p is [string, string] => p.length === 2 && (opts.includeTip || p[0] !== tip))
       .filter(([, ct]) => now - Number(ct) * 1000 >= settle);
+    // Only commits whose runner ran here, before any GitHub request.
+    if (opts.proven) {
+      const kept: [string, string][] = [];
+      for (const p of line) if (await opts.proven(p[0])) kept.push(p);
+      line.splice(0, line.length, ...kept);
+    }
     if (!line.length) return undefined;
+    if (opts.due && !opts.due()) return undefined;
     const histories = new Map<string, CiRun[]>();
     const historyOf = async (file: string) => {
       let h = histories.get(file);
@@ -1794,6 +1933,22 @@ Don't run anything yet: the renewal pops up a Touch ID prompt that only works wh
       if (green) return sha;
     }
     return undefined;
+  }
+
+  // Whether a busy main's look (publishNow) may ask GitHub now, noting
+  // when it did in the data folder so a restart doesn't ask again.
+  private busyLookDue(now: number): boolean {
+    const file = path.join(this.deps.home, 'runner', 'release-busy-look.txt');
+    let at = 0;
+    try {
+      at = Number(fs.readFileSync(file, 'utf8').trim()) || 0;
+    } catch {
+      // never looked
+    }
+    if (now >= at && now - at < PUBLISH_INTERVAL_MS - 5 * 60_000) return false;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    atomicWriteFileSync(file, `${now}\n`);
+    return true;
   }
 
   // Says (or stops saying) why today's release is waiting, logging only a
@@ -1925,7 +2080,7 @@ export async function verifiedRelease(checkout: string, home: string, name: stri
 // Whether ssh-keygen finds the signature good for the `git` namespace, by a
 // key in the pinned allowed-signers file (what `git verify-tag` does for an
 // SSH signature, without git choosing the verifier).
-async function sshVerified(signed: SignedTag, signers: string, revoked?: string): Promise<boolean> {
+export async function sshVerified(signed: SignedTag, signers: string, revoked?: string): Promise<boolean> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-release-sig-'));
   try {
     const sig = path.join(dir, 'tag.sig');

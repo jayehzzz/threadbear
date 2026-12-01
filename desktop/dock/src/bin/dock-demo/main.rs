@@ -4,6 +4,8 @@
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
+    clippy::print_stderr,
+    clippy::print_stdout,
     reason = "a demo program, not part of the app"
 )]
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Theme, ThemeMode};

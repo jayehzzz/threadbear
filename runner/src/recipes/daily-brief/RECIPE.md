@@ -17,6 +17,13 @@ threads waiting on me.
 My first version was way too long and I stopped reading it, so this one stays
 short, about fifteen lines at most. It's run every morning since late October.
 
+## What it sets up
+
+- Schedule: Daily at 6:30 (you pick the time during setup)
+- Folder: Local folder for TASK.md and memory.md so briefs don't repeat yesterday
+- Reads: Your calendars, email connectors, waiting threads and chosen news topics
+- Safe: Read-only; changes nothing outside memory.md and pauses whenever you switch it off
+
 ## Example
 
 Title: Daily brief

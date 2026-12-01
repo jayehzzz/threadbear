@@ -66,7 +66,9 @@ pub fn top_starter<'a>(
             return None;
         }
     }
-    top.filter(|s| !s.is_archived())
+    // Quiet coordinators stay folded in Hibernating while threads they started
+    // take their own independent rows in Running or Inbox.
+    top.filter(|s| !s.is_archived() && !s.is_coordinator())
 }
 
 /// Waits on Mike: the Inbox's reasons, less a thread that's just idle there
@@ -859,5 +861,29 @@ mod tests {
         assert_eq!(t.detached, Some(true));
         let t: ThreadSummary = serde_json::from_value(json!({ "id": "a" })).unwrap();
         assert_eq!(t.detached, None);
+    }
+
+    #[test]
+    fn threads_started_by_a_coordinator_stay_independent_rather_than_nesting() {
+        let all = [
+            thread(
+                "coord",
+                json!({ "title": "SF trip coordinator", "coordinatorProjectId": "p_sf", "waitState": "hibernating" }),
+            ),
+            child(
+                "c1",
+                "coord",
+                json!({ "status": "running", "waitState": "working" }),
+            ),
+            child(
+                "c2",
+                "coord",
+                json!({ "needsYou": true, "waitState": "needsYou" }),
+            ),
+        ];
+        let n = build(&all);
+        assert!(n.group("coord").is_none());
+        assert!(!n.is_nested("c1"));
+        assert!(!n.is_nested("c2"));
     }
 }

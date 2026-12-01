@@ -36,7 +36,7 @@ export function codeOfUnhashedPatch(file: string, from: string, now: number, max
   const key = `${file}\0${from}`;
   const hit = scans.get(key);
   if (hit && now - hit.at < Math.max(SCAN_TTL_MS, maxAgeMs) && hit.h.looked.same()) return hit;
-  const h = patchHash(file);
+  const h = patchHash(file, { unhashed: true });
   const files = new Set<string>();
   const add = (f: string) => files.add(canonicalPath(f).toLowerCase());
   // Code it can't follow: any edit might be what it runs.

@@ -16,9 +16,17 @@ tweak of the first.
 
 With this on, agents show me about three rough options that go in really
 different directions, say which they'd pick and why, and only polish the one I
-choose. When it's something to look at, they open it in Threadbear's
-comparison window so I can flip between them. When the path's already clear,
-like a bug fix, they just get on with it.
+choose. When the current stack is fighting the problem, they also run a quick
+fresh-context check (without the implementation files) so at least one option
+can rethink the foundation instead of patching around the same ceiling. When
+it's something to look at, they open it in Threadbear's comparison window so I
+can flip between them. When the path's already clear, like a bug fix, they just
+get on with it.
+
+## What it sets up
+
+- Habit: Adds one short instruction to every thread (Claude and Codex alike) while switched on
+- Safe: Creates no schedules or files and never edits your CLAUDE.md or AGENTS.md; switch off to stop at once
 
 ## Example
 
@@ -61,4 +69,4 @@ Options: Thanks
 
 ## Habit
 
-When the user is exploring something new (a design, a feature, a name, an approach to a problem), don't hand them one answer. Show about three options that really differ in direction, not three tweaks of one idea. Keep them cheap: rough mockups, quick sketches, a few lines each. When they're things to look at (mockups, designs, images), put them in front of the user with show_options rather than in your reply. Say which one you'd pick and why, but still show the rest, and polish only the one they choose. Skip this when the path is already clear: a bug fix, something they've spelled out, or the next step on a direction they've already chosen.
+When the user is exploring something new (a design, feature, name, or approach), show about three rough options that truly differ in direction, say which you'd pick and why, and polish only the one they choose. Put visual options in show_options. If your diagnosis hits a limit of the current stack or piles on workarounds, send a quick fresh-context sub-agent (no file reads) ONLY the user's goal and your 1-paragraph diagnosis, asking it to either say KEEP CURRENT LAYER or propose one realistic foundation shift; include it if it holds up, and never invent a rewrite when the current layer fits. Skip options when the path is clear (a bug fix, a concrete spec, or the next step on a chosen direction).

@@ -23,7 +23,7 @@ import path from 'node:path';
 import { followOptions } from './module-scan.ts';
 import type { PermissionMode } from './protocol.ts';
 import { untrustedGitSync } from './safe-git.ts';
-import { dirKey, looksRunnable, reachOf, reachOfCommand, Reads, trustedProgramDirs } from './script-trust.ts';
+import { dirKey, hashFileCached, inspectPathEntry, isStandardRuntimeBinary, looksRunnable, reachOf, reachOfCommand, Reads, trustedProgramDirs } from './script-trust.ts';
 import { allowCommand } from './shell-allowlist.ts';
 import { IS_WINDOWS, realPath } from './platform.ts';
 
@@ -131,6 +131,9 @@ export type ClaudeCommands = {
   files: string[];
   // Files the commands reach, inside the repo (absolute), hashed too.
   named: string[];
+  // User-owned PATH executables resolved by commands/hooks (outside standard
+  // runtime binaries), hashed and guarded against Ask/Auto edits (Codex #5).
+  bins?: string[];
   hash: string;
   // Each of those files by the hash of the bytes the hash was made from,
   // so an agent's edit can be matched to exactly what it wrote.
@@ -220,8 +223,14 @@ function commandsOf(cwd: string, home: string, opts: ClaudeOptions, findMarkdown
   incomplete ??= follow.problem;
   // Relative to the folder, so a worktree and its main checkout agree.
   const real = realpath(dir);
-  const lines = follow.files
-    .map((f) => {
+  // Compiled standard JS runtimes in well-known runtime install folders
+  // (isStandardRuntimeBinary) aren't hashed into Claude's trust digest so
+  // existing hook hashes stay stable and trustClaudeEdit still recognises
+  // repo-only edits; any other user-owned executable (including shell script
+  // wrappers or `~/.local/bin/node`, Codex #6) IS hashed and guarded.
+  const bins = follow.resolvedBins.filter((f) => !isStandardRuntimeBinary(f, home));
+  const lines = [
+    ...follow.files.map((f) => {
       const h = sha256(readOr(f));
       shas[shown(f, real, dir)] ??= h;
       // A path with a space, a newline, a quote or a backslash in it goes
@@ -229,8 +238,12 @@ function commandsOf(cwd: string, home: string, opts: ClaudeOptions, findMarkdown
       // each line still reads only one way; plain ones as they always did.
       const rel = path.relative(real, f);
       return `${/^[^\s"\\]+$/.test(rel) ? rel : JSON.stringify(rel)} ${h}`;
-    })
-    .sort();
+    }),
+    ...bins.map((f) => {
+      const h = hashFileCached(f) ?? 'missing';
+      return `bin:${/^[^\s"\\]+$/.test(f) ? f : JSON.stringify(f)} ${h}`;
+    }),
+  ].sort();
   // Joined with newlines, and still only one way to read it: stableJson
   // escapes every newline, and each line is a path with no space or
   // newline (or one as JSON), a space and 64 hex. (Patch trust's version 2
@@ -242,6 +255,7 @@ function commandsOf(cwd: string, home: string, opts: ClaudeOptions, findMarkdown
   return {
     files,
     named: follow.files.map((f) => shown(f, real, dir)),
+    ...(bins.length ? { bins } : {}),
     hash,
     read: shas,
     ...(words.length ? { grants: words } : {}),
@@ -572,7 +586,7 @@ export function frontmatter(text: string): string | undefined {
 // (`python -m x`, a command in a variable), or names a folder in an
 // environment variable (`PATH=./bin`): a stored hash can't vouch for what
 // that would run.
-function reachedFiles(parts: Record<string, unknown>, dir: string, sources: string[]): { files: string[]; problem?: string } {
+function reachedFiles(parts: Record<string, unknown>, dir: string, sources: string[]): { files: string[]; resolvedBins: string[]; problem?: string } {
   const reads = new Reads();
   const base = followOptions(dir, reads);
   // The repo's top bounds what's the repo's to change, and so hashed. An
@@ -599,20 +613,23 @@ function reachedFiles(parts: Record<string, unknown>, dir: string, sources: stri
   const opts = { ...base, top, resolveImport, strict: true };
   const real = opts.folder;
   const out = new Set<string>();
+  const resolvedBins = new Set<string>();
   const vars = { CLAUDE_PROJECT_DIR: real };
-  const take = (files: string[], why?: string, label?: string) => {
+  const take = (files: string[], why?: string, label?: string, bins?: string[]) => {
     for (const f of files) if (isInside(f, opts.top)) out.add(f);
+    for (const b of bins ?? []) resolvedBins.add(b);
     if (why) problem ??= `${label ? `${label} ` : ''}${why}`;
   };
   // Each held to the short list of shell (shell-allowlist.ts), as a live
   // patch command is, and followed by the pattern follower too for the
   // files it reaches: both must pass.
-  const command = (cmd: string, label: string) => {
+  const command = (cmd: string, label: string, searchPath?: string) => {
     const shown = `\`${cmd.length > 120 ? `${cmd.slice(0, 120)}...` : cmd}\``;
-    const a = allowCommand(cmd, label, opts, vars);
-    const r = reachOfCommand(cmd, label, opts, vars);
+    const callOpts = searchPath !== undefined ? { ...opts, searchPath } : opts;
+    const a = allowCommand(cmd, label, callOpts, vars);
+    const r = reachOfCommand(cmd, label, callOpts, vars);
     const why = a.problem ?? r.problem;
-    take([...a.files, ...r.files], why && (why.startsWith(label) ? `${label} (${shown})${why.slice(label.length)}` : `${label} (${shown}) ${why}`));
+    take([...a.files, ...r.files], why && (why.startsWith(label) ? `${label} (${shown})${why.slice(label.length)}` : `${label} (${shown}) ${why}`), undefined, r.resolvedBins);
   };
   const word = (raw: string, inEnv: boolean) => {
     if (!raw || raw.startsWith('~')) return;
@@ -643,7 +660,7 @@ function reachedFiles(parts: Record<string, unknown>, dir: string, sources: stri
     if (looksRunnable(t)) {
       // By the path as named, as a shell's $0 is (script-trust.ts).
       const r = reachOf(target, opts);
-      take(r.files, r.problem, path.relative(real, t));
+      take(r.files, r.problem, path.relative(real, t), r.resolvedBins);
     }
   };
   const words = (s: string, inEnv: boolean) => {
@@ -671,10 +688,28 @@ function reachedFiles(parts: Record<string, unknown>, dir: string, sources: stri
   // any case (Path) and the list is split by `;`.
   const envPath = (name: string | undefined, value: string, rel: string) => {
     if (name === undefined || (IS_WINDOWS ? name.toUpperCase() : name) !== 'PATH') return;
-    const dirs = trustedProgramDirs(os.homedir(), opts.top);
-    const odd = value.split(path.delimiter).find((e) => !path.isAbsolute(e) || !dirs.has(dirKey(e)));
-    if (odd !== undefined) problem ??= `${rel} puts \`${odd || 'the current folder'}\` on PATH, which isn't a folder programs are installed in (the system's, Homebrew's, ~/.local/bin and the like), so a hook's program could be slipped in there.`;
+    const home = os.homedir();
+    const dirs = trustedProgramDirs(home, opts.top);
+    for (const e of value.split(path.delimiter)) {
+      const check = inspectPathEntry(e, { home, top: opts.top, strict: true });
+      if (!check.ok || !dirs.has(dirKey(check.dir))) {
+        problem ??= `${rel} puts \`${e || 'the current folder'}\` on PATH, which isn't a folder programs are installed in (the system's, Homebrew's, ~/.local/bin and the like), so a hook's program could be slipped in there.`;
+        return;
+      }
+    }
   };
+  // Claude merges `env` across `.claude/settings.json` and
+  // `.claude/settings.local.json` (later wins), so compute the merged PATH
+  // first and apply it to hooks and commands in every settings/frontmatter
+  // source (Codex review #4).
+  let mergedEnvPath: string | undefined;
+  for (const rel of SETTINGS_FILES) {
+    const part = parts[rel];
+    if (!isObject(part) || !isObject(part.env)) continue;
+    for (const [k, v] of Object.entries(part.env)) {
+      if (typeof v === 'string' && (IS_WINDOWS ? k.toUpperCase() : k) === 'PATH') mergedEnvPath = v;
+    }
+  }
   for (const [rel, part] of Object.entries(parts)) {
     if (!isObject(part)) continue;
     // Every string, for the files it names.
@@ -689,10 +724,10 @@ function reachedFiles(parts: Record<string, unknown>, dir: string, sources: stri
     walkStrings(part, (s, keys) => {
       const key = keys[keys.length - 1];
       const top = keys[0];
-      if (key === 'command' && keys.includes('hooks')) command(s, `A hook in ${rel}`);
-      else if (key === 'command' && (top === 'statusLine' || top === 'subagentStatusLine' || top === 'fileSuggestion')) command(s, `${top} in ${rel}`);
-      else if (keys.length === 1 && COMMAND_KEYS.includes(top as (typeof COMMAND_KEYS)[number]) && top.match(/Helper|Export|Refresh/)) command(s, `${top} in ${rel}`);
-      else if (key === 'headersHelper') command(s, `A headersHelper in ${rel}`);
+      if (key === 'command' && keys.includes('hooks')) command(s, `A hook in ${rel}`, mergedEnvPath);
+      else if (key === 'command' && (top === 'statusLine' || top === 'subagentStatusLine' || top === 'fileSuggestion')) command(s, `${top} in ${rel}`, mergedEnvPath);
+      else if (keys.length === 1 && COMMAND_KEYS.includes(top as (typeof COMMAND_KEYS)[number]) && top.match(/Helper|Export|Refresh/)) command(s, `${top} in ${rel}`, mergedEnvPath);
+      else if (key === 'headersHelper') command(s, `A headersHelper in ${rel}`, mergedEnvPath);
     });
     if (isObject(part.mcpServers)) {
       for (const [name, s] of Object.entries(part.mcpServers)) {
@@ -701,7 +736,13 @@ function reachedFiles(parts: Record<string, unknown>, dir: string, sources: stri
         // Its files are followed from the folder; one that starts somewhere
         // else would load others of the same names.
         if (s.cwd !== undefined) problem ??= `MCP server ${name} in ${rel} sets its own cwd, so Threadbear can't tell which files its command and args name.`;
-        command([s.command, ...args].map(shellQuote).join(' '), `MCP server ${name} in ${rel}`);
+        let serverPath = mergedEnvPath;
+        if (isObject(s.env)) {
+          for (const [k, v] of Object.entries(s.env)) {
+            if (typeof v === 'string' && (IS_WINDOWS ? k.toUpperCase() : k) === 'PATH') serverPath = v;
+          }
+        }
+        command([s.command, ...args].map(shellQuote).join(' '), `MCP server ${name} in ${rel}`, serverPath);
       }
     }
     if (isObject(part.frontmatter)) {
@@ -709,17 +750,21 @@ function reachedFiles(parts: Record<string, unknown>, dir: string, sources: stri
         const name = key.toLowerCase().replace(/[-_]/g, '');
         if (typeof block !== 'string' || !FRONTMATTER_RUNS.has(name)) continue;
         // An MCP server's command runs with its args, not through a shell.
-        const cmds = name === 'mcpservers' ? yamlServers(block) : yamlCommands(block);
-        if (name === 'mcpservers' && /^\s*cwd\s*:/m.test(block)) problem ??= `${rel} has an MCP server that sets its own cwd, so Threadbear can't tell which files its command and args name.`;
-        if (!cmds) problem ??= `${rel} has ${key} whose commands Threadbear can't read: write each as \`command: ...\` on its own line${name === 'mcpservers' ? ', and its args as a plain list' : ''}.`;
-        for (const c of cmds ?? []) command(c, `A ${key} command in ${rel}`);
-        // An MCP server's env, as a settings file's.
         if (name === 'mcpservers') {
+          const servers = yamlServers(block);
+          if (/^\s*cwd\s*:/m.test(block)) problem ??= `${rel} has an MCP server that sets its own cwd, so Threadbear can't tell which files its command and args name.`;
+          if (!servers) problem ??= `${rel} has ${key} whose commands Threadbear can't read: write each as \`command: ...\` on its own line, and its args as a plain list.`;
           for (const [k, v] of yamlEnvBlocks(block)) {
             words(v, true);
             envPath(k, v, rel);
             if (STARTUP_VARS.has(k) && !path.isAbsolute(v.replace(/\$\{?CLAUDE_PROJECT_DIR\}?/g, real))) problem ??= `${rel} sets ${k} to \`${v}\`, a file a shell reads from wherever it starts, so Threadbear can't tell which one it is.`;
           }
+          // Pair each MCP server with its own env.PATH (Codex R2 #6).
+          for (const s of servers ?? []) command(s.command, `A ${key} command in ${rel}`, s.envPath ?? mergedEnvPath);
+        } else {
+          const cmds = yamlCommands(block);
+          if (!cmds) problem ??= `${rel} has ${key} whose commands Threadbear can't read: write each as \`command: ...\` on its own line.`;
+          for (const c of cmds ?? []) command(c, `A ${key} command in ${rel}`, mergedEnvPath);
         }
       }
     }
@@ -732,9 +777,9 @@ function reachedFiles(parts: Record<string, unknown>, dir: string, sources: stri
         ? `${rel} has frontmatter Threadbear can't read key by key (a flow mapping, a quoted key, an anchor or alias). Write it as plain YAML, one key to a line.`
         : `${rel} isn't plain JSON, so Threadbear can't tell what it would run.`;
     }
-    if (out.size > MAX_NAMED) return { files: [...out], problem: `its commands reach more than ${MAX_NAMED} files, more than Threadbear hashes.` };
+    if (out.size > MAX_NAMED) return { files: [...out], resolvedBins: [...resolvedBins], problem: `its commands reach more than ${MAX_NAMED} files, more than Threadbear hashes.` };
   }
-  return { files: [...out].sort(), ...(problem ? { problem } : {}) };
+  return { files: [...out].sort(), resolvedBins: [...resolvedBins].sort(), ...(problem ? { problem } : {}) };
 }
 
 // The `command:` values in a frontmatter block (hooks, or an agent's MCP
@@ -854,7 +899,7 @@ function yamlCommands(block: string): string[] | undefined {
 // `command:` with the `args:` beside it (a one-line `[a, b]` list or `- a`
 // lines), as a shell would be handed them. Undefined when either can't be
 // read line by line.
-function yamlServers(block: string): string[] | undefined {
+function yamlServers(block: string): { command: string; envPath?: string }[] | undefined {
   const cmds = yamlCommands(block);
   if (!cmds) return undefined;
   const lines = block.split(/\r?\n/);
@@ -865,7 +910,7 @@ function yamlServers(block: string): string[] | undefined {
     const m = /^(\s*-[ \t]+)/.exec(l);
     return m ? m[1].length : indent(l);
   };
-  const out: string[] = [];
+  const out: { command: string; envPath?: string }[] = [];
   let n = 0;
   for (let i = 0; i < lines.length; i++) {
     if (!/^\s*(?:-\s+)?command[ \t]*:/.test(lines[i])) continue;
@@ -884,7 +929,11 @@ function yamlServers(block: string): string[] | undefined {
     let last = i;
     for (let j = i + 1; j < lines.length; j++) {
       const l = lines[j];
-      if (l.trim() === '' || indent(l) > col) continue;
+      if (l.trim() === '') continue;
+      if (indent(l) > col) {
+        last = j;
+        continue;
+      }
       if (keyCol(l) !== col || item(l)) break;
       last = j;
     }
@@ -907,7 +956,11 @@ function yamlServers(block: string): string[] | undefined {
         }
       } else return undefined;
     }
-    out.push([cmds[n++], ...args].map(shellQuote).join(' '));
+    let envPath: string | undefined;
+    for (const [ek, ev] of yamlEnvBlocks(lines.slice(first, last + 1).join('\n'))) {
+      if ((IS_WINDOWS ? ek.toUpperCase() : ek) === 'PATH') envPath = ev;
+    }
+    out.push({ command: [cmds[n++], ...args].map(shellQuote).join(' '), ...(envPath !== undefined ? { envPath } : {}) });
   }
   return out;
 }
@@ -917,10 +970,11 @@ function yamlEnvBlocks(block: string): [string, string][] {
   const lines = block.split(/\r?\n/);
   const out: [string, string][] = [];
   for (let i = 0; i < lines.length; i++) {
-    const m = /^(\s*)env[ \t]*:(.*)$/.exec(lines[i]);
+    const m = /^(\s*(?:-[ \t]+)?)env[ \t]*:(.*)$/.exec(lines[i]);
     if (!m) continue;
+    const baseIndent = m[1].length;
     if (m[2].trim()) out.push(['', m[2].trim()]);
-    for (let j = i + 1; j < lines.length && (lines[j].trim() === '' || lines[j].search(/\S/) > m[1].length); j++) {
+    for (let j = i + 1; j < lines.length && (lines[j].trim() === '' || lines[j].search(/\S/) > baseIndent); j++) {
       const kv = /^\s*([\w.-]+)[ \t]*:[ \t]*(.*)$/.exec(lines[j]);
       if (kv) out.push([kv[1], kv[2].trim().replace(/^"([^"\\]*)"$|^'([^']*)'$/, '$1$2')]);
       else if (lines[j].trim()) out.push(['', lines[j].trim()]);
@@ -1134,6 +1188,8 @@ function readOr(file: string): Buffer {
   }
 }
 
+const nativeCreateHash = crypto.createHash;
+
 function sha256(data: Buffer): string {
-  return crypto.createHash('sha256').update(data).digest('hex');
+  return nativeCreateHash('sha256').update(data).digest('hex');
 }

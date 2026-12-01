@@ -177,7 +177,7 @@ these strings, written from it. Its one state runners don't see is
   `schedules.list`); and `git.bundle` with `git.json`. Sealed to `key` as
   secrets are (X25519, HKDF-SHA256 with info `threadbear move v1
   <moveId>`, AES-256-GCM), then cut into 9 MB chunks, uploaded as any
-  runner file. Over 100 MB sealed, S fails the move saying what's big.
+  runner file. Over 100 MB sealed, S fails the move saying what's big. The destination also counts actual downloaded bytes, independently of source metadata. It receives and authenticates one move at a time through private disk staging, then streams gzip with limits of 128 MB expanded, 64 MB per file, 4,096 files and 8,192 folders. Git limits charge incoming changes against the destination’s independently read current commit, so existing large repositories still move. Full traversal remains bounded, including empty directories. Disk space and file slots are checked before writing; staging is removed on failure.
   A runner key's chunk (`moveChunkUrl`, then `/runner/upload`) is stored
   only while the move is `packing` and the key is S's, is charged to S's
   stored bytes like a picture (with 120 MB of room on top of its 150 MB,
@@ -220,7 +220,7 @@ these strings, written from it. Its one state runners don't see is
   new folder it picks (T's plan above).
 - **The switch.** `moves:moveClaim` is the one mutation where the thread
   changes hands. It sets the thread row's `runnerId` to T (clearing any
-  card on it), hands T its Pocket cards on the thread and its share link,
+  card on it), hands T its share link,
   deletes S's sidebar row (`threadIndex`) for it, and moves its mirrored
   rows (messages, tool bodies, pictures, and the stored files they name) to
   T in runs of their own, so the thread's history stays on the phone and
@@ -370,9 +370,9 @@ the mirror back as state. The Mac app doesn't use it.
   `working?` (the first unfinished background task's description),
   `pendingApproval?` (below), `earliestSeq?` (Messages, below), `share?` (see Sharing; API 8),
   `asks?` and `asksSeq?` (the open card, below; API 14), `next?` (below; API 14),
-  `links?: { title, url, icon? }[]` (API 28: the thread's url actions,
+  `links?: { title, url, icon? }[]` (API 28: active threads' url actions,
   past their `when`, with only an SF Symbol `icon`, so the phone shows
-  them and opens them itself) and `view` (`inbox`, `hibernating` or `den`,
+  them and opens them itself; omitted on archived threads) and `view` (`inbox`, `hibernating` or `den`,
   worked out the way the app's lists are). Nothing else from
   `ThreadSummary`: no `lastSeq`, context, panels, other actions, hooks or
   sub-agents, and never a tool result, diff or image (full sync, below, keeps those
@@ -384,8 +384,10 @@ the mirror back as state. The Mac app doesn't use it.
   that changes first. A `thread.deleted` removes the row and its messages.
   What's been written is remembered between starts as hashes
   (`sync-sent.json` in the data folder), so a start writes only what changed
-  (comparing 20 seconds in, once patch links have loaded);
-  every 3 days, with no such file, or when `sync:heartbeat` answers
+  (comparing 20 seconds in, once active threads' patch links have loaded;
+  archived threads store their field shape with the hash and project onto it
+  on upgrade so releases adding a thread field never rewrite the den);
+  every 14 days, with no such file, or when `sync:heartbeat` answers
   `firstSeen`, it writes everything and prunes (keeping the threads still
   finishing on the release that handed over). A start from the file
   removes, once it has settled, the rows the file has for threads that
@@ -414,7 +416,7 @@ the mirror back as state. The Mac app doesn't use it.
 - **Messages.** Each persisted `user.message` and `assistant.text` goes
   up as a `messages` row (`threadId, seq, role, text, origin?, at`), text
   cut at 8,000 characters with a note; never a delta, with one row per tool
-  call (`role: "tool"`, one line), and one per `system.note` with `login` or `savedMessage`,
+  call (`role: "tool"`, one line), and one per `system.note` with `login`, `folder`, `savedMessage`, or `boxLost`,
   or that is a move to or from Hibernating or the archive (`isPlaceNote` in
   runner/src/place-notes.ts, the Mac's `is_place_note` list)
   (`role: "note"`, since backend API 78: a thread on another runner changed
@@ -424,7 +426,7 @@ the mirror back as state. The Mac app doesn't use it.
   which plays them as `system.note` again. `phone:messages` gives them to an
   app that asks the same way (API 79: the iPhone app and the website draw
   them as the Mac does; one built before can't read the role). `phone:thread`,
-  the phone's search and the shared page leave them out: a note names logins. A note a
+  the phone's search and the shared page leave them out: a note names logins or folders. A note a
   backend from before 78 couldn't take waits on the runner and goes up once
   it can. No other note goes up. The mirror keeps every one, and each
   thread's whole history goes up once per deployment. A start sends what's
@@ -546,7 +548,7 @@ the mirror back as state. The Mac app doesn't use it.
   it through the same methods the app's RPCs use (one about a thread a
   draining runner still has goes to that runner, as the app's would),
   then finishes it with
-  the outcome and, for a `create` or `quickAsk`, the new thread's id
+  the outcome and, for a `create`, the new thread's id
   (from API 85 a finish changes only a taken command, so a repeated or
   late one can't change how it ended, and a command taken 3 hours ago with
   no finish shows as `failed`, "Its runner never said how it went.", which
@@ -572,26 +574,7 @@ the mirror back as state. The Mac app doesn't use it.
   of `{ snooze: { until?, untilRestart? } }`, `{ wake }`, `{ archive, verdict? }` (`verdict` from API 42),
   `{ unarchive }`, `{ markSeen }`, `{ title }` or `{ star: boolean }` (API 27); `respond` is
   `approvals.respond`'s decision, message and answers; `page` is
-  `{ beforeSeq }` (above). `quickAsk` (backend API 10) is
-  `{ question, answer, sources: { title, url }[], askedAt }`: a quick
-  ask the phone already answered out loud (from Agent Archive's
-  `/api/quick/ask`, straight over Tailscale), kept as a thread so Mike
-  can carry on in it. The runner makes a thread as a `create` with no
-  `cwd` would (the default folder, never a worktree, the login and model
-  a new thread gets) but runs no turn: it writes the question as a
-  `user.message` with `origin: "phone"`, `turn.started`, the answer as an
-  `assistant.text` (the sources after it as markdown links), a
-  `system.note` "Answered by Ask from Agent Archive" and a
-  `turn.completed` (`completed`, `needs: "nothing"`), all under one
-  `turnId`, and marks it seen, since Mike has heard it. The title comes
-  from the question, then a model title with the answer as the reply.
-  A spoken follow-up wants a quick reply, so the thread is set to Haiku when
-  the runner has a Claude login, else GPT-6-Luna at low effort with a Codex
-  login, else the account's default.
-  The first message sent to it starts a fresh session with a handoff
-  note saying the thread began as a quick ask that a fast model answered
-  (see `threads.update` for the note). Like `create`, it finishes with
-  the new thread's id. `interrupt` (API 44)
+  `{ beforeSeq }` (above). `interrupt` (API 44)
   stops the thread's turn, and `call` (API 44) runs one allow-listed method
   and finishes with its answer as `result`; both come only from the main
   Mac's runner (Other runners' threads through the backend). A failed command

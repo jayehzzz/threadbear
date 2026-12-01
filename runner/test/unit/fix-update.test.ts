@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { nullLogger } from '../../src/log.ts';
 import { REPORT_WAIT_MS, RemoteUpdateFixer, reportedOnDisk, UpdateFixer, type UpdateFailure } from '../../src/fix-update.ts';
 

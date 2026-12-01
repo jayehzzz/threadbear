@@ -7,6 +7,7 @@ import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
 import { paths } from './config.ts';
 import type { WorktreeRecord } from './worktrees.ts';
 import type { LateChecks, WakeWhen } from './wake-when.ts';
+import type { RuleAsk } from './rule-cards.ts';
 
 // Review by another lab's ledger as the runner keeps it: what goes on the
 // card (LabReviewLedger), plus where it is. delivered: the latest round's
@@ -16,7 +17,7 @@ export type LabLedger = LabReviewLedger & { delivered?: number; answered?: numbe
 // A reviewer's verdict: its findings, none when nothing holds up.
 export type ReviewVerdict = { findings: Pick<ReviewFinding, 'severity' | 'claim' | 'where' | 'case'>[] };
 
-export type QueuedSend = { helperRunId?: string; beforeMessage?: true; retryAfterInterrupt?: true; preserveSchedule?: boolean; scheduledSince?: number; turnId: string; text: string; images: ImageRef[]; origin?: MessageOrigin; wakeReason?: string; scheduleId?: string; reviewId?: string; reviewResponse?: ReviewDraft; answers?: AskAnswer[]; editOf?: number; ceiling?: PermissionMode; seq?: number };
+export type QueuedSend = { helperRunId?: string; beforeMessage?: true; retryAfterInterrupt?: true; preserveSchedule?: boolean; scheduledSince?: number; waitForRoom?: 'reset' | 'message'; turnId: string; text: string; images: ImageRef[]; videos?: ImageRef[]; origin?: MessageOrigin; wakeReason?: string; scheduleId?: string; reviewId?: string; reviewResponse?: ReviewDraft; answers?: AskAnswer[]; editOf?: number; ceiling?: PermissionMode; seq?: number };
 
 // What thread.json holds: the public summary fields plus a few internal ones.
 // A report held for a thread from one it started (runner/nested.ts).
@@ -61,9 +62,9 @@ export function cleanPresses(raw: unknown): PressNote[] | undefined {
 // then `queue: {}`, stopped the runner at every start (security review and
 // Muse's review of the fix, 11 Nov 2026, finding 96). True if it changed.
 const OBJECT_LISTS = ['heldReports', 'heldMail', 'waitingOn', 'reviews', 'buttons', 'subagents', 'projects', 'rewinds', 'queue', 'messageRecoveries'];
-const STRING_LISTS = ['reviewDeliveries', 'allowRules', 'pendingApprovals', 'projectsLeft', 'projectsTold'];
+const STRING_LISTS = ['reviewDeliveries', 'allowRules', 'pendingApprovals', 'projectsLeft', 'projectsTold', 'vaultTold', 'vaultViews', 'ruleNews'];
 const NUMBER_LISTS = ['interruptedMessages', 'withheldSeqs'];
-const OBJECTS = ['wakeCeiling', 'needs', 'looseEnds', 'stoppedWork', 'stoppedMidTurn', 'highlights', 'worktree', 'handoff', 'moved', 'startedBy', 'labReview', 'labReviewOwed', 'reviewVerdict', 'finished', 'lateChecks', 'wakeNews'];
+const OBJECTS = ['wakeCeiling', 'needs', 'looseEnds', 'stoppedWork', 'stoppedMidTurn', 'highlights', 'worktree', 'handoff', 'moved', 'startedBy', 'labReview', 'labReviewOwed', 'reviewVerdict', 'finished', 'lateChecks', 'wakeNews', 'ruleAsks'];
 const NESTED: [string, string, 'object' | 'string' | 'number'][] = [
   ['needs', 'asks', 'object'],
   ['needs', 'ticked', 'number'],
@@ -78,6 +79,7 @@ const NESTED: [string, string, 'object' | 'string' | 'number'][] = [
   ['labReview', 'findings', 'object'],
   ['labReview', 'panel', 'object'],
   ['reviewVerdict', 'findings', 'object'],
+  ['ruleAsks', 'items', 'object'],
 ];
 // The longest a wake's line for the agent is (wake-when.ts, lateNews: the
 // agent's words, 300 at most, a topic of 80 and a few sentences).
@@ -90,6 +92,7 @@ function listOf(v: unknown, kind: 'object' | 'string' | 'number'): unknown[] | u
 export function normaliseRecord(rec: Record<string, unknown>, trackChanged = true): boolean {
   const before = trackChanged ? JSON.stringify(rec) : undefined;
   if (!rec.model || (rec.explicitModel !== 'pickerId' && rec.explicitModel !== 'modelId' && rec.explicitModel !== 'unresolved')) delete rec.explicitModel;
+  if (rec.modelFallback !== true || !rec.poolId) delete rec.modelFallback;
   for (const k of OBJECTS) if (rec[k] !== undefined && !isObject(rec[k])) delete rec[k];
   for (const [k, kind] of [...OBJECT_LISTS.map((k) => [k, 'object'] as const), ...STRING_LISTS.map((k) => [k, 'string'] as const), ...NUMBER_LISTS.map((k) => [k, 'number'] as const)]) {
     if (rec[k] === undefined) continue;
@@ -123,6 +126,13 @@ export function normaliseRecord(rec: Record<string, unknown>, trackChanged = tru
   // looseEnds is drawn from its ends; one without them is no check. The
   // Highlights need both their lists, so without either they start again.
   if (isObject(rec.looseEnds) && !Array.isArray(rec.looseEnds.ends)) delete rec.looseEnds;
+  // Rule asks are read by their card's seq, each by its index, proposal and words.
+  if (isObject(rec.ruleAsks)) {
+    // Each is signed and checked against the signed proposal before Add does anything (rule-cards.ts).
+    const items = Array.isArray(rec.ruleAsks.items) ? rec.ruleAsks.items.filter((h: Record<string, unknown>) => Number.isInteger(h.index) && typeof h.id === 'string' && typeof h.question === 'string' && typeof h.rel === 'string' && typeof h.where === 'string' && Array.isArray(h.lines) && h.lines.every((l) => typeof l === 'string') && (h.more === undefined || Number.isInteger(h.more)) && (h.project === undefined || (isObject(h.project) && typeof h.project.id === 'string' && typeof h.project.title === 'string' && (h.project.folder === undefined || typeof h.project.folder === 'string'))) && (h.sig === undefined || typeof h.sig === 'string')) : [];
+    if (typeof rec.ruleAsks.seq !== 'number' || !items.length) delete rec.ruleAsks;
+    else rec.ruleAsks.items = items;
+  }
   // A lab review's ledger is read as its rounds and findings.
   if (isObject(rec.labReview) && !(typeof rec.labReview.rounds === 'number' && Array.isArray(rec.labReview.findings))) delete rec.labReview;
   if (isObject(rec.highlights) && !(Array.isArray(rec.highlights.items) && Array.isArray(rec.highlights.edited))) delete rec.highlights;
@@ -174,6 +184,10 @@ export type ThreadRecord = {
   // The turn that stopped at its login's limit, until the next turn
   // starts, so turning carryOnAtReset back on knows it's still stuck there.
   limitHitTurn?: string;
+  // When that limit explicitly named Claude's 5-hour window, kept alongside
+  // limitHitTurn so rebuilding a pinned thread's wait (setCarryOnAtReset,
+  // endWait) still waits on the 5-hour reset rather than a tighter weekly one.
+  limitHitKind?: 'five_hour';
   // A turn failed because the API couldn't be reached (errorKind network):
   // the thread carries on by itself once a probe reaches it again
   // (Runner.onNetworkLost). `since` is when the line first went, `tries`
@@ -205,6 +219,10 @@ export type ThreadRecord = {
   // The requested model survived validation. Defaults and older records
   // that didn't save its origin keep the usual pool spillover.
   explicitModel?: 'pickerId' | 'modelId' | 'unresolved';
+  // The schedule accepts other models in its pool, including after a switch.
+  modelFallback?: true;
+  // Authority the new-thread schedule had when it queued its first prompt.
+  scheduleStartCeiling?: PermissionMode;
   effort?: EffortLevel;
   modelInUse?: string; // full id the CLI ran the last turn on
   effortInUse?: EffortLevel; // the level the CLI reported for the last turn
@@ -368,9 +386,7 @@ export type ThreadRecord = {
   // rebuilt; the next turn starts a new native session with a note.
   // lost: the session to resume couldn't be found (never saved; only set
   // while the fresh session's first message is put together).
-  // quickAsk: the thread began as a quick ask from the phone (Runner.quickAsk),
-  // answered by a fast model rather than a session of its own.
-  handoff?: { fromCwd: string; fromAccountId: string; rebuilt?: boolean; lost?: boolean; quickAsk?: boolean };
+  handoff?: { fromCwd: string; fromAccountId: string; rebuilt?: boolean; lost?: boolean };
   copied?: true; // a copy of a real thread on a dev runner's --clone-real data: never runs (real-copy.ts)
   sample?: true; // one of the tour's sample threads (Runner.samples): made up, never sent to
   allowRules?: string[]; // "Always allow" rules, in the CLI's syntax
@@ -392,6 +408,26 @@ export type ThreadRecord = {
   // The projects the native session has been told about (the brief, or a
   // line when it joined one), so it hears about each once.
   projectsTold?: string[];
+  // The projects whose memory vault scope (CREW.md, MEMORY.md, NOTES.md, and
+  // COORDINATOR.md for a coordinator) the native session has been given, so
+  // it gets each once (Runner.vaultNews); absent while the memoryVault
+  // experiment was off when it started.
+  vaultTold?: string[];
+  // The memory vault snapshot folders (`memory-vault-views/<id>`) the native
+  // session has been pointed at, oldest first: kept on disk while the thread
+  // is active (Runner.vaultViewsInUse).
+  vaultViews?: string[];
+  // Where the event log was up to when a message last carried vault memory
+  // (Runner.vaultNews), so a clear or a rewind past it sends it again.
+  vaultNewsAt?: number;
+  // That message's turn hasn't settled: one that doesn't complete (a crash
+  // included) sends the whole brief again (Runner.settlePresses).
+  vaultInFlight?: true;
+  // The "Add this rule" asks on the card of `seq` (rule-cards.ts): which
+  // ask stands for which rule proposal, for Mike's Add or Skip.
+  ruleAsks?: { seq: number; items: RuleAsk[] };
+  // What came of them, for its agent with the next message.
+  ruleNews?: string[];
   // The hash of Mike's standing instructions the native session was last
   // told, so it hears each change once; 'cleared' or 'rewound' (instructions.ts).
   // Absent while it has never held any.
@@ -411,10 +447,10 @@ export type ThreadRecord = {
   worktree?: WorktreeRecord;
   // The done card's loose ends (runner/loose-ends.ts), for the card at seq.
   looseEnds?: { seq: number; ends: LooseEnd[]; at: string };
-  // The inboxGuess experiment's guesses for the done card `seq`
-  // (runner/inbox-guess.ts): written down, never acted on.
+  // Quiet inbox's guess for the done card `seq` (runner/inbox-guess.ts), kept
+  // until the next done card so a wrongHide line can include it.
   inboxGuess?: { seq: number; guesses: Array<{ by: string; skip: boolean; why: string; strong?: true }> };
-  // Archived by the quietInboxMine experiment for the done card `seq`, with
+  // Archived by Quiet inbox (Settings.quietInbox) for the done card `seq`, with
   // the strong model's why (runner/inbox-guess.ts). Cleared by any move that
   // takes it out of the archive, or leaves it archived by someone else
   // (parkRecord).
@@ -477,6 +513,7 @@ export class EventLog {
   readonly file: string;
   // Built on the first read(); appends keep it up to date once it is.
   private offsets: number[] | undefined;
+  private base = 0;
   private count = 0;
   private size = 0;
 
@@ -554,7 +591,19 @@ export class EventLog {
       fs.truncateSync(this.file, start);
     }
     this.offsets = offsets;
-    this.count = offsets.length;
+    if (offsets.length > 0) {
+      const firstEnd = offsets.length > 1 ? offsets[1]! : start;
+      let firstSeq: unknown;
+      try {
+        firstSeq = (JSON.parse(buf.subarray(0, firstEnd).toString('utf8')) as { seq?: unknown }).seq;
+      } catch {
+        firstSeq = undefined;
+      }
+      this.base = typeof firstSeq === 'number' && Number.isInteger(firstSeq) && firstSeq >= 1 ? firstSeq - 1 : 0;
+      this.count = this.base + offsets.length;
+    } else {
+      this.count = this.base;
+    }
     this.size = start;
   }
 
@@ -563,8 +612,22 @@ export class EventLog {
     return this.offsets!;
   }
 
+  get firstSeq(): number {
+    this.index();
+    return this.base + 1;
+  }
+
   get lastSeq(): number {
     return this.count;
+  }
+
+  // Starts a fresh, empty log past seqs already mirrored on the backend
+  // (a box thread recreated after its last box died before saving).
+  seedSeq(afterSeq: number): void {
+    if (this.count > 0 || this.size > 0 || !Number.isInteger(afterSeq) || afterSeq <= 0) return;
+    this.base = afterSeq;
+    this.count = afterSeq;
+    this.offsets = [];
   }
 
   append(event: PersistedEvent): void {
@@ -596,11 +659,13 @@ export class EventLog {
     // last seq isn't its line count (only a damaged one: append keeps them
     // equal, and all 1,273 of Mike's agreed on 12 Nov).
     const offsets = this.index();
-    const from = Math.max(1, fromSeq);
+    const from = Math.max(this.base + 1, fromSeq);
     const to = Math.min(this.count, toSeq);
     if (to < from) return [];
-    const startByte = offsets[from - 1];
-    const endByte = to < offsets.length ? offsets[to] : this.size;
+    const startIdx = from - this.base - 1;
+    const endIdx = to - this.base;
+    const startByte = offsets[startIdx];
+    const endByte = endIdx < offsets.length ? offsets[endIdx] : this.size;
     const buf = Buffer.alloc(endByte - startByte);
     const fd = fs.openSync(this.file, 'r');
     try {
@@ -624,6 +689,10 @@ export class EventLog {
 export class ThreadStore {
   readonly home: string;
   private logs = new Map<string, EventLog>();
+  // When set (by a draining runner), returns false once this runner has lost
+  // ownership of its threads so no direct or queued save can overwrite a newer
+  // thread.json on disk.
+  writeGuard?: () => boolean;
 
   constructor(home: string) {
     this.home = home;
@@ -714,6 +783,7 @@ export class ThreadStore {
   }
 
   save(rec: ThreadRecord): void {
+    if (this.writeGuard && !this.writeGuard()) return;
     atomicWriteFileSync(path.join(this.threadDir(rec.id), 'thread.json'), JSON.stringify(rec, null, 1) + '\n');
   }
 
@@ -722,6 +792,7 @@ export class ThreadStore {
   // and an fsync each for ~1,250 threads held the new runner back 5.5 s
   // (12 Nov). Reading the file back is a few milliseconds for all of them.
   saveIfChanged(rec: ThreadRecord): boolean {
+    if (this.writeGuard && !this.writeGuard()) return false;
     const file = path.join(this.threadDir(rec.id), 'thread.json');
     const text = JSON.stringify(rec, null, 1) + '\n';
     try {

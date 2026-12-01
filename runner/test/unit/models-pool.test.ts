@@ -7,7 +7,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir, testConfig } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
+import { testConfig } from '../helpers/test-config.ts';
 import { FakeClock } from '../../src/clock.ts';
 import { ensureHome, readRunnerJson } from '../../src/config.ts';
 import { nullLogger } from '../../src/log.ts';
@@ -49,6 +50,7 @@ function setup(o: { accounts?: Account[]; pools?: Pool[]; pool?: string | null; 
   const settings: ModelSettings = { privateFolders: [], pool: o.pool === undefined ? 'claude' : o.pool, ...(o.providers !== undefined ? { providers: o.providers } : {}) };
   const cli: CliRequest[] = [];
   const ranDry: string[] = [];
+  const signedOut: string[] = [];
   const replies = [...(o.replies ?? [])];
   const models = new Models({
     home,
@@ -66,6 +68,10 @@ function setup(o: { accounts?: Account[]; pools?: Pool[]; pool?: string | null; 
         ranDry.push(id);
         accounts = accounts.map((a) => (a.id === id ? { ...a, usage: { windows: [], readAt: '', source: 'live' as const, blocked: true } } : a));
       },
+      signedOut: (id) => {
+        signedOut.push(id);
+        accounts = accounts.map((a) => (a.id === id ? { ...a, signedOut: true } : a));
+      },
     },
     askCli: async (req) => {
       cli.push(req);
@@ -74,7 +80,7 @@ function setup(o: { accounts?: Account[]; pools?: Pool[]; pool?: string | null; 
     },
   });
   const ledger = () => (fs.existsSync(ledgerPath(home)) ? fs.readFileSync(ledgerPath(home), 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
-  return { home, settings, models, cli, ranDry, ledger, setAccounts: (a: Account[]) => (accounts = a) };
+  return { home, settings, models, cli, ranDry, signedOut, ledger, setAccounts: (a: Account[]) => (accounts = a) };
 }
 
 test('pool: a call runs on the pool login with the most room, and the usage file says which, without the text', async () => {
@@ -286,6 +292,35 @@ test('pool: a non-limit error on one provider spills to the next small-job provi
   assert.deepEqual(dry.cli, []);
 });
 
+test('pool: a Codex small-model auth error marks the login signed out, fails over to the next login, and skips it on later calls', async () => {
+  const codexSeen: string[] = [];
+  const s = setup({
+    pool: 'main',
+    pools: [{ id: 'main', title: 'Main', accountIds: ['codex-main', 'codex-2'] }],
+    accounts: [acct('codex-main', { provider: 'codex', room: 90 }), acct('codex-2', { provider: 'codex', room: 50 })],
+    askers: {
+      codex: async (req) => {
+        codexSeen.push(req.account.id);
+        if (req.account.id === 'codex-main') {
+          return { ok: false, timedOut: false, limit: false, auth: true, message: 'codex: Your access token could not be refreshed because your refresh token was already used.' };
+        }
+        return { ok: true, text: 'From codex-2' };
+      },
+    },
+  });
+
+  const r1 = await s.models.generate({ feature: 'titles', prompt: 'hello' });
+  assert.ok(r1.ok);
+  assert.equal(r1.value, 'From codex-2');
+  assert.deepEqual(s.signedOut, ['codex-main']);
+  assert.deepEqual(codexSeen, ['codex-main', 'codex-2']);
+
+  // Subsequent calls skip codex-main straight away instead of hammering it.
+  const r2 = await s.models.generate({ feature: 'titles', prompt: 'world' });
+  assert.ok(r2.ok);
+  assert.deepEqual(codexSeen, ['codex-main', 'codex-2', 'codex-2']);
+});
+
 test('pool: classify and extract ask for structured output and read it', async () => {
   const s = setup({ replies: [{ ok: true, text: '{"label":"bug"}' }, { ok: true, text: '{"name":"Walkies","owner":null}' }] });
   const c = await s.models.classify({ feature: 't', text: 'Fix the login bug', labels: ['bug', 'feature'] });
@@ -452,6 +487,8 @@ test('cli: readReply reads answers, structured output, limits and errors', () =>
   assert.equal(structured.ok && structured.text, '{"label":"bug"}');
   const limit = readReply('{"subtype":"success","is_error":true,"result":"You\'ve hit your limit · resets 5am"}', '', 1);
   assert.equal(!limit.ok && limit.limit, true);
+  const shortLimit = readReply('{"subtype":"success","is_error":true,"result":"You\'ve hit your 5-hour limit"}', '', 1);
+  assert.equal(!shortLimit.ok && shortLimit.limit, true);
   const status = readReply('{"subtype":"success","is_error":true,"result":"Rate limited","api_error_status":429}', '', 1);
   assert.equal(!status.ok && status.limit, true);
   const bad = readReply('[claude-code:unrecognized_model] {"model":"x"}\n{"subtype":"success","is_error":true,"result":"There\'s an issue with the selected model","api_error_status":404}', '', 0);

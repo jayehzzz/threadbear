@@ -12,7 +12,7 @@ import { api } from '../../convex/_generated/api';
 import { go, threadPath } from './route';
 import { ago } from './format';
 import { MenuChoice, Pop } from './menu';
-import { wakeLine, ARCHIVE_FIRST, ARCHIVE_STEP, archived, archiveShown, build, clampWidth, hibernating, isFiltering, neighbour, NO_FILTER, passes, placeChoices, placesOf, readFolded, readOrder, readWidth, shows, SIDEBAR_DEFAULT, wakesOf, type Filter, type InboxOrder, type SectionKey } from './sections';
+import { wakeLine, ARCHIVE_FIRST, ARCHIVE_STEP, archived, archiveShown, build, clampWidth, hibernating, isFiltering, neighbour, NO_FILTER, passes, placeChoices, placesOf, readFolded, readOrder, readWidth, shows, showsWorking, SIDEBAR_DEFAULT, wakesOf, type Filter, type InboxOrder, type SectionKey } from './sections';
 import * as Icon from './icons';
 
 export type Row = NonNullable<ReturnType<typeof useQuery<typeof api.phone.threads>>>[number];
@@ -83,7 +83,6 @@ export function Lists({ token, selected, isNew }: { token: string; selected?: st
   // the first one drawn has it.
   const seen = new Set<string>();
   const keep = (rows: Row[]) => rows.filter((r) => shows(r, q, filter, selected) && !seen.has(r.threadId) && seen.add(r.threadId));
-  const coordinators = keep(split.coordinators);
   const starred = keep(split.starred);
   const inInbox = keep(split.inbox);
   const running = keep(split.running);
@@ -94,7 +93,6 @@ export function Lists({ token, selected, isNew }: { token: string; selected?: st
   const archive = archiveShown(allArchived, archiveLimit, narrowing, selected);
 
   const count: Record<SectionKey, number> = {
-    coordinators: coordinators.length,
     starred: starred.length,
     inbox: inInbox.length,
     running: running.length,
@@ -103,9 +101,9 @@ export function Lists({ token, selected, isNew }: { token: string; selected?: st
     hibernating: snoozed ? asleep.length : (counts?.hibernating ?? 0) + asleep.length,
     archived: narrowing ? allArchived.length : (counts?.den ?? allArchived.length),
   };
-  const rows: Record<SectionKey, Row[]> = { coordinators, starred, inbox: inInbox, running, hibernating: asleep, archived: archive.rows };
+  const rows: Record<SectionKey, Row[]> = { starred, inbox: inInbox, running, hibernating: asleep, archived: archive.rows };
   const isOpen = (s: SectionKey) => narrowing || !folded.has(s);
-  const drawn = (['starred', 'coordinators', 'inbox', 'running', 'hibernating', 'archived'] as SectionKey[]).filter(isOpen).flatMap((s) => rows[s].map((r) => r.threadId));
+  const drawn = (['starred', 'inbox', 'running', 'hibernating', 'archived'] as SectionKey[]).filter(isOpen).flatMap((s) => rows[s].map((r) => r.threadId));
   const settling = narrowing && (!snoozed || !den || (!!q && (q !== sought || !older)));
   const nothing = narrowing && !settling && drawn.length === 0;
 
@@ -154,7 +152,6 @@ export function Lists({ token, selected, isNew }: { token: string; selected?: st
         <nav className="lists" ref={nav} tabIndex={-1}>
           {nothing ? <div className="list note">No threads match.</div> : null}
           {count.starred > 0 ? section('starred', 'Starred', <Icon.Star />) : null}
-          {count.coordinators > 0 ? section('coordinators', 'Coordinators', <Icon.Folder />) : null}
           {count.inbox > 0 || !narrowing ? section('inbox', 'Inbox', <Icon.Inbox />, <OrderMenu order={order} pick={pickOrder} />, count.inbox === 0 ? <div className="list note">Nothing waiting.</div> : null) : null}
           {count.running > 0 ? section('running', 'Running', <Icon.Bolt />) : null}
           {count.hibernating > 0 ? section('hibernating', 'Hibernating', <Icon.Moon />, undefined, !snoozed ? <div className="list note">Loading…</div> : null) : null}
@@ -333,7 +330,7 @@ function Rows({ rows, selected, focusList }: { rows: Row[]; selected?: string; f
             {/* Its place, as on the Mac and the phone, with the last thing
                 Mike said to it on hover. While it works, what it's doing. */}
             <span className="sub" title={r.asked ? `You: ${r.asked}` : undefined}>
-              {r.working && busy(r) ? r.working : (wakeLine(r, placesOf(r), Date.now()) ?? placesOf(r).join(', '))}
+              {r.working && showsWorking(r) ? r.working : (wakeLine(r, placesOf(r), Date.now()) ?? placesOf(r).join(', '))}
             </span>
           </a>
         </li>
@@ -344,7 +341,7 @@ function Rows({ rows, selected, focusList }: { rows: Row[]; selected?: string; f
 
 // The time at the right of a row, or the status instead of it, as the Mac.
 function When({ row: r }: { row: Row }) {
-  if (busy(r) && !r.needsYou) {
+  if (showsWorking(r)) {
     return (
       <span className="when running" title="Working">
         <span className="spinner" />

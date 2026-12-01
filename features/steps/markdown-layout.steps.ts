@@ -4,6 +4,18 @@ import { okValue } from '../support/driver.ts';
 import type { ThreadbearWorld } from '../support/world.ts';
 
 const reply = '| Choice | Time |\n|---|---|\n| First | 2 min |\n| Second | 5 min |\n\n- First item\n- Second item\n- Third item';
+const wideReply = [
+  'Prose stays in the reading column so paragraphs stay comfortable to scan across a wide window.',
+  '',
+  '| Surface | Instructions | Coordinators | Memory | Background | Approvals | Panels | Offline |',
+  '|---|---|---|---|---|---|---|---|',
+  '| Mac Desktop | Global + project + repo | Full desk & helpers | Project notes + archive | Schedules + checks | Inline card + badge | Patches, web, canvas | Local cache |',
+  '| iPhone App | Read-only mirror | Status + approve | Pocket + notes | Push on finish | Native card + push | Highlights sheet | Pocket deck |',
+  '',
+  '| Short | Note |',
+  '|---|---|',
+  '| Prose | 780 pt |',
+].join('\n');
 type Line = {text: string; x: number; y: number; w: number; h: number};
 let originalWidth: number;
 async function lines(world: ThreadbearWorld): Promise<Line[]> {
@@ -38,4 +50,42 @@ Then('the list items have six points between their lines', async function (this:
   assert.ok(a && b, 'both list items are drawn');
   const gap = b.y - (a.y + a.h);
   assert.ok(Math.abs(gap - 6) <= 1, `list gap: ${gap}`);
+});
+When('I make the window wide enough for table breakout', async function (this: ThreadbearWorld) {
+  await this.app.do({cmd: 'panel', show: false});
+  await this.app.do({cmd: 'resize', w: 1420, h: 900});
+});
+When('I narrow the window around the wide table', async function (this: ThreadbearWorld) {
+  await this.app.do({cmd: 'panel', show: true});
+  await this.app.do({cmd: 'resize', w: 1320, h: 900});
+});
+When('a reply with prose, a wide table and a short table streams in', async function (this: ThreadbearWorld) {
+  const threadId = (await this.app.dump()).selection?.id;
+  await this.app.do({cmd: 'mock', method: 'stream', params: {threadId, text: wideReply, hz: 60}});
+  await this.until('the finished wide table reply', d => d.transcript.rows.some(r => r.kind === 'footer' && r.turn === 'turn_stream'));
+});
+Then('the wide table extends past both sides of the prose while the short table stays aligned', async function (this: ThreadbearWorld) {
+  const drawn = await lines(this);
+  const prose = drawn.find(l => l.text.includes('Prose stays in the reading column'));
+  const firstCol = drawn.find(l => l.text.trim() === 'Surface');
+  const lastCol = drawn.find(l => l.text.trim() === 'Offline');
+  const shortCol = drawn.find(l => l.text.trim() === 'Short');
+  assert.ok(prose && firstCol && lastCol && shortCol, `expected prose and table cells in ${JSON.stringify(drawn)}`);
+  const proseRight = prose.x + prose.w;
+  const wideRight = lastCol.x + lastCol.w;
+  assert.ok(firstCol.x < prose.x - 10, `wide table left (${firstCol.x}) should break out left of prose (${prose.x})`);
+  assert.ok(wideRight > proseRight + 10, `wide table right (${wideRight}) should break out right of prose (${proseRight})`);
+  const proseMid = prose.x + prose.w / 2;
+  const wideMid = (firstCol.x + wideRight) / 2;
+  assert.ok(Math.abs(wideMid - proseMid) <= 40, `wide table should be centred symmetrically around prose: wideMid=${wideMid}, proseMid=${proseMid}`);
+  assert.ok(Math.abs(shortCol.x - prose.x) <= 20, `short table (${shortCol.x}) should stay aligned with prose (${prose.x})`);
+});
+Then('the wide table keeps its headers on one line and overflows sideways instead of crushing them', async function (this: ThreadbearWorld) {
+  const drawn = await lines(this);
+  const instructions = drawn.find(l => l.text.trim() === 'Instructions');
+  const coordinators = drawn.find(l => l.text.trim() === 'Coordinators');
+  assert.ok(instructions && coordinators, `expected unbroken headers in ${JSON.stringify(drawn)}`);
+  assert.ok(instructions.h <= 28, `Instructions header should stay on one line, got h=${instructions.h}`);
+  assert.ok(coordinators.h <= 28, `Coordinators header should stay on one line, got h=${coordinators.h}`);
+  assert.ok(!drawn.some(l => l.text.trim() === 'Offline'), `trailing column should sit outside the narrow scroll viewport instead of crushing the table`);
 });

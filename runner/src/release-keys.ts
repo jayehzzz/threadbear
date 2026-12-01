@@ -238,7 +238,7 @@ export function certVerifyArgs(name: string, date: string | undefined, now = Dat
   if (`${day[1]}-${day[2]}-${day[3]}` > new Date(now).toISOString().slice(0, 10)) return undefined;
   // The UTC day, exactly: with time zones' slack a key could name
   // tomorrow's release today and shut out today's (Codex's review). Mike's
-  // runner signs with the weekly key only when its local day is UTC's.
+  // runner names its releases by UTC's day (tagFor).
   if (new Date(t).toISOString().slice(0, 10) !== `${day[1]}-${day[2]}-${day[3]}`) return undefined;
   const d = new Date(t);
   const p = (n: number) => String(n).padStart(2, '0');

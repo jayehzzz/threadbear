@@ -7,7 +7,7 @@ import { ClaudeAdapter, alwaysAllow, modelChoices, sdkPermissionMode, terminalMc
 import type { SessionSink, AdapterOutput, ToolApprovalAnswer, ToolApprovalRequest } from '../../src/adapters/types.ts';
 import { ProcessRegistry } from '../../src/proc.ts';
 import { nullLogger } from '../../src/log.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { cardDecisive } from '../../src/tools.ts';
 import { ALWAYS_ASK_TOOLS, NEVER_ASK_TOOLS } from '../../src/threadbear-mcp.ts';
 import { END_TURN_FULL_NAME, END_TURN_NUDGE, ONE_REPLY_END_TURN_NUDGE, ONE_REPLY_WRITE_NUDGE, ARCHIVE_ADDED, oneReplyAccepted, oneReplyAlreadyWritten, REPLY_ASKS } from '../../src/needs.ts';
@@ -32,7 +32,7 @@ test('"Always allow" keeps only allow rules, scoped to the session', () => {
 // A stand-in for the SDK's query(): records the options and the messages
 // sent, and lets the test call canUseTool.
 function fakeQuery() {
-  const state: { options?: any; sent: any[]; flags: unknown[]; models?: any[]; close?: () => void; frame?: (f: unknown) => Promise<void> } = { sent: [], flags: [] };
+  const state: { options?: any; sent: any[]; flags: unknown[]; models?: any[]; close?: () => void; frame?: (f: unknown) => Promise<void>; nativeSandbox?: Record<string, unknown>; holdSandbox?: boolean; sandboxWaiters: (() => void)[] } = { sent: [], flags: [], sandboxWaiters: [] };
   const fn = ((args: { prompt: AsyncIterable<any>; options: any }) => {
     state.options = args.options;
     let stop!: () => void;
@@ -66,7 +66,10 @@ function fakeQuery() {
       setPermissionMode: async () => undefined,
       applyFlagSettings: async (s: unknown) => {
         state.flags.push(s);
+        const sandbox = (s as { sandbox?: Record<string, unknown> }).sandbox;
+        if (sandbox) { state.nativeSandbox = sandbox; if (state.holdSandbox) await new Promise<void>((r) => state.sandboxWaiters.push(r)); }
       },
+      getSettings: async () => ({ effective: { sandbox: state.nativeSandbox ?? state.options.sandbox } }),
       initializationResult: async () => ({ models: state.models ?? [] }),
       close: () => stop(),
     };
@@ -87,7 +90,7 @@ function start(allowRules: string[] = [], extra: Record<string, unknown> = {}, d
     requestQuestion: async () => ({ answers: null }),
     exited: () => {},
   };
-  const adapter = new ClaudeAdapter({ claudePath: '/nonexistent', registry: new ProcessRegistry(tmpDir(), nullLogger), log: nullLogger, queryFn: fn, ...deps });
+  const adapter = new ClaudeAdapter({ claudePath: '/nonexistent', registry: new ProcessRegistry(tmpDir(), nullLogger), log: nullLogger, queryFn: fn, sandboxProblem: () => undefined, ...deps });
   const dir = tmpDir();
   const session = adapter.start(
     {
@@ -129,9 +132,10 @@ test('a coordinator gate runs before Full access and blocks writes and native su
       assert.deepEqual(await hook(name), {}, `${name} can pass the coordinator gate`);
     }
     assert.equal(state.options.tools.includes('Bash'), false, 'the CLI must offer native search without Bash');
-    for (const name of ['Bash', 'Write', 'Skill', 'Agent', 'Task', 'mcp__other__write', 'mcp__threadbear__create_thread']) {
+    for (const name of ['Bash', 'Write', 'Skill', 'Agent', 'Task', 'mcp__other__write', 'mcp__threadbear__delete_thread']) {
       assert.equal((await hook(name)).hookSpecificOutput.permissionDecision, 'deny', name);
     }
+    assert.deepEqual(await hook('mcp__threadbear__create_thread'), {}, 'quiet sweeper coordinators delegate via create_thread');
     assert.equal((await hook('Bash', { agent_id: 'worker-1' })).hookSpecificOutput.permissionDecision, 'deny', 'the model cannot smuggle a helper identity in tool input');
     assert.deepEqual(await hook('mcp__threadbear__read_project'), {});
     assert.deepEqual(await hook('mcp__threadbear__coordinator', { action: 'startHelper', brief: 'Do work' }), {});
@@ -583,6 +587,26 @@ test('pictures go to the CLI where their [Picture N] markers are, the rest befor
   state.close!();
 });
 
+// The memory vault's one store (experiments/memoryVault.md): once Claude's
+// memory folders are reconciled into it, sessions run with Claude Code's own
+// auto-memory off; until then, and with the experiment off, nothing changes.
+test("sessions turn Claude Code's auto-memory off only when the memory vault says so", (t) => {
+  const inherited = process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY;
+  delete process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY;
+  t.after(() => {
+    if (inherited !== undefined) process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = inherited;
+  });
+  const plain = start();
+  assert.equal(plain.state.options.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, undefined);
+  plain.state.close!();
+  const notYet = start([], {}, { autoMemoryOff: () => false });
+  assert.equal(notYet.state.options.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, undefined);
+  notYet.state.close!();
+  const off = start([], {}, { autoMemoryOff: () => true });
+  assert.equal(off.state.options.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, '1');
+  off.state.close!();
+});
+
 // Without this the CLI nudged the model after every end_turn ("[Your
 // previous response had no visible output...]") and a throwaway line
 // landed under the real answer (28 Oct 2026).
@@ -666,8 +690,8 @@ test('the threadbear tools that only read or end the turn never ask, in any mode
       assert.equal((await call(name)).behavior, 'allow', `${name} in ${mode}`);
     }
     assert.equal(approvals.length, 0, `nothing asked in ${mode}`);
-    for (const name of ['mcp__threadbear__send_message', 'mcp__threadbear__update_thread', 'mcp__threadbear__create_thread', 'mcp__threadbear__schedule_message', 'mcp__threadbear__delete_thread', 'mcp__threadbear__pin', 'mcp__threadbear__show_panel', 'mcp__threadbear__show_options', 'mcp__threadbear__pocket', 'mcp__threadbear__wait_for_app_restart']) await call(name);
-    assert.deepEqual(approvals.map((a) => a.name.split('__').at(-1)), ['send_message', 'update_thread', 'create_thread', 'schedule_message', 'delete_thread', 'pin', 'show_panel', 'show_options', 'pocket', 'wait_for_app_restart']);
+    for (const name of ['mcp__threadbear__send_message', 'mcp__threadbear__update_thread', 'mcp__threadbear__create_thread', 'mcp__threadbear__schedule_message', 'mcp__threadbear__delete_thread', 'mcp__threadbear__pin', 'mcp__threadbear__show_panel', 'mcp__threadbear__show_options', 'mcp__threadbear__wait_for_app_restart']) await call(name);
+    assert.deepEqual(approvals.map((a) => a.name.split('__').at(-1)), ['send_message', 'update_thread', 'create_thread', 'schedule_message', 'delete_thread', 'pin', 'show_panel', 'show_options', 'wait_for_app_restart']);
     // And as allow rules, so the CLI lets them through before its own checks.
     assert.ok(state.options.allowedTools.includes('Read'));
     assert.ok(state.options.allowedTools.includes('mcp__threadbear__end_turn'));
@@ -1042,4 +1066,120 @@ test('a background wait loop is refused before it runs, in every mode, and a sho
     assert.notEqual(plain?.hookSpecificOutput?.permissionDecision, 'deny', mode);
     state.close!();
   }
+});
+
+
+// The native sandbox tests run as on a Mac: Windows has none, so on a
+// Windows host the adapter rightly sends no sandbox setting at all.
+const MAC = { platform: 'darwin' };
+
+test('Ask shells use a mandatory secrets sandbox and refuse escape flags', async () => {
+  const home = tmpDir();
+  const { session, state } = start([], { env: { THREADBEAR_HOME: home } }, MAC);
+  const sandbox = state.options.sandbox;
+  assert.equal(sandbox.enabled, true);
+  assert.equal(sandbox.failIfUnavailable, true);
+  assert.equal(sandbox.allowUnsandboxedCommands, false);
+  assert.equal(sandbox.autoAllowBashIfSandboxed, false);
+  assert.deepEqual(sandbox.excludedCommands, []);
+  assert.equal(sandbox.allowNestedUserNamespaces, false);
+  assert.ok(sandbox.filesystem.denyWrite.includes(path.join(home, 'tools')));
+  assert.ok(sandbox.filesystem.denyRead.includes(path.join(home, 'secrets')));
+  const hook = state.options.hooks.PreToolUse[0].hooks[0];
+  const escaped = await hook({ tool_name: 'Bash', tool_input: { command: 'echo ok', dangerouslyDisableSandbox: true } });
+  assert.equal(escaped.hookSpecificOutput.permissionDecision, 'deny');
+  state.close!();
+  await session.end();
+});
+
+test('on Windows, Ask shells keep the text secrets guard without a native sandbox (Mike, 1 Dec)', async () => {
+  const home = tmpDir();
+  const { session, state } = start([], { env: { THREADBEAR_HOME: home } }, { platform: 'win32' });
+  assert.equal(state.options.sandbox, undefined, 'no sandbox setting, so the CLI starts');
+  const hook = state.options.hooks.PreToolUse[0].hooks[0];
+  const plain = await hook({ tool_name: 'PowerShell', tool_input: { command: 'Get-ChildItem' } });
+  assert.notEqual(plain?.hookSpecificOutput?.permissionDecision, 'deny', 'ordinary shell commands still run');
+  const secret = await hook({ tool_name: 'PowerShell', tool_input: { command: `Get-Content ${path.join(home, 'secrets', 'runner-token')}` } });
+  assert.equal(secret.hookSpecificOutput.permissionDecision, 'deny', 'the text guard still refuses a literal secrets path');
+  await session.setPermissionMode('auto');
+  assert.equal(state.flags.length, 0, 'no sandbox flag settings are sent on Windows');
+  const after = await hook({ tool_name: 'PowerShell', tool_input: { command: 'Get-ChildItem' } });
+  assert.notEqual(after?.hookSpecificOutput?.permissionDecision, 'deny');
+  state.close!();
+  await session.end();
+});
+
+test('where the native sandbox cannot run, Ask sessions start but refuse shells with why; Full keeps them', async () => {
+  const home = tmpDir();
+  const { session, state } = start([], { env: { THREADBEAR_HOME: home } }, { platform: 'linux', sandboxProblem: () => 'socat is not installed' });
+  assert.equal(state.options.sandbox, undefined, 'failIfUnavailable would stop the CLI starting at all');
+  const hook = state.options.hooks.PreToolUse[0].hooks[0];
+  const shell = await hook({ tool_name: 'Bash', tool_input: { command: 'ls' } });
+  assert.equal(shell.hookSpecificOutput.permissionDecision, 'deny');
+  assert.match(shell.hookSpecificOutput.permissionDecisionReason, /socat is not installed/);
+  const read = await hook({ tool_name: 'Read', tool_input: { file_path: path.join(home, 'notes.txt') } });
+  assert.notEqual(read?.hookSpecificOutput?.permissionDecision, 'deny', 'file tools still work');
+  await session.setPermissionMode('full');
+  assert.equal(state.flags.length, 0);
+  const full = await hook({ tool_name: 'Bash', tool_input: { command: 'ls' } });
+  assert.notEqual(full?.hookSpecificOutput?.permissionDecision, 'deny');
+  state.close!();
+  await session.end();
+});
+
+test('PowerShell calls reach the secrets and sandbox hook wherever Claude offers the tool', async () => {
+  const { session, state } = start([], { env: { THREADBEAR_HOME: tmpDir() } }, { platform: 'linux', sandboxProblem: () => 'socat is not installed' });
+  assert.match('PowerShell', new RegExp(`^(${state.options.hooks.PreToolUse[0].matcher})$`));
+  assert.match('Monitor', new RegExp(`^(${state.options.hooks.PreToolUse[0].matcher})$`));
+  const hook = state.options.hooks.PreToolUse[0].hooks[0];
+  const monitor = await hook({ tool_name: 'Monitor', tool_input: { command: 'cat x', description: 'watch' } });
+  assert.equal(monitor.hookSpecificOutput.permissionDecision, 'deny', 'Monitor runs a shell command, so it is refused like Bash');
+  state.close!();
+  await session.end();
+});
+
+test('permission changes apply the native sandbox before restricted shells resume', async () => {
+  const { session, state } = start([], { permissionMode: 'full', env: { THREADBEAR_HOME: tmpDir() } }, MAC);
+  assert.equal(state.options.sandbox, undefined);
+  await session.setPermissionMode('ask');
+  const refused = await state.options.hooks.PreToolUse[0].hooks[0]({ tool_name: 'Bash', tool_input: { command: 'echo ok' } });
+  assert.deepEqual(refused, {});
+  assert.equal((state.flags.at(-1) as { sandbox: { enabled: boolean } }).sandbox.enabled, true);
+  await session.setPermissionMode('full');
+  assert.equal((state.flags.at(-1) as { sandbox: { enabled: boolean } }).sandbox.enabled, false);
+  state.close!();
+  await session.end();
+});
+
+
+test('inherited sandbox exclusions refuse restricted shells while preserving Full access', async () => {
+  const { session, state } = start([], {}, MAC);
+  state.nativeSandbox = { ...state.options.sandbox, excludedCommands: ['python3 *'] };
+  const hook = state.options.hooks.PreToolUse[0].hooks[0];
+  const refused = await hook({ tool_name: 'Bash', tool_input: { command: 'python3 example.py' } });
+  assert.equal(refused.hookSpecificOutput.permissionDecision, 'deny');
+  assert.match(refused.hookSpecificOutput.permissionDecisionReason, /exclude commands/);
+  await session.setPermissionMode('full');
+  assert.deepEqual(await hook({ tool_name: 'Bash', tool_input: { command: 'python3 example.py' } }), {});
+  state.close!();
+  await session.end();
+});
+
+
+test('superseded mode acknowledgements never reopen a restricted shell', async () => {
+  const { session, state } = start([], { permissionMode: 'full' }, MAC);
+  state.holdSandbox = true;
+  const first = session.setPermissionMode('ask');
+  const obsoleteFull = session.setPermissionMode('full');
+  const last = session.setPermissionMode('ask');
+  const hook = state.options.hooks.PreToolUse[0].hooks[0];
+  await new Promise((r) => setImmediate(r));
+  const refused = await hook({ tool_name: 'Bash', tool_input: { command: 'echo hello' } });
+  assert.equal(refused.hookSpecificOutput.permissionDecision, 'deny');
+  assert.equal(state.sandboxWaiters.length, 1, 'only the newest native transition was sent');
+  state.sandboxWaiters.shift()!();
+  await Promise.all([first, obsoleteFull, last]);
+  assert.deepEqual(await hook({ tool_name: 'Bash', tool_input: { command: 'echo hello' } }), {});
+  state.close!();
+  await session.end();
 });

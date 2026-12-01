@@ -1,5 +1,5 @@
-// A project's task board, read from Notion (docs/protocol/projects.md, "Project
-// tasks"). A project can name a Notion page (or a database); the runner
+// A project's task board, read from Notion (docs/protocol/projects.md, "Notion
+// task boards"). A project can name a Notion page (or a database); the runner
 // finds the task database on it and reads its rows every few minutes
 // through Mike's Connectors gateway (connectors.ts), the same Notion login
 // his agents use, so there's no Notion key of its own to keep. Notion stays

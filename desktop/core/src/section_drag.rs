@@ -7,15 +7,9 @@
 use crate::inbox::Section;
 
 /// Default sidebar section order: Starred stays at the very top, above
-/// Coordinators, then Inbox, Running, Hibernating and Archived.
-pub const DEFAULT_SECTION_ORDER: [&str; 6] = [
-    "starred",
-    "coordinators",
-    "inbox",
-    "running",
-    "hibernating",
-    "archived",
-];
+/// Inbox, Running, Hibernating and Archived.
+pub const DEFAULT_SECTION_ORDER: [&str; 5] =
+    ["starred", "inbox", "running", "hibernating", "archived"];
 
 /// Pointer movement (in points) before a press on a heading becomes a drag
 /// instead of a click to fold or unfold.
@@ -202,17 +196,10 @@ mod tests {
     }
 
     #[test]
-    fn default_order_puts_starred_above_coordinators() {
+    fn default_order_puts_starred_above_inbox() {
         assert_eq!(
             DEFAULT_SECTION_ORDER,
-            [
-                "starred",
-                "coordinators",
-                "inbox",
-                "running",
-                "hibernating",
-                "archived",
-            ]
+            ["starred", "inbox", "running", "hibernating", "archived"]
         );
         assert_eq!(normalize_section_order(None), DEFAULT_SECTION_ORDER);
         assert!(is_default_section_order(&DEFAULT_SECTION_ORDER));
@@ -220,54 +207,34 @@ mod tests {
 
     #[test]
     fn normalize_keeps_valid_order_drops_unknowns_and_appends_missing() {
-        let saved = s(&["running", "unknown", "inbox", "running", "starred"]);
+        let saved = s(&[
+            "running",
+            "coordinators",
+            "unknown",
+            "inbox",
+            "running",
+            "starred",
+        ]);
         assert_eq!(
             normalize_section_order(Some(&saved)),
-            vec![
-                "running",
-                "inbox",
-                "starred",
-                "coordinators",
-                "hibernating",
-                "archived",
-            ]
+            vec!["running", "inbox", "starred", "hibernating", "archived"]
         );
     }
 
     #[test]
     fn move_section_reorders_visible_and_preserves_hidden_neighbours() {
         let full = DEFAULT_SECTION_ORDER.to_vec();
-        // Starred is hidden; drag Running above Inbox (visible index 1).
-        let visible = vec![
-            "coordinators",
-            "inbox",
-            "running",
-            "hibernating",
-            "archived",
-        ];
+        // Starred is hidden; drag Running above Inbox (visible index 0).
+        let visible = vec!["inbox", "running", "hibernating", "archived"];
         assert_eq!(
-            move_section(&full, "running", &visible, 1),
-            vec![
-                "starred",
-                "coordinators",
-                "running",
-                "inbox",
-                "hibernating",
-                "archived",
-            ]
+            move_section(&full, "running", &visible, 0),
+            vec!["starred", "running", "inbox", "hibernating", "archived"]
         );
         // Hibernating & Archived hidden; drag Starred to the end of visible.
         let visible = vec!["starred", "inbox", "running"];
         assert_eq!(
             move_section(&full, "starred", &visible, 2),
-            vec![
-                "coordinators",
-                "inbox",
-                "running",
-                "starred",
-                "hibernating",
-                "archived",
-            ]
+            vec!["inbox", "running", "starred", "hibernating", "archived"]
         );
         // Same index is a no-op.
         assert_eq!(move_section(&full, "inbox", &visible, 1), full);
@@ -275,26 +242,19 @@ mod tests {
 
     #[test]
     fn slot_tracker_avoids_jump_when_tall_sections_above_collapse() {
-        let visible = vec![
-            "starred",
-            "coordinators",
-            "inbox",
-            "running",
-            "hibernating",
-            "archived",
-        ];
-        // Compact slots: 40pt tall starting at y=50 -> 50..290.
-        // Running (index 3) was picked up way down at y=420 because Inbox was tall.
+        let visible = vec!["starred", "inbox", "running", "hibernating", "archived"];
+        // Compact slots: 40pt tall starting at y=50 -> 50..250.
+        // Running (index 2) was picked up way down at y=420 because Inbox was tall.
         let mut tracker = SlotTracker::new("running", visible, 420., 50., 40.);
-        assert_eq!(tracker.target_index(), 3);
+        assert_eq!(tracker.target_index(), 2);
         // Hovering near pickup or sliding partway up toward the stack doesn't jump to Archived.
         assert!(!tracker.move_to(410., 50., 40.));
-        assert_eq!(tracker.target_index(), 3);
-        assert!(!tracker.move_to(320., 50., 40.));
-        assert_eq!(tracker.target_index(), 3);
-        // Entering the compact stack over Inbox (slot 2: 130..170) moves cleanly to index 2.
-        assert!(tracker.move_to(150., 50., 40.));
         assert_eq!(tracker.target_index(), 2);
+        assert!(!tracker.move_to(320., 50., 40.));
+        assert_eq!(tracker.target_index(), 2);
+        // Entering the compact stack over Inbox (slot 1: 90..130) moves cleanly to index 1.
+        assert!(tracker.move_to(110., 50., 40.));
+        assert_eq!(tracker.target_index(), 1);
         // Dragging above Starred clamps to index 0.
         assert!(tracker.move_to(20., 50., 40.));
         assert_eq!(tracker.target_index(), 0);
@@ -302,36 +262,29 @@ mod tests {
 
     #[test]
     fn slot_tracker_handles_short_collapse_and_downward_drag() {
-        let visible = vec![
-            "starred",
-            "coordinators",
-            "inbox",
-            "running",
-            "hibernating",
-            "archived",
-        ];
-        // Compact slots: 40pt tall starting at y=50 (Coordinators slot 1 is 90..130).
-        // Starred had 1 row (48pt), so Coordinators was picked up at y=150 (over Inbox's compact slot).
-        let mut tracker = SlotTracker::new("coordinators", visible.clone(), 150., 50., 40.);
+        let visible = vec!["starred", "inbox", "running", "hibernating", "archived"];
+        // Compact slots: 40pt tall starting at y=50 (Inbox slot 1 is 90..130).
+        // Starred had 1 row (48pt), so Inbox was picked up at y=150 (over Running's compact slot).
+        let mut tracker = SlotTracker::new("inbox", visible.clone(), 150., 50., 40.);
         assert_eq!(tracker.target_index(), 1);
-        // Small movement at pickup doesn't jump Coordinators below Inbox.
+        // Small movement at pickup doesn't jump Inbox below Running.
         assert!(!tracker.move_to(148., 50., 40.));
         assert_eq!(tracker.target_index(), 1);
-        // Dragging up into Coordinators' own compact slot engages without jumping, then up to Starred swaps to 0.
+        // Dragging up into Inbox's own compact slot engages without jumping, then up to Starred swaps to 0.
         assert!(!tracker.move_to(110., 50., 40.));
         assert_eq!(tracker.target_index(), 1);
         assert!(tracker.move_to(70., 50., 40.));
         assert_eq!(tracker.target_index(), 0);
 
-        // Starting again at y=150, dragging deliberately downward engages and moves below Inbox.
-        let mut down = SlotTracker::new("coordinators", visible, 150., 50., 40.);
+        // Starting again at y=150, dragging deliberately downward engages and moves below Running.
+        let mut down = SlotTracker::new("inbox", visible, 150., 50., 40.);
         assert!(down.move_to(170., 50., 40.));
         assert_eq!(down.target_index(), 3);
     }
 
     #[test]
     fn slot_tracker_engages_immediately_for_top_section() {
-        let visible = vec!["starred", "coordinators", "inbox"];
+        let visible = vec!["starred", "inbox", "running"];
         let mut tracker = SlotTracker::new("starred", visible, 68., 50., 40.);
         assert_eq!(tracker.target_index(), 0);
         assert!(tracker.move_to(105., 50., 40.));

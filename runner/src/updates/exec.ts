@@ -2,9 +2,10 @@
 // stub npm, codex and claude binaries and canned version lookups, and never
 // touch the network or a real install.
 import { execFile } from 'node:child_process';
+import { Readable } from 'node:stream';
 
 export type ExecResult = { code: number; stdout: string; stderr: string; error?: string };
-export type ExecOptions = { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number };
+export type ExecOptions = { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number; input?: readonly Uint8Array[] };
 export type Exec = (command: string, args: string[], opts?: ExecOptions) => Promise<ExecResult>;
 // The body of a GET, or a thrown error (timeout, status other than 200).
 export type FetchText = (url: string, timeoutMs: number) => Promise<string>;
@@ -13,7 +14,7 @@ export type FetchText = (url: string, timeoutMs: number) => Promise<string>;
 // as a result with a code other than 0.
 export const defaultExec: Exec = (command, args, opts = {}) =>
   new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       command,
       args,
       { cwd: opts.cwd, env: opts.env, timeout: opts.timeoutMs ?? 60_000, maxBuffer: 32 * 1024 * 1024, encoding: 'utf8', killSignal: 'SIGKILL' },
@@ -24,6 +25,12 @@ export const defaultExec: Exec = (command, args, opts = {}) =>
         resolve({ code, stdout: stdout ?? '', stderr: stderr ?? '', error: e.killed ? 'timed out' : e.message });
       },
     );
+    if (opts.input && child.stdin) {
+      const source = Readable.from(opts.input);
+      child.stdin.on('error', () => source.destroy());
+      source.on('error', () => child.stdin?.destroy());
+      source.pipe(child.stdin);
+    }
   });
 
 export const defaultFetchText: FetchText = async (url, timeoutMs) => {

@@ -99,3 +99,101 @@ import UniformTypeIdentifiers
         #expect(AnimationPlan(try #require(try PictureSource.open(Self.gif(width: 4, height: 4, frames: 1))), maxSide: 200) == nil)
     }
 }
+
+@Suite struct MediaFileCacheTests {
+    private func key(_ n: Int) -> String { String(format: "%064x", n) }
+    @Test func movingFilesHaveAByteCountAndAgeBudgetAcrossRestarts() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let cache = MediaFileCache(folder: folder, byteLimit: 10, fileLimit: 2, maxAge: 100)
+        let t = Date()
+        let first = try cache.save(Data(count: 4), key: key(1), ext: "gif", now: t)
+        let second = try cache.save(Data(count: 4), key: key(2), ext: "mp4", now: t.addingTimeInterval(1))
+        #expect(cache.touch(first, now: t.addingTimeInterval(2)))
+        let third = try cache.save(Data(count: 4), key: key(3), ext: "gif", now: t.addingTimeInterval(3))
+        #expect(!FileManager.default.fileExists(atPath: second.path))
+        #expect(FileManager.default.fileExists(atPath: first.path))
+        #expect(try cache.save(Data(count: 4), key: key(3), ext: "gif", now: t.addingTimeInterval(4)) == third)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).count == 2)
+        try Data(count: 1).write(to: folder.appendingPathComponent("orphan"))
+        let restarted = MediaFileCache(folder: folder, byteLimit: 5, fileLimit: 1, maxAge: 100)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).count == 1)
+        try restarted.sweep(now: t.addingTimeInterval(200))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path).isEmpty)
+    }
+    @Test func rendererOwnershipBoundsInstancesAndLateCallbacks() {
+        var slots = RichRenderBudget()
+        let first = UUID(), second = UUID(), third = UUID()
+        let gotFirst = slots.claim(first)
+        #expect(gotFirst)
+        let gotSecond = slots.claim(second)
+        #expect(gotSecond)
+        let refusedThird = slots.claim(third)
+        #expect(!refusedThird)
+        let refusedFirst = slots.claim(first)
+        #expect(!refusedFirst)
+        slots.release(first)
+        let gotThird = slots.claim(third)
+        #expect(gotThird)
+        slots.release(first)
+        #expect(slots.count == RichRenderBudget.limit)
+        slots.release(second)
+        slots.release(third)
+        #expect(slots.count == 0)
+    }
+}
+
+
+@Suite @MainActor struct RichRenderQueueTests {
+    @Test func visibleViewsQueueAndTimeoutsDoNotRestartOnScroll() {
+        let queue = RichRenderQueue()
+        let first = UUID(), second = UUID(), third = UUID()
+        var made: [String] = []
+        #expect(queue.request(first, key: "slow") { made.append("first") })
+        #expect(queue.request(second, key: "good") { made.append("second") })
+        #expect(queue.request(third, key: "next") { made.append("third") })
+        #expect(made == ["first", "second"])
+        #expect(queue.activeCount == 2 && queue.waitingCount == 1)
+        queue.failed("slow")
+        queue.release(first)
+        #expect(made == ["first", "second", "third"])
+        #expect(queue.activeCount == 2 && queue.waitingCount == 0)
+        #expect(!queue.request(UUID(), key: "slow") { made.append("automatic retry") })
+        queue.release(second); queue.release(third)
+        #expect(queue.activeCount == 0)
+    }
+}
+
+@Suite struct RichImageResourcesTests {
+    @Test func browserImagesAreNativeCheckedAndOnlyPrivateStillPNGsReachThePage() throws {
+        let ctx = try #require(CGContext(data: nil, width: 2, height: 2, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let image = try #require(ctx.makeImage())
+        let png = NSMutableData()
+        let dest = try #require(CGImageDestinationCreateWithData(png, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, image, nil)
+        #expect(CGImageDestinationFinalize(dest))
+        let uri = "data:image/png;base64," + (png as Data).base64EncodedString()
+        let accepted = RichImageResources("<img src=\"\(uri)\"><style>.a{background:url(\(uri))}</style>")
+        #expect(accepted.files.count == 1)
+        #expect(!accepted.source.contains("data:image"))
+        #expect(accepted.source.contains("tbrich://image0"))
+        #expect(try PictureSource.open(try #require(accepted.files["image0"])) != nil)
+        var bomb = png as Data
+        bomb.replaceSubrange(16..<24, with: [0, 0, 195, 80, 0, 0, 195, 80])
+        let refused = RichImageResources("<img src=\"data:image/png;base64,\(bomb.base64EncodedString())\">")
+        #expect(refused.files.isEmpty)
+        #expect(refused.source.contains("tbrich://missing"))
+    }
+}
+
+@Suite struct RichImageStoreTests {
+    @Test func aliasesAndRepeatedLoadsCannotMultiplyDecodedImages() throws {
+        let store = RichImageStore(["image0": Data([1])])
+        for alias in ["tbrich://image0/?n=1", "tbrich://image0/path", "tbrich://image0/#fragment", "tbrich://image0"] {
+            #expect(store.take(try #require(URL(string: alias))) == nil)
+        }
+        let url = try #require(URL(string: "tbrich://image0/"))
+        #expect(store.take(url) != nil)
+        #expect(store.take(url) == nil)
+    }
+}

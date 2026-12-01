@@ -182,13 +182,14 @@ all meet. So:
   `BackendCompatibility.minimumAPIVersion` (ThreadbearKit).
 
 Project coordinators (API 102) add optional `coordinatorProjectId` to the
-phone thread and sidebar index rows. A nonempty string moves the thread to
-Coordinators above Starred; archived still wins. The runner keeps sleeping
-coordinators in the inbox view so their heading remains visible. Older
-backends receive ordinary thread rows without the field; older apps ignore
-it. The phones and website can read and message a coordinator and answer its
-questions. The experiment's project home, editable project state and setup
-controls are initially in the Mac app.
+phone thread and sidebar index rows so desktop knows which project home to open.
+Quiet coordinators sort through the ordinary sections (Hibernating when idle,
+Inbox when they need you, Running while working, Starred when starred). Older
+backends receive ordinary thread rows without the field; older apps still move
+idle coordinators to Hibernating via `waitState: "hibernating"` and
+`view: "hibernating"`. The phones and website can read and message a coordinator
+and answer its questions. The experiment's project home, editable project state
+and setup controls are initially in the Mac app.
 
 ## 6. The phone's API
 
@@ -237,7 +238,7 @@ Queries:
   needsYou, unread, preview, createdAt, lastActivityAt, lastActivityMs,
   snoozedUntil?, snoozedUntilRestart?, archivedAt?, costUsd?, projects?:
   [{ id, title }], working?, pendingApproval?, asks?, asksSeq?, next?,
-  needs?, pendingReviews?, waitingForRoom?, links?, view`. `links` (API 28) are the thread's patch link buttons (`{ title, url, icon? }`, web pages only), which the phone shows over its message box and opens itself. `asks` and `asksSeq`
+  needs?, pendingReviews?, waitingForRoom?, links?, view`. `links` (API 28) are an active (unarchived) thread's patch link buttons (`{ title, url, icon? }`, web pages only), which the phone shows over its message box and opens itself. `asks` and `asksSeq`
   (API 14) are the open card of the agent's
   end_turn asks (`{ action, why?, reply?, options?, suggested?, links?,
   ticked? }`, web links only), and `next` a finished turn's suggested
@@ -308,9 +309,9 @@ Queries:
   `slashCommands` command's answer, the thread's list.
 - `phone:waiting({ token, threadId })` (API 57) → the thread's `send`
   commands not yet finished, oldest first: `{ commandId, state: "pending" |
-  "taken", text, photos, createdAt }`. The phone shows each as a faded
-  message under the transcript, so several sent while the runner is asleep
-  don't look lost.
+  "taken", text, photos, videos?, createdAt }` (`videos`, API 114, only when
+  non-zero). The phone shows each as a faded message under the transcript, so
+  several sent while the runner is asleep don't look lost.
 - `phone:cancel({ token, commandId })` (API 57) → `true` if the send was
   still pending and is now `failed` with note "Cancelled" (its photos
   deleted), `false` once the runner has taken it. `sync:takeCommand` checks
@@ -342,7 +343,7 @@ refused with `{ kind: "tooMany" }` until it takes some. A `runnerId` the
 phone names must be one that has heartbeated (or `"any"`), else
 `{ kind: "notFound" }`:
 
-- `phone:send({ token, threadId, text, answers? })` (`answers`, API 14: the card's asks it answers, `{ action, answer }[]`)
+- `phone:send({ token, threadId, text, answers?, images?, videos? })` (`answers`, API 14: the card's asks it answers, `{ action, answer }[]`; `images`, API 18; `videos`, API 114: `{ chunks: Id<'_storage'>[], name? }[]`)
 - `phone:press({ token, threadId, buttonId })` (API 59) → commandId: a
   reply button's press (docs/protocol/events.md, "Reply buttons"), queued as a
   `press` command with `{ buttonId }`. Its `resultThreadId` is the thread
@@ -400,21 +401,13 @@ phone names must be one that has heartbeated (or `"any"`), else
   `runnerOrder` row. The phone's new thread sheet offers a runner, starting
   on the first one online in it.
 - `phone:create({ token, text, runnerId?, cwd?, accountId?, poolId?,
-  provider?, model?, effort?, images? })`.
+  provider?, model?, effort?, images?, videos? })`.
   With no `runnerId`, the first runner online and not draining in Mike's
   order (API 56); with no order, or none of it online, of the runners
   heartbeating with the owner key
   (`byOwner`) seen in the last 3 minutes, the one with the most threads (the
   Mac Mike works on), or `"any"`, which only the owner key takes, so it waits
   for that Mac (docs/protocol/keys.md, "Runner keys").
-- `phone:quickAsk({ token, question, answer, sources?, askedAt, runnerId? })`
-  (API 10): a quick ask the phone has already answered out loud, kept as a
-  thread. `question` is 1 to 2,000 characters once trimmed, `answer` 1 to
-  20,000, `sources` at most 10 `{ title, url }`, `askedAt` ms since 1970.
-  Targets a runner as `phone:create` does. The runner makes the thread
-  with the exchange in it and no turn (docs/protocol.md, Sync,
-  `quickAsk`), so a message sent to it later is an ordinary follow-up;
-  `phone:command` gives its `threadId` once `done`.
 - `phone:loadEarlier({ token, threadId, beforeSeq })`: the runner writes
   up to 50 text messages before `beforeSeq` as paged rows, then the
   command is `done`; `phone:thread` then returns them too. Paged rows go
@@ -504,10 +497,10 @@ until a runner takes it. A value only the sending runner knows still goes up in 
 message row once the other runner has it, as that runner can't know to take it out.
 Identity fields aren't scrubbed either. A title or preview is cut before it gets here, so the
 rules and known values also take out a key's start at the very end of a text, and
-what's left of a key cut shorter than that is a few characters. A title that holds
-two different secrets can come out the same for two Pocket cards, so the second
-replaces the first, and likewise two pictures on one event whose file names
-hold secrets. That loses a card or a picture and leaks nothing, so it stays.
+what's left of a key cut shorter than that is a few characters. Two pictures on
+one event whose file names hold different secrets can come out the same after
+scrubbing, so the second replaces the first. That loses a picture and leaks
+nothing, so it stays.
 
 The on-device check (`runner/src/secret-check.ts`, `runner/src/secret-check/`)
 is an experiment, off by default, that changes nothing. In a fake test on 5 Nov,
@@ -585,25 +578,6 @@ For anything new that reads or writes Convex, from the I/O thread's report
 A machine's own threads stay on loopback, so most of Mike's reading costs
 nothing.
 
-## The Pocket (API 19)
-
-The phone's deck of cards for when Mike's out (`pocketCards`, the `pocket`
-tool in `runner/src/threadbear-mcp.ts`, `ios/Threadbear/PocketView.swift`).
-Unlike the other lists, this table is the only copy: the tool writes to it
-directly through `sync:savePocketCard`, and the phone removes cards directly
-with `phone:removePocketCard`, not through a command. Both runners then share
-one deck, and removing a card works while the Macs sleep. With sync off the
-tool isn't offered. The phone saves what it last saw in `pocket.json`
-(`PocketStore`), which is what makes the deck work with no signal.
-
-The librarian keeps cards current too (`pocketChanges` in
-`runner/src/librarian.ts`): each look sees the thread's own cards and can
-update or remove them, or add one if the thread has none. What it can do is
-checked in code, not left to the model: only that thread's cards, one added
-card per thread and five a day, and no digits or codes that weren't in what
-the look was shown. A thread with cards, or a message saying the user's going
-out, is never skipped as a quiet catch-up, since "posted it" is short.
-
 ## Usage and the free plan (2 Nov 2026)
 
 Measured for release card 6b (thread 4b8626ed) before the repo goes public,
@@ -638,7 +612,8 @@ and writes came to 1.7 times what runners wrote, so the I/O estimate is twice wh
 was sent; stored tool output is what full sync sent in 30 days, plus a third. A first
 month is scaled up from the days it has. `tb status` shows both, and past 70% of
 Free's 1 GB of I/O or 0.5 GB of storage it warns (and says so to the app when it
-connects), suggesting `"sync": { "full": false }` or a paid plan, and
+connects), suggesting `"sync": { "full": false }` (if full sync is on; if it's
+off, that what it sent before still counts for 30 days) or a paid plan, and
 `"sync": { "usageWarning": false }` to hide it on one. It's one runner's view of
 limits that are the team's, so it can be under, and it never blocks anything. On
 Free, Convex also emails as you near a limit.
@@ -670,7 +645,7 @@ everything else under 31 MB each. Calls: `sync:appendMessages` 31K,
 `sync:otherRunnersThreads` 27K, `sync:upsertThreads` 22K, `sync:heartbeat`
 13K, `sync:setThreadIndex` 6.3K, `sync:setAccounts` 5.9K, `phone:threads`
 4.5K, `sync:setProjects` 1.6K, the rest under 1.5K each. Storage is 93%
-`messages` (55K rows; every message is kept). Push relay, Pocket, schedule
+`messages` (55K rows; every message is kept). Push relay, schedule
 lease polling (`sync:schedules`, `sync:claimSchedule`) and project task
 reads are all small: Notion reads never touch Convex.
 
@@ -789,7 +764,8 @@ start rewrote all 710 thread rows and sidebar rows, read them all again to
 prune, and read a row and a message per thread for message heads: about 9 MB a
 start, over half of the total. What's sent is now remembered as hashes between
 starts (`runner/src/sync-cache.ts`, `sync-sent.json`), with a full write every
-3 days.
+14 days (3 days initially), and archived rows record their field shape with the
+hash so releases adding a thread field don't rewrite the den.
 
 Also since then: a row whose only change is its preview or unread waits 20
 seconds (73% of row changes on the M5, each re-running a 30 to 40 KB

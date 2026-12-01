@@ -76,9 +76,14 @@ pub(crate) fn run_once(settings: &mut Settings, cx: &App) -> Option<String> {
             match read_drafts(&home) {
                 Ok(plan) => {
                     if record(settings, "drafts", &mut retry) {
-                        match plan.map(|(path, data, count)| threadbear_core::private_file::write(&path, &data).map(|_| count)) {
+                        match plan.map(|(path, data, count)| {
+                            threadbear_core::private_file::write(&path, &data).map(|_| count)
+                        }) {
                             Some(Ok(count)) => drafts = count,
-                            Some(Err(e)) => eprintln!("threadbear: the Swift app's drafts couldn't be brought across: {e}"),
+                            Some(Err(e)) => {
+                                use std::io::Write as _;
+                                let _ = writeln!(std::io::stderr(), "threadbear: the Swift app's drafts couldn't be brought across: {e}");
+                            }
                             None => {}
                         }
                     }
@@ -93,13 +98,19 @@ pub(crate) fn run_once(settings: &mut Settings, cx: &App) -> Option<String> {
         }
     }
     match retry {
-        None if ["settings", "drafts", "files"].iter().all(|p| done(settings, p)) => {
+        None if ["settings", "drafts", "files"]
+            .iter()
+            .all(|p| done(settings, p)) =>
+        {
             settings.saved.swift_import = Some(threadbear_core::inbox::iso_time(crate::now_ms()));
             settings.saved.swift_import_parts.clear();
             settings.save();
         }
         None => {}
-        Some(e) => eprintln!("threadbear: bringing the rest of the Swift app's settings across will try again next launch: {e}"),
+        Some(e) => {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "threadbear: bringing the rest of the Swift app's settings across will try again next launch: {e}");
+        }
     }
     rules::note(&filled, drafts)
 }
@@ -123,7 +134,9 @@ pub(crate) fn tour_once(settings: &mut Settings) {
         match read_defaults(stand_in.as_deref()) {
             Ok(defaults) => defaults,
             Err(e) => {
-                eprintln!(
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr(),
                     "threadbear: the Swift app's tour will be looked for again next launch: {e}"
                 );
                 return;
@@ -142,7 +155,11 @@ pub(crate) fn tour_once(settings: &mut Settings) {
     settings.saved.swift_tour_import = Some(threadbear_core::inbox::iso_time(crate::now_ms()));
     if let Err(e) = settings.save_checked() {
         settings.saved = before;
-        eprintln!("threadbear: the Swift app's tour will be looked for again next launch: {e}");
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "threadbear: the Swift app's tour will be looked for again next launch: {e}"
+        );
     }
 }
 
@@ -283,7 +300,14 @@ fn bring_side_files(
             });
         match written {
             Ok(()) => filled.push(key.to_owned()),
-            Err(e) => eprintln!("threadbear: couldn't write {}: {e}", path.display()),
+            Err(e) => {
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "threadbear: couldn't write {}: {e}",
+                    path.display()
+                );
+            }
         }
     }
     filled

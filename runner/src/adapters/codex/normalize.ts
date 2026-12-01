@@ -413,7 +413,7 @@ export class CodexNormalizer {
     if (usage) r.usage = usage;
     if (r.outcome === 'failed') {
       r.error = errorText(turn.error?.message) || this.turnError || 'The turn failed.';
-      const kind = errorKind(turn.error?.codexErrorInfo);
+      const kind = errorKind(turn.error?.codexErrorInfo, r.error);
       if (kind) r.errorKind = kind;
     }
     out.push({ kind: 'result', result: r });
@@ -1037,7 +1037,16 @@ function errorText(message: unknown): string {
   return message;
 }
 
-function errorKind(info: unknown): TurnResult['errorKind'] {
+// Codex auth/OAuth errors when codexErrorInfo doesn't say 'unauthorized'
+// (e.g. an expired or already-used refresh token, token_expired, or HTTP 401).
+export const CODEX_AUTH_TEXT =
+  /refresh token (?:was )?(?:already used|expired|invalid|revoked)|refresh_token_(?:reused|expired|invalid)|token_expired|access token could not be refreshed|please log out and sign in again|please run `?codex login`?|not (?:logged|signed) in|\b401\s+unauthorized\b|(?:status|http(?:\s+(?:error|status|code))?|code)[\s:=]{1,4}\b401\b|(?:^|:\s*)unauthorized(?:\s*[.!]?\s*$|\s*\()/i;
+
+export function isCodexAuthError(text: string): boolean {
+  return CODEX_AUTH_TEXT.test(text);
+}
+
+export function errorKind(info: unknown, message?: string): TurnResult['errorKind'] {
   const name = typeof info === 'string' ? info : info && typeof info === 'object' ? Object.keys(info)[0] : '';
   if (name === 'usageLimitExceeded' || name === 'rateLimitExceeded') return 'usageLimit';
   if (name === 'contextWindowExceeded') return 'contextWindow';
@@ -1047,8 +1056,10 @@ function errorKind(info: unknown): TurnResult['errorKind'] {
   if (name === 'httpConnectionFailed' || name === 'responseStreamConnectionFailed' || name === 'responseStreamDisconnected') {
     const detail = info && typeof info === 'object' ? (info as Record<string, unknown>)[name] : undefined;
     const status = detail && typeof detail === 'object' ? (detail as Record<string, unknown>).httpStatusCode : undefined;
+    if (status === 401 || (message && isCodexAuthError(message))) return 'auth';
     return typeof status === 'number' ? undefined : 'network';
   }
+  if (message && isCodexAuthError(message)) return 'auth';
   return undefined;
 }
 

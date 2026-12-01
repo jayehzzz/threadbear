@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { parseEnvValue, readEnvValue } from '../../src/patches.ts';
 import { FolderCache } from '../../src/folder-cache.ts';
 import { KnownValues, looksRandom, parseEnvFile, valuesOfVariable } from '../../src/secret-values.ts';
@@ -22,7 +22,7 @@ import { cleanTitle as notionTitle, findSource, pickView, readSchema } from '../
 import { hasScriptMarks, pageHasScripts } from '../../src/runner/highlights.ts';
 import { namedFiles } from '../../src/review-media.ts';
 import { cssUrlCaptures, cutQueryAndHash } from '../../src/linear-text.ts';
-import { cleanTitle } from '../../src/runner.ts';
+import { askedLine, cleanTitle, titleFrom } from '../../src/runner.ts';
 
 // Characters the Write tool and editors like to turn into the real thing.
 const LS = String.fromCharCode(0x2028);
@@ -401,6 +401,14 @@ test('Notion and thread titles lose their wrappers as before', () => {
 
 test('Notion titles with long runs lose their wrappers in linear time', () => {
   assert.equal(fast('notion title', () => notionTitle(`<p>${' '.repeat(1600)}x`)), `<p>${' '.repeat(1600)}x`);
+});
+
+test('titleFrom and askedLine unwrap mentions and media markers in linear time', () => {
+  fast('titleFrom [', () => titleFrom(`${'['.repeat(32_000)}](thread:abc)`));
+  fast('titleFrom notion', () => titleFrom(`[a](${'https://'.repeat(4000)}notion.so/x)`));
+  fast('askedLine media', () => askedLine({ text: `${'[Picture 1] '.repeat(5000)}hello` }));
+  fast('titleFrom mentions', () => titleFrom(`${'[a](thread:x) '.repeat(5000)}tail`));
+  fast('titleFrom escaped secret label', () => titleFrom(`password="hunter2hunter3" [${'\\[ '.repeat(10_000)}x](thread:abc)`));
 });
 
 test('a pinned page counts as having scripts as before', () => {

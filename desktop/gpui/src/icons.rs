@@ -248,6 +248,7 @@ pub fn try_symbol(name: &str) -> Option<Icon> {
         // Finish setting up's item still to do.
         "circle" => IconName::Circle,
         "arrow.up.right" => IconName::ArrowUpRight,
+        "arrow.left.and.right" => IconName::ArrowLeftRight,
         "arrow.up.left.and.arrow.down.right" => IconName::Maximize2,
         "key" => IconName::Key,
         "arrow.triangle.2.circlepath" => IconName::RefreshCw,

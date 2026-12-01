@@ -18,6 +18,13 @@ happened since we last talked, and has a few short messages ready. I pick one,
 rewrite it in my own words if I want, and send it from my phone. It never
 sends anything itself.
 
+## What it sets up
+
+- Schedule: Weekly on Saturdays at 9:00 (you pick the day and time during setup)
+- Folder: Private folder on this Mac for friends.md, memory.md and TASK.md
+- Reads: Calendar, Photos and Messages (only what you allow during setup)
+- Safe: Drafts messages for you and never sends anything itself; switch off to pause anytime
+
 ## Example
 
 Title: Stay in touch

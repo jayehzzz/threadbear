@@ -66,4 +66,38 @@ extension LabReviewTests {
         #expect(LabReviewText.replySeq(in: messages, cardTurn: "bbbb2222") == nil)
         #expect(LabReviewText.replySeq(in: messages, cardTurn: nil) == nil)
     }
+
+    @Test func foldedReviewRoundSitsOverInitialReply() {
+        let t0 = Date(timeIntervalSince1970: 0)
+        let messages = [
+            PhoneMessage(seq: 1, role: .user, text: "Fix it", turn: "t1", at: t0),
+            PhoneMessage(seq: 2, role: .tool, text: "Edit a.ts", turn: "t1", at: t0.addingTimeInterval(5)),
+            PhoneMessage(seq: 3, role: .assistant, text: "Fixed and landed.", turn: "t1", at: t0.addingTimeInterval(60)),
+            PhoneMessage(seq: 4, role: .note, text: "Hibernating until \"Review: Fix it\" finishes, or tomorrow at the latest.", at: t0.addingTimeInterval(61)),
+            PhoneMessage(seq: 5, role: .user, text: "Codex reviewed the change you just made (thread 8fe27872). Its findings, numbered:\n\n#1 [high] a.ts:1: Bug.", origin: "runner", turn: "t2", at: t0.addingTimeInterval(420)),
+            PhoneMessage(seq: 6, role: .tool, text: "Edit a.ts", turn: "t2", at: t0.addingTimeInterval(450)),
+            PhoneMessage(seq: 7, role: .assistant, text: "Fixed #1.", turn: "t2", at: t0.addingTimeInterval(600)),
+        ]
+        let folded = Turns.fold(messages, busy: false)
+        #expect(LabReviewText.replySeq(in: messages, cardTurn: "t2", items: folded) == 3)
+        let kept = Turns.fold(messages, busy: false, keepTurn: "t2")
+        #expect(LabReviewText.replySeq(in: messages, cardTurn: "t2", items: kept) == 7)
+
+        let multi = [
+            PhoneMessage(seq: 1, role: .user, text: "Ship it", turn: "t1", at: t0),
+            PhoneMessage(seq: 2, role: .assistant, text: "Landed.", turn: "t1", at: t0.addingTimeInterval(30)),
+            PhoneMessage(seq: 3, role: .user, text: "The app restarted.", origin: "runner", turn: "t2", at: t0.addingTimeInterval(100)),
+            PhoneMessage(seq: 4, role: .assistant, text: "Verified live.", turn: "t2", at: t0.addingTimeInterval(120)),
+            PhoneMessage(seq: 5, role: .user, text: "Codex reviewed the change you just made (thread 8fe27872). Its findings, numbered:\n\n#1 [high] a.ts:1: Bug.", origin: "runner", turn: "t3", at: t0.addingTimeInterval(200)),
+            PhoneMessage(seq: 6, role: .assistant, text: "Fixed #1.", turn: "t3", at: t0.addingTimeInterval(250)),
+        ]
+        #expect(LabReviewText.replySeq(in: multi, cardTurn: "t3", items: Turns.fold(multi, busy: false)) == 4)
+
+        let answered = messages + [
+            PhoneMessage(seq: 8, role: .user, text: "Approve?\nYes", turn: "t3", answers: [AskAnswer(action: "Approve?", answer: "Yes")], at: t0.addingTimeInterval(700)),
+            PhoneMessage(seq: 9, role: .assistant, text: "Done.", turn: "t3", at: t0.addingTimeInterval(710)),
+        ]
+        let answeredItems = Turns.fold(answered, busy: false)
+        #expect(answeredItems.contains { if case let .message(m) = $0 { m.seq == 7 } else { false } })
+    }
 }

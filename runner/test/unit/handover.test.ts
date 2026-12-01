@@ -6,9 +6,9 @@ import path from 'node:path';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openCardEvents, phoneCommands, primaryRemote, runnerAlive, ThreadRouter, type PeerClient } from '../../src/handover.ts';
+import { handoverResumes, Restarter, restartPath, type RestartFile } from '../../src/restart.ts';
 import type { PersistedEvent } from '../../src/protocol.ts';
 import { FakeAccounts, FakeAdapter, makeHarness, testConfig, tick, type Harness } from '../helpers/fakes.ts';
-import { skipOnWindows } from '../helpers/platform.ts';
 import { Runner, SAVE_RETRY_MS, type Notification } from '../../src/runner.ts';
 import { ThreadStore } from '../../src/store.ts';
 import { FakeClock } from '../../src/clock.ts';
@@ -23,7 +23,7 @@ function create(h: Harness, text = 'Fix the tests') {
 }
 
 // A second runner on the same data dir, as the new release would be.
-function primary(h: Harness, skip: string[]) {
+function primary(h: Harness, skip: string[], clock = new FakeClock()) {
   const adapter = new FakeAdapter();
   const notes: Notification[] = [];
   const runner = new Runner({
@@ -31,7 +31,7 @@ function primary(h: Harness, skip: string[]) {
     store: new ThreadStore(h.home),
     adapters: { claude: adapter, codex: new FakeAdapter('codex') },
     accounts: new FakeAccounts(),
-    clock: new FakeClock(),
+    clock,
     log: nullLogger,
     defer: (fn) => fn(),
     copyTranscript: () => false,
@@ -121,6 +121,543 @@ test('a message queued during the turn moves across with the thread and starts o
   b.runner.adopt(t.id);
   assert.deepEqual(b.adapter.last.sent, [{ id: queued.turnId, text: 'next thing', images: [] }]);
   assert.equal(b.runner.get(t.id).status, 'starting');
+});
+
+// Resumes for threads a draining runner still has (restart.ts, "deferred").
+// The primary keeps them in run/deferred-resumes.json, as restart.json is
+// retired when the primary starts and a later restart would lose them.
+const ROLLBACK_NOTE = 'Release B kept crashing at startup, so the runner went back to A.';
+
+async function deferredResume(requestedRelease: string | null = 'B') {
+  const h = makeHarness();
+  const t = create(h).thread;
+  const s = h.adapter.last;
+  s.init();
+  const old = new Restarter({
+    runner: h.runner, home: h.home, clock: h.clock, log: nullLogger, version: 'A', release: 'A',
+    restart: () => assert.fail('expected a handover'), canHandOver: () => true, handOver: () => {},
+  });
+  const request = old.request({ release: requestedRelease ?? undefined, resume: { threadId: t.id, text: 'Check the update' } });
+  assert.deepEqual(request.handover?.keeps, [t.id]);
+  const kept = new Set([t.id]);
+  await h.runner.beginDrain(kept, { onHandedOver: (id) => kept.delete(id) });
+
+  function start(release: string, rolledBack = false) {
+    const p = primary(h, [...kept], new FakeClock(h.clock.now()));
+    const restarter = new Restarter({
+      runner: p.runner, home: h.home, clock: h.clock, log: nullLogger, version: release, release,
+      ...(rolledBack ? { rolledBack: ROLLBACK_NOTE, rolledBackFrom: 'B' } : {}),
+      restart: () => {}, elsewhere: (id) => kept.has(id),
+    });
+    return { ...p, restarter };
+  }
+  function boot(release: string, rolledBack = false) {
+    const next = start(release, rolledBack);
+    next.restarter.resumeAfterRestart();
+    return next;
+  }
+  return { h, t, s, kept, start, boot };
+}
+
+const deferredFile = (h: Harness) => path.join(h.home, 'run', 'deferred-resumes.json');
+
+// A release from before the deferred file reads restart.done.json and knows
+// nothing of it.
+function hideDeferredResumes(h: Harness) {
+  const file = deferredFile(h);
+  const saved = fs.readFileSync(file);
+  fs.unlinkSync(file);
+  return { file, restore: () => fs.writeFileSync(file, saved) };
+}
+
+for (const { name, proven, userFirst, acrossBeforeBoot, rollback } of [
+  { name: 'a restart after the primary is marked good', proven: true },
+  { name: 'a restart after the primary is marked good and yields to a queued user message', proven: true, userFirst: true },
+  { name: 'a crash before the primary is marked good', proven: false },
+  { name: 'another release starting after the thread moves across', proven: true, acrossBeforeBoot: true },
+  { name: 'a rollback while the old runner still has it', proven: false, rollback: true },
+]) test(`a kept thread's resume survives ${name}`, async () => {
+  const { h, t, s, kept, boot } = await deferredResume();
+  const first = boot('B');
+  assert.equal(first.runner.has(t.id), false);
+  assert.equal(first.adapter.sessions.length, 0);
+  if (proven) {
+    first.restarter.proven();
+    // The 15 minutes count from adoption, even if the old turn ran longer.
+    h.clock.advance(16 * MIN);
+  }
+  if (acrossBeforeBoot) {
+    first.restarter.request({ release: 'C' });
+    s.result('completed');
+    await tick();
+    assert.equal(kept.size, 0);
+    h.clock.advance(MIN);
+  }
+
+  const secondRelease = acrossBeforeBoot ? 'C' : rollback ? 'A' : 'B';
+  const second = boot(secondRelease, rollback);
+  if (!acrossBeforeBoot) {
+    assert.equal(second.runner.has(t.id), false);
+    assert.equal(second.adapter.sessions.length, 0);
+    if (userFirst) h.runner.send(t.id, 'Please stop here', [], { queue: true });
+    s.result('completed');
+    await tick();
+    assert.equal(kept.size, 0);
+    assert.ok(second.runner.adopt(t.id));
+    second.restarter.resumeAdopted(t.id);
+  }
+  const expected = userFirst ? 'Please stop here' : 'Check the update';
+  assert.equal(second.adapter.sessions.length, 1);
+  assert.equal(second.adapter.last.sent.length, 1);
+  assert.ok(second.adapter.last.sent[0].text.endsWith(expected));
+  if (acrossBeforeBoot) assert.match(second.adapter.last.sent[0].text, /Release B isn't running \(this is C\)/);
+  if (rollback) assert.ok(second.adapter.last.sent[0].text.includes(ROLLBACK_NOTE));
+
+  // A repeated notification and another startup don't send it again.
+  second.restarter.resumeAdopted(t.id);
+  const third = boot(secondRelease);
+  assert.equal(third.adapter.sessions.length, 0);
+  const events = third.runner.events(t.id).events;
+  const messages = events.filter((e) => e.type === 'user.message');
+  assert.deepEqual(messages.map((e) => e.origin), [undefined, userFirst ? undefined : 'runner']);
+  const notes = events.filter((e) => e.type === 'system.note').map((e) => e.text).filter((s) => s.startsWith('Runner restarted'));
+  assert.equal(notes.length, 1);
+  if (userFirst) assert.match(notes[0], /Not carrying on by itself: a message was sent to this thread/);
+});
+
+for (const alreadyDeferred of [false, true]) test(`a thread arriving before the primary listens gets its ${alreadyDeferred ? 'deferred' : 'new'} resume, counted from its arrival`, async () => {
+  const { h, t, s, kept, start, boot } = await deferredResume();
+  if (alreadyDeferred) boot('B').restarter.proven();
+  h.clock.advance(40 * MIN);
+  const next = start('B');
+  next.runner.holdWaits = true;
+  const handover = handoverResumes(next.runner, () => next.restarter, h.clock);
+  assert.equal(next.runner.has(t.id), false);
+
+  h.clock.advance(MIN);
+  s.result('completed');
+  await tick();
+  assert.equal(kept.size, 0);
+  assert.ok(handover.adopt(t.id));
+  assert.equal(next.adapter.sessions.length, 0, 'the primary has yet to listen');
+
+  handover.ready();
+  assert.deepEqual(next.adapter.last?.sent.map((m) => m.text), ['Check the update']);
+  next.restarter.resumeAdopted(t.id);
+  assert.equal(next.adapter.last.sent.length, 1);
+});
+
+for (const downtime of [1, 15]) test(`startup checks the age of a deferred resume after a ${downtime}-minute shutdown from the old runner's last activity`, async () => {
+  const { h, t, kept, boot } = await deferredResume();
+  boot('B').restarter.proven();
+  h.clock.advance(30 * MIN);
+  await h.runner.shutdown();
+  kept.clear();
+  h.clock.advance(downtime * MIN);
+
+  const next = boot('B');
+  if (downtime === 1) {
+    assert.equal(next.adapter.last.sent[0].text, 'Check the update');
+  } else {
+    assert.equal(next.adapter.sessions.length, 0);
+    const note = next.runner.events(t.id).events.at(-1);
+    assert.equal(note?.type, 'system.note');
+    assert.match(note.text, /Not carrying on by itself: the request is more than 15 minutes old/);
+  }
+});
+
+for (const { name, delay, parked } of [
+  { name: 'within the 15 minutes', delay: MIN },
+  { name: 'two days later', delay: 2 * 24 * 60 * MIN },
+  { name: 'while archived', delay: MIN, parked: 'archive' },
+  { name: 'while snoozed', delay: MIN, parked: 'snooze' },
+]) test(`a deferred resume an older rollback already sent is discarded quietly ${name}`, async () => {
+  const { h, t, kept, boot } = await deferredResume();
+  boot('B');
+  await h.runner.shutdown();
+  kept.clear();
+
+  const { file, restore } = hideDeferredResumes(h);
+  const older = boot('A', true);
+  assert.equal(older.adapter.last.sent[0].text, `Note from the runner: ${ROLLBACK_NOTE} Release B isn't running (this is A), so the change it carries isn't live. Check tb logs before going on. Your message for after the restart follows.\n\nCheck the update`);
+  older.adapter.last.init();
+  older.adapter.last.result('completed');
+  if (parked === 'archive') older.runner.update({ threadId: t.id, archived: true });
+  if (parked === 'snooze') older.runner.update({ threadId: t.id, snoozedUntil: new Date(h.clock.now() + 60 * MIN).toISOString() });
+  restore();
+
+  h.clock.advance(delay);
+  const next = boot('D');
+  assert.equal(next.adapter.sessions.length, 0);
+  const events = next.runner.events(t.id).events;
+  assert.equal(events.filter((e) => e.type === 'user.message' && e.origin === 'runner').length, 1);
+  assert.equal(events.filter((e) => e.type === 'system.note' && e.text.startsWith('Runner restarted')).length, 1, 'only the older runner wrote a restart note');
+  assert.equal(fs.existsSync(file), false);
+});
+
+test('another automatic message with the same text does not stand in for a deferred resume', async () => {
+  const { h, t, kept, boot } = await deferredResume();
+  boot('B').restarter.proven();
+  await h.runner.shutdown();
+  kept.clear();
+
+  const older = primary(h, []);
+  older.runner.send(t.id, 'Check the update', [], { origin: 'runner', wakeReason: 'The app restarted' });
+  older.adapter.last.init();
+  older.adapter.last.result('completed');
+  h.clock.advance(MIN);
+
+  const next = boot('B');
+  assert.equal(next.adapter.last.sent[0].text, 'Check the update');
+});
+
+for (const automatic of [false, true]) test(`crash recovery tells unsent ${automatic ? 'automatic' : 'user'} input from the queue apart before a resume`, async () => {
+  const { h, t, kept, boot } = await deferredResume();
+  boot('B').restarter.proven();
+  h.runner.send(t.id, 'Stop here', [], { queue: true, ...(automatic ? { origin: 'runner' } : {}) });
+  h.runner.flush();
+  // The old runner dies before it can send the queued message.
+  kept.clear();
+  h.clock.advance(MIN);
+  const next = boot('B');
+  const events = next.runner.events(t.id).events;
+  assert.ok(events.some((e) => e.type === 'system.note' && e.queuedUserInput === !automatic && e.text.includes('Stop here')));
+  if (automatic) assert.equal(next.adapter.last.sent[0].text, 'Check the update');
+  else {
+    // Nor does it carry on by itself over the words it never sent.
+    next.runner.carryOnStopped(t.id);
+    assert.equal(next.adapter.sessions.length, 0);
+    assert.ok(events.some((e) => e.type === 'system.note' && e.text.includes('a message was sent to this thread after the restart was asked for')));
+  }
+});
+
+test('a resume an older rollback queued behind saved user input stays queued only once', async () => {
+  const { h, t, kept, boot } = await deferredResume();
+  boot('B');
+  await h.runner.shutdown();
+  kept.clear();
+  const { file, restore } = hideDeferredResumes(h);
+  const recordFile = threadFile(h, t.id);
+  const rec = JSON.parse(fs.readFileSync(recordFile, 'utf8'));
+  const input = h.runner.events(t.id).events.find((e) => e.type === 'user.message')!;
+  fs.writeFileSync(recordFile, JSON.stringify({ ...rec, interruptedMessages: [input.seq] }));
+  const older = boot('A', true);
+  assert.equal(older.adapter.sessions.length, 0);
+  assert.equal(older.runner.queuedMessages(t.id).length, 1);
+  restore();
+  h.clock.advance(MIN);
+
+  const next = boot('D');
+  assert.deepEqual(next.runner.queuedMessages(t.id), older.runner.queuedMessages(t.id));
+  assert.equal(next.adapter.sessions.length, 0);
+  assert.equal(fs.existsSync(file), false);
+});
+
+test('a rollback updates a queued resume rather than queueing a second one', async () => {
+  const { h, t, kept, boot } = await deferredResume();
+  await h.runner.shutdown();
+  kept.clear();
+  const file = threadFile(h, t.id);
+  const rec = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const input = h.runner.events(t.id).events.find((e) => e.type === 'user.message')!;
+  fs.writeFileSync(file, JSON.stringify({ ...rec, interruptedMessages: [input.seq] }));
+
+  const first = boot('B');
+  const [queued] = first.runner.queuedMessages(t.id);
+  assert.equal(queued.text, 'Check the update');
+  const rollback = boot('A', true);
+  const resumed = rollback.runner.queuedMessages(t.id);
+  assert.equal(resumed.length, 1);
+  assert.equal(resumed[0].turnId, queued.turnId);
+  assert.ok(resumed[0].text.includes(ROLLBACK_NOTE));
+});
+
+test('a failed deferred save leaves ready resumes free to go and is tried again', async (context) => {
+  const { h, t, s, kept, boot } = await deferredResume();
+  const before = primary(h, [...kept]);
+  const ready = before.runner.create({ text: 'Ready', accountId: 'claude-3' }).thread;
+  before.adapter.last.init();
+  before.adapter.last.result('completed');
+  const requestFile = restartPath(h.home);
+  const request: RestartFile = JSON.parse(fs.readFileSync(requestFile, 'utf8'));
+  request.resumes.push({ threadId: ready.id, text: 'Resume now', requestedAt: request.requestedAt });
+  fs.writeFileSync(requestFile, JSON.stringify(request));
+  const file = deferredFile(h);
+  const rename = fs.renameSync;
+  const locked = context.mock.method(fs, 'renameSync', (...args: Parameters<typeof fs.renameSync>) => {
+    if (args[1] === file) throw Object.assign(new Error('file is locked'), { code: 'EBUSY' });
+    return rename(...args);
+  });
+
+  const first = boot('B');
+  assert.equal(first.adapter.last.sent[0].text, 'Resume now');
+  assert.equal(fs.existsSync(requestFile), false);
+  assert.equal(fs.existsSync(file), false);
+  h.clock.advance(1_000);
+  locked.mock.restore();
+  h.clock.advance(2_000);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8'))[0].threadId, t.id);
+  s.result('completed');
+  await tick();
+  assert.equal(kept.size, 0);
+  assert.ok(first.runner.adopt(t.id));
+  first.restarter.resumeAdopted(t.id);
+  assert.equal(first.adapter.last.sent[0].text, 'Check the update');
+});
+
+test('a failed deferred cleanup still resumes once and is tried again', async (context) => {
+  const { h, t, s, kept, boot } = await deferredResume();
+  const next = boot('B');
+  next.restarter.proven();
+  s.result('completed');
+  await tick();
+  assert.equal(kept.size, 0);
+  assert.ok(next.runner.adopt(t.id));
+  const file = deferredFile(h);
+  const remove = fs.rmSync;
+  const locked = context.mock.method(fs, 'rmSync', (...args: Parameters<typeof fs.rmSync>) => {
+    if (args[0] === file) throw new Error('file is locked');
+    return remove(...args);
+  });
+  next.restarter.resumeAdopted(t.id);
+  next.restarter.resumeAdopted(t.id);
+  assert.deepEqual(next.adapter.last.sent.map((m) => m.text), ['Check the update']);
+  assert.ok(fs.existsSync(file));
+  h.clock.advance(1_000);
+  assert.ok(fs.existsSync(file), 'the first retry still hit the lock');
+  locked.mock.restore();
+  h.clock.advance(2_000);
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(boot('B').adapter.sessions.length, 0);
+});
+
+// Once it hands over in turn, the next primary owns the file: a draining
+// runner writing what it last knew would undo that one's changes.
+test('a runner that has begun restarting leaves the deferred file to the next one', async () => {
+  const { h, t, boot } = await deferredResume();
+  const first = boot('B');
+  const saved = fs.readFileSync(deferredFile(h), 'utf8');
+  first.restarter.request({ release: 'C' });
+  first.runner.publish({ method: 'thread.deleted', params: { threadId: t.id } });
+  assert.equal(fs.readFileSync(deferredFile(h), 'utf8'), saved);
+});
+
+test("a deleted thread's deferred resume is dropped", async () => {
+  const { h, t, boot } = await deferredResume();
+  const first = boot('B');
+  assert.ok(fs.existsSync(deferredFile(h)));
+  first.runner.publish({ method: 'thread.deleted', params: { threadId: t.id } });
+  assert.equal(fs.existsSync(deferredFile(h)), false);
+});
+
+for (const archived of [false, true]) test(`a deferred resume an older rollback declined ${archived ? 'while archived' : 'after a user message'} is discarded quietly`, async () => {
+  const { h, t, kept, boot } = await deferredResume('planned-release');
+  boot('B');
+  await h.runner.shutdown();
+  kept.clear();
+
+  const { file, restore } = hideDeferredResumes(h);
+  const before = primary(h, []);
+  if (archived) {
+    before.runner.update({ threadId: t.id, archived: true });
+  } else {
+    before.runner.send(t.id, 'Please stop here');
+    before.adapter.last.init();
+    before.adapter.last.result('completed');
+  }
+  const older = boot('A', true);
+  assert.equal(older.adapter.sessions.length, 0);
+  const note = older.runner.events(t.id).events.at(-1);
+  assert.equal(note?.type, 'system.note');
+  assert.match(note.text, /Not carrying on by itself/);
+  if (archived) older.runner.update({ threadId: t.id, archived: false });
+  restore();
+
+  h.clock.advance(MIN);
+  const next = boot('D');
+  assert.equal(next.adapter.sessions.length, 0);
+  const notes = next.runner.events(t.id).events.filter((e) => e.type === 'system.note' && e.text.startsWith('Runner restarted'));
+  assert.deepEqual(notes, [note]);
+  assert.equal(fs.existsSync(file), false);
+});
+
+test("a deferred resume's age counts from the old runner's last event when it died mid-turn", async () => {
+  const { h, s, kept, boot } = await deferredResume();
+  boot('B').restarter.proven();
+  h.clock.advance(20 * MIN);
+  s.text('m1:0', 'still working');
+  h.runner.flush();
+  // The old runner dies: no shutdown to record its last activity.
+  kept.clear();
+  h.clock.advance(MIN);
+  const next = boot('B');
+  assert.equal(next.adapter.last.sent[0].text, 'Check the update');
+});
+
+test('a thread that comes across once a restart has begun leaves its resume to the next runner', async () => {
+  const { h, t, s, kept, boot } = await deferredResume();
+  const first = boot('B');
+  first.restarter.request({ release: 'C' });
+  s.result('completed');
+  await tick();
+  assert.equal(kept.size, 0);
+  assert.ok(first.runner.adopt(t.id));
+  first.restarter.resumeAdopted(t.id);
+  assert.equal(first.adapter.sessions.length, 0);
+  await first.runner.shutdown();
+  h.clock.advance(MIN);
+  const next = boot('C');
+  assert.match(next.adapter.last.sent[0].text, /\n\nCheck the update$/);
+  const notes = next.runner.events(t.id).events.filter((e) => e.type === 'system.note' && e.text.startsWith('Runner restarted'));
+  assert.equal(notes.length, 1);
+});
+
+test('an unreadable deferred file is left alone rather than written over', async (context) => {
+  const { h, t, kept, boot } = await deferredResume();
+  boot('B').restarter.proven();
+  const file = deferredFile(h);
+  const saved = fs.readFileSync(file, 'utf8');
+  // Another restart with a resume for another kept thread, which would be saved.
+  const at = new Date(h.clock.now()).toISOString();
+  kept.add('other');
+  fs.writeFileSync(restartPath(h.home), JSON.stringify({ when: 'idle', requestedAt: at, fromVersion: 'B', resumes: [{ threadId: 'other', text: 'Other', requestedAt: at }] }));
+  const read = fs.readFileSync;
+  const locked = context.mock.method(fs, 'readFileSync', (...args: Parameters<typeof fs.readFileSync>) => {
+    if (args[0] === file) throw Object.assign(new Error('file is busy'), { code: 'EBUSY' });
+    return read(...args);
+  });
+  const next = boot('B');
+  next.runner.publish({ method: 'thread.deleted', params: { threadId: t.id } });
+  locked.mock.restore();
+  assert.equal(fs.readFileSync(file, 'utf8'), saved);
+});
+
+test("a rollback's notice isn't repeated when the thread comes across on a later release", async () => {
+  const { t, s, kept, boot } = await deferredResume();
+  boot('B');
+  boot('A', true);
+  const next = boot('C');
+  s.result('completed');
+  await tick();
+  assert.equal(kept.size, 0);
+  assert.ok(next.runner.adopt(t.id));
+  next.restarter.resumeAdopted(t.id);
+  const sent = next.adapter.last.sent[0].text;
+  assert.ok(!sent.includes(ROLLBACK_NOTE));
+  assert.match(sent, /Release B isn't running \(this is C\)/);
+});
+
+for (const again of [false, true]) test(`a rollback's replay of a deferred resume is only a replay on the start that rolled back${again ? ', not on a later rollback' : ''}`, async (context) => {
+  const { h, t, s, kept, boot } = await deferredResume();
+  boot('B');
+  const rollback = boot('A', true);
+  s.result('completed');
+  await tick();
+  assert.equal(kept.size, 0);
+  assert.ok(rollback.runner.adopt(t.id));
+  // The file can't be updated after the resume goes.
+  const file = deferredFile(h);
+  const remove = fs.rmSync;
+  context.mock.method(fs, 'rmSync', (...args: Parameters<typeof fs.rmSync>) => {
+    if (args[0] === file) throw new Error('file is locked');
+    return remove(...args);
+  });
+  rollback.restarter.resumeAdopted(t.id);
+  assert.ok(rollback.adapter.last.sent[0].text.includes(ROLLBACK_NOTE));
+  rollback.restarter.stopping();
+  context.mock.restoreAll();
+  h.clock.advance(MIN);
+  const next = boot('A', again);
+  assert.equal(next.adapter.sessions.length, 0);
+  const events = next.runner.events(t.id).events;
+  assert.equal(events.filter((e) => e.type === 'user.message' && e.origin === 'runner').length, 1);
+  assert.equal(events.filter((e) => e.type === 'system.note' && e.text.startsWith('Runner restarted')).length, 1);
+});
+
+test('a deferred file unreadable at startup is read again before it is next written', async (context) => {
+  const { h, t, s, kept, boot } = await deferredResume();
+  boot('B').restarter.proven();
+  const file = deferredFile(h);
+  const at = new Date(h.clock.now()).toISOString();
+  kept.add('other');
+  fs.writeFileSync(restartPath(h.home), JSON.stringify({ when: 'idle', requestedAt: at, fromVersion: 'B', resumes: [{ threadId: 'other', text: 'Other', requestedAt: at }] }));
+  const read = fs.readFileSync;
+  const locked = context.mock.method(fs, 'readFileSync', (...args: Parameters<typeof fs.readFileSync>) => {
+    if (args[0] === file) throw Object.assign(new Error('file is busy'), { code: 'EBUSY' });
+    return read(...args);
+  });
+  const next = boot('B');
+  s.result('completed');
+  await tick();
+  assert.ok(next.runner.adopt(t.id));
+  next.restarter.resumeAdopted(t.id);
+  assert.equal(next.adapter.sessions.length, 0, 'not known here yet');
+  locked.mock.restore();
+  h.clock.advance(1_000);
+  // Both the one it read and the one it added are kept, and the one whose
+  // thread came across meanwhile goes.
+  assert.equal(next.adapter.last.sent[0].text, 'Check the update');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).map((r: { threadId: string }) => r.threadId), ['other']);
+});
+
+test('a thread that comes across while the deferred file is unreadable gets its resume once it can be read, counted from its arrival', async (context) => {
+  const { h, t, s, boot } = await deferredResume();
+  boot('B').restarter.proven();
+  const file = deferredFile(h);
+  const read = fs.readFileSync;
+  const locked = context.mock.method(fs, 'readFileSync', (...args: Parameters<typeof fs.readFileSync>) => {
+    if (args[0] === file) throw Object.assign(new Error('file is busy'), { code: 'EBUSY' });
+    return read(...args);
+  });
+  h.clock.advance(40 * MIN);
+  const next = boot('B');
+  s.result('completed');
+  await tick();
+  assert.ok(next.runner.adopt(t.id));
+  next.restarter.resumeAdopted(t.id);
+  assert.equal(next.adapter.sessions.length, 0);
+  locked.mock.restore();
+  h.clock.advance(1_000);
+  assert.equal(next.adapter.last.sent[0].text, 'Check the update');
+  assert.equal(fs.existsSync(file), false);
+});
+
+test('a thread that comes across while a handover is starting still gets its resume, once', async () => {
+  const { h, t, s, kept, boot } = await deferredResume();
+  const first = boot('B');
+  // Something else is busy on first, so the next restart hands over.
+  const busy = first.runner.create({ text: 'Busy', accountId: 'claude-3' }).thread;
+  first.adapter.last.init();
+  const handOvers: string[][] = [];
+  const restarter = new Restarter({
+    runner: first.runner, home: h.home, clock: h.clock, log: nullLogger, version: 'B', release: 'B',
+    restart: () => assert.fail('expected a handover'), canHandOver: () => true, handOver: (keeps) => handOvers.push(keeps), elsewhere: (id) => kept.has(id),
+  });
+  restarter.resumeAfterRestart();
+  assert.deepEqual(restarter.request({ release: 'C' }).handover?.keeps, [busy.id]);
+  s.result('completed');
+  await tick();
+  assert.ok(first.runner.adopt(t.id));
+  restarter.resumeAdopted(t.id);
+  assert.equal(first.adapter.last.sent[0].text, 'Check the update');
+  // The next runner finds it still in the file, and knows it went.
+  h.clock.advance(MIN);
+  const next = boot('C');
+  assert.equal(next.adapter.sessions.filter((x) => x.sent.some((m) => m.text.endsWith('Check the update'))).length, 0);
+});
+
+test('rollback details survive another start before a deferred resume with no release asked for', async () => {
+  const { t, s, kept, boot } = await deferredResume(null);
+  boot('B');
+  assert.equal(boot('A', true).adapter.sessions.length, 0);
+  const next = boot('A');
+  s.result('completed');
+  await tick();
+  assert.equal(kept.size, 0);
+  assert.ok(next.runner.adopt(t.id));
+  next.restarter.resumeAdopted(t.id);
+  assert.ok(next.adapter.last.sent[0].text.includes(ROLLBACK_NOTE));
+  assert.ok(next.runner.events(t.id).events.some((e) => e.type === 'system.note' && e.text.includes(ROLLBACK_NOTE)));
 });
 
 test('a message to a thread that background work is holding starts at once on the old runner', async () => {
@@ -615,16 +1152,12 @@ test('a handed-over thread from before `asked` learns it from its log', () => {
   assert.equal(b.runner.adopt(t.id)?.asked, 'busy one');
 });
 
-test('Peers: the bearer header goes only to a draining runner whose own drain file says it predates the challenge', async () => {
-  // docs/protocol/connection.md, "Before the challenge": the first handover onto a
-  // release with the challenge is from one without it, which can't answer
-  // one. The drain file, in this runner's own data dir, is what says so;
-  // one from a challenge runner gets the challenge.
+test('Peers use the same connector with or without the drain auth marker', async () => {
   const h = makeHarness();
   const { writeDrainInfo, Peers } = await import('../../src/handover.ts');
   writeDrainInfo(h.home, { pid: 454545, port: 1, version: 'old', since: new Date().toISOString(), threads: ['t-old'] });
   writeDrainInfo(h.home, { pid: 464646, port: 2, version: 'new', since: new Date().toISOString(), threads: ['t-new'], auth: 'challenge' });
-  const asked: [number, boolean][] = [];
+  const attempts: [number, string][] = [];
   const client = (threads: string[]) => ({
     call: async (method: string) => (method === 'drain.hello' ? { threads } : method === 'threads.list' ? { threads: threads.map((id) => ({ id, title: id, lastActivityAt: '' })) } : {}),
     onNotification: () => () => {},
@@ -634,59 +1167,35 @@ test('Peers: the bearer header goes only to a draining runner whose own drain fi
   const peers = new Peers({
     home: h.home, token: 't', log: nullLogger, sweep: async () => {}, alive: () => true,
     runner: { adopt: () => undefined, publish: () => {}, waitedOnDeleted: () => {} },
-    connect: async (port, _token, legacy) => (asked.push([port, legacy]), client(port === 1 ? ['t-old'] : ['t-new']) as any),
+    connect: async (port, token) => {
+      attempts.push([port, token]);
+      return client(port === 1 ? ['t-old'] : ['t-new']) as unknown as PeerClient;
+    },
   });
   await peers.connectAll();
   peers.startAdopting();
-  assert.deepEqual(asked, [[1, true], [2, false]]);
+  assert.deepEqual(attempts, [[1, 't'], [2, 't']]);
   peers.close();
 });
 
-test('connectDrain: the bearer header goes only over a socket whose other end is the draining runner itself', skipOnWindows("a handover finds a socket's owner with lsof, which Windows hasn't got"), async () => {
-  const { connectDrain, socketOwnedBy } = await import('../../src/handover.ts');
-  const { WebSocketServer } = await import('ws');
-  const { spawn } = await import('node:child_process');
-  // The listener is this test's process, so it plays the old draining
-  // runner whose pid the drain file names.
-  const seen: (string | undefined)[] = [];
-  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
-  await new Promise<void>((r) => wss.once('listening', () => r()));
-  wss.on('connection', (ws, req) => {
-    seen.push(req.headers.authorization);
-    ws.on('message', (d) => ws.send(JSON.stringify({ jsonrpc: '2.0', id: JSON.parse(d.toString()).id, result: { ok: true } })));
-  });
-  const port = (wss.address() as { port: number }).port;
-  const c = await connectDrain(port, 'tok', true, process.pid);
-  assert.deepEqual(await c.call('drain.hello'), { ok: true });
-  c.close();
-  assert.deepEqual(seen, ['Bearer tok']);
-
-  // The drain file's pid is alive and ours, but something else has its port
-  // (here, this process for a sleep's pid): nothing is sent.
-  const other = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
-  try {
-    await assert.rejects(connectDrain(port, 'tok', true, other.pid!, { attempts: 2 }), /isn't process/);
-    // Someone else's process: refused before it even connects.
-    await assert.rejects(socketOwnedBy(port, process.pid, { uidOf: async () => 0 }), /isn't this user's/);
-    await new Promise((r) => setTimeout(r, 100));
-    assert.deepEqual(seen, ['Bearer tok'], 'no request reached the listener');
-  } finally {
-    other.kill();
-  }
-  for (const ws of wss.clients) ws.terminate();
-  await new Promise<void>((r) => wss.close(() => r()));
-});
-
-test('connectDrain: a challenge draining runner is reached by the challenge, bound to its kind of server', async () => {
+test('connectDrain authenticates a drain server and rejects a primary', async (t) => {
   const { connectDrain } = await import('../../src/handover.ts');
   const { RpcServer } = await import('../../src/rpc.ts');
   const h = makeHarness();
-  const server = new RpcServer({ host: '127.0.0.1', port: 0, token: 'tok', runner: h.runner, log: nullLogger, onlyOwn: true });
-  const { port } = await server.listen();
-  const c = await connectDrain(port, 'tok', false, 1);
-  assert.equal((await c.call('hello', { client: 't', version: '1' })).protocol, 1);
-  c.close();
-  await server.close();
+  const opts = { host: '127.0.0.1', port: 0, token: 'tok', runner: h.runner, log: nullLogger };
+  const drain = new RpcServer({ ...opts, onlyOwn: true });
+  const drainPort = (await drain.listen()).port;
+  t.after(() => drain.close());
+  const primary = new RpcServer(opts);
+  const primaryPort = (await primary.listen()).port;
+  t.after(() => primary.close());
+  const client = await connectDrain(drainPort, 'tok');
+  try {
+    assert.equal((await client.call('hello', { client: 't', version: '1' })).protocol, 1);
+    await assert.rejects(connectDrain(primaryPort, 'tok'));
+  } finally {
+    client.close();
+  }
 });
 
 test('a draining runner settles coordinator waits without withholding transcript events', async (t) => {
@@ -706,14 +1215,14 @@ test('a draining runner settles coordinator waits without withholding transcript
   const { port } = await server.listen();
   t.after(() => server.close());
   writeDrainInfo(h.home, { pid: 424222, port, version: 'old', since: new Date().toISOString(), threads: keeps, auth: 'challenge' });
-  const legacy = await connectDrain(port, 'tok', false, 424222);
+  const legacy = await connectDrain(port, 'tok');
   t.after(() => legacy.close());
   await legacy.call('drain.hello', {});
   for (const threadId of keeps) await legacy.call('threads.subscribe', { threadId });
   const oldWire: Array<{ method: string; params: Record<string, unknown> }> = [];
   legacy.onNotification((method, params) => oldWire.push({ method, params }));
 
-  const incoming = await connectDrain(port, 'tok', false, 424222);
+  const incoming = await connectDrain(port, 'tok');
   const published: Notification[] = [];
   const reports: string[] = [];
   const peers = new Peers({ home: h.home, token: 'tok', log: nullLogger, alive: () => true, connect: async () => incoming,
@@ -1502,13 +2011,13 @@ test("Peers.openCards: each thread's open cards from its draining runner, all at
   writeDrainInfo(h.home, { pid: 484848, port: 2, version: 'old', since, threads: ['t-hung', 't-a', 't-b'] });
   const ts = '2026-11-13T00:00:00.000Z';
   const asked: string[] = [];
-  const clientFor = (pid: number, threads: string[]) => ({
+  const clientFor = (port: number, threads: string[]) => ({
     call: async (method: string, p: any) => {
       if (method === 'drain.hello') return { threads, version: 'old' };
       if (method === 'threads.list') return { threads: threads.map((id) => ({ id, title: id, status: 'waiting', lastActivityAt: ts })) };
       if (method !== 'threads.subscribe') asked.push(`${method} ${p.threadId}`);
       // The first runner has stopped answering, and so has one thread on the second.
-      if (method === 'drain.openCards' && (pid === 474747 || p.threadId === 't-hung')) return new Promise(() => {});
+      if (method === 'drain.openCards' && (port === 1 || p.threadId === 't-hung')) return new Promise(() => {});
       if (method === 'drain.openCards') return { events: p.threadId === 't-a' ? [{ type: 'question.requested', seq: 9, ts, approvalId: 'q-a', questions: [] }] : [] };
       return {};
     },
@@ -1516,7 +2025,7 @@ test("Peers.openCards: each thread's open cards from its draining runner, all at
     waitClosed: () => new Promise<never>(() => {}),
     close: () => {},
   });
-  const connect = async (_port: number, _token: string, _legacy: boolean, pid: number) => clientFor(pid, pid === 474747 ? ['t-gone'] : ['t-hung', 't-a', 't-b']) as any;
+  const connect = async (port: number) => clientFor(port, port === 1 ? ['t-gone'] : ['t-hung', 't-a', 't-b']) as unknown as PeerClient;
   const peers = new Peers({ home: h.home, token: 't', log: nullLogger, runner: { adopt: () => undefined, publish: () => {}, waitedOnDeleted: () => {} }, sweep: async () => {}, connect, alive: () => true });
   await peers.connectAll();
   peers.startAdopting();
@@ -1596,15 +2105,15 @@ test("Peers.openCards: a draining runner from the morning of 13 Nov, answering e
   writeDrainInfo(h.home, { pid: 535353, port: 3, version: 'new', since, threads: ['n2', 'odd'] });
   const ts = '2026-11-13T00:00:00.000Z';
   const card = (approvalId: string, seq: number) => ({ type: 'question.requested', seq, ts, approvalId, questions: [] });
-  const threadsOf: Record<number, string[]> = { 515151: ['n1'], 525252: ['m1', 'm2', 'm3'], 535353: ['n2', 'odd'] };
-  const clientFor = (pid: number) => ({
+  const threadsOf: Record<number, string[]> = { 1: ['n1'], 2: ['m1', 'm2', 'm3'], 3: ['n2', 'odd'] };
+  const clientFor = (port: number) => ({
     call: async (method: string, p: any) => {
-      const threads = threadsOf[pid]!;
+      const threads = threadsOf[port]!;
       if (method === 'drain.hello') return { threads, version: 'x' };
       if (method === 'threads.list') return { threads: threads.map((id) => ({ id, title: id, status: 'waiting', lastActivityAt: ts })) };
       if (method === 'drain.openCards') {
         // The morning's: params ignored, every thread's cards (m3 had none).
-        if (pid === 525252) return { threads: [{ threadId: 'm1', events: [card('q-m1', 4)] }, { threadId: 'm2', events: [card('q-m2', 7), { junk: true }] }] };
+        if (port === 2) return { threads: [{ threadId: 'm1', events: [card('q-m1', 4)] }, { threadId: 'm2', events: [card('q-m2', 7), { junk: true }] }] };
         if (p.threadId === 'odd') return { something: 'else' };
         return { events: [card(`q-${p.threadId}`, 3)] };
       }
@@ -1614,7 +2123,7 @@ test("Peers.openCards: a draining runner from the morning of 13 Nov, answering e
     waitClosed: () => new Promise<never>(() => {}),
     close: () => {},
   });
-  const connect = async (_port: number, _token: string, _legacy: boolean, pid: number) => clientFor(pid) as any;
+  const connect = async (port: number) => clientFor(port) as unknown as PeerClient;
   const peers = new Peers({ home: h.home, token: 't', log: nullLogger, runner: { adopt: () => undefined, publish: () => {}, waitedOnDeleted: () => {} }, sweep: async () => {}, connect, alive: () => true });
   await peers.connectAll();
   peers.startAdopting();
@@ -1697,4 +2206,327 @@ test('handing back a failed start reopens the normal decline on the asking runne
   assert.equal(h.runner.confirmRequestStart(t.id, approvalId, 'claim-a', true), true);
   h.runner.respondApproval({ threadId: t.id, approvalId, decision: 'deny' });
   assert.equal((await card).status, 'declined');
+});
+
+test('Peers.takeIn escalates SIGTERM to SIGKILL and never adopts while the draining process still lives', async () => {
+  const { Peers, writeDrainInfo, drainFile } = await import('../../src/handover.ts');
+  // Case 1: ignores SIGTERM, dies on SIGKILL -> swept and adopted only after exit.
+  {
+    const h = makeHarness();
+    const pid = 424290;
+    writeDrainInfo(h.home, { pid, port: 1, version: 'old', since: new Date().toISOString(), threads: ['t-stuck'] });
+    let closed!: () => void;
+    let alive = true;
+    const events: string[] = [];
+    const done = Promise.withResolvers<void>();
+    const peers = new Peers({
+      home: h.home, token: 't', log: nullLogger,
+      goneWaitMs: 15, killWaitMs: 25, sigkillWaitMs: 25,
+      alive: () => alive,
+      kill: (_p, sig) => {
+        events.push(`kill:${sig}`);
+        if (sig === 'SIGKILL') alive = false;
+      },
+      sweep: async () => void events.push('sweep'),
+      runner: { adopt: (id) => (events.push(`adopt:${id}`), done.resolve(), undefined), publish: () => {}, waitedOnDeleted: () => {} },
+      connect: async () => ({
+        call: async (method: string) => (method === 'drain.hello' ? { threads: ['t-stuck'] } : method === 'threads.list' ? { threads: [{ id: 't-stuck', title: 'Stuck', lastActivityAt: '' }] } : {}),
+        onNotification: () => () => {},
+        waitClosed: () => new Promise<void>((r) => (closed = r)),
+        close: () => {},
+      }) as any,
+    });
+    await peers.connectAll();
+    peers.startAdopting();
+    closed();
+    await done.promise;
+    assert.deepEqual(events, ['kill:SIGTERM', 'kill:SIGKILL', 'sweep', 'adopt:t-stuck']);
+    assert.equal(fs.existsSync(drainFile(h.home, pid)), false);
+  }
+  // Case 2: survives SIGKILL wait, then exits later -> stays untouched while alive, then retry sweeps and adopts once dead.
+  {
+    const h = makeHarness();
+    const pid = 424291;
+    writeDrainInfo(h.home, { pid, port: 1, version: 'old', since: new Date().toISOString(), threads: ['t-immortal'] });
+    let closed!: () => void;
+    let alive = true;
+    const events: string[] = [];
+    const waited = Promise.withResolvers<void>();
+    const adopted = Promise.withResolvers<void>();
+    const log = { ...nullLogger, error: (msg: string) => { if (/could not be stopped/.test(msg)) waited.resolve(); } };
+    const peers = new Peers({
+      home: h.home, token: 't', log,
+      goneWaitMs: 15, killWaitMs: 25, sigkillWaitMs: 25, retryWaitMs: 20,
+      alive: () => alive,
+      kill: (_p, sig) => void events.push(`kill:${sig}`),
+      sweep: async () => void events.push('sweep'),
+      runner: { adopt: (id) => (events.push(`adopt:${id}`), adopted.resolve(), undefined), publish: () => {}, waitedOnDeleted: () => {} },
+      connect: async () => ({
+        call: async (method: string) => (method === 'drain.hello' ? { threads: ['t-immortal'] } : method === 'threads.list' ? { threads: [{ id: 't-immortal', title: 'Immortal', lastActivityAt: '' }] } : {}),
+        onNotification: () => () => {},
+        waitClosed: () => new Promise<void>((r) => (closed = r)),
+        close: () => {},
+      }) as any,
+    });
+    try {
+      await peers.connectAll();
+      peers.startAdopting();
+      closed();
+      await waited.promise;
+      assert.deepEqual(events.slice(0, 2), ['kill:SIGTERM', 'kill:SIGKILL']);
+      assert.equal(fs.existsSync(drainFile(h.home, pid)), true, 'drain file stays while the old process lives');
+      assert.equal(peers.isArriving('t-immortal'), true);
+      // Process finishes exiting after blocked I/O: retry cleans up and adopts.
+      alive = false;
+      await adopted.promise;
+      assert.equal(events.includes('sweep'), true);
+      assert.equal(events.includes('adopt:t-immortal'), true);
+      assert.equal(fs.existsSync(drainFile(h.home, pid)), false);
+      assert.equal(peers.isArriving('t-immortal'), false);
+    } finally {
+      peers.close();
+    }
+  }
+});
+
+test('a draining runner whose drain file disappears abandons kept threads without overwriting thread.json', async () => {
+  const h = makeHarness();
+  const busy = create(h, 'Working').thread;
+  const s = h.adapter.last;
+  s.init();
+  let drainPresent = true;
+  let abandoned = 0;
+  const handed: string[] = [];
+  await h.runner.beginDrain([busy.id], {
+    onHandedOver: (id) => handed.push(id),
+    ready: () => false,
+    stillDraining: () => drainPresent,
+    onAbandoned: () => abandoned++,
+    checkMs: 1_000,
+  });
+
+  // Simulate another primary taking over, renaming, and archiving the thread on disk.
+  const newer = JSON.parse(fs.readFileSync(threadFile(h, busy.id), 'utf8'));
+  newer.title = 'Archived on the new runner';
+  newer.archivedAt = '2026-11-28T06:45:42.695Z';
+  newer.archivedBy = 'quietInbox';
+  fs.writeFileSync(threadFile(h, busy.id), JSON.stringify(newer, null, 1) + '\n');
+
+  // Drain file vanishes; the next check abandons kept threads without saving.
+  drainPresent = false;
+  h.clock.advance(1_000);
+  await tick();
+  assert.equal(abandoned, 1);
+  assert.deepEqual(handed, []);
+  assert.equal(h.runner.has(busy.id), false);
+
+  // Even a late CLI exit or shutdown must not overwrite the primary's thread.json.
+  s.text('late', 'late output');
+  s.result('completed');
+  await h.runner.shutdown({ save: false });
+  const onDisk = JSON.parse(fs.readFileSync(threadFile(h, busy.id), 'utf8'));
+  assert.equal(onDisk.title, 'Archived on the new runner');
+  assert.equal(onDisk.archivedAt, '2026-11-28T06:45:42.695Z');
+});
+
+test('beginDrain cancels PR watch timer, keeps live patch polling summary-only until drain is lost', async () => {
+  const h = makeHarness();
+  const busy = create(h, 'Busy').thread;
+  const s = h.adapter.last;
+  s.init();
+  let drainPresent = true;
+  // Arm both timers before draining.
+  h.runner.armLivePoll();
+  assert.ok(h.runner.liveTimer, 'liveTimer armed before drain');
+  h.runner.prWatch = { 'o/r#1': { url: 'https://github.com/o/r/pull/1', thread: busy.id, since: new Date().toISOString(), seen: [] } };
+  h.runner.armPrWatch();
+  assert.ok(h.runner.prWatchTimer, 'prWatchTimer armed before drain');
+
+  await h.runner.beginDrain([busy.id], { onHandedOver: () => {}, ready: () => false, stillDraining: () => drainPresent });
+  assert.equal(h.runner.prWatchTimer, undefined, 'prWatchTimer cancelled on drain');
+  assert.ok(h.runner.liveTimer, 'liveTimer stays on for kept threads while draining');
+  // Re-arming prWatch while draining is a no-op.
+  h.runner.armPrWatch();
+  assert.equal(h.runner.prWatchTimer, undefined);
+
+  // Runtime-only summary updates emit thread.updated without touching thread.json.
+  const sentinel = JSON.parse(fs.readFileSync(threadFile(h, busy.id), 'utf8'));
+  sentinel.title = 'External disk sentinel';
+  fs.writeFileSync(threadFile(h, busy.id), JSON.stringify(sentinel, null, 1) + '\n');
+  const updated: string[] = [];
+  const off = h.runner.onNotification((n) => {
+    if (n.method === 'thread.updated') updated.push(n.params.thread.id);
+  });
+  h.runner.markSummaryDirty(h.runner.threads.get(busy.id)!);
+  off();
+  assert.deepEqual(updated, [busy.id]);
+  const after = JSON.parse(fs.readFileSync(threadFile(h, busy.id), 'utf8'));
+  assert.equal(after.title, 'External disk sentinel', 'markSummaryDirty did not overwrite thread.json');
+
+  // Once the drain file disappears, liveTimer is cancelled and won't re-arm.
+  drainPresent = false;
+  assert.equal(h.runner.drainLost(), true);
+  assert.equal(h.runner.liveTimer, undefined, 'liveTimer cancelled on drainLost');
+  h.runner.armLivePoll();
+  assert.equal(h.runner.liveTimer, undefined);
+});
+
+test('drainLost blocks writes immediately in flush, emit, and mid-letGo before the next checkHandovers tick', async () => {
+  const h = makeHarness();
+  const busy = create(h, 'Busy').thread;
+  const s = h.adapter.last;
+  s.init();
+  let drainPresent = true;
+  let abandoned = 0;
+  const handed: string[] = [];
+  await h.runner.beginDrain([busy.id], {
+    onHandedOver: (id) => handed.push(id),
+    ready: () => true,
+    stillDraining: () => drainPresent,
+    onAbandoned: () => abandoned++,
+    checkMs: 60_000,
+  });
+
+  // Start letGo (turn finishes, but rt.closing holds letGo mid-flight).
+  const closing = Promise.withResolvers<void>();
+  const st = h.runner.threads.get(busy.id)!;
+  st.rt.closing = closing.promise;
+  s.result('completed');
+  await tick();
+  assert.equal(h.runner.draining?.going.has(busy.id), true, 'thread is mid-letGo');
+  assert.ok(h.runner.draining?.timer, 'checkHandovers timer stays armed while threads are going');
+
+  // Primary overwrites thread.json and removes the drain file before letGo finishes.
+  const newer = JSON.parse(fs.readFileSync(threadFile(h, busy.id), 'utf8'));
+  newer.title = 'Primary won';
+  newer.archivedAt = '2026-11-28T06:45:42.695Z';
+  fs.writeFileSync(threadFile(h, busy.id), JSON.stringify(newer, null, 1) + '\n');
+  const seqBefore = h.events(busy.id).length;
+  drainPresent = false;
+
+  // Immediate direct store.save, emit, or flush sees drainLost without waiting for checkMs.
+  h.store.save(st.rec);
+  assert.throws(() => h.runner.emit(st, { type: 'system.note', text: 'stale note' }), /deleted/);
+  closing.resolve();
+  await tick();
+  assert.equal(abandoned, 1);
+  assert.deepEqual(handed, []);
+  assert.equal(h.events(busy.id).length, seqBefore, 'no stale event appended');
+  const onDisk = JSON.parse(fs.readFileSync(threadFile(h, busy.id), 'utf8'));
+  assert.equal(onDisk.title, 'Primary won', 'neither direct store.save nor letGo overwrote thread.json');
+  assert.equal(onDisk.archivedAt, '2026-11-28T06:45:42.695Z');
+});
+
+test('markSummaryDirty still emits thread.updated when a record save retry keeps failing', () => {
+  const h = makeHarness();
+  const t = create(h, 'Retry test').thread;
+  const st = h.runner.threads.get(t.id)!;
+  const origSave = h.store.save.bind(h.store);
+  h.store.save = () => {
+    throw new Error('EACCES');
+  };
+  const updated: string[] = [];
+  const off = h.runner.onNotification((n) => {
+    if (n.method === 'thread.updated' && n.params.thread.id === t.id) updated.push(t.id);
+  });
+  try {
+    h.runner.markDirty(st);
+    assert.equal(updated.length, 1, 'initial failed save still notifies');
+    // Plain retry without new summary changes suppresses duplicate notification.
+    h.runner.flush();
+    assert.equal(updated.length, 1);
+    // Fresh summary update while save is still failing must notify.
+    h.runner.markSummaryDirty(st);
+    assert.equal(updated.length, 2, 'fresh summaryDirty notifies despite ongoing saveRetry');
+  } finally {
+    off();
+    h.store.save = origSave;
+  }
+});
+
+test('beginDrain cancels snooze and CI timers, and adopt resumes waitingOnRuns on the primary', async () => {
+  const h = makeHarness();
+  const t = create(h, 'CI wait').thread;
+  const s = h.adapter.last;
+  s.init();
+  const st = h.runner.threads.get(t.id)!;
+  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e1', name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input: { needs: 'nothing', waitForRuns: ['https://github.com/o/r/actions/runs/99'] } } });
+  s.out({ kind: 'event', event: { type: 'tool.result', itemId: 'e1', ok: true, text: 'ok', truncated: false, images: [] } });
+  s.result('completed');
+  assert.ok(st.rt.ciTimer, 'ciTimer armed before drain');
+  assert.ok(h.runner.snoozeTimer, 'snoozeTimer armed before drain');
+
+  const handed: string[] = [];
+  await h.runner.beginDrain([t.id], { onHandedOver: (id) => handed.push(id), ready: () => false });
+  assert.equal(st.rt.ciTimer, undefined, 'ciTimer cancelled on drain');
+  assert.equal(h.runner.snoozeTimer, undefined, 'snoozeTimer cancelled on drain');
+
+  // Hand it over and verify the primary resumes CI watching on adopt.
+  h.runner.draining!.ready = () => true;
+  h.runner.recheckHandovers();
+  await tick();
+  assert.deepEqual(handed, [t.id]);
+  const b = primary(h, [t.id]);
+  let polled = 0;
+  b.runner.ciShell = async () => {
+    polled++;
+    return JSON.stringify({ status: 'completed', conclusion: 'success', name: 'CI', html_url: 'https://github.com/o/r/actions/runs/99' });
+  };
+  b.runner.adopt(t.id);
+  const adoptedSt = b.runner.threads.get(t.id)!;
+  assert.ok(adoptedSt.rt.ciTimer, 'primary armed ciTimer on adopt for waitingOnRuns');
+  assert.equal(polled, 0);
+});
+
+test('shutdown({ save: true }) checks drainLost() and abandons a mid-turn kept thread cleanly without throwing or writing', async () => {
+  const h = makeHarness();
+  const busy = create(h, 'Mid-turn').thread;
+  const s = h.adapter.last;
+  s.init();
+  let drainPresent = true;
+  await h.runner.beginDrain([busy.id], {
+    onHandedOver: () => {},
+    ready: () => false,
+    stillDraining: () => drainPresent,
+    checkMs: 60_000,
+  });
+
+  // Simulate drain-<pid>.json disappearing during stop()'s await sync.stop(),
+  // after save = true was computed and before shutdown({ save: true }) runs.
+  const newer = JSON.parse(fs.readFileSync(threadFile(h, busy.id), 'utf8'));
+  newer.title = 'Taken over on primary';
+  newer.archivedAt = '2026-11-28T06:45:42.695Z';
+  fs.writeFileSync(threadFile(h, busy.id), JSON.stringify(newer, null, 1) + '\n');
+  const seqBefore = h.events(busy.id).length;
+  drainPresent = false;
+
+  await h.runner.shutdown({ save: true });
+  assert.equal(h.events(busy.id).length, seqBefore, 'no turn-interrupted event appended');
+  const onDisk = JSON.parse(fs.readFileSync(threadFile(h, busy.id), 'utf8'));
+  assert.equal(onDisk.title, 'Taken over on primary');
+  assert.equal(onDisk.archivedAt, '2026-11-28T06:45:42.695Z');
+});
+
+test('adopt resumes ordinary open CI workflow watches (without waitingOnRuns) after a handover', async () => {
+  const h = makeHarness();
+  const t = create(h, 'Push without waitForRuns').thread;
+  const s = h.adapter.last;
+  s.init();
+  const st = h.runner.threads.get(t.id)!;
+  st.rec.ciRuns = { watches: [{ key: 'commit:deadbeef', sha: 'deadbeef', repo: 'o/r', since: new Date(h.clock.now()).toISOString() }], runs: [], quiet: 0 };
+  h.runner.markDirty(st);
+  h.runner.kickCiRuns(st);
+  assert.ok(st.rt.ciTimer, 'ciTimer armed before drain');
+
+  const handed: string[] = [];
+  await h.runner.beginDrain([t.id], { onHandedOver: (id) => handed.push(id), ready: () => true });
+  assert.equal(st.rt.ciTimer, undefined, 'ciTimer cancelled on drain');
+  s.result('completed');
+  await tick();
+  assert.deepEqual(handed, [t.id]);
+
+  const b = primary(h, [t.id]);
+  b.runner.adopt(t.id);
+  const adoptedSt = b.runner.threads.get(t.id)!;
+  assert.ok(adoptedSt.rt.ciTimer, 'primary armed ciTimer on adopt for ordinary open CI watches');
 });

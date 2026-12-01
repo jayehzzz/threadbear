@@ -1750,3 +1750,96 @@ fn testApprovalAskReason() {
     let tb = ApprovalRequest::decode(&json!({"approvalId": "a", "name": "mcp__threadbear__delete_thread", "title": "Delete a thread", "reason": "Threadbear always asks."})).unwrap();
     assert_eq!(ApprovalText::ask_reason(&tb), None);
 }
+
+#[test]
+fn testApprovalRemoteOnlyNote() {
+    let decode = |v: Value| ApprovalRequest::decode(&v).unwrap();
+    // Named runner notice on a Deny-only Bash card surfaces which Mac can allow it.
+    let named = decode(json!({
+        "approvalId": "ap1",
+        "name": "Bash",
+        "title": "cd /repo && long... It can't be shown in full here, so only the Threadbear app on ws-convex-m5 can allow it.",
+        "input": {"command": "cd /repo && long…"},
+        "options": ["deny"],
+        "reason": "Command name is runtime-determined (placeholder argv[0])"
+    }));
+    assert_eq!(
+        ApprovalText::remote_only_note(&named).as_deref(),
+        Some("It can't be shown in full here, so only the Threadbear app on ws-convex-m5 can allow it.")
+    );
+    // Generic fallback when the runner had no name.
+    let generic = decode(json!({
+        "approvalId": "ap2",
+        "name": "Edit",
+        "title": "Edit foo.rs. It can't be shown in full here, so it can only be allowed in the Mac app connected straight to its runner.",
+        "input": {"file_path": "foo.rs"},
+        "options": ["deny"]
+    }));
+    assert_eq!(
+        ApprovalText::remote_only_note(&generic).as_deref(),
+        Some("It can't be shown in full here, so it can only be allowed in the Mac app connected straight to its runner.")
+    );
+    // Never shown when Allow or Always allow is offered (cannot be spoofed on approvable cards).
+    let approvable = decode(json!({
+        "approvalId": "ap3",
+        "name": "Bash",
+        "title": "echo hi. It can't be shown in full here, so only the Threadbear app on ws-convex-m5 can allow it.",
+        "input": {"command": "echo hi"},
+        "options": ["allow", "deny"]
+    }));
+    assert_eq!(ApprovalText::remote_only_note(&approvable), None);
+    let always = decode(json!({
+        "approvalId": "ap3b",
+        "name": "Bash",
+        "title": "echo hi. It can't be shown in full here, so only the Threadbear app on ws-convex-m5 can allow it.",
+        "input": {"command": "echo hi"},
+        "options": ["allowAlways", "deny"]
+    }));
+    assert_eq!(ApprovalText::remote_only_note(&always), None);
+    // Threadbear's own tools already display request.title via runner_reason.
+    let tb = decode(json!({
+        "approvalId": "ap4",
+        "name": "mcp__threadbear__update_thread",
+        "title": "Switch this thread to Full access. It can't be shown in full here, so only the Threadbear app on ws-convex-m5 can allow it.",
+        "input": {},
+        "options": ["deny"]
+    }));
+    assert_eq!(ApprovalText::remote_only_note(&tb), None);
+    // Deny-only card without the runner's remote-only notice stays clean.
+    let plain_deny = decode(json!({
+        "approvalId": "ap5",
+        "name": "Bash",
+        "title": "ls",
+        "input": {"command": "ls"},
+        "options": ["deny"]
+    }));
+    assert_eq!(ApprovalText::remote_only_note(&plain_deny), None);
+    // Blank or multiline runner names are rejected.
+    let blank_runner = decode(json!({
+        "approvalId": "ap5b",
+        "name": "Bash",
+        "title": "ls. It can't be shown in full here, so only the Threadbear app on    can allow it.",
+        "input": {"command": "ls"},
+        "options": ["deny"]
+    }));
+    assert_eq!(ApprovalText::remote_only_note(&blank_runner), None);
+    let multiline_runner = decode(json!({
+        "approvalId": "ap5c",
+        "name": "Bash",
+        "title": "ls. It can't be shown in full here, so only the Threadbear app on my\nmac can allow it.",
+        "input": {"command": "ls"},
+        "options": ["deny"]
+    }));
+    assert_eq!(ApprovalText::remote_only_note(&multiline_runner), None);
+    // Hidden characters in a runner name are still sanitized by ApprovalText::shown.
+    let hidden = decode(json!({
+        "approvalId": "ap6",
+        "name": "Bash",
+        "title": "ls. It can't be shown in full here, so only the Threadbear app on my\u{2028}mac can allow it.",
+        "input": {"command": "ls"},
+        "options": ["deny"]
+    }));
+    assert!(!ApprovalText::remote_only_note(&hidden)
+        .unwrap()
+        .contains('\u{2028}'));
+}

@@ -162,6 +162,10 @@ dependencies {
     implementation("androidx.navigation:navigation-compose:2.10.2")
     implementation("androidx.core:core-ktx:1.19.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    // On-device video compression for phone uploads (Apache-2.0 AndroidX, F-Droid clean).
+    implementation("androidx.media3:media3-transformer:1.6.1")
+    implementation("androidx.media3:media3-effect:1.6.1")
+    implementation("androidx.media3:media3-common:1.6.1")
 
     // github: Google's code scanner and Firebase push (src/github).
     "githubImplementation"("com.google.android.gms:play-services-code-scanner:16.1.0")

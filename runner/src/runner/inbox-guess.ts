@@ -1,30 +1,15 @@
-// Inbox guess (experiment `inboxGuess`; docs/protocol/threads.md, "Inbox guess"):
-// finding out which finished threads Mike didn't need to see, before
-// anything is allowed to keep one out of his inbox.
+// Quiet inbox for your own threads (`Settings.quietInbox`; docs/protocol/threads.md,
+// "Inbox guess"): when one of your own threads finishes with nothing for you,
+// a strong model (Opus, or Codex when Claude logins are out of room) guesses
+// whether you needed to read the reply, and archives routine ones with a note
+// saying why.
 //
-// Mike, 18 Nov 2026 (thread 796ef78f), of a thread that had asked him one
-// question, got his pick, done it and come back to say so: "do I really
-// care that it's come back to tell me? Probably not ... half of the
-// threads that I archive from the inbox are this. I have to reload that
-// thread into my brain just so I can then archive it." His activity log
-// agreed: of about 450 archives that week, 234 were of a thread open for
-// ten seconds or less with nothing typed. A thread with follow-ups, a
-// question or anything left open he does want back.
-//
-// His own threads were left out of the quiet inbox (quiet-inbox.ts) on
-// purpose, as a reply is often the thing he asked for, and "hiding a
-// thread that I want to see is indeed an expensive mistake". So this
-// only collects, as he suggested: when one of his threads finishes with
-// nothing for him, a cheap model and a strong one each guess whether he
-// needed to see it, and the done card's Archive opens a menu ("Didn't
-// need this", "Glad I saw this", "Not sure") whose pick says who was right. Both go in
-// a file, one line each. The guess alone archives nothing and shows
-// nowhere. The check-in (the experiment's reminder) reads the file and asks
-// him what to do with it.
-//
-// With quietInboxMine on as well (23 Nov 2026), the strong model's skip
-// does archive the thread (quietArchive), and the app counts and lists
-// what it hid, each with "Should have shown me" (noteWrongHide).
+// Started on 18 Nov 2026 as the `inboxGuess` experiment (collecting Archive
+// menu picks beside Haiku + Opus guesses), followed by `quietInboxMine` on
+// 23 Nov (acting on Opus's skip). On 29 Nov 2026, after 86 quiet archives and
+// 1 wrong hide (fixed by exempting X bookmarks), Mike graduated Quiet inbox to
+// a standard setting (`quietInbox`, off by default) and retired `inboxGuess`
+// and its 3-choice Archive menu.
 //
 // Each method's `this` is the Runner; runner.ts puts them on its prototype.
 import crypto from 'node:crypto';
@@ -32,20 +17,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Runner, ThreadState } from '../runner.ts';
 import type { RunnerPart } from './part.ts';
-import type { ArchivedBy, ArchiveVerdict, LooseEnd, PersistedEvent } from '../protocol.ts';
-import { experimentOn } from '../experiments.ts';
+import type { ArchivedBy, LooseEnd, PersistedEvent } from '../protocol.ts';
 import { placeOf } from '../place.ts';
 import { latestMessages } from './card-review.ts';
 import { OPUS } from '../models/index.ts';
 import { quietArchivedNote } from '../place-notes.ts';
+import { quietInboxOn } from '../settings.ts';
+import { markdownImageSources } from '../share-images.ts';
+import { isCodeModeVisualCall } from '../visual-tool.ts';
 
+// Model usage feature tag (kept as 'inboxGuess' for continuity in usage logs).
 export const INBOX_GUESS = 'inboxGuess';
-// Acting on the guess (experiment quietInboxMine, part of the quiet inbox):
-// Mike, 23 Nov 2026, after the second prompt's replay (Opus caught 69 of
-// his 86 "Didn't need this" and hid none of his 7 "Glad I saw this"): turn
-// it on for real, and let him count and list what it hid.
-export const QUIET_INBOX_MINE = 'quietInboxMine';
-// In the runner's data folder: a line per guess and per archive.
+// In the runner's data folder: guesses, quiet archives, wrong hides and revives.
 export const INBOX_GUESS_FILE = 'inbox-guess.jsonl';
 // The most of his message and of the reply a model is shown. A longer
 // reply keeps its start and its end, where the result and the caveats are.
@@ -60,15 +43,9 @@ const REPLY_CHARS = 8_000;
 // ends settled it with no model asked. `strong`: the strong model's, the
 // one the quiet inbox goes by.
 export type Guess = { by: string; skip: boolean; why: string; strong?: true };
-// Kept on the thread until its next done card, so his archive can be
-// written down beside the guesses it answers.
+// Kept on the thread until its next done card, so a wrongHide line can keep
+// the guess that hid it.
 export type InboxGuess = { seq: number; guesses: Guess[] };
-
-// Mike's answers from the Archive menu, as the file's `label`. "Not sure"
-// (added 19 Nov: "sometimes like an in-betweeny where I'm not sure whether
-// it's valuable that I saw it") is `unsure`, so scoring leaves it out: it
-// mustn't teach a model to hide that kind of thread, nor count as a miss.
-const LABELS: Partial<Record<ArchiveVerdict, 'skip' | 'show' | 'unsure'>> = { didntNeedToSee: 'skip', gladISaw: 'show', notSure: 'unsure' };
 
 // Which prompt made a guess, on each guess line, so the check-in scores
 // each on its own. 2 (22 Nov 2026): the first one said "show" for any
@@ -77,8 +54,13 @@ const LABELS: Partial<Record<ArchiveVerdict, 'skip' | 'show' | 'unsure'>> = { di
 // this one caught 69 and hid 1 of his 8 "Glad I saw this" (a short "yes,
 // we're done" to his "anything else?"). It was written from those picks,
 // so the week after is the real test. 3 (25 Nov 2026): a reminder he set
-// himself is a show (the X bookmark note Opus hid, below).
-export const GUESS_PROMPT = 3;
+// himself is a show (the X bookmark note Opus hid, below). 4 (30 Nov 2026):
+// protect scheduled briefings/scorecards and short factual question answers,
+// and let the model judge suggested follow-ups instead of auto-showing them
+// (10 of 10 rule-forced follow-up shows in the 7-day check-in were skips).
+// 5 (1 Dec 2026): a follow-up that finishes the job once something outside
+// happens is a show (the Walkies 1.0.2 release, below, pendingStepWhy).
+export const GUESS_PROMPT = 5;
 export const GUESS_SYSTEM = `You help the user of Threadbear, an app that runs AI coding agents in threads, keep their inbox short. A thread's agent has just finished a turn and says it needs nothing more from the user. Decide whether the user needs to read its reply, or whether the thread could have gone straight to the archive unread.
 
 The user runs many threads at once and archives most finished ones after a glance: about nine in ten, they later say they didn't need to see. Each one they open costs them a few seconds of reloading what it was about. So "skip" is the usual answer. Answer "show" only when the reply holds something they'd be sorry to have missed.
@@ -86,15 +68,18 @@ The user runs many threads at once and archives most finished ones after a glanc
 Answer "show" when:
 - The agent did NOT do what the user told it, changed the plan, or reversed something it told them before ("I didn't copy them in after all", "the earlier number was wrong").
 - The agent admits a mistake of its own that the user would want to know about.
-- The user asked a real question and the reply is a considered answer they're waiting on: an analysis, a recommendation, a comparison with numbers, an explanation of a trade-off. Not a reply that only says "yes, done" or "no, fixed it".
+- The user asked a question to find something out (even a short lookup, device or status check, or yes/no answer they're waiting on), or asked for an analysis, recommendation, comparison or explanation. Not a reply that only confirms an instruction ("yes, done", "no, fixed it").
+- A scheduled briefing, digest, review or scorecard whose whole point is showing the user numbers, metrics or an update to read (such as a weekly scorecard, daily brief or periodic summary), even when nothing is broken and no action is required.
 - Something is broken now and needs the user, or something they'll notice later went wrong (a post that failed, data lost, money spent, a release that didn't go out).
-- The reply asks or invites them to decide or do something soon.
+- The reply or its suggested follow-ups ask or invite them to decide or act on something meaningful soon.
+- A suggested follow-up is the last step of the job they asked for, waiting on something outside the thread (release once Apple approves it, merge once CI is green, check back when X happens): the job isn't finished until they come back to it.
 - The user started the thread as a reminder to themselves to look into something (a bookmarked post, a saved link): the reply is what they meant to come back to.
 
 Answer "skip" for:
 - Receipts: the user told the agent to do something and the reply says it's done, landed, merged, fixed or sent.
-- Reports from a schedule or another thread's agent when the job went normally, even if it fixed things, found small issues or ran into failures it dealt with itself.
+- Reports from a maintenance or housekeeping schedule (CI watch, sync, cleanup, parity checks, triage) or another thread's agent when the job went normally, even if it fixed things, found small issues or ran into failures it dealt with itself.
 - Small extras the agent did on its own (a memory note, a doc tweak, closing tabs, deleting a stale draft or schedule, telling another thread).
+- Optional "nice to have" follow-up checkboxes tacked onto a routine receipt when the main job is done and nothing really needs the user: new ideas, extras, related fixes.
 - Minor caveats and leftovers that need nothing from the user: a limitation for later, a check that couldn't run, a CI failure on someone else's commit, an unreviewed edge case, a known rare bug.
 - Confirmations of the user's own last message or pick.
 
@@ -125,11 +110,310 @@ export function readGuess(text: string): { skip: boolean; why: string } | undefi
 const REMINDER_TOOLS = new Set(['X bookmarks']);
 const isReminder = (rec: { startedBy?: { kind: string; label: string } }): boolean => rec.startedBy?.kind === 'tool' && REMINDER_TOOLS.has(rec.startedBy.label);
 
+// A suggested follow-up that waits on something outside to happen, then
+// finishes the job ("Check whether Walkies 1.0.2 has been approved and
+// release it", "Load the rest once he forwards them"). On 30 Nov 2026 the
+// quiet inbox hid Walkies' App Review submission as a receipt though its
+// release was still Mike's to do. A blanket rule for follow-ups would end
+// the feature (10 of 10 rule-forced follow-up shows were optional extras,
+// prompt 4), but this wording is rare: 12 of the 313 follow-ups offered
+// by then, each a wait-then-finish step. The prompt asks the model to
+// catch other wordings ("merge it when CI is green").
+const PENDING_STEP = /(?<!\b(?:retry|try|run|at|only)\s)\bonce\s+(?!(?:more|again|in|or|a|per|and)\b)[\w']+|\b(?:has|have|is|are|gets?|got)\s+(?:been\s+)?(?:approved|merged|released|green)\b/i;
+export function pendingStepWhy(next: readonly string[]): string | undefined {
+  return next.some((n) => PENDING_STEP.test(n)) ? 'A follow-up finishes the job once something happens.' : undefined;
+}
+
+// Strips CommonMark inline code spans (`...`) within one paragraph in linear
+// time, ignoring backslash-escaped opening backticks (\`) while still letting
+// a backtick after `\` close an already-open code span (e.g. `foo\`).
+function stripInlineCodeInParagraph(text: string): string {
+  const runs: Array<{ pos: number; len: number; escaped: boolean }> = [];
+  const byLen = new Map<number, number[]>();
+  const n = text.length;
+  for (let i = 0; i < n; ) {
+    const pos = text.indexOf('`', i);
+    if (pos < 0) break;
+    let bs = 0;
+    while (pos - 1 - bs >= 0 && text[pos - 1 - bs] === '\\') bs++;
+    let len = 1;
+    while (pos + len < n && text[pos + len] === '`') len++;
+    const idx = runs.length;
+    runs.push({ pos, len, escaped: bs % 2 === 1 });
+    const list = byLen.get(len);
+    if (list) list.push(idx);
+    else byLen.set(len, [idx]);
+    i = pos + len;
+  }
+  if (!runs.length) return text;
+  const cursor = new Map<number, number>();
+  let out = '';
+  let from = 0;
+  for (let r = 0; r < runs.length; ) {
+    const { pos, len, escaped } = runs[r];
+    if (escaped) {
+      r++;
+      continue;
+    }
+    const list = byLen.get(len)!;
+    let ptr = cursor.get(len) ?? 0;
+    while (ptr < list.length && list[ptr] <= r) ptr++;
+    cursor.set(len, ptr);
+    if (ptr < list.length) {
+      const close = list[ptr];
+      out += text.slice(from, pos);
+      from = runs[close].pos + len;
+      cursor.set(len, ptr + 1);
+      r = close + 1;
+    } else {
+      r++;
+    }
+  }
+  return out + text.slice(from);
+}
+
+// Consumes `need` leading columns (spaces = 1, tabs advance to next 4-col stop)
+// or returns undefined if the line has less indentation than `need`.
+function consumeIndent(line: string, need: number, startCol = 0): string | undefined {
+  let col = startCol;
+  const target = startCol + need;
+  let i = 0;
+  while (i < line.length && col < target) {
+    const ch = line[i];
+    if (ch === ' ') {
+      col += 1;
+      i += 1;
+    } else if (ch === '\t') {
+      const next = col + (4 - (col % 4));
+      if (next > target) return ' '.repeat(next - target) + line.slice(i + 1);
+      col = next;
+      i += 1;
+    } else {
+      return undefined;
+    }
+  }
+  return col >= target ? line.slice(i) : undefined;
+}
+
+function leadingCols(line: string, startCol = 0): number {
+  let col = startCol;
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === ' ') col += 1;
+    else if (line[i] === '\t') col += 4 - (col % 4);
+    else break;
+  }
+  return col - startCol;
+}
+
+// CommonMark blockquote marker: 0-3 spaces, '>', then an optional single space
+// or 1 column consumed from a following tab (aligned to 4-col tab stops).
+function stripBlockquote(line: string, startCol: number): { rest: string; col: number } | undefined {
+  let i = 0;
+  while (i < 3 && i < line.length && line[i] === ' ') i++;
+  if (line[i] !== '>') return undefined;
+  const colAfter = startCol + i + 1;
+  const next = line[i + 1];
+  if (next === ' ') return { rest: line.slice(i + 2), col: colAfter + 1 };
+  if (next === '\t') {
+    const tabWidth = 4 - (colAfter % 4);
+    return { rest: ' '.repeat(tabWidth - 1) + line.slice(i + 2), col: colAfter + 1 };
+  }
+  return { rest: line.slice(i + 1), col: colAfter };
+}
+
+type Container = { kind: 'bq' } | { kind: 'list'; indent: number };
+
+// Whether a reply renders visuals for the user: a non-empty ```mermaid diagram,
+// an ```html preview block (including inside blockquotes or lists), or an
+// inline image/video/live-page (`![...](...)`) outside code blocks and spans.
+export function replyHasVisuals(reply: string): boolean {
+  if (!reply) return false;
+  const containers: Container[] = [];
+  let fence: { char: '`' | '~'; len: number; rich: boolean; hasContent: boolean; depth: number } | null = null;
+  let inParagraph = false;
+  const prose: string[] = [];
+
+  for (const rawLine of reply.split(/\r?\n/)) {
+    let rest = rawLine;
+    let col = 0;
+    // 1. Match active outer containers; if any closes, pop it and close any
+    // fence nested inside it. A blank line keeps a list open, whereas a
+    // blockquote always needs `>`.
+    let matched = 0;
+    for (; matched < containers.length; matched++) {
+      const c = containers[matched];
+      if (c.kind === 'bq') {
+        const bq = stripBlockquote(rest, col);
+        if (!bq) break;
+        rest = bq.rest;
+        col = bq.col;
+      } else {
+        if (rest.trim() === '') continue;
+        const stripped = consumeIndent(rest, c.indent, col);
+        if (stripped === undefined) break;
+        rest = stripped;
+        col += c.indent;
+      }
+    }
+    if (matched < containers.length) {
+      containers.length = matched;
+      if (fence && fence.depth > containers.length) {
+        if (fence.rich && fence.hasContent) return true;
+        fence = null;
+      }
+      inParagraph = false;
+      prose.push('');
+    }
+
+    const blank = rest.trim() === '';
+    // 2. If inside a fence, check for a closing fence or content.
+    if (fence) {
+      if (blank) continue;
+      const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(rest);
+      if (close && close[1][0] === fence.char && close[1].length >= fence.len) {
+        if (fence.rich && fence.hasContent) return true;
+        fence = null;
+      } else {
+        fence.hasContent = true;
+      }
+      continue;
+    }
+
+    // 3. Open any new containers (blockquotes / list items) on this line.
+    if (!blank) {
+      for (;;) {
+        const bq = stripBlockquote(rest, col);
+        if (bq) {
+          containers.push({ kind: 'bq' });
+          rest = bq.rest;
+          col = bq.col;
+          inParagraph = false;
+          prose.push('');
+          continue;
+        }
+        const list = /^( {0,3}(?:[-+*]|\d{1,9}[.)]))([ \t]+|$)(.*)$/.exec(rest);
+        if (list) {
+          const markerCols = leadingCols(list[1], col) + list[1].trimStart().length;
+          const afterCols = list[2] ? leadingCols(list[2], col + markerCols) : 0;
+          // CommonMark: 5+ spaces after a marker is an indented code block,
+          // so the list item's content column is markerWidth + 1.
+          const indent = !list[3] || afterCols >= 5 ? markerCols + 1 : markerCols + afterCols;
+          containers.push({ kind: 'list', indent });
+          rest = afterCols >= 5 ? ' '.repeat(afterCols - 1) + list[3] : list[3];
+          col += indent;
+          inParagraph = false;
+          prose.push('');
+          continue;
+        }
+        break;
+      }
+    }
+
+    if (rest.trim() === '') {
+      inParagraph = false;
+      prose.push('');
+      continue;
+    }
+
+    // Top-level (or container-level) 4-space indented code block.
+    if (!inParagraph && leadingCols(rest, col) >= 4) continue;
+
+    // 4. Check for an opening fenced code block.
+    const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rest);
+    if (open) {
+      const char = open[1][0] as '`' | '~';
+      const info = open[2];
+      // CommonMark: backtick fence info strings cannot contain backticks.
+      if (!(char === '`' && info.includes('`'))) {
+        const lang = info.trim().split(/[ \t{]/)[0]?.toLowerCase();
+        fence = { char, len: open[1].length, rich: lang === 'mermaid' || lang === 'html', hasContent: false, depth: containers.length };
+        inParagraph = false;
+        prose.push('');
+        continue;
+      }
+    }
+
+    // 5. Standalone block boundaries (ATX headings, thematic breaks, Setext
+    // underlines) keep inline code spans from crossing into adjacent blocks.
+    if (/^ {0,3}#{1,6}(?:[ \t]|$)/.test(rest)) {
+      inParagraph = false;
+      prose.push('', rest, '');
+      continue;
+    }
+    if (/^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(rest) || (inParagraph && /^ {0,3}(?:=+|-+)[ \t]*$/.test(rest))) {
+      inParagraph = false;
+      prose.push('');
+      continue;
+    }
+
+    inParagraph = true;
+    prose.push(rest);
+  }
+
+  if (fence?.rich && fence.hasContent) return true;
+
+  // Check inline images per paragraph/block so an unmatched backtick never
+  // crosses a block boundary (CommonMark rule).
+  for (const para of prose.join('\n').split(/\n[ \t]*\n/)) {
+    if (markdownImageSources(stripInlineCodeInParagraph(para)).length > 0) return true;
+  }
+  return false;
+}
+
+function isVisualTool(e: Extract<PersistedEvent, { type: 'tool.call' }>): boolean {
+  if (e.kind === 'image' || /(?:^|[._-])(?:generate_image|generate_video|image_generation)$/i.test(e.name)) return true;
+  return isCodeModeVisualCall(e.name, e.input);
+}
+
+// Pins, pending panel requests, generated images/videos or rendered visuals in
+// this turn stay in the inbox by rule: Quiet inbox only sees plain text, so a
+// terse "Done, pinned it" reply shouldn't hide something made for Mike to look at.
+export function turnVisualOrPinWhy(runner: Runner, st: ThreadState, seq: number, reply: string): string | undefined {
+  const { rec } = st;
+  if (rec.panelRequest) return 'It asked to open a panel or preview for you.';
+  if (replyHasVisuals(reply)) return 'It showed visuals in its reply.';
+  const log = runner.store.log(rec.id);
+  const done = log.read(seq, seq)[0];
+  if (done?.type !== 'turn.completed') return undefined;
+  let turnStartSeq = 1;
+  const failedTools = new Set<string>();
+  let generatedMedia = false;
+  let textHasVisuals = false;
+  for (let to = seq - 1; to >= 1; to -= 200) {
+    const page = log.read(Math.max(1, to - 199), to);
+    let stop = false;
+    for (let i = page.length - 1; i >= 0; i--) {
+      const e = page[i];
+      if (e.type === 'turn.completed') {
+        turnStartSeq = e.seq + 1;
+        stop = true;
+        break;
+      }
+      if (e.turnId !== done.turnId) continue;
+      if (e.type === 'tool.result' && !e.ok) failedTools.add(e.itemId);
+      else if (e.type === 'tool.call' && !failedTools.has(e.itemId) && isVisualTool(e)) generatedMedia = true;
+      else if (e.type === 'assistant.text' && !textHasVisuals && replyHasVisuals(e.text)) textHasVisuals = true;
+      else if (e.type === 'turn.started') {
+        turnStartSeq = e.seq;
+        stop = true;
+        break;
+      }
+    }
+    if (stop) break;
+  }
+  if (rec.highlights?.items.some((h) => h.how === 'pinned' && h.seq >= turnStartSeq && h.seq <= seq)) {
+    return 'It pinned a preview or link for you.';
+  }
+  if (textHasVisuals) return 'It showed visuals in its reply.';
+  if (generatedMedia) return 'It generated visuals for you.';
+  return undefined;
+}
+
 const clip = (text: string, most: number): string => (text.length <= most ? text : `${text.slice(0, Math.floor(most * 0.6))}\n[... ${text.length - most} characters left out ...]\n${text.slice(-Math.floor(most * 0.4))}`);
 
 // What a model is shown: who started the thread, what was last said to
-// it, and the reply it finished with.
-export function guessPrompt(runner: Runner, st: ThreadState, reply: string, tag = crypto.randomBytes(9).toString('hex')): string {
+// it, the reply it finished with, and any suggested follow-ups on its done card.
+export function guessPrompt(runner: Runner, st: ThreadState, reply: string, next: readonly string[] = [], tag = crypto.randomBytes(9).toString('hex')): string {
   const { rec } = st;
   const { mike, other } = latestMessages(runner, st);
   const started = rec.startedBy ? `${rec.startedBy.kind}${rec.startedBy.label ? ` (${rec.startedBy.label})` : ''}` : 'the user';
@@ -140,6 +424,7 @@ export function guessPrompt(runner: Runner, st: ThreadState, reply: string, tag 
     mike ? piece("The user's latest message to it (an answer picked from the agent's choices shows as the question, then the pick):", clip(mike, ASKED_CHARS)) : 'The user has written nothing in it.',
     other ? piece(`A newer message, not from the user (from ${other.from}):`, clip(other.text, ASKED_CHARS)) : '',
     piece("The agent's reply:", clip(reply, REPLY_CHARS)),
+    next.length ? piece('Suggested follow-ups the agent offered on the done card:', clip(next.map((n) => `- ${n}`).join('\n'), ASKED_CHARS)) : '',
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -181,36 +466,38 @@ function byLine(note: string): PutAwayBy | undefined {
 
 export const inboxGuessPart = {
   // After a turn that finished for good with nothing for Mike (beside
-  // settleQuietly). `reply`: what the agent said; `next`: whether it
-  // suggested follow-ups. Never throws, and changes nothing he can see.
-  async guessInbox(this: Runner, st: ThreadState, reply: string, next: boolean): Promise<void> {
+  // settleQuietly). `reply`: what the agent said; `next`: suggested follow-ups
+  // on the done card. Never throws.
+  async guessInbox(this: Runner, st: ThreadState, reply: string, next: readonly string[] = []): Promise<void> {
     const { rec, rt } = st;
     try {
-      if (!experimentOn(this.cfg.home, INBOX_GUESS)) return;
+      if (!quietInboxOn(this.cfg.home)) return;
       // Another lab's review of a change archives itself: nothing to learn.
       if (rec.reviewOf || rec.coordinatorHelperFor || this.coordinators?.forThread(rec.id)) return;
-      // So does a helper nobody's touched, when it finishes clean
-      // (quiet-inbox.ts). One that stays, for its follow-ups or something
-      // left open, is in his inbox like any other, and he answers for it
-      // (two of his first sixteen answers, 19 Nov): the rule below says so.
+      // A helper nobody's touched with no follow-ups archives itself
+      // (quiet-inbox.ts). One that stays in the inbox for its follow-ups is
+      // judged by the model alongside Mike's own threads.
       const helper = this.helperNobodyTouched(st);
       const seq = this.looseEndsCard(st);
       if (seq === undefined) return;
+      const ends: LooseEnd[] = await (rt.looseEndsGather ?? this.gatherLooseEnds(st));
+      // Git took a moment: a new turn or him putting it away since means
+      // there's no done card to guess about, so no model is asked.
+      if (rt.deleted || this.stopping || this.looseEndsCard(st) !== seq) return;
       let guesses: Guess[];
-      // What Mike said always comes back (18 Nov): follow-ups to pick
-      // from, and anything left open. No model gets a say in those.
-      if (next) guesses = [{ by: 'rule', skip: false, why: 'It suggested follow-ups.' }];
-      else {
-        const ends: LooseEnd[] = await (rt.looseEndsGather ?? this.gatherLooseEnds(st));
-        // Git took a moment: a new turn or him putting it away since means
-        // there's no done card to guess about, so no model is asked.
-        if (rt.deleted || this.stopping || this.looseEndsCard(st) !== seq) return;
-        if (ends.length) guesses = [{ by: 'rule', skip: false, why: 'Something is still open or booked.' }];
-        else if (helper) return;
-        else guesses = await this.askInboxGuess(st, reply);
-      }
-      // A new turn, or him putting it away, while the models thought: the
-      // archive's own line has what there was by then.
+      // Anything still open or booked, a turn that pinned a preview or
+      // showed/generated visuals for Mike, or a follow-up that finishes the
+      // job once something happens (pendingStepWhy) always stays in the
+      // inbox by rule. Other suggested follow-ups are passed to the model
+      // instead (30 Nov 2026: 10 of 10 rule-forced follow-up shows were skips).
+      const visualWhy = turnVisualOrPinWhy(this, st, seq, reply);
+      const pendingWhy = pendingStepWhy(next);
+      if (ends.length) guesses = [{ by: 'rule', skip: false, why: 'Something is still open or booked.' }];
+      else if (visualWhy) guesses = [{ by: 'rule', skip: false, why: visualWhy }];
+      else if (pendingWhy) guesses = [{ by: 'rule', skip: false, why: pendingWhy }];
+      else if (helper && !next.length) return;
+      else guesses = await this.askInboxGuess(st, reply, next);
+      // A new turn, or him putting it away, while the model thought: skip it.
       if (!guesses.length || rt.deleted || this.looseEndsCard(st) !== seq) return;
       rec.inboxGuess = { seq, guesses };
       this.markDirty(st);
@@ -241,7 +528,7 @@ export const inboxGuessPart = {
       const seq = this.looseEndsCard(st);
       if (seq === undefined || rec.inboxGuess?.seq === seq) return;
       if (within !== undefined && this.clock.now() - Date.parse(rec.finished.at) > within) return;
-      if (!experimentOn(this.cfg.home, INBOX_GUESS)) return;
+      if (!quietInboxOn(this.cfg.home)) return;
       const log = this.store.log(rec.id);
       const done = log.read(seq, seq)[0];
       if (done?.type !== 'turn.completed') return;
@@ -254,39 +541,37 @@ export const inboxGuessPart = {
           else if (e.type === 'turn.started' && e.turnId === done.turnId) reply = '';
         }
       }
-      void this.guessInbox(st, reply || rec.finished.reply || '', Boolean(done.next?.length));
+      void this.guessInbox(st, reply || rec.finished.reply || '', done.next ?? []);
     } catch (e) {
       this.log.warn('inbox guess catch-up failed', { threadId: rec.id, error: String(e) });
     }
   },
 
-  // A cheap model and a strong one, side by side, so the check-in can say
-  // whether the cheap one is good enough. One that can't answer (no pool,
+  // Asks the strong model (Opus, or Codex when Claude logins are out of room)
+  // whether the user needed to read the reply. One that can't answer (no pool,
   // a private folder, no room) just has no guess.
-  async askInboxGuess(this: Runner, st: ThreadState, reply: string): Promise<Guess[]> {
+  async askInboxGuess(this: Runner, st: ThreadState, reply: string, next: readonly string[] = []): Promise<Guess[]> {
     const models = this.models;
     if (!models) return [];
-    const prompt = guessPrompt(this, st, reply);
-    const asked = await Promise.all(
-      [false, true].map(async (strong): Promise<Guess | undefined> => {
-        const res = await models.generate({ feature: INBOX_GUESS, cwd: st.rec.cwd, system: GUESS_SYSTEM, prompt, maxTokens: 200, strong });
-        if (!res.ok) {
-          this.log.info('inbox guess could not run', { threadId: st.rec.id, strong, reason: res.reason });
-          return undefined;
-        }
-        const guess = readGuess(res.value);
-        if (!guess) this.log.info('inbox guess gave no answer', { threadId: st.rec.id, strong });
-        return guess && { by: res.model, ...guess, ...(strong ? { strong: true as const } : {}) };
-      }),
-    );
-    return asked.filter((g): g is Guess => Boolean(g));
+    const prompt = guessPrompt(this, st, reply, next);
+    const res = await models.generate({ feature: INBOX_GUESS, cwd: st.rec.cwd, system: GUESS_SYSTEM, prompt, maxTokens: 200, strong: true });
+    if (!res.ok) {
+      this.log.info('inbox guess could not run', { threadId: st.rec.id, strong: true, reason: res.reason });
+      return [];
+    }
+    const guess = readGuess(res.value);
+    if (!guess) {
+      this.log.info('inbox guess gave no answer', { threadId: st.rec.id, strong: true });
+      return [];
+    }
+    return [{ by: res.model, ...guess, strong: true }];
   },
 
-  // The quiet inbox for his own threads (experiment quietInboxMine): the
-  // strong model's skip archives the thread, as a helper's clean finish
-  // does (settleQuietly). Only Opus decides: Haiku alone, or a rule's
-  // guess (always a show), never archives. Not one he's starred, already
-  // looked at the done card of, or brought back out of the archive once
+  // Quiet inbox for your own threads (Settings.quietInbox): the strong
+  // model's skip archives the thread, as a helper's clean finish does
+  // (settleQuietly). Only Opus (or Codex answering for it) decides: Haiku
+  // alone, or a rule's guess (always a show), never archives. Not one starred,
+  // already looked at the done card of, or brought back out of the archive once
   // (keptOut, which "Should have shown me" sets too), nor a reminder he set
   // himself (isReminder), nor one he asked for as its own thread
   // (detached): those are his. A detached reply is often the answer he
@@ -294,15 +579,15 @@ export const inboxGuessPart = {
   // (26 Nov 2026, the perpetual spinach lookup).
   quietArchive(this: Runner, st: ThreadState, seq: number, guesses: Guess[]): void {
     const { rec, rt } = st;
-    if (!experimentOn(this.cfg.home, QUIET_INBOX_MINE)) return;
+    if (!quietInboxOn(this.cfg.home)) return;
     // Opus, or Codex answering for it (a pool whose Claude login is out of
     // room answers on another agent's default, labelled so in
     // models/index.ts). Other agents don't count.
     const strong = guesses.find((g) => g.strong && decides(g.by));
     if (!strong?.skip || guesses.some((g) => g.by === 'rule')) return;
     if (rec.detached || rec.starredAt || rec.keptOut || rec.reviewOf || rec.coordinatorHelperFor || rec.lastSeenSeq >= seq || isReminder(rec) || this.coordinators?.forThread(rec.id)) return;
-    // A design review waiting on his answer is his to see (Codex's review).
-    if (rec.reviews?.some((r) => r.status === 'pending')) return;
+    // A design review or panel request waiting on his answer is his to see.
+    if (rec.reviews?.some((r) => r.status === 'pending') || rec.panelRequest) return;
     // The models took a moment: anything since decides instead, as in
     // settleQuietly. An edit under way has dropped `finished` and is
     // rewinding to before this card.
@@ -329,30 +614,16 @@ export const inboxGuessPart = {
     this.writeInboxGuess({ kind: 'wrongHide', threadId: rec.id, ...(seq !== undefined ? { seq } : {}), quiet: Boolean(rec.quietlyArchived), ...(guesses ? { guesses } : {}) });
   },
 
-  // Mike archiving a thread whose last turn left the done card `seq`
-  // (threads.update, before it's marked archived): his pick from the
-  // Archive menu if he made one, beside the guesses for that card. A plain
-  // archive (⌘E, a row's box, a swipe, the phone) has no label; how long
-  // he had it open first is in the app's activity log.
-  noteInboxArchive(this: Runner, st: ThreadState, seq: number | undefined, verdict: ArchiveVerdict | undefined): void {
-    if (seq === undefined || !experimentOn(this.cfg.home, INBOX_GUESS)) return;
-    const { rec } = st;
-    const label = verdict && LABELS[verdict];
-    const guesses = rec.inboxGuess?.seq === seq ? rec.inboxGuess.guesses : undefined;
-    this.writeInboxGuess({ kind: 'archive', threadId: rec.id, seq, ...(label ? { label } : {}), ...(guesses ? { guesses } : {}) });
-  },
-
   // Mike writing to a thread that's archived or hibernating, which brings
   // it back (sendTo, before the message moves it): a `revive` line saying
   // who put it away, when and why, so the quiet inbox's review can see the
-  // threads he wanted back that no Archive menu pick would show. Written
-  // with or without quietInboxMine. The log is read after the send has
-  // gone on, so it never waits on this.
+  // threads he wanted back. Written when Settings.quietInbox is on. The log
+  // is read after the send has gone on, so it never waits on this.
   noteRevive(this: Runner, st: ThreadState, text: string): void {
     const { rec } = st;
     try {
       const place = placeOf(rec);
-      if (place.kind === 'inbox' || !experimentOn(this.cfg.home, INBOX_GUESS)) return;
+      if (place.kind === 'inbox' || !quietInboxOn(this.cfg.home)) return;
       const from = place.kind === 'archived' ? 'archived' : 'hibernated';
       const quiet = from === 'archived' ? rec.quietlyArchived : undefined;
       const byRecord: PutAwayBy | undefined = quiet ? 'quiet' : from === 'archived' ? (rec.archivedBy && BY[rec.archivedBy]) : hibernatedBy(rec);

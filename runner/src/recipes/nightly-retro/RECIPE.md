@@ -20,6 +20,13 @@ like a line in my instructions or a memory. If it's a bug in a tool, it starts
 a thread to fix that. It also keeps count, so I can see whether a fix actually
 held.
 
+## What it sets up
+
+- Schedule: Every night at 21:30 (you pick the time during setup)
+- Folder: Local folder for TASK.md and memory.md to track whether earlier fixes held
+- Reads: Only what you typed in today's Threadbear threads (stays on this Mac)
+- Safe: You choose during setup whether it applies fixes or only suggests them for you to approve
+
 ## Example
 
 Title: Nightly retro

@@ -342,11 +342,13 @@ sub-agents above. `HELD_NUDGE` keeps the next turn from dropping the asks. No sa
   message while you were writing this call"), so the call after it covers
   the message too: a done card once sat under a reply asking "say go". The
   refused call's card is dropped, a sub-agent's call (never in the thread's
-  events) isn't checked, and a message is refused for twice at most. The
-  runner knows from Claude's CLI, which holds such a message until the
-  response being written has run its tools and says `started` for it in a
-  `command_lifecycle` frame when it hands it over; Codex doesn't say, so
-  its calls aren't checked. A repeat with
+  events) isn't checked, and a message is refused for twice at most, so a
+  handover that never comes can't hold the turn open. Claude's CLI says
+  `started` for one in a `command_lifecycle` frame when it hands it over;
+  Codex tracks one still in flight or held. ACP cannot add a message to a
+  prompt already running, so it becomes the next prompt: its refusal tells the
+  agent to finish this response without `end_turn`, and the runner keeps the
+  logical turn open until that message has run. A repeat with
   no new message that adds `archive: true`, where neither call has `needs:
   "you"`, is taken too, and adds only that; the first card stands. A
   background task finishing does the same as a message (a `system.note`
@@ -848,7 +850,7 @@ sub-agents above. `HELD_NUDGE` keeps the next turn from dropping the asks. No sa
   the summary's `asks` (each with `ticked?: true`) and `asksSeq`. Any
   later turn closes it (a completed one that says `you` opens the next),
   and older cards keep the ticks their last `asks.ticked` gave them.
-  [Coordinator cards](projects.md#project-coordinators) stay open across
+  [Coordinator cards](coordinators.md#project-coordinators) stay open across
   unchanged background repeats. `turn.completed` carries
   `carriedAsks: { seq, ticked? }` with the original sequence and current
   ticks alongside the regular `asks`. The Mac keeps the original card and drafts.
@@ -892,7 +894,13 @@ sub-agents above. `HELD_NUDGE` keeps the next turn from dropping the asks. No sa
   or pictures in a box hold up the app's restart onto a new build, as a
   draft does. The runner
   keeps `answers` on the `user.message` and otherwise treats it as a
-  normal `threads.send`; the next turn closes the card as usual.
+  normal `threads.send` (but for Rule asks, below); the next turn closes the card as usual.
+  Only Mike's apps send `answers`: the gate drops them from a thread's key.
+- **Rule asks.** With the memoryVault experiment on, each rule the agent proposed with `propose_rule`
+  that turn gets an ask the runner adds after all the agent's own, in the room left (at most three; none for a tainted thread),
+  worded from the signed proposal (`Add this rule to <where>: "<line>"`, the line Markdown-escaped, options `Add` and `Skip`),
+  so the card needs Mike. Add or Skip in `answers` approves or dismisses it once the ask's signed binding holds and the proposal is what it showed (no Add from a phone view the scrubbing changed);
+  settled in Librarian or already in the rules, the ask is `resolved`. More in runner/src/experiments/memoryVault.md.
 
 ```ts
 type Ask = { action: string; where?: string; reply?: string; why?: string; options?: string[]; optionNotes?: string[]; suggested?: number; links?: AskLink[] }
@@ -903,12 +911,17 @@ type OpenAsk = Ask & { ticked?: true }
 
 ## The reply phase
 
-How the runner reads a turn around `end_turn` (`runner/src/reply-phase.ts`, 20 Nov 2026; its header lists every event and phase). Nothing changes on the wire. A turn starts `working`. An accepted call (`Noted: this thread`) moves it to `replying` when the result says "Now write your reply" (text after it is the reply, `final: true`), else to `ended` (text after it is dropped, except a narration's real message or the message bullets stood for). The Stop hook sending it back for a card under a reply (`endTurnNudge` with `reopen`) makes it `reopened`: words are dropped, and the next taken call is that card, restating the reply under it. A message steered in, or a queued CLI turn starting, resets the phase to `working` (dropping any earlier `end_turn`, card, headline, summary, reply or nudge, keeping only `endTurnBy`, so the answer can't inherit an earlier `needs: "nothing"`). A background job's notice the agent has read opens it (`open`), as does Codex's bullets form (`Noted. Now write your final answer`). A refused repeat or unread-message refusal restores the previous call's arguments; `ARCHIVE_ADDED` and `SNOOZE_ADDED` add only that. The turn's end reads `turnNeeds` (the reply's "What I need from you", else the call, else the last text's section); Stop, error or exit leaves no card.
+How the runner reads a turn around `end_turn` (`runner/src/reply-phase.ts`, 20 Nov 2026; its header lists every event and phase). Nothing changes on the wire. A turn starts `working`. An accepted call (`Noted: this thread`) moves it to `replying` when the result says "Now write your reply" (text after it is the reply, `final: true`), else to `ended` (text after it is dropped, except a narration's real message or the message bullets stood for). An ACP `nextPrompt` unread-message refusal (when a queued user message cannot join the prompt already running) moves `working` to `yielding`: closing text, thinking and deltas written just to finish that prompt are dropped until the queued prompt rolls over (`working`) or a later `end_turn` is taken; another steered message arriving while that prompt is still winding down keeps it `yielding`. The Stop hook sending it back for a card under a reply (`endTurnNudge` with `reopen`) makes it `reopened`: words are dropped, and the next taken call is that card, restating the reply under it. A message steered in, or a queued CLI turn starting, resets the phase to `working` (dropping any earlier `end_turn`, card, headline, summary, reply or nudge, keeping only `endTurnBy`, so the answer can't inherit an earlier `needs: "nothing"`). A background job's notice the agent has read opens it (`open`), as does Codex's bullets form (`Noted. Now write your final answer`). A refused repeat or unread-message refusal restores the previous call's arguments; `ARCHIVE_ADDED` and `SNOOZE_ADDED` add only that. The turn's end reads `turnNeeds` (the reply's "What I need from you", else the call, else the last text's section); Stop, error or exit leaves no card.
 
 ```mermaid
 stateDiagram-v2
   direction LR
   [*] --> working
+  working --> yielding: refused, unread (nextPrompt)
+  yielding --> working: queued prompt starts
+  yielding --> replying: accepted, "Now write your reply"
+  yielding --> ended: accepted, bullets or "your message above is the reply"
+  yielding --> open: Codex's "Noted. Now write"
   working --> replying: accepted, "Now write your reply"
   working --> ended: accepted, bullets or "your message above is the reply"
   working --> open: Codex's "Noted. Now write"
@@ -928,6 +941,7 @@ stateDiagram-v2
   ended --> ended: refused, archive or snooze added
   replying --> replying: text (the reply)
   working --> [*]: turn ends (card from the call or the text)
+  yielding --> [*]: turn ends
   ended --> [*]: turn ends
   replying --> [*]: turn ends
   reopened --> [*]: turn ends
@@ -948,7 +962,7 @@ that isn't archived):
 
 | `waitState` | Section | What it means |
 |---|---|---|
-| `working` | Running | A turn is running or starting. |
+| `working` | Running | A turn is running or starting, or a message from Mike (or another thread) waits in the runner's queue and will start one by itself: not on a card or out of usage, no hold on its turns, not a paused coordinator, no deferred schedule at the front of the queue, and no failed start since its last turn opened (`Runner.queueStarts`). |
 | `job` | Running | No turn, a background job or (for a project coordinator) a helper still going, and nothing asked of Mike that it isn't still working on. |
 | `onThreads` | Running | Its agent put it away to hear back from other threads (`waitingOn`). |
 | `landing` | Running | Its agent put it away until something it watches for, with commits not on main, or until GitHub workflow runs finish (`awaitingRuns`). |
@@ -959,8 +973,8 @@ that isn't archived):
 | `needsYou` | Inbox | No turn or job going, and the last turn asked him for something he hasn't done, read or not, or ended without saying and he hasn't read it, or it's marked unread. A busy thread with an unread reply is `working` (Running) until its turn ends. |
 | `limit` | Inbox | Out of usage (`waitingForRoom`); carries on at the reset, but counts as wanting him. |
 | `done` | Inbox | Finished with nothing for him. |
-| `scheduled` | Hibernating | Idle, nothing for him, and a schedule will message it (never an active project coordinator, which stays awake as `done`). |
-| `hibernating` | Hibernating | Snoozed, and not waiting on its own work. |
+| `scheduled` | Hibernating | Idle, nothing for him, and a schedule will message it. |
+| `hibernating` | Hibernating | Snoozed and not waiting on its own work, or a quiet project coordinator idle with nothing for him. |
 | `archived` | Archived | Archived. |
 
 The moves between them are listed once, in `WAIT_MOVES`; a move it doesn't

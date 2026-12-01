@@ -46,6 +46,31 @@ const TAILS: [&str; 2] = [
 ];
 
 impl ReviewNote {
+    /// Whether a runner's message is a code-review delivery (structured,
+    /// unstructured, or a review/panel archived or deleted before finishing).
+    pub fn is_review_message(text: &str) -> bool {
+        let text = text.trim();
+        if Self::parse(text).is_some() {
+            return true;
+        }
+        if text.starts_with(PANEL)
+            || text.starts_with("The review of your change (thread ")
+            || text.starts_with("The review panel's threads (")
+        {
+            return true;
+        }
+        if let Some(at) = text.find(SINGLE) {
+            let who = &text[..at];
+            if !who.is_empty() && !who.contains('\n') && who.len() <= 60 {
+                let (_, rest) = take_round(&text[at + SINGLE.len()..]);
+                if rest.starts_with(" (thread ") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// The review in a runner's message, or None when it isn't one this
     /// knows how to read (an unstructured review's message, say).
     pub fn parse(text: &str) -> Option<ReviewNote> {

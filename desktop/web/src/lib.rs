@@ -69,7 +69,11 @@ pub fn helper_main() -> i32 {
     return mac::helper::run();
     #[cfg(not(target_os = "macos"))]
     {
-        eprintln!("threadbear-web-helper: there's no web runtime for this system yet");
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "threadbear-web-helper: there's no web runtime for this system yet"
+        );
         1
     }
 }
@@ -92,6 +96,7 @@ mod elsewhere {
         pub helper: PathBuf,
         pub profile: PathBuf,
         pub log_file: PathBuf,
+        pub sandboxed: bool,
     }
 
     pub fn status() -> Status {

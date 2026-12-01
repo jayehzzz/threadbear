@@ -155,6 +155,10 @@ export const buttonsPart = {
           ...(s.model ? { model: s.model } : {}),
           ...(s.effort ? { effort: s.effort } : {}),
           permissionMode: s.permissionMode,
+          // The user explicitly pressed the button to start this thread, so
+          // treat it as their own (not an agent-spawned helper Quiet Inbox
+          // would auto-archive before they read it or Nested Threads would bury).
+          detached: true,
           startedBy: { kind: 'thread', label: 'Button', threadId: st.rec.id, threadTitle: st.rec.title, ...(s.why ? { why: s.why } : {}) },
         });
         next = { ...button, pressed: { at: this.isoNow(), threadId: r.thread.id } };

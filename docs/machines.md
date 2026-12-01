@@ -216,7 +216,7 @@ From `packing`:
 From `unpacking`:
 
 - The clock sends `TOO_SLOW` at giveUpAt. Thirty minutes have passed since S froze the thread.
-- `CLAIM (runner)` [1. stillOnSource] → `claimed`. The switch: from here the thread, its Pocket cards and its share link are T's, commands for it go to T, and its rows start going over.
+- `CLAIM (runner)` [1. stillOnSource] → `claimed`. The switch: from here the thread and its share link are T's, commands for it go to T, and its rows start going over.
 - `CLAIM (runner)` [else] → `failed`. The thread isn't on S any more (deleted, or moved some other way), so there's nothing to take.
 - `FAIL(note) (runner)` → `failed`. S or T says it can't go on: S unfreezes the thread.
 - `TOO_SLOW at giveUpAt` → `failed`. The move is given up, so the thread isn't left frozen on S for good.

@@ -95,7 +95,7 @@ export const move = unlessStepping('moveState', () => defineMachine(
         timers: { TOO_SLOW: { at: 'giveUpAt', description: 'Thirty minutes have passed since S froze the thread.' } },
         on: {
           CLAIM: [
-            { to: 'claimed', guard: 'stillOnSource', effect: 'claim', description: 'The switch: from here the thread, its Pocket cards and its share link are T\'s, commands for it go to T, and its rows start going over.' },
+            { to: 'claimed', guard: 'stillOnSource', effect: 'claim', description: 'The switch: from here the thread and its share link are T\'s, commands for it go to T, and its rows start going over.' },
             { to: 'failed', effect: 'sourceLost', description: "The thread isn't on S any more (deleted, or moved some other way), so there's nothing to take." },
           ],
           FAIL: ended("S or T says it can't go on: S unfreezes the thread."),

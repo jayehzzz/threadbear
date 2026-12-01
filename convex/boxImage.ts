@@ -39,6 +39,64 @@ const MAIN = 'refs/heads/main';
 const MAX_TOKEN_AGE_S = 15 * 60;
 const SKEW_S = 60;
 
+export const JWKS_MAX_BYTES = 64 * 1024;
+export const JWKS_TIMEOUT_MS = 5_000;
+export const JWKS_TTL_MS = 15 * 60_000;
+const REFRESH_BACKOFF_MS = 30_000;
+
+// The endpoint admits only one outbound key refresh per backoff window,
+// durably across cold actions. Cached known keys bypass this gate so forged
+// requests cannot spend a global quota and lock out authenticated promotions.
+export const verificationKeys = internalMutation({
+  args: { kid: v.string() },
+  handler: async (ctx, { kid }) => {
+    const now = Date.now();
+    let row = await ctx.db.query('boxImageVerification').first();
+    if (!row) {
+      const id = await ctx.db.insert('boxImageVerification', { keys: '', missingKids: [], fetchedAt: 0, refreshToken: '', refreshAfter: 0 });
+      row = (await ctx.db.get("boxImageVerification", id))!;
+    }
+    const fresh = row.keys && now - row.fetchedAt < JWKS_TTL_MS;
+    if (fresh && ((JSON.parse(row.keys) as Claims[]).some((key) => key.kid === kid) || row.missingKids.some((miss) => miss.kid === kid && now - miss.at < JWKS_TTL_MS))) return { keys: row.keys, refreshToken: '' };
+    if (now < row.refreshAfter) return { keys: '', refreshToken: '' };
+    const refreshToken = crypto.randomUUID();
+    await ctx.db.patch("boxImageVerification", row._id, { refreshToken, refreshAfter: now + REFRESH_BACKOFF_MS });
+    return { keys: '', refreshToken };
+  },
+});
+
+export const saveVerificationKeys = internalMutation({
+  args: { refreshToken: v.string(), keys: v.string(), kid: v.string() },
+  handler: async (ctx, a) => {
+    const row = await ctx.db.query('boxImageVerification').first();
+    if (!row || !a.refreshToken || row.refreshToken !== a.refreshToken) return false;
+    if (a.keys.length > JWKS_MAX_BYTES) return false;
+    const now = Date.now();
+    const keys = JSON.parse(a.keys) as Claims[];
+    const missingKids = row.missingKids.filter((miss) => miss.kid !== a.kid && now - miss.at < JWKS_TTL_MS).slice(-63);
+    if (!keys.some((key) => key.kid === a.kid)) missingKids.push({ kid: a.kid, at: now });
+    await ctx.db.patch("boxImageVerification", row._id, { keys: a.keys, fetchedAt: now, refreshToken: '', refreshAfter: now + 60_000, missingKids });
+    return true;
+  },
+});
+
+/** Fixed destination, deadline through the body read, and a small JSON cap. */
+export async function fetchPromotionKeys(fetchFn: typeof fetch = fetch): Promise<Claims[]> {
+  const got = await fetchFn(JWKS_URL, { redirect: 'error', signal: AbortSignal.timeout(JWKS_TIMEOUT_MS) });
+  if (!got.ok) throw new Error(`GitHub's keys: ${got.status}`);
+  const body = await readCapped(got, JWKS_MAX_BYTES);
+  if (typeof body === 'string') throw new Error(`GitHub's keys: ${body}`);
+  const keys = (JSON.parse(await body.text()) as { keys?: unknown }).keys;
+  if (!Array.isArray(keys) || keys.length < 1 || keys.length > 16) throw new Error("GitHub's keys: bad key set");
+  const valid = keys.filter((k): k is Claims => k && typeof k === 'object' && !Array.isArray(k)
+    && typeof k.kid === 'string' && k.kid.length <= 256 && k.kty === 'RSA'
+    && (k.use === undefined || k.use === 'sig') && (k.alg === undefined || k.alg === 'RS256')
+    && typeof k.n === 'string' && /^[A-Za-z0-9_-]{256,2048}$/.test(k.n)
+    && typeof k.e === 'string' && /^[A-Za-z0-9_-]{1,16}$/.test(k.e));
+  if (!valid.length) throw new PromotionRefused("the token's key isn't one of GitHub's");
+  return valid;
+}
+
 /** The image a virtual runner made without one keeps: the sign it follows main (bootImage). */
 export function followMainImage(app: string): string {
   return `registry.fly.io/${app}:latest`;
@@ -96,7 +154,7 @@ function json(part: string): Claims {
  * main in `repo`, for `audience`, now, and signed by GitHub's key. Returns
  * the commit it ran on and when it was issued; throws PromotionRefused.
  */
-export async function verifyPromotion(token: string, o: { repo: string; audience: string; nowS: number; fetch?: typeof fetch }): Promise<{ commit: string; issuedAt: number }> {
+export async function verifyPromotion(token: string, o: { repo: string; audience: string; nowS: number; fetch?: typeof fetch; keys?: (kid: string) => Promise<Claims[]> }): Promise<{ commit: string; issuedAt: number }> {
   const parts = token.split('.');
   if (parts.length !== 3) throw new PromotionRefused('the token is not a JWT');
   let header: Claims;
@@ -109,7 +167,7 @@ export async function verifyPromotion(token: string, o: { repo: string; audience
   } catch (e) {
     throw e instanceof PromotionRefused ? e : new PromotionRefused('the token is not a JWT');
   }
-  if (header.alg !== 'RS256' || typeof header.kid !== 'string') throw new PromotionRefused('the token is not signed RS256 with a key id');
+  if (header.alg !== 'RS256' || typeof header.kid !== 'string' || header.kid.length > 256) throw new PromotionRefused('the token is not signed RS256 with a key id');
   const str = (k: string) => (typeof c[k] === 'string' ? (c[k] as string) : '');
   const num = (k: string) => (typeof c[k] === 'number' && Number.isFinite(c[k]) ? (c[k] as number) : NaN);
   if (str('iss') !== GITHUB_ISSUER) throw new PromotionRefused('the token is not from GitHub Actions');
@@ -131,9 +189,7 @@ export async function verifyPromotion(token: string, o: { repo: string; audience
   const commit = str('sha');
   if (!/^[0-9a-f]{40}$/.test(commit)) throw new PromotionRefused('the token names no commit');
 
-  const got = await (o.fetch ?? fetch)(JWKS_URL, { redirect: 'error' });
-  if (!got.ok) throw new Error(`GitHub's keys: ${got.status}`);
-  const keys = ((await got.json()) as { keys?: unknown }).keys;
+  const keys = await (o.keys ? o.keys(header.kid) : fetchPromotionKeys(o.fetch));
   const jwk = Array.isArray(keys) ? (keys as Claims[]).find((k) => k && k.kid === header.kid && k.kty === 'RSA' && (k.use === undefined || k.use === 'sig') && (k.alg === undefined || k.alg === 'RS256')) : undefined;
   if (!jwk || typeof jwk.n !== 'string' || typeof jwk.e !== 'string') throw new PromotionRefused("the token's key isn't one of GitHub's");
   const key = await crypto.subtle.importKey('jwk', { kty: 'RSA', n: jwk.n, e: jwk.e, alg: 'RS256', ext: true }, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
@@ -168,7 +224,14 @@ export const promoteRoute = httpAction(async (ctx, request) => {
   if (typeof image !== 'string' || !image.startsWith(prefix) || !isPinnedImage(image)) return reply(400, { error: `image must be ${prefix}<64 hex>` });
   let proof: { commit: string; issuedAt: number };
   try {
-    proof = await verifyPromotion(token, { repo, audience, nowS: Math.floor(Date.now() / 1000) });
+    proof = await verifyPromotion(token, { repo, audience, nowS: Math.floor(Date.now() / 1000), keys: async (kid) => {
+      const keyAccess = await ctx.runMutation(internal.boxImage.verificationKeys, { kid });
+      if (keyAccess.keys) return JSON.parse(keyAccess.keys) as Claims[];
+      if (!keyAccess.refreshToken) throw new Error('A key refresh is already running, or backing off.');
+      const keys = await fetchPromotionKeys();
+      await ctx.runMutation(internal.boxImage.saveVerificationKeys, { refreshToken: keyAccess.refreshToken, keys: JSON.stringify(keys), kid });
+      return keys;
+    } });
   } catch (e) {
     if (e instanceof PromotionRefused) return reply(401, { error: e.message });
     return reply(503, { error: 'could not check the token now; try again' });

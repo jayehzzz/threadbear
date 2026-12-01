@@ -4,7 +4,7 @@ import { macOnlyTest as test } from '../helpers/platform.ts';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { IMAGES_PER_RUN, MAX_QUEUE, MAX_TEXT, RETRY_UNAVAILABLE_MS, SecretCheck, TEXTS_PER_RUN, type SecretCheckDeps } from '../../src/secret-check.ts';
 
 const PRIVATE = 'something private that must never be stored anywhere';

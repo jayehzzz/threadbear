@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Play } from './routes.ts';
 import { makePng } from './png.ts';
-import { tmpDir } from './fakes.ts';
+import { tmpDir } from './tmp.ts';
 
 // shows: words each surface must show for it, which the parity run checks
 // on the website and the Mac app as well as taking their pictures.
@@ -116,11 +116,31 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    // Its folder was deleted, and it carried on in the default folder by
+    // itself: every surface says so (Yukihiro Shinoda's fork, 29 Nov 2026).
+    name: 'a thread whose folder was deleted',
+    shows: ['Ready.', 'Moved to the default folder'],
+    play: (p) => {
+      p.say('Ready.');
+      p.endTurn({ needs: 'nothing' });
+      p.folderDeleted();
+    },
+  },
+  {
     name: 'a decision card, with what each answer does and a pick',
     shows: ['Same thread or new?', 'One thread that moves', 'The old one is archived'],
     play: (p) => {
       p.say('Two ways to go.');
       p.endTurn({ needs: 'you', asks: [{ question: 'Same thread or new?', options: [{ label: 'Same', does: 'One thread that moves' }, { label: 'New', does: 'The old one is archived' }], suggested: 1 }] });
+    },
+  },
+  {
+    name: 'a rule the agent proposed, as an Add or Skip ask the runner wrote after its own',
+    shows: ['I proposed it as a rule.', 'Land it now?', 'Add this rule to your global rules: "- Always run the linter before landing."', 'Skip'],
+    play: (p) => {
+      p.proposeRule('- Always run the linter before landing.');
+      p.say('I proposed it as a rule.');
+      p.endTurn({ needs: 'you', asks: [{ question: 'Land it now?', options: [{ label: 'Land' }, { label: 'Wait' }] }] });
     },
   },
   {
@@ -175,7 +195,9 @@ export const SCENARIOS: Scenario[] = [
     // Review by another lab (runner/lab-review.ts): the turn that answered
     // the reviewer's findings carries the ledger to its done card.
     name: "a done card with another lab's review findings and what was done about each",
-    shows: ['Fixed the refresh bug.', 'Drops the session on refresh.', 'Logs the token.'],
+    // All surfaces initially fold the findings behind this heading. The route
+    // scenario test checks that the full ledger survives for expansion.
+    shows: ['Fixed the refresh bug.', 'Reviewed by Codex: all answered'],
     play: (p) => {
       p.reviewed({
         reviewer: 'Codex (codex-1)', independent: true, rounds: 1, threadId: 'review-1', passed: false,

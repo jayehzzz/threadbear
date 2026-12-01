@@ -47,13 +47,13 @@ mkdir -p "$KEEP"
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10)
 
 if [ "${1:-}" = "--check" ]; then
+  # The gallery on disk can still be waiting for the visual check.
+  [ -f "$KEEP/.running" ] && kill -0 "$(cat "$KEEP/.running")" 2>/dev/null && exit 0
   latest=$(ls -d "$KEEP"/20* 2>/dev/null | sort | tail -1)
   if [ -n "$latest" ] && [ -f "$latest/results.json" ] && [ ! -f "$latest/.reported" ]; then
+    problems=$(/usr/bin/python3 "$ROOT/scripts/parity/report.py" "$latest" 2>/dev/null) ||
+      problems="Could not read the parity results in $latest/results.json."
     touch "$latest/.reported"
-    problems=$(/usr/bin/python3 -c 'import json,sys
-j=json.load(open(sys.argv[1]))
-[print(f) for f in j["failures"] + j.get("differences", [])]
-if j.get("lookErrors"): print("The looks check could not compare some scenarios: " + "; ".join(j["lookErrors"]))' "$latest/results.json" 2>/dev/null)
     [ -n "$problems" ] && printf 'The parity run of %s found:\n%s\nIts pictures: %s/index.html\n' "$(basename "$latest")" "$problems" "$latest"
     exit 0
   fi
@@ -62,8 +62,6 @@ if j.get("lookErrors"): print("The looks check could not compare some scenarios:
     printf "The parity run of %s didn't finish:\n%s\n" "$(basename "$latest")" "$(tail -20 "$latest/run.log")"
     exit 0
   fi
-  # One at a time: a run still going is left to finish.
-  [ -f "$KEEP/.running" ] && kill -0 "$(cat "$KEEP/.running")" 2>/dev/null && exit 0
   nohup "$0" > /dev/null 2>&1 &
   exit 0
 fi

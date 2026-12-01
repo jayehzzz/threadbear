@@ -22,12 +22,29 @@ use crate::style::{self, px};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use threadbear_core::navigation_swipe::{Direction, NavigationSwipe, Phase, Verdict};
 
 /// Longer than this between the last movement and the lift isn't a flick
 /// (`flickGap`): a quick move, a pause to look at the card, then a lift.
 const FLICK_GAP: f64 = 0.1;
+/// Longer than any gap between one gesture's events (`quietGap` in
+/// SwipeNavigation.swift): a `Moved` arriving after a quiet pause in
+/// `Ignoring` is a new gesture whose `Started` went elsewhere.
+const QUIET_GAP: Duration = Duration::from_millis(200);
+
+/// What `SwipeNav::handle_scroll` decided for one scroll event.
+#[derive(Debug, Default)]
+pub(crate) struct ScrollResult {
+    /// Whether to keep the event from propagating to views underneath.
+    pub(crate) stop_propagation: bool,
+    /// Held events (plus the triggering event) to replay in order after dispatch.
+    pub(crate) replay: Vec<ScrollEvent>,
+    /// Navigation to perform when an armed or flicked gesture lifts.
+    pub(crate) navigate: Option<Direction>,
+    /// Whether the swipe card's visible state changed and needs a redraw.
+    pub(crate) notify: bool,
+}
 
 /// The window's page swipe; the app holds one.
 #[derive(Default)]
@@ -42,7 +59,8 @@ pub(crate) struct SwipeNav {
     /// After a page swipe the trackpad keeps sending its momentum as more
     /// moves: they're the swipe's, or whatever's under the pointer scrolls.
     eating_momentum: bool,
-    /// When the last of that momentum came (row_swipe.rs, `momentum_over`).
+    /// When the last of that momentum came (platforms without ScrollSource::Momentum).
+    #[cfg(not(target_os = "macos"))]
     momentum_at: Option<Instant>,
     /// When the last of this gesture's events came, for its speed.
     last_event: Option<Instant>,
@@ -61,6 +79,238 @@ impl SwipeNav {
             && self
                 .last_event
                 .is_some_and(|at| at.elapsed().as_secs_f32() < 30.)
+    }
+
+    /// A movement with no gesture under way, or after a scroll that went
+    /// quiet here because something else took its end, is a new gesture whose
+    /// start we missed (`missedTheStart` in SwipeNavigation.swift).
+    fn missed_the_start(&self, now: Instant) -> bool {
+        match self.swipe.phase {
+            Phase::Idle => true,
+            Phase::Ignoring => self
+                .last_event
+                .is_none_or(|at| now.saturating_duration_since(at) > QUIET_GAP),
+            Phase::Deciding | Phase::Tracking(_) => false,
+        }
+    }
+
+    fn begin(
+        &mut self,
+        over_row: bool,
+        ways: &[Direction],
+        swipes_on: impl FnOnce() -> bool,
+        natural: impl FnOnce() -> bool,
+    ) {
+        self.eating_momentum = false;
+        self.held.clear();
+        if !swipes_on() {
+            self.swipe.reset();
+            return;
+        }
+        self.natural = natural();
+        // Over a row, content going left is the row's (archive) and a way with
+        // nowhere to go is too (it gives a little and stops); elsewhere the
+        // card says there's nowhere to go.
+        let (allowed, empty): (Vec<Direction>, Vec<Direction>) = if over_row {
+            (
+                ways.iter()
+                    .copied()
+                    .filter(|w| *w == Direction::Back)
+                    .collect(),
+                Vec::new(),
+            )
+        } else {
+            let empty = [Direction::Back, Direction::Forward]
+                .into_iter()
+                .filter(|w| !ways.contains(w))
+                .collect();
+            (ways.to_vec(), empty)
+        };
+        self.swipe.begin(&allowed, &empty, !over_row);
+    }
+
+    fn moved(&mut self, event: &ScrollEvent, dx: f64, dy: f64, elapsed: f64) -> ScrollResult {
+        let (was, was_armed) = (self.swipe.direction(), self.swipe.armed());
+        let verdict = self.swipe.move_by(dx, dy, elapsed);
+        let notify =
+            self.swipe.direction().is_some() || was.is_some() || self.swipe.armed() != was_armed;
+        match verdict {
+            Verdict::Wait if self.swipe.holds => {
+                self.held.push(event.clone());
+                ScrollResult {
+                    stop_propagation: true,
+                    notify,
+                    ..Default::default()
+                }
+            }
+            Verdict::Wait => ScrollResult {
+                notify,
+                ..Default::default()
+            },
+            // A scroll after all: what was held goes on to whatever's under
+            // the pointer, and this after it.
+            Verdict::Scroll if !self.held.is_empty() => {
+                let mut replay = std::mem::take(&mut self.held);
+                replay.push(event.clone());
+                ScrollResult {
+                    stop_propagation: true,
+                    replay,
+                    notify,
+                    ..Default::default()
+                }
+            }
+            Verdict::Scroll => ScrollResult {
+                notify,
+                ..Default::default()
+            },
+            Verdict::Swipe => {
+                self.held.clear();
+                ScrollResult {
+                    stop_propagation: true,
+                    notify,
+                    ..Default::default()
+                }
+            }
+        }
+    }
+
+    /// Processes a scroll event for page navigation and returns what the window
+    /// should do with it.
+    pub(crate) fn handle_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        over_row: bool,
+        ways: &[Direction],
+        swipes_on: impl FnOnce() -> bool,
+        natural: impl FnOnce() -> bool,
+        now: Instant,
+    ) -> ScrollResult {
+        // Coasting trackpad momentum (`NSEvent.momentumPhase != .none`): eat it
+        // only if it belongs to a page swipe we just finished; never feed it
+        // into the swipe detector as finger movement.
+        if let ScrollSource::Momentum { ended } = event.source {
+            if !self.eating_momentum {
+                return ScrollResult::default();
+            }
+            if ended {
+                self.eating_momentum = false;
+            }
+            return ScrollResult {
+                stop_propagation: true,
+                ..Default::default()
+            };
+        }
+        // A mouse wheel (even a smooth pixel-reporting one) has no phases:
+        // never a swipe.
+        if event.source == ScrollSource::Wheel {
+            return ScrollResult::default();
+        }
+        let ScrollDelta::Pixels(delta) = event.delta else {
+            return ScrollResult::default();
+        };
+        let (dx, dy) = (f64::from(f32::from(delta.x)), f64::from(f32::from(delta.y)));
+        let elapsed = self.last_event.map_or(1. / 60., |at| {
+            now.saturating_duration_since(at).as_secs_f64()
+        });
+        match event.touch_phase {
+            TouchPhase::Started => {
+                let had_direction = self.swipe.direction().is_some();
+                self.eating_momentum = false;
+                // The first movement after the fingers touched is more of the
+                // same gesture.
+                let same = self.touched && self.swipe.phase == Phase::Deciding;
+                self.touched = true;
+                let step_elapsed = if same { elapsed } else { 1. / 60. };
+                self.last_event = Some(now);
+                if !same {
+                    self.begin(over_row, ways, swipes_on, natural);
+                }
+                if dx == 0. && dy == 0. {
+                    // The fingers touching is held too, while it's the
+                    // window's to decide.
+                    let holds = self.swipe.holds && self.swipe.phase == Phase::Deciding;
+                    if holds {
+                        self.held.push(event.clone());
+                    }
+                    return ScrollResult {
+                        stop_propagation: holds,
+                        notify: had_direction,
+                        ..Default::default()
+                    };
+                }
+                let mut result = self.moved(event, dx, dy, step_elapsed);
+                result.notify |= had_direction;
+                result
+            }
+            TouchPhase::Moved => {
+                self.touched = false;
+                // Momentum after a page swipe on platforms without
+                // ScrollSource::Momentum: nobody else's, till it stops.
+                #[cfg(not(target_os = "macos"))]
+                if self.eating_momentum && !crate::row_swipe::momentum_over(&mut self.momentum_at) {
+                    return ScrollResult {
+                        stop_propagation: true,
+                        ..Default::default()
+                    };
+                }
+                self.eating_momentum = false;
+                let step_elapsed = if self.missed_the_start(now) {
+                    self.begin(over_row, ways, swipes_on, natural);
+                    1. / 60.
+                } else {
+                    elapsed
+                };
+                self.last_event = Some(now);
+                self.moved(event, dx, dy, step_elapsed)
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                self.touched = false;
+                let tracking = self.swipe.direction().is_some();
+                let holds = self.swipe.holds;
+                let ended = event.touch_phase == TouchPhase::Ended;
+                let navigate = if ended {
+                    self.swipe.end(elapsed < FLICK_GAP)
+                } else {
+                    self.swipe.reset();
+                    None
+                };
+                self.eating_momentum = tracking && ended;
+                #[cfg(not(target_os = "macos"))]
+                {
+                    self.momentum_at = Some(now);
+                }
+                self.last_event = None;
+                if !tracking && !self.held.is_empty() {
+                    let replay = if ended {
+                        // Lifted before it was clear: a tap's worth, and what was
+                        // held is the view's to have, the lift after it.
+                        let mut events = std::mem::take(&mut self.held);
+                        events.push(event.clone());
+                        events
+                    } else {
+                        // Cancelled before it was clear: the view under the
+                        // pointer never saw the gesture start, so discard the
+                        // held events rather than leaving them stale.
+                        self.held.clear();
+                        Vec::new()
+                    };
+                    return ScrollResult {
+                        stop_propagation: true,
+                        replay,
+                        ..Default::default()
+                    };
+                }
+                self.held.clear();
+                ScrollResult {
+                    // Over a row the row saw the gesture start, and needs its
+                    // end or cancel to stop listening.
+                    stop_propagation: tracking && holds,
+                    replay: Vec::new(),
+                    navigate,
+                    notify: tracking,
+                }
+            }
+        }
     }
 }
 
@@ -133,148 +383,37 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        // A mouse wheel moves in lines and has no phases: never a swipe.
-        let ScrollDelta::Pixels(delta) = event.delta else {
-            return false;
-        };
-        let (dx, dy) = (f64::from(f32::from(delta.x)), f64::from(f32::from(delta.y)));
-        let now = Instant::now();
-        let elapsed = self.swipe_nav.last_event.map_or(1. / 60., |at| {
-            now.saturating_duration_since(at).as_secs_f64()
-        });
-        match event.touch_phase {
-            TouchPhase::Started => {
-                let nav = &mut self.swipe_nav;
-                nav.eating_momentum = false;
-                nav.last_event = Some(now);
-                // The first movement after the fingers touched is more of the
-                // same gesture.
-                let same = nav.touched && nav.swipe.phase == Phase::Deciding;
-                nav.touched = true;
-                if !same {
-                    if !scroll_swipes_on() {
-                        self.swipe_nav.swipe.reset();
-                        return false;
-                    }
-                    self.swipe_nav.natural = natural_scrolling();
-                    let ways = self.history_ways();
-                    // Over a row, content going left is the row's (archive)
-                    // and a way with nowhere to go is too (it gives a little
-                    // and stops); elsewhere the card says there's nowhere to go.
-                    let (allowed, empty): (Vec<Direction>, Vec<Direction>) = if over_row {
-                        (
-                            ways.into_iter().filter(|w| *w == Direction::Back).collect(),
-                            Vec::new(),
-                        )
-                    } else {
-                        let empty = [Direction::Back, Direction::Forward]
-                            .into_iter()
-                            .filter(|w| !ways.contains(w))
-                            .collect();
-                        (ways, empty)
-                    };
-                    self.swipe_nav.swipe.begin(&allowed, &empty, !over_row);
-                }
-                if dx == 0. && dy == 0. {
-                    // The fingers touching is held too, while it's the
-                    // window's to decide.
-                    let holds =
-                        self.swipe_nav.swipe.holds && self.swipe_nav.swipe.phase == Phase::Deciding;
-                    if holds {
-                        self.swipe_nav.held.push(event.clone());
-                    }
-                    return holds;
-                }
-                self.page_moved(event, dx, dy, elapsed, window, cx)
-            }
-            TouchPhase::Moved => {
-                self.swipe_nav.touched = false;
-                // Momentum after a page swipe: nobody else's, till it stops.
-                if self.swipe_nav.eating_momentum
-                    && !crate::row_swipe::momentum_over(&mut self.swipe_nav.momentum_at)
-                {
-                    return true;
-                }
-                self.swipe_nav.eating_momentum = false;
-                self.swipe_nav.last_event = Some(now);
-                self.page_moved(event, dx, dy, elapsed, window, cx)
-            }
-            TouchPhase::Ended | TouchPhase::Cancelled => {
-                let nav = &mut self.swipe_nav;
-                nav.touched = false;
-                let tracking = nav.swipe.direction().is_some();
-                let holds = nav.swipe.holds;
-                let to = if event.touch_phase == TouchPhase::Ended {
-                    nav.swipe.end(elapsed < FLICK_GAP)
-                } else {
-                    nav.swipe.reset();
-                    None
-                };
-                nav.eating_momentum = tracking;
-                nav.momentum_at = Some(now);
-                nav.last_event = None;
-                // Lifted before it was clear: a tap's worth, and what was
-                // held is the view's to have, the lift after it.
-                if !tracking && !nav.held.is_empty() {
-                    self.release_held(event, window, cx);
-                    return true;
-                }
-                nav.held.clear();
-                match to {
-                    Some(Direction::Back) => self.go_back(window, cx),
-                    Some(Direction::Forward) => self.go_forward(window, cx),
-                    None => {}
-                }
-                if tracking {
-                    cx.notify();
-                }
-                // Over a row the row saw the gesture start, and needs its
-                // end to stop listening.
-                tracking && holds
-            }
+        let ways = self.history_ways();
+        let result = self.swipe_nav.handle_scroll(
+            event,
+            over_row,
+            &ways,
+            scroll_swipes_on,
+            natural_scrolling,
+            Instant::now(),
+        );
+        if !result.replay.is_empty() {
+            self.release_held(result.replay, window, cx);
         }
-    }
-
-    fn page_moved(
-        &mut self,
-        event: &ScrollEvent,
-        dx: f64,
-        dy: f64,
-        elapsed: f64,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let swipe = &mut self.swipe_nav.swipe;
-        let (was, was_armed) = (swipe.direction(), swipe.armed());
-        let verdict = swipe.move_by(dx, dy, elapsed);
-        if swipe.direction().is_some() || was.is_some() || swipe.armed() != was_armed {
+        match result.navigate {
+            Some(Direction::Back) => self.go_back(window, cx),
+            Some(Direction::Forward) => self.go_forward(window, cx),
+            None => {}
+        }
+        if result.notify {
             cx.notify();
         }
-        match verdict {
-            Verdict::Wait if swipe.holds => {
-                self.swipe_nav.held.push(event.clone());
-                true
-            }
-            Verdict::Wait => false,
-            // A scroll after all: what was held goes on to whatever's under
-            // the pointer, and this after it.
-            Verdict::Scroll if !self.swipe_nav.held.is_empty() => {
-                self.release_held(event, window, cx);
-                true
-            }
-            Verdict::Scroll => false,
-            Verdict::Swipe => {
-                self.swipe_nav.held.clear();
-                true
-            }
-        }
+        result.stop_propagation
     }
 
-    /// Hands the held events on, in order, then `last`, once this one's been
-    /// dispatched: from inside it they'd find nobody listening.
-    fn release_held(&mut self, last: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let mut events = std::mem::take(&mut self.swipe_nav.held);
-        events.push(last.clone());
+    /// Hands the held events on, in order, once this one's been dispatched:
+    /// from inside it they'd find nobody listening.
+    fn release_held(
+        &mut self,
+        events: Vec<ScrollEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let me = cx.entity().downgrade();
         window.defer(cx, move |window, cx| {
             me.update(cx, |this, _| this.swipe_nav.replaying = true)
@@ -338,7 +477,7 @@ impl Threadbear {
                             if let Some(mine) = this.row_swipe_scrolled(event, window, cx) {
                                 return mine;
                             }
-                            let over_row = this.sidebar.gestures.pointer_on_swipe_row();
+                            let over_row = this.sidebar.gestures.pointer_on_swipe_row(window);
                             this.page_scrolled(event, over_row, window, cx)
                         })
                         .unwrap_or(false);
@@ -636,4 +775,450 @@ pub(crate) async fn page_swipe_command(
         )
     });
     Ok(serde_json::json!(format!("ok {along}, let go: {after}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ScrollResult, SwipeNav, QUIET_GAP};
+    use gpui_kit::{point, Modifiers, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase};
+    use std::time::{Duration, Instant};
+    use threadbear_core::navigation_swipe::{Direction, Phase};
+
+    fn scroll(dx: f32, dy: f32, phase: TouchPhase, source: ScrollSource) -> ScrollEvent {
+        ScrollEvent {
+            position: point(gpui_kit::px(300.), gpui_kit::px(200.)),
+            delta: ScrollDelta::Pixels(point(gpui_kit::px(dx), gpui_kit::px(dy))),
+            modifiers: Modifiers::default(),
+            touch_phase: phase,
+            source,
+        }
+    }
+
+    fn send(
+        nav: &mut SwipeNav,
+        event: ScrollEvent,
+        over_row: bool,
+        ways: &[Direction],
+        now: Instant,
+    ) -> ScrollResult {
+        nav.handle_scroll(&event, over_row, ways, || true, || true, now)
+    }
+
+    #[test]
+    fn vertical_scroll_momentum_does_not_cancel_following_horizontal_swipe() {
+        let mut nav = SwipeNav::default();
+        let ways = [Direction::Back, Direction::Forward];
+        let mut t = Instant::now();
+        let frame = Duration::from_millis(16);
+
+        // Vertical scroll finishes and starts coasting momentum.
+        let r = send(
+            &mut nav,
+            scroll(0., 0., TouchPhase::Started, ScrollSource::Pointer),
+            false,
+            &ways,
+            t,
+        );
+        assert!(r.stop_propagation);
+        t += frame;
+        let r = send(
+            &mut nav,
+            scroll(0., -18., TouchPhase::Moved, ScrollSource::Pointer),
+            false,
+            &ways,
+            t,
+        );
+        assert_eq!(r.replay.len(), 2, "held Started + vertical Moved replay");
+        t += frame;
+        let r = send(
+            &mut nav,
+            scroll(0., 0., TouchPhase::Ended, ScrollSource::Pointer),
+            false,
+            &ways,
+            t,
+        );
+        assert!(!r.stop_propagation);
+        assert!(!nav.eating_momentum);
+
+        // Coasting vertical momentum passes straight through to the transcript.
+        t += frame;
+        let r = send(
+            &mut nav,
+            scroll(
+                0.,
+                -24.,
+                TouchPhase::Moved,
+                ScrollSource::Momentum { ended: false },
+            ),
+            false,
+            &ways,
+            t,
+        );
+        assert!(!r.stop_propagation);
+        assert_eq!(nav.swipe.phase, Phase::Idle);
+
+        // User starts a Back swipe while vertical momentum is still arriving.
+        t += frame;
+        let r = send(
+            &mut nav,
+            scroll(0., 0., TouchPhase::Started, ScrollSource::Pointer),
+            false,
+            &ways,
+            t,
+        );
+        assert!(r.stop_propagation);
+        assert_eq!(nav.swipe.phase, Phase::Deciding);
+
+        // Stray vertical momentum + momentum-cancelled arrive before Began/Moved:
+        // neither may be fed into NavigationSwipe as finger movement.
+        t += frame;
+        let r = send(
+            &mut nav,
+            scroll(
+                0.,
+                -30.,
+                TouchPhase::Moved,
+                ScrollSource::Momentum { ended: false },
+            ),
+            false,
+            &ways,
+            t,
+        );
+        assert!(!r.stop_propagation);
+        assert_eq!(nav.swipe.phase, Phase::Deciding);
+
+        t += frame;
+        let r = send(
+            &mut nav,
+            scroll(
+                0.,
+                0.,
+                TouchPhase::Moved,
+                ScrollSource::Momentum { ended: true },
+            ),
+            false,
+            &ways,
+            t,
+        );
+        assert!(!r.stop_propagation);
+        assert_eq!(nav.swipe.phase, Phase::Deciding);
+
+        // Horizontal finger movement now commits Back cleanly.
+        t += frame;
+        let r = send(
+            &mut nav,
+            scroll(12., 0., TouchPhase::Started, ScrollSource::Pointer),
+            false,
+            &ways,
+            t,
+        );
+        assert!(r.stop_propagation);
+        assert_eq!(nav.swipe.direction(), Some(Direction::Back));
+
+        t += frame;
+        send(
+            &mut nav,
+            scroll(230., 0., TouchPhase::Moved, ScrollSource::Pointer),
+            false,
+            &ways,
+            t,
+        );
+        assert!(nav.swipe.armed());
+
+        t += frame;
+        let r = send(
+            &mut nav,
+            scroll(0., 0., TouchPhase::Ended, ScrollSource::Pointer),
+            false,
+            &ways,
+            t,
+        );
+        assert_eq!(r.navigate, Some(Direction::Back));
+        assert!(nav.eating_momentum);
+
+        // Post-swipe momentum is eaten until Momentum { ended: true } clears it.
+        t += frame;
+        let r = send(
+            &mut nav,
+            scroll(
+                18.,
+                0.,
+                TouchPhase::Moved,
+                ScrollSource::Momentum { ended: false },
+            ),
+            false,
+            &ways,
+            t,
+        );
+        assert!(r.stop_propagation);
+        assert!(nav.eating_momentum);
+
+        t += frame;
+        let r = send(
+            &mut nav,
+            scroll(
+                0.,
+                0.,
+                TouchPhase::Moved,
+                ScrollSource::Momentum { ended: true },
+            ),
+            false,
+            &ways,
+            t,
+        );
+        assert!(r.stop_propagation);
+        assert!(!nav.eating_momentum);
+
+        // Any subsequent momentum (e.g. from another control) is no longer eaten.
+        t += frame;
+        let r = send(
+            &mut nav,
+            scroll(
+                0.,
+                -12.,
+                TouchPhase::Moved,
+                ScrollSource::Momentum { ended: false },
+            ),
+            false,
+            &ways,
+            t,
+        );
+        assert!(!r.stop_propagation);
+    }
+
+    #[test]
+    fn cancelled_gestures_clear_held_events_and_dismiss_tracking_without_navigating() {
+        let mut nav = SwipeNav::default();
+        let ways = [Direction::Back, Direction::Forward];
+        let mut t = Instant::now();
+        let frame = Duration::from_millis(16);
+
+        // Touch down (MayBegin) then lift without moving (Cancelled): must not
+        // leave stale held events or stay stuck in Deciding.
+        let r = send(
+            &mut nav,
+            scroll(0., 0., TouchPhase::Started, ScrollSource::Pointer),
+            false,
+            &ways,
+            t,
+        );
+        assert!(r.stop_propagation);
+        assert_eq!(nav.held.len(), 1);
+
+        t += frame;
+        let r = send(
+            &mut nav,
+            scroll(0., 0., TouchPhase::Cancelled, ScrollSource::Pointer),
+            false,
+            &ways,
+            t,
+        );
+        assert!(r.stop_propagation);
+        assert!(r.replay.is_empty());
+        assert_eq!(r.navigate, None);
+        assert!(nav.held.is_empty());
+        assert_eq!(nav.swipe.phase, Phase::Idle);
+        assert!(!nav.eating_momentum);
+
+        // A subsequent vertical scroll replays only its own events (no stale
+        // Started from the cancelled gesture).
+        t += frame;
+        send(
+            &mut nav,
+            scroll(0., 0., TouchPhase::Started, ScrollSource::Pointer),
+            false,
+            &ways,
+            t,
+        );
+        t += frame;
+        let r = send(
+            &mut nav,
+            scroll(0., -12., TouchPhase::Moved, ScrollSource::Pointer),
+            false,
+            &ways,
+            t,
+        );
+        assert_eq!(r.replay.len(), 2);
+
+        // Cancelled while Ignoring propagates to the scroll view underneath.
+        t += frame;
+        let r = send(
+            &mut nav,
+            scroll(0., 0., TouchPhase::Cancelled, ScrollSource::Pointer),
+            false,
+            &ways,
+            t,
+        );
+        assert!(!r.stop_propagation);
+        assert_eq!(nav.swipe.phase, Phase::Idle);
+
+        // Cancelled mid-Tracking dismisses the card, never navigates, and does
+        // not eat momentum.
+        t += frame;
+        send(
+            &mut nav,
+            scroll(0., 0., TouchPhase::Started, ScrollSource::Pointer),
+            false,
+            &ways,
+            t,
+        );
+        t += frame;
+        send(
+            &mut nav,
+            scroll(-240., 0., TouchPhase::Moved, ScrollSource::Pointer),
+            false,
+            &ways,
+            t,
+        );
+        assert_eq!(nav.swipe.direction(), Some(Direction::Forward));
+        assert!(nav.swipe.armed());
+
+        t += frame;
+        let r = send(
+            &mut nav,
+            scroll(0., 0., TouchPhase::Cancelled, ScrollSource::Pointer),
+            false,
+            &ways,
+            t,
+        );
+        assert!(r.stop_propagation);
+        assert!(r.notify);
+        assert_eq!(r.navigate, None);
+        assert_eq!(nav.swipe.phase, Phase::Idle);
+        assert!(!nav.eating_momentum);
+        assert!(nav.held.is_empty());
+    }
+
+    #[test]
+    fn missed_start_recovers_on_moved_after_idle_or_quiet_gap_but_ignores_wheel() {
+        let mut nav = SwipeNav::default();
+        let ways = [Direction::Back, Direction::Forward];
+        let mut t = Instant::now();
+        let frame = Duration::from_millis(16);
+
+        // Pixel-reporting mouse wheel must never trigger missed_the_start.
+        let r = send(
+            &mut nav,
+            scroll(-20., 0., TouchPhase::Moved, ScrollSource::Wheel),
+            false,
+            &ways,
+            t,
+        );
+        assert!(!r.stop_propagation);
+        assert_eq!(nav.swipe.phase, Phase::Idle);
+
+        // Trackpad Moved arriving in Idle recovers as a fresh Forward swipe.
+        t += frame;
+        let r = send(
+            &mut nav,
+            scroll(-15., 0., TouchPhase::Moved, ScrollSource::Pointer),
+            false,
+            &ways,
+            t,
+        );
+        assert!(r.stop_propagation);
+        assert_eq!(nav.swipe.direction(), Some(Direction::Forward));
+
+        t += frame;
+        send(
+            &mut nav,
+            scroll(-230., 0., TouchPhase::Moved, ScrollSource::Pointer),
+            false,
+            &ways,
+            t,
+        );
+        t += frame;
+        let r = send(
+            &mut nav,
+            scroll(0., 0., TouchPhase::Ended, ScrollSource::Pointer),
+            false,
+            &ways,
+            t,
+        );
+        assert_eq!(r.navigate, Some(Direction::Forward));
+
+        // Vertical scroll enters Ignoring and never gets Ended; a horizontal
+        // Move within QUIET_GAP stays ignored, while one after QUIET_GAP starts
+        // a fresh Back swipe.
+        t += frame;
+        send(
+            &mut nav,
+            scroll(0., 0., TouchPhase::Started, ScrollSource::Pointer),
+            false,
+            &ways,
+            t,
+        );
+        t += frame;
+        send(
+            &mut nav,
+            scroll(0., -15., TouchPhase::Moved, ScrollSource::Pointer),
+            false,
+            &ways,
+            t,
+        );
+        assert_eq!(nav.swipe.phase, Phase::Ignoring);
+
+        t += Duration::from_millis(50);
+        let r = send(
+            &mut nav,
+            scroll(20., 0., TouchPhase::Moved, ScrollSource::Pointer),
+            false,
+            &ways,
+            t,
+        );
+        assert!(!r.stop_propagation);
+        assert_eq!(nav.swipe.phase, Phase::Ignoring);
+
+        t += QUIET_GAP + Duration::from_millis(50);
+        let r = send(
+            &mut nav,
+            scroll(15., 0., TouchPhase::Moved, ScrollSource::Pointer),
+            false,
+            &ways,
+            t,
+        );
+        assert!(r.stop_propagation);
+        assert_eq!(nav.swipe.direction(), Some(Direction::Back));
+    }
+
+    #[test]
+    fn forward_and_empty_card_work_when_not_over_row() {
+        let mut nav = SwipeNav::default();
+        let t = Instant::now();
+        let frame = Duration::from_millis(16);
+
+        // With only Back in history and over_row == false, swiping Forward shows
+        // the empty-direction card ("Nothing to go forward to").
+        send(
+            &mut nav,
+            scroll(-12., 0., TouchPhase::Started, ScrollSource::Pointer),
+            false,
+            &[Direction::Back],
+            t,
+        );
+        assert_eq!(nav.swipe.direction(), Some(Direction::Forward));
+        assert!(nav.swipe.is_empty());
+
+        // Lift cleanly resets.
+        let r = send(
+            &mut nav,
+            scroll(0., 0., TouchPhase::Ended, ScrollSource::Pointer),
+            false,
+            &[Direction::Back],
+            t + frame,
+        );
+        assert_eq!(r.navigate, None);
+        assert_eq!(nav.swipe.phase, Phase::Idle);
+
+        // Over a swipeable row, Forward is left to the row (not taken as page swipe).
+        let r = send(
+            &mut nav,
+            scroll(-12., 0., TouchPhase::Started, ScrollSource::Pointer),
+            true,
+            &[Direction::Back, Direction::Forward],
+            t + frame * 2,
+        );
+        assert!(!r.stop_propagation);
+        assert_eq!(nav.swipe.phase, Phase::Ignoring);
+    }
 }

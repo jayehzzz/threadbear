@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { convertImageSync } from '../../src/images.ts';
 import { makePng } from '../helpers/png.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 function wideTiff(): Buffer {
   const fields: [number, number, number][] = [[256, 4, 9000], [257, 4, 1], [258, 3, 8], [259, 3, 1], [262, 3, 1], [273, 4, 134], [277, 3, 1], [278, 4, 1], [279, 4, 9000], [284, 3, 1]];

@@ -8,7 +8,7 @@ import { ErrorCode, RpcError } from '../protocol.ts';
 import { EXPLAIN_SYSTEM, RECENT_CHARS, RECENT_MESSAGES, explainPrompt } from '../explain.ts';
 import type { ExplainTurn } from '../explain.ts';
 import type { ThreadState } from '../runner.ts';
-import { TITLE_PROMPT, cleanTitle } from './messages.ts';
+import { TITLE_PROMPT, cleanTitle, titleFrom } from './messages.ts';
 import { cutSafely } from '../safe-cut.ts';
 import { cleanKeywords } from '../keywords.ts';
 
@@ -56,7 +56,10 @@ export const titlesPart = {
       const { text, reply } = this.opening(st.rec.id);
       const line = text?.split('\n').map((l) => l.trim()).find(Boolean);
       // titleFrom cut it at some length; an older runner may have cut it elsewhere.
-      if (line && (picked || (st.rec.title && line.startsWith(st.rec.title)))) due.push({ st, text: text!, reply });
+      // Exact match against titleFrom catches cleaned chip/media-only fallbacks
+      // without falsely matching shorter model titles that share a prefix.
+      const stillFallback = Boolean(st.rec.title && ((line && line.startsWith(st.rec.title)) || (text && st.rec.title === titleFrom(text))));
+      if (line && (picked || stillFallback)) due.push({ st, text: text!, reply });
     }
     const threads = await Promise.all(
       due.map(async ({ st, text, reply }) => {

@@ -46,9 +46,6 @@ export const hibernationPart = {
   // something to happen (WakeWhen.by).
   async hibernateWhen(this: Runner, params: { threadId: string; said: string; by?: 'agent'; askedBy?: Authority }): Promise<{ thread: ThreadSummary; until?: string; topic?: string; why: string }> {
     const st = this.mustGet(params.threadId);
-    if (this.activeCoordinator(st.rec.id)) {
-      throw new RpcError(ErrorCode.badParams, 'Pause this project’s coordinator before archiving or hibernating its conversation.');
-    }
     const said = params.said.trim();
     if (!said) throw new RpcError(ErrorCode.badParams, 'Say when it should wake.');
     if (said.length > SAID_MAX) throw new RpcError(ErrorCode.badParams, `That's more than ${SAID_MAX} characters.`);
@@ -625,7 +622,7 @@ export const hibernationPart = {
   armSnoozeTimer(this: Runner): void {
     this.snoozeTimer?.cancel();
     this.snoozeTimer = undefined;
-    if (this.stopping) return;
+    if (this.stopping || this.draining) return;
     const now = this.clock.now();
     let next = Infinity;
     // A check turn starts a CLI: not while main.ts is still starting (its

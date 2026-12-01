@@ -23,10 +23,30 @@ Feature: Links into the app from outside
     When a threadbear link to "Check the photo library backup" comes from outside the app
     Then the open thread is "Check the photo library backup"
 
-  # A link is input from outside the app: anything but a thread link under
-  # the scheme (the phone's pairing link, say) does nothing at all.
+  # The Swift app is frozen, so it never gets settings links (AGENTS.md).
+  @nav.deeplink @settings.window @swift-pending
+  Scenario: A threadbear settings link opens Settings on General
+    When I open Settings on "models"
+    And the link "threadbear://settings" comes from outside the app
+    Then Settings shows "general"
+
+  @nav.deeplink @settings.window @swift-pending
+  Scenario: A threadbear settings link opens the section it names
+    When the link "threadbear://settings/models" comes from outside the app
+    Then Settings shows "models"
+
+  @nav.deeplink @settings.window @swift-pending
+  Scenario: A settings link in a reply opens Settings too
+    When I open the thread "Morning brief"
+    And a reply linking "the settings" to "threadbear://settings/models" streams in
+    And I click the link "the settings"
+    Then Settings shows "models"
+
+  # A link is input from outside the app: anything but a thread, new-thread
+  # or settings link under the scheme (the phone's pairing link, say) does
+  # nothing at all.
   @nav.deeplink
-  Scenario: A threadbear link that isn't to a thread does nothing
+  Scenario: A threadbear link the app doesn't open does nothing
     When I open the thread "Morning brief"
     And the link "threadbear://pair?url=https%3A%2F%2Fx.convex.cloud&token=tb_1" comes from outside the app
     Then the open thread is "Morning brief"

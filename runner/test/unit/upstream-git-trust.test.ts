@@ -16,7 +16,7 @@ import { FakeClock } from '../../src/clock.ts';
 import { keyStatePath } from '../../src/release-keys.ts';
 import { fetchableUrl, gitAsync, gitBytes, signersPath } from '../../src/upstream.ts';
 import { LATER, commit, git, key, keyLine, pinnedKeys, pubOf, release, upstreamFor, world } from '../helpers/upstream-harness.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { skipOnWindows } from '../helpers/platform.ts';
 
 const NO_SH = skipOnWindows('the sentinels and the stand-in ssh are shell scripts');

@@ -1,6 +1,8 @@
 import SwiftUI
+import CryptoKit
 import ThreadbearKit
 import WebKit
+import UIKit
 
 /// A ```mermaid or ```html block in a reply, drawn as what it shows: a box
 /// like a code block, with the language on the left, a Diagram / Source
@@ -17,8 +19,7 @@ struct RichBlockView: View {
 
     @State private var showSource = false
     @State private var expanded = false
-    /// No web view until the block has been on screen: the thread view isn't
-    /// lazy, so a long thread would otherwise make one per block at once.
+    /// Keep a web view only while visible; rows themselves are not lazy.
     @State private var seen = false
     @State private var height: CGFloat = 160
 
@@ -35,7 +36,7 @@ struct RichBlockView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             } else if seen {
-                RichWebView(kind: kind, source: source, fullScreen: false, height: $height)
+                RichWebView(kind: kind, source: source, fullScreen: false, height: $height, onFailure: { showSource = true })
                     // A new view for a new kind: scripts are set when it's made.
                     .id(kind)
                     .frame(height: min(height, Self.maxInlineHeight))
@@ -56,7 +57,7 @@ struct RichBlockView: View {
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.primary.opacity(0.12), lineWidth: 1))
         .onScrollVisibilityChange(threshold: 0.01) { visible in
-            if visible { seen = true }
+            seen = visible
         }
         .fullScreenCover(isPresented: $expanded) {
             RichBlockSheet(kind: kind, source: source)
@@ -105,7 +106,7 @@ private struct RichBlockSheet: View {
                         Text(source).font(.system(.footnote, design: .monospaced)).textSelection(.enabled).padding()
                     }
                 } else {
-                    RichWebView(kind: kind, source: source, fullScreen: true, height: $height)
+                    RichWebView(kind: kind, source: source, fullScreen: true, height: $height, onFailure: { showSource = true })
                         .id(kind)
                 }
             }
@@ -132,58 +133,89 @@ private struct RichBlockSheet: View {
 /// The web view under a rich block. Inline it doesn't scroll and reports its
 /// content's height (a diagram is scaled to fit under maxInlineHeight; a
 /// taller page is cut off there); full screen it scrolls and zooms.
+nonisolated final class RichImageScheme: NSObject, WKURLSchemeHandler {
+    private let store: RichImageStore
+    init(_ files: [String: Data]) { store = RichImageStore(files) }
+    func webView(_ webView: WKWebView, start urlSchemeTask: any WKURLSchemeTask) {
+        guard let url = urlSchemeTask.request.url, let data = store.take(url) else {
+            urlSchemeTask.didFailWithError(URLError(.resourceUnavailable))
+            return
+        }
+        urlSchemeTask.didReceive(URLResponse(url: url, mimeType: "image/png", expectedContentLength: data.count, textEncodingName: nil))
+        urlSchemeTask.didReceive(data)
+        urlSchemeTask.didFinish()
+    }
+    func webView(_ webView: WKWebView, stop urlSchemeTask: any WKURLSchemeTask) {}
+}
+
+@MainActor final class RichSnapshotContainer: UIScrollView, UIScrollViewDelegate {
+    let picture = UIImageView()
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        delegate = self
+        minimumZoomScale = 1
+        maximumZoomScale = 5
+        addSubview(picture)
+    }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        for child in subviews where child is WKWebView || child is UILabel { child.frame = bounds }
+        if let image = picture.image, abs(picture.bounds.width - bounds.width) > 1 { show(image) }
+    }
+    func reset() {
+        picture.image = nil
+        for child in subviews where child is WKWebView || child is UILabel { child.removeFromSuperview() }
+        contentOffset = .zero
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? { picture }
+    func show(_ image: UIImage) {
+        picture.image = image
+        let width = max(1, bounds.width)
+        let height = width * image.size.height / max(1, image.size.width)
+        picture.frame = CGRect(x: 0, y: 0, width: width, height: height)
+        contentSize = picture.frame.size
+    }
+    func fallback(_ source: String) {
+        let label = UILabel(frame: bounds)
+        label.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        label.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        label.numberOfLines = 12
+        label.text = source
+        addSubview(label)
+    }
+}
+
 struct RichWebView: UIViewRepresentable {
     let kind: MarkdownBlock.RichKind
     let source: String
     let fullScreen: Bool
     @Binding var height: CGFloat
+    var onFailure: @MainActor () -> Void = {}
 
-    func makeCoordinator() -> Coordinator { Coordinator(height: $height) }
+    func makeCoordinator() -> Coordinator { Coordinator(height: $height, onFailure: onFailure) }
 
-    func makeUIView(context: Context) -> WKWebView {
-        let view = WKWebView(frame: .zero, configuration: RichWebSandbox.configuration(scripts: kind == .mermaid))
-        view.isOpaque = false
-        view.backgroundColor = .clear
-        view.scrollView.backgroundColor = .clear
-        view.scrollView.isScrollEnabled = fullScreen
-        view.scrollView.bounces = fullScreen
-        view.navigationDelegate = context.coordinator
-        view.uiDelegate = context.coordinator
-        let coordinator = context.coordinator
-        coordinator.kind = kind
-        coordinator.source = source
-        coordinator.fullScreen = fullScreen
-        // Nothing loads until the rule list keeping it off the network is on.
-        RichWebSandbox.withRules { rules in
-            guard let rules else {
-                coordinator.loading = true
-                view.loadHTMLString("<p style=\"font:14px -apple-system;color:gray\">This couldn't be shown safely.</p>", baseURL: nil)
-                return
-            }
-            view.configuration.userContentController.add(rules)
-            coordinator.ready = true
-            coordinator.load(view)
+    func makeUIView(context: Context) -> RichSnapshotContainer {
+        let container = RichSnapshotContainer(frame: .zero)
+        container.isScrollEnabled = fullScreen
+        context.coordinator.start(container, kind: kind, source: source, fullScreen: fullScreen)
+        return container
+    }
+
+    func updateUIView(_ view: RichSnapshotContainer, context: Context) {
+        if context.coordinator.source != source {
+            context.coordinator.start(view, kind: kind, source: source, fullScreen: fullScreen)
         }
-        return view
     }
 
-    /// The same block with new source (a message edited): drawn again, once
-    /// the rule list is on (until then the first load takes the new source).
-    func updateUIView(_ view: WKWebView, context: Context) {
-        let coordinator = context.coordinator
-        guard coordinator.source != source else { return }
-        coordinator.source = source
-        if coordinator.ready { coordinator.load(view) }
-    }
-
-    static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
-        view.stopLoading()
-        view.navigationDelegate = nil
-        view.uiDelegate = nil
+    static func dismantleUIView(_ view: RichSnapshotContainer, coordinator: Coordinator) {
+        coordinator.finish()
+        view.picture.image = nil
     }
 
     @MainActor final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         @Binding var height: CGFloat
+        private let onFailure: @MainActor () -> Void
         var kind: MarkdownBlock.RichKind = .mermaid
         var source = ""
         /// The one navigation allowed: the page loadHTMLString starts.
@@ -191,14 +223,118 @@ struct RichWebView: UIViewRepresentable {
         var fullScreen = false
         /// The rule list is on the view, so it may load.
         var ready = false
+        private static let queue = RichRenderQueue()
+        private let slot = UUID()
+        private enum Phase: Equatable { case idle, queued, preparing, rendering }
+        private var phase = Phase.idle
+        private var active: Bool { phase == .preparing || phase == .rendering }
+        private func transition(_ next: Phase) {
+            switch (phase, next) {
+            case (_, .idle), (.idle, .queued), (.queued, .preparing), (.preparing, .rendering): phase = next
+            default: assertionFailure("Invalid rich preview transition")
+            }
+        }
+        private var failureKey = ""
+        private var renderedSource = ""
+        private var preparing: Task<RichImageResources?, Never>?
+        private static let preparationSlots = ConcurrencyLimit(2)
+        private weak var container: RichSnapshotContainer?
+        private var renderer: WKWebView?
+        private var deadline: Task<Void, Never>?
+        private var generation = UUID()
+
+        func start(_ container: RichSnapshotContainer, kind: MarkdownBlock.RichKind, source: String, fullScreen: Bool) {
+            finish()
+            container.reset()
+            self.container = container
+            self.kind = kind
+            self.source = source
+            self.fullScreen = fullScreen
+            generation = UUID()
+            let thisGeneration = generation
+            failureKey = SHA256.hash(data: Data("\(kind.rawValue)\n\(source)".utf8)).map { String(format: "%02x", $0) }.joined()
+            transition(.queued)
+            let owner = slot
+            let accepted = Self.queue.request(owner, key: failureKey) { [weak self, weak container] in
+                guard let self, let container, self.generation == thisGeneration, self.phase == .queued else { Self.queue.release(owner); return }
+                self.begin(container, generation: thisGeneration)
+            }
+            if !accepted { transition(.idle); container.fallback(source) }
+        }
+
+        private func begin(_ container: RichSnapshotContainer, generation thisGeneration: UUID) {
+            transition(.preparing)
+            deadline = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled, let self, self.generation == thisGeneration else { return }
+                self.fail()
+            }
+            let source = kind == .html ? self.source : ""
+            let work = Task.detached(priority: .utility) {
+                try? await Self.preparationSlots.run { RichImageResources(source) }
+            }
+            preparing = work
+            Task { @MainActor [weak self, weak container] in
+                let images = await work.value
+                guard let self, let container, self.active, self.generation == thisGeneration else { return }
+                self.preparing = nil
+                guard let images else { self.fail(); return }
+                self.makeRenderer(container, images: images, generation: thisGeneration)
+            }
+        }
+
+        private func makeRenderer(_ container: RichSnapshotContainer, images: RichImageResources, generation thisGeneration: UUID) {
+            transition(.rendering)
+            let config = RichWebSandbox.configuration(scripts: kind == .mermaid)
+            renderedSource = kind == .html ? images.source : source
+            config.setURLSchemeHandler(RichImageScheme(images.files), forURLScheme: "tbrich")
+            let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 420), configuration: config)
+            renderer = view
+            view.isOpaque = false
+            view.backgroundColor = .clear
+            view.navigationDelegate = self
+            view.uiDelegate = self
+            container.addSubview(view)
+            view.frame = container.bounds.isEmpty ? CGRect(x: 0, y: 0, width: 400, height: 420) : container.bounds
+            RichWebSandbox.withRules { [weak self, weak view] rules in
+                guard let self, let view, self.generation == thisGeneration, self.active else { return }
+                guard let rules else { self.fail(); return }
+                view.configuration.userContentController.add(rules)
+                self.ready = true
+                self.load(view)
+            }
+        }
+
+        private func fail() {
+            Self.queue.failed(failureKey)
+            onFailure()
+            container?.fallback(source)
+            finish()
+        }
+
+        func finish() {
+            preparing?.cancel()
+            preparing = nil
+            deadline?.cancel()
+            deadline = nil
+            renderer?.stopLoading()
+            renderer?.navigationDelegate = nil
+            renderer?.uiDelegate = nil
+            renderer?.removeFromSuperview()
+            renderer = nil
+            ready = false
+            let registered = phase != .idle
+            transition(.idle)
+            if registered { Self.queue.release(slot) }
+        }
 
         func load(_ view: WKWebView) {
-            let page = kind == .mermaid ? RichWebSandbox.diagramPage(fullScreen: fullScreen) : RichWebSandbox.htmlPage(source, fullScreen: fullScreen)
+            let page = kind == .mermaid ? RichWebSandbox.diagramPage(fullScreen: fullScreen) : RichWebSandbox.htmlPage(renderedSource, fullScreen: fullScreen)
             loading = true
             view.loadHTMLString(page, baseURL: nil)
         }
 
-        init(height: Binding<CGFloat>) { _height = height }
+        init(height: Binding<CGFloat>, onFailure: @escaping @MainActor () -> Void) { _height = height; self.onFailure = onFailure }
 
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                      decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void) {
@@ -220,18 +356,41 @@ struct RichWebView: UIViewRepresentable {
                      for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? { nil }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            Task { @MainActor in
-                if kind == .mermaid {
-                    // The app's own function (RichWebSandbox.drawScript), in
-                    // the page's world where Pele is; the source goes in as
-                    // an argument, never as markup or code.
-                    _ = try? await webView.callAsyncJavaScript("return threadbearDraw(source)", arguments: ["source": source], contentWorld: .page)
+            guard ready, phase == .rendering, renderer === webView else { return }
+            let thisGeneration = generation
+            if kind == .mermaid {
+                webView.callAsyncJavaScript("return threadbearDraw(source)", arguments: ["source": source], in: nil, in: .page) { [weak self, weak webView] _ in
+                    guard let self, let webView, self.active, self.generation == thisGeneration else { return }
+                    self.capture(webView, generation: thisGeneration)
                 }
-                await measure(webView)
-                // Pictures in a page (data: only) can land after it has finished.
-                try? await Task.sleep(for: .milliseconds(300))
-                await measure(webView)
+            } else { capture(webView, generation: thisGeneration) }
+        }
+
+        private func capture(_ webView: WKWebView, generation thisGeneration: UUID) {
+            // No task holds a strong browser reference across an unresponsive
+            // engine callback: the deadline can dispose of the renderer.
+            webView.evaluateJavaScript(Self.contentHeight, in: nil, in: .defaultClient) { [weak self, weak webView] result in
+                guard let self, let webView, self.active, self.generation == thisGeneration else { return }
+                if case let .success(value) = result, let number = value as? NSNumber {
+                    self.height = max(24, min(CGFloat(number.doubleValue), 2048))
+                }
+                webView.evaluateJavaScript("document.getAnimations().forEach(a => a.cancel())", in: nil, in: .defaultClient, completionHandler: nil)
+                let width = min(max(webView.bounds.width, 1), 1024)
+                let capture = WKSnapshotConfiguration()
+                capture.rect = CGRect(x: 0, y: 0, width: width, height: min(max(self.height, 1), 2048))
+                capture.snapshotWidth = NSNumber(value: Double(width / max(webView.traitCollection.displayScale, 1)))
+                webView.takeSnapshot(with: capture) { [weak self] image, _ in
+                    guard let self, self.active, self.generation == thisGeneration else { return }
+                    if let image, let pixels = image.cgImage, pixels.width * pixels.height <= 1024 * 2048 {
+                        self.container?.show(image)
+                        self.finish()
+                    } else { self.fail() }
+                }
             }
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            fail()
         }
 
         static let contentHeight = """
@@ -243,14 +402,7 @@ struct RichWebView: UIViewRepresentable {
         })()
         """
 
-        private func measure(_ webView: WKWebView) async {
-            // In the app's own world: a page's scripts are off, the app's aren't.
-            // How far down the content reaches, not scrollHeight, which is
-            // never less than the view's own height and so never let a
-            // block get shorter than its first guess.
-            let value = try? await webView.evaluateJavaScript(Self.contentHeight, in: nil, contentWorld: .defaultClient)
-            if let number = value as? NSNumber, number.doubleValue > 0 { height = CGFloat(number.doubleValue) }
-        }
+
     }
 }
 
@@ -317,11 +469,11 @@ struct RichWebView: UIViewRepresentable {
         return url.flatMap { try? String(contentsOf: $0, encoding: .utf8) }
     }()
 
-    /// Every load blocked but the page itself and data: pictures in it.
+    /// Only the page and native-validated private image resources load.
     static let ruleList = """
     [{"trigger":{"url-filter":".*"},"action":{"type":"block"}},
      {"trigger":{"url-filter":"^about:"},"action":{"type":"ignore-previous-rules"}},
-     {"trigger":{"url-filter":"^data:"},"action":{"type":"ignore-previous-rules"}}]
+     {"trigger":{"url-filter":"^tbrich:"},"action":{"type":"ignore-previous-rules"}}]
     """
 
     /// A live page's: the same, and blob: too, for the workers and
@@ -367,9 +519,9 @@ struct RichWebView: UIViewRepresentable {
         }
     }
 
-    /// Nothing but inline styles and data: pictures, whatever the markup
-    /// asks for. A page can add its own policy, which only narrows this.
-    static let policy = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'none'; base-uri 'none'"
+    /// Authored data URLs and fonts never decode inside WebKit. Raster
+    /// resources have already passed the native picture budget.
+    static let policy = "default-src 'none'; style-src 'unsafe-inline'; img-src tbrich:; font-src 'none'; form-action 'none'; base-uri 'none'"
 
     private static func head(fullScreen: Bool) -> String {
         let zoom = fullScreen ? "maximum-scale=5, user-scalable=yes" : "maximum-scale=1, user-scalable=no"

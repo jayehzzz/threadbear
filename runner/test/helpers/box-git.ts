@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { tmpDir } from './fakes.ts';
+import { tmpDir } from './tmp.ts';
 import type { Cloner } from '../../src/box-mode.ts';
 import { SHELL } from './platform.ts';
 

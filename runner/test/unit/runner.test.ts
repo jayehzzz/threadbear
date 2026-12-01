@@ -6,8 +6,8 @@ import { FakeAccounts, FakeAdapter, makeHarness, tick, tmpDir, withCodex } from 
 import { checkSequence, checkSummary } from '../helpers/protocol-check.ts';
 import { makePng } from '../helpers/png.ts';
 import { AGENT_MESSAGE_PREFIX, RpcError, type ModelChoice } from '../../src/protocol.ts';
-import { MODEL_LIST_TIMEOUT_MS } from '../../src/adapters/types.ts';
-import { askedLine, UNTIL_RESTART, WROTE_INSTEAD } from '../../src/runner.ts';
+import { MODEL_LIST_TIMEOUT_MS, SessionNotFoundError } from '../../src/adapters/types.ts';
+import { askedLine, onMissingDisk, UNTIL_RESTART, WROTE_INSTEAD } from '../../src/runner.ts';
 import { PATIENCE_MS } from '../helpers/patience.ts';
 
 const MIN = 60_000;
@@ -721,6 +721,226 @@ test('changing account or folder starts a new native session with a handoff note
   s2.init();
   s2.result('completed', 0.004);
   assert.equal(h.runner.get(thread.id).costUsd, 0.014);
+});
+
+// Yukihiro Shinoda's fork (29 Nov 2026): a thread whose folder was deleted
+// failed every turn with "Folder not found" until Mike picked another.
+// A thread whose folder is gone, with its CLI released.
+async function folderGone(h: ReturnType<typeof makeHarness>, extra: Record<string, unknown> = {}, adapter = h.adapter) {
+  const cwd = tmpDir();
+  const { thread } = create(h, { cwd, ...extra });
+  const s = adapter.last;
+  s.init();
+  s.text('m1:0', 'The tests pass now.');
+  s.result('completed', 0.01);
+  h.clock.advance(30 * MIN);
+  await tick();
+  assert.equal(h.runner.get(thread.id).live, false);
+  fs.rmSync(cwd, { recursive: true, force: true });
+  return { thread, cwd, s };
+}
+
+const escaped = (p: string) => p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+test('a thread whose folder was deleted carries on in the default folder, and the agent is told it is a different one', async () => {
+  const h = makeHarness();
+  const { thread, cwd } = await folderGone(h);
+  h.runner.send(thread.id, 'Now commit it');
+  await tick();
+  const to = h.cfg.defaults.cwd;
+  assert.equal(h.runner.get(thread.id).cwd, to);
+  const s2 = h.adapter.last;
+  assert.equal(h.adapter.sessions.length, 2);
+  assert.equal(s2.opts.cwd, to);
+  const sent = s2.sent[0].text;
+  assert.match(sent, new RegExp(`Your folder ${escaped(cwd)} isn't there any more, so this thread now runs in ${escaped(to)}`));
+  assert.match(sent, /It's a different folder: nothing that was in .* is here, and it isn't that project or checkout\./);
+  assert.ok(sent.endsWith('Now commit it'));
+  const note = h.events(thread.id).find((e) => e.type === 'system.note' && e.folder === true);
+  assert.equal(note?.text, `Moved to the default folder, ${to}: this thread's folder ${cwd} wasn't there.`);
+  assert.equal(note?.turnId, undefined, 'between turns, so it never folds into the next one');
+  assert.ok(!h.events(thread.id).some((e) => e.type === 'error'));
+  s2.init();
+  s2.result();
+  assert.equal(h.events(thread.id).at(-1).outcome, 'completed');
+  // Told once.
+  h.runner.send(thread.id, 'And push');
+  await tick();
+  assert.ok(!h.adapter.last.sent.at(-1)!.text.includes("isn't there any more"));
+});
+
+test('a Codex thread whose folder was deleted resumes its session in the default folder', async () => {
+  const h = makeHarness(undefined, {}, { accounts: new FakeAccounts(withCodex()) });
+  const { thread, cwd, s } = await folderGone(h, { accountId: 'codex-main' }, h.codex);
+  h.runner.send(thread.id, 'carry on');
+  await tick();
+  const s2 = h.codex.last;
+  assert.equal(s2.opts.resume, true);
+  assert.equal(s2.opts.sessionId, s.opts.sessionId);
+  assert.equal(s2.opts.cwd, h.cfg.defaults.cwd);
+  assert.match(s2.sent[0].text, new RegExp(`^\\[Threadbear\\] Your folder ${escaped(cwd)} isn't there any more`));
+});
+
+test("a thread whose folder was deleted stays put when the default folder is a git checkout, or it was the thread's own worktree", async () => {
+  // The default folder is someone's repo: the agent could take it for its own.
+  const h = makeHarness();
+  fs.mkdirSync(path.join(h.cfg.defaults.cwd, '.git'));
+  const { thread, cwd } = await folderGone(h);
+  h.runner.send(thread.id, 'Now commit it');
+  await tick();
+  assert.equal(h.runner.get(thread.id).cwd, cwd);
+  assert.match(h.events(thread.id).findLast((e) => e.type === 'turn.completed')?.error ?? '', /^Folder not found/);
+
+  // A link to a folder inside a checkout is in that checkout.
+  const h3 = makeHarness();
+  const repo = tmpDir();
+  fs.mkdirSync(path.join(repo, '.git'));
+  fs.mkdirSync(path.join(repo, 'src'));
+  h3.cfg.defaults.cwd = path.join(tmpDir(), 'default');
+  fs.symlinkSync(path.join(repo, 'src'), h3.cfg.defaults.cwd);
+  const linked = await folderGone(h3);
+  h3.runner.send(linked.thread.id, 'Now commit it');
+  await tick();
+  assert.equal(h3.runner.get(linked.thread.id).cwd, linked.cwd);
+
+  // Its own worktree: the branch may still hold its work.
+  const h2 = makeHarness();
+  const gone = await folderGone(h2);
+  h2.runner.threads.get(gone.thread.id)!.rec.worktree = { repo: 'app', mainCheckout: tmpDir(), path: gone.cwd, branch: 'thread/x', base: 'abc' };
+  h2.runner.send(gone.thread.id, 'Now commit it');
+  await tick();
+  assert.equal(h2.runner.get(gone.thread.id).cwd, gone.cwd);
+  assert.match(h2.events(gone.thread.id).findLast((e) => e.type === 'turn.completed')?.error ?? '', /^Folder not found/);
+});
+
+test('a command to a thread whose folder was deleted waits for a message to move it', async () => {
+  const h = makeHarness();
+  const { thread, cwd } = await folderGone(h);
+  h.runner.send(thread.id, '/compact');
+  await tick();
+  assert.equal(h.runner.get(thread.id).cwd, cwd);
+  assert.equal(h.adapter.sessions.length, 1, 'no CLI started for it');
+  assert.ok(h.events(thread.id).some((e) => e.type === 'system.note' && e.text === `This thread's folder ${cwd} isn't there, so it moves to the default folder with your next message. Send one first, then /compact again.`));
+});
+
+test('a folder on a disk that is not plugged in is not taken for a deleted one', () => {
+  assert.equal(onMissingDisk('/Volumes/No Such Disk 7f3a/work/app'), true);
+  assert.equal(onMissingDisk('/mnt/nosuchdisk7f3a/app'), true);
+  assert.equal(onMissingDisk('/nosuchtop7f3a/app'), true);
+  assert.equal(onMissingDisk(path.join(tmpDir(), 'gone', 'app')), false);
+  // Codex's review, 1 Dec 2026: the mount point an unplugged disk leaves
+  // behind in the folders Linux mounts a user's disks in.
+  const root = fs.realpathSync(tmpDir());
+  for (const at of ['run/media/mike/workdrive', 'media/mike/workdrive']) {
+    fs.mkdirSync(path.join(root, at), { recursive: true });
+    assert.equal(onMissingDisk(path.join(root, at, 'project'), root), true, at);
+  }
+  // A link to a disk that isn't there, whose target has gone with it.
+  const home = path.join(root, 'home', 'mike');
+  fs.mkdirSync(home, { recursive: true });
+  fs.symlinkSync(path.join(root, 'mnt', 'gonedrive'), path.join(home, 'work'));
+  assert.equal(onMissingDisk(path.join(home, 'work', 'project'), root), true);
+  assert.equal(onMissingDisk(path.join(home, 'work'), root), true);
+  // Or to the mount point it left behind.
+  fs.mkdirSync(path.join(root, 'mnt', 'leftdrive'), { recursive: true });
+  fs.symlinkSync(path.join(root, 'mnt', 'leftdrive'), path.join(home, 'left'));
+  assert.equal(onMissingDisk(path.join(home, 'left', 'project'), root), true);
+  // A folder deleted from one that's there is still deleted.
+  assert.equal(onMissingDisk(path.join(home, 'project'), root), false);
+});
+
+// Codex's review, 1 Dec 2026: a session that couldn't be found is started
+// afresh with the turn's message, which must still say the folder moved.
+test("a fresh session put in for one that couldn't be found is told the folder moved too", async () => {
+  const h = makeHarness(undefined, {}, { accounts: new FakeAccounts(withCodex()) });
+  const { thread, cwd } = await folderGone(h, { accountId: 'codex-main' }, h.codex);
+  h.runner.send(thread.id, 'Now commit it');
+  await tick();
+  const s2 = h.codex.last;
+  assert.match(s2.sent[0].text, /isn't there any more/);
+  s2.sink.exited(new SessionNotFoundError('gone'));
+  await tick();
+  const s3 = h.codex.last;
+  assert.notEqual(s3, s2);
+  const sent = s3.sent.at(-1)!.text;
+  assert.match(sent, new RegExp(`Your folder ${escaped(cwd)} isn't there any more`));
+  assert.ok(sent.endsWith('Now commit it'));
+  assert.equal(sent.split("isn't there any more").length, 2, 'once');
+});
+
+// Codex's third review, 1 Dec 2026: a fresh session after Mike picked
+// another folder mustn't be told the old move, which names the wrong one.
+test("a fresh session after picking another folder isn't told the old move", async () => {
+  const h = makeHarness(undefined, {}, { accounts: new FakeAccounts(withCodex()) });
+  const { thread } = await folderGone(h, { accountId: 'codex-main' }, h.codex);
+  h.runner.send(thread.id, 'Now commit it');
+  await tick();
+  const s2 = h.codex.last;
+  assert.match(s2.sent[0].text, /isn't there any more/);
+  const picked = tmpDir();
+  h.runner.update({ threadId: thread.id, cwd: picked });
+  s2.sink.exited(new SessionNotFoundError('gone'));
+  await tick();
+  assert.ok(!h.codex.sessions.slice(h.codex.sessions.indexOf(s2) + 1).some((s) => s.sent.some((m) => m.text.includes("isn't there any more"))));
+});
+
+// Codex's third review, 1 Dec 2026: Codex takes a message while it starts
+// and drops it unread on Stop, so the notice it carried goes with the next.
+test("Stop before the CLI read a moved thread's message keeps its notice for the next one", async () => {
+  const h = makeHarness();
+  const { thread } = await folderGone(h);
+  h.runner.send(thread.id, 'Now commit it');
+  await tick();
+  const s2 = h.adapter.last;
+  assert.match(s2.sent[0].text, /isn't there any more/);
+  const id = s2.sent[0].id!;
+  h.runner.interrupt(thread.id);
+  s2.result('interrupted', 0, undefined, { unreceived: [id], answered: [id], usage: { inputTokens: 0, outputTokens: 0 } });
+  await tick();
+  h.runner.send(thread.id, 'Try again');
+  await tick();
+  const last = h.adapter.last.sent.at(-1)!.text;
+  assert.equal(last.split("isn't there any more").length, 2, 'told, once');
+  assert.match(last, /Try again/);
+});
+
+// Codex's fourth review, 1 Dec 2026: only the message that carried the
+// notice going unread brings it back, not a later one.
+test("Stop dropping a later message doesn't tell a moved thread's notice twice", async () => {
+  const h = makeHarness();
+  const { thread } = await folderGone(h);
+  h.runner.send(thread.id, 'Now commit it');
+  await tick();
+  const s2 = h.adapter.last;
+  s2.init();
+  const first = s2.sent[0].id!;
+  s2.out({ kind: 'messageState', id: first, state: 'started' });
+  s2.text('w', 'Committing.');
+  h.runner.send(thread.id, 'and push');
+  const later = s2.sent.at(-1)!.id!;
+  h.runner.interrupt(thread.id);
+  s2.result('interrupted', 0, undefined, { unreceived: [later], answered: [later], usage: { inputTokens: 50 } });
+  await tick();
+  h.runner.send(thread.id, 'Try again');
+  await tick();
+  assert.ok(!h.adapter.last.sent.at(-1)!.text.includes("isn't there any more"));
+});
+
+// Codex's review, 1 Dec 2026: a notice still waiting for the agent names the
+// folder it was moved to; once Mike picks another it's wrong, so it goes.
+test("picking another folder drops a moved thread's notice that hasn't gone yet", async () => {
+  const h = makeHarness();
+  const { thread } = await folderGone(h);
+  const st = h.runner.threads.get(thread.id)!;
+  assert.ok(h.runner.leaveMissingFolder(st));
+  assert.equal(typeof st.rec.agentNotice, 'string');
+  const picked = tmpDir();
+  h.runner.update({ threadId: thread.id, cwd: picked });
+  assert.equal(st.rec.agentNotice, undefined);
+  h.runner.send(thread.id, 'Now commit it');
+  await tick();
+  assert.equal(h.adapter.last.opts.cwd, picked);
+  assert.ok(!h.adapter.last.sent.some((m) => m.text.includes("isn't there any more")));
 });
 
 test('a send while the CLI is shutting down waits for it, then starts the next one', async () => {
@@ -2738,18 +2958,58 @@ test('quiet archived threads defer opening event logs until opened while threadI
   assert.equal(h2.store.hasLog(active.id), true, 'active thread opens its log on start');
   assert.equal(h2.store.hasLog(archived.id), false, 'quiet archived thread skips opening its log on start');
 
-  // listedIds() and sharedSummaries() do not trigger patch loads on unshared archived threads.
+  // listedIds(), sharedSummaries() and list(['archived']) do not trigger patch loads on archived threads.
   assert.ok(h2.runner.listedIds().includes(archived.id));
   assert.deepEqual(h2.runner.sharedSummaries(), []);
-  assert.equal(h2.runner.threads.get(archived.id)?.rt.patches, undefined, 'listedIds/sharedSummaries do not load patches');
+  assert.ok(h2.runner.list(['archived']).some((t) => t.id === archived.id));
+  assert.equal(h2.runner.threads.get(archived.id)?.rt.patches, undefined, 'listedIds/sharedSummaries/list do not load patches on archived threads');
 
-  // Opening the archived thread opens its log and loads patches/panels normally.
+  // Opening the archived thread via warmPatches (as threads.subscribe does)
+  // loads panels and patches on demand and notifies clients.
+  const updates: string[] = [];
+  const off = h2.runner.onNotification((n) => {
+    if (n.method === 'thread.updated' && n.params.thread.id === archived.id && n.params.thread.panels?.some((p) => p.id === 'convex.dashboard')) {
+      updates.push(n.params.thread.id);
+    }
+  });
+  h2.runner.warmPatches(h2.runner.threads.get(archived.id)!);
+  h2.runner.flush();
+  await h2.runner.patchesIdle();
+  off();
+  assert.ok(updates.includes(archived.id), 'warmPatches pushes panels for an archived thread opened via subscribe');
+  assert.ok(h2.runner.threads.get(archived.id)?.rt.patches?.loaded, 'warmPatches loads folder patches for archived threads');
+
+  // Once opened, invalidating patches (e.g. project or folder change) refreshes them.
+  const openedState = h2.runner.threads.get(archived.id)!;
+  openedState.rt.patches!.at = -Infinity;
+  h2.runner.summary(openedState);
+  await h2.runner.patchesIdle();
+  assert.ok(openedState.rt.patches!.at > 0, 'invalidated patches on an opened archived thread refresh on summary');
+
+  // Opening its event log and calling get() also work normally.
   const ev = h2.runner.events(archived.id);
   assert.equal(h2.store.hasLog(archived.id), true);
   assert.equal(ev.lastSeq, h2.runner.threads.get(archived.id)?.rec.lastSeq);
   const opened = h2.runner.get(archived.id);
   assert.ok(opened.panels?.some((p) => p.id === 'convex.dashboard'), 'get() loads panels for archived threads');
-  await h2.runner.patchesIdle();
-  assert.ok(h2.runner.threads.get(archived.id)?.rt.patches?.loaded, 'get() loads patches for archived threads');
 });
+
+test('markSeen on an already-seen thread is a no-op and does not emit thread.updated', () => {
+  const h = makeHarness();
+  const { thread } = create(h);
+  h.adapter.last.init();
+  h.adapter.last.result();
+  h.runner.markSeen(thread.id, h.runner.get(thread.id).lastSeq);
+  h.runner.flush();
+
+  const updates: string[] = [];
+  const off = h.runner.onNotification((n) => {
+    if (n.method === 'thread.updated' && n.params.thread.id === thread.id) updates.push(thread.id);
+  });
+  h.runner.markSeen(thread.id, h.runner.get(thread.id).lastSeq);
+  h.runner.flush();
+  off();
+  assert.deepEqual(updates, []);
+});
+
 

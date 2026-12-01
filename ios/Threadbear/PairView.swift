@@ -127,8 +127,20 @@ struct SettingsView: View {
                     .labelsHidden()
                 }
             }
+            Section("Appearance") {
+                Picker("Accent colour", selection: Binding(get: { model.accentChoice }, set: { model.setAccentChoice($0) })) {
+                    ForEach(AccentChoice.allCases) { choice in
+                        Label {
+                            Text(choice.title)
+                        } icon: {
+                            Image(systemName: "circle.fill")
+                                .foregroundStyle(choice.swiftUIColor ?? .blue)
+                        }
+                        .tag(choice)
+                    }
+                }
+            }
             DictationSettingsSection()
-            QuickAskSettingsSection()
             if model.isFake {
                 Section {
                     Button("Leave the demo") { model.leaveDemo() }

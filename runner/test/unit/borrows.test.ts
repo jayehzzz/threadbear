@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { BORROW_FILE, readBorrower, sweepBorrows, type SweepOptions } from '../../src/borrows.ts';
-import { addBorrowScript, commit, isLocked, makeRepo, sh, write } from '../helpers/worktrees-harness.ts';
+import { addBorrowScript, commit, isLocked, makeRepo, sh, write } from '../helpers/worktrees-git.ts';
 
 const DAY = 24 * 3_600_000;
 // borrow-worktree.sh is bash, and on Windows the sweep can't list processes'
@@ -383,4 +383,80 @@ test("borrow-worktree.sh counts a thread whose folder is a link into the slot, a
   assert.ok(isLocked(main, wt));
   fs.rmSync(path.join(home, 'threads', 'broken-1'), { recursive: true });
   assert.equal(borrow(main, `${env} THREADBEAR_THREAD_ID=other-3`), wt);
+});
+
+test('when worktree remove fails after branch -D past MAX_SPARES, sweepBorrows restores both BORROW_FILE and the borrow branch', async () => {
+  const { main } = makeRepo();
+  addBorrowScript(main);
+  // Borrow wt FIRST, then fill all MAX_SPARES (6) slots so wt hits `worktree remove`.
+  const wt = borrow(main, 'THREADBEAR_THREAD_ID=t-fail');
+  const extras: string[] = [];
+  for (let i = 0; i < 6; i++) extras.push(borrow(main, `THREADBEAR_THREAD_ID=fill-${i}`));
+  for (const e of extras) assert.match(sh(main, `./borrow-worktree.sh --give-back ${e}`), /is a spare again/);
+
+  const branch = branchOf(wt);
+  const a = admin(wt);
+  const beforeRecord = fs.readFileSync(path.join(a, BORROW_FILE), 'utf8');
+
+  // Drop an untracked file right before `worktree remove` (without --force) so
+  // removal fails after BORROW_FILE and the branch were deleted.
+  const r = await sweepBorrows(main, opts({ thread: () => 'archived' }), {
+    beforeFinalize: () => write(wt, { 'late-untracked.txt': 'appeared mid-finalize\n' }),
+  });
+  assert.deepEqual(r.reclaimed, []);
+  assert.ok(r.skipped.some((s) => s.path === wt && s.why === "git couldn't lock or remove it"));
+  assert.equal(fs.readFileSync(path.join(a, BORROW_FILE), 'utf8'), beforeRecord, 'BORROW_FILE restored atomically');
+  assert.equal(branchOf(wt), branch, 'deleted borrow branch restored and checked out');
+});
+
+test('when another sweeper locks the slot right before finalize, abortReclaim fails closed without rewriting BORROW_FILE or switching branch', async () => {
+  const { main } = makeRepo();
+  addBorrowScript(main);
+  const wt = borrow(main, 'THREADBEAR_THREAD_ID=t-race');
+  const a = admin(wt);
+
+  const r = await sweepBorrows(main, opts({ thread: () => 'archived' }), {
+    beforeFinalize: () => {
+      sh(main, `git worktree lock --reason 'threadbear spare' '${wt}'`);
+    },
+  });
+  assert.deepEqual(r.reclaimed, []);
+  assert.ok(isLocked(main, wt), 'stays locked as spare');
+  assert.equal(fs.existsSync(path.join(a, BORROW_FILE)), false, 'must not write stale BORROW_FILE into locked spare');
+  assert.equal(branchOf(wt), 'HEAD', 'stays detached as a locked spare');
+});
+
+test('a borrowing thread reopened after branch -D gets its borrow branch restored instead of staying detached', async () => {
+  const { main } = makeRepo();
+  addBorrowScript(main);
+  const wt = borrow(main, 'THREADBEAR_THREAD_ID=t-reopen');
+  const branch = branchOf(wt);
+  let state: 'archived' | 'open' = 'archived';
+
+  const r = await sweepBorrows(main, opts({ thread: () => state }), {
+    beforeFinalCheck: () => { state = 'open'; },
+  });
+  assert.deepEqual(r.reclaimed, []);
+  assert.equal(branchOf(wt), branch, 'reopened thread gets its borrow branch back');
+});
+
+test('a borrowing thread that reopens and writes an edit right before detach keeps its branch checked out and alive', async () => {
+  const { main } = makeRepo();
+  addBorrowScript(main);
+  const wt = borrow(main, 'THREADBEAR_THREAD_ID=t-reopen-edit');
+  const branch = branchOf(wt);
+  let calls = 0;
+
+  const r = await sweepBorrows(main, opts({
+    thread: () => {
+      calls++;
+      if (calls === 2) write(wt, { 'reopened-edit.txt': 'first edit after reopen\n' });
+      return calls <= 2 ? 'archived' : 'open';
+    },
+  }));
+  assert.deepEqual(r.reclaimed, []);
+  assert.ok(r.skipped.some((s) => s.path === wt && s.why === 'it has changes or untracked files'));
+  assert.equal(branchOf(wt), branch, 'branch restored instead of detached HEAD');
+  assert.ok(sh(main, `git rev-parse --verify refs/heads/${branch}`), 'branch ref not deleted by orphan-branch pass');
+  assert.equal(fs.readFileSync(path.join(wt, 'reopened-edit.txt'), 'utf8'), 'first edit after reopen\n');
 });

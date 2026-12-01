@@ -125,9 +125,10 @@ export type AdapterOutput =
   // aside: titles of windows shown but never deciding the login's room or
   // its block (Gemini's Claude and GPT group: agy-usage.ts).
   | { kind: 'limits'; windows: UsageWindow[]; blocked?: boolean; email?: string; plan?: string; resets?: UsageResets; aside?: string[] }
-  // The version of the CLI process actually running this session (not the
-  // one that created it).
-  | { kind: 'cliVersion'; version: string }
+  // The CLI got going, and the version of the process actually running this
+  // session (not the one that created it) when it says one: Antigravity
+  // doesn't, and a start that never says it got going counts as failed.
+  | { kind: 'cliVersion'; version?: string }
   // The CLI started a turn of its own; `note` says why, when it's known.
   | { kind: 'cliTurn'; note?: string }
   // The Stop hook sent a turn back to call end_turn, as its message is the
@@ -287,9 +288,10 @@ export interface AgentSession {
   // For end_turn's handler: whether a message sent into the running turn is
   // one the CLI hasn't handed to the agent yet, so the call being handled was
   // written without it. Each call counts as a refusal for the messages still
-  // waiting, and a message is refused for twice at most: the refusal is what
-  // it is handed over with. Only on an adapter whose CLI says when it hands
-  // one over.
+  // waiting, and a message is refused for twice at most so a handover that
+  // never arrives cannot hold the turn open. A CLI that can attach the
+  // message hands it over with the refusal; where it cannot (ACP), the runner
+  // keeps the logical turn open and sends the message as the next prompt.
   unreadMessage?(): boolean;
   // Moves the session to another folder from its next turn, in the same
   // native session. Only on adapters with movesFolders.

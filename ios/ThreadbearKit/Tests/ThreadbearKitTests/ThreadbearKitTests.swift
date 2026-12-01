@@ -802,3 +802,55 @@ private func properties(of data: Data) -> [CFString: Any] {
     t.snoozedUntil = nil
     #expect(InboxSections.wakeLine(t, now: now) == nil)
 }
+
+@Test func markSeenGateDoesNotLoopOnPendingReviewsOrStickyNeedsYou() {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    var gate = MarkSeenGate()
+    func ask(_ thread: PhoneThread?) -> Bool { gate.shouldSend(for: thread) }
+
+    // Already-read thread with a pending design review keeps needsYou true until answered.
+    var readReview = PhoneThread(threadId: "r", title: "Review", needsYou: true, unread: false, lastActivityAt: now)
+    readReview.pendingReviews = 1
+    readReview.waitState = "review"
+    #expect(!InboxSections.shouldMarkSeen(readReview))
+    #expect(!ask(readReview))
+    #expect(!ask(readReview))
+
+    // Unread thread with a pending review sends markSeen once, then stops once read.
+    var unreadReview = readReview
+    unreadReview.unread = true
+    #expect(InboxSections.shouldMarkSeen(unreadReview))
+    #expect(ask(unreadReview))
+    #expect(!ask(unreadReview))
+    #expect(!ask(readReview))
+
+    // A read pending-review thread that woke quietly still sends markSeen once to clear woke, then stops.
+    var wokeReview = readReview
+    wokeReview.woke = Woke(at: now)
+    #expect(InboxSections.shouldMarkSeen(wokeReview))
+    #expect(ask(wokeReview))
+    #expect(!ask(wokeReview))
+    #expect(!ask(readReview))
+
+    // Approval / card threads wait on an answer, not markSeen.
+    let approval = PhoneThread(threadId: "a", title: "Card", status: .waiting, needsYou: true, unread: true, lastActivityAt: now)
+    #expect(!InboxSections.shouldMarkSeen(approval))
+
+    // Even if needsYou stays true on an already-read thread without reviewWaiting, the gate fires once and never flip-flops.
+    let sticky = PhoneThread(threadId: "s", title: "Sticky", needsYou: true, unread: false, lastActivityAt: now)
+    #expect(ask(sticky))
+    #expect(!ask(sticky))
+    #expect(!ask(sticky))
+
+    // A new unread reply arriving while needsYou stayed true still sends markSeen once, then stops when unread clears.
+    let stickyReply = PhoneThread(threadId: "s", title: "Sticky", needsYou: true, unread: true, lastActivityAt: now)
+    #expect(ask(stickyReply))
+    #expect(!ask(stickyReply))
+    #expect(!ask(sticky))
+
+    // Once cleared, a new unread reply triggers markSeen again.
+    let cleared = PhoneThread(threadId: "s", title: "Sticky", needsYou: false, unread: false, lastActivityAt: now)
+    #expect(!ask(cleared))
+    let newReply = PhoneThread(threadId: "s", title: "Sticky", needsYou: true, unread: true, lastActivityAt: now)
+    #expect(ask(newReply))
+}

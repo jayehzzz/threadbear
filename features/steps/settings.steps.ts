@@ -3,7 +3,7 @@ import { Then, When } from '@cucumber/cucumber';
 import type { ThreadbearWorld } from '../support/world.ts';
 
 /** The Settings window while it's open, from either app's dump. */
-type SettingsInfo = { tab: string; accent?: string; compact?: boolean; keepAwake?: boolean | null; fullSync?: boolean | null; spareWeek?: boolean | null; modelWeeks?: { switch: string; on: boolean } | null; smallJobPools?: string[] | null; privateFolders?: string[] | null; labReviewers?: string[] | null; labPanel?: string[] | null };
+type SettingsInfo = { tab: string; accent?: string; compact?: boolean; keepAwake?: boolean | null; fullSync?: boolean | null; spareWeek?: boolean | null; quietInbox?: boolean | null; modelWeeks?: { switch: string; on: boolean } | null; smallJobPools?: string[] | null; privateFolders?: string[] | null; labReviewers?: string[] | null; labPanel?: string[] | null };
 const shown = (d: unknown) => (d as { settingsWindow?: SettingsInfo | null }).settingsWindow;
 
 When('I open Settings', async function (this: ThreadbearWorld) {
@@ -42,6 +42,14 @@ Then('Settings says full sync is off', async function (this: ThreadbearWorld) {
 
 Then('Settings says full sync is on', async function (this: ThreadbearWorld) {
   await this.until('Full sync on', (d) => shown(d)?.fullSync === true);
+});
+
+Then('Settings says Quiet inbox is off', async function (this: ThreadbearWorld) {
+  await this.until('Quiet inbox off', (d) => shown(d)?.quietInbox === false);
+});
+
+Then('Settings says Quiet inbox is on', async function (this: ThreadbearWorld) {
+  await this.until('Quiet inbox on', (d) => shown(d)?.quietInbox === true);
 });
 
 Then('Settings lists the private folder {string}', async function (this: ThreadbearWorld, folder: string) {

@@ -54,8 +54,12 @@ pub fn path() -> Option<PathBuf> {
 /// One line: the time, what it's about (`connection`, `rpc`, `notice`,
 /// `restart`, `send`, `automation`) and what happened.
 pub fn write(category: &str, message: &str) {
+    write_to(&mut std::io::stderr(), category, message);
+}
+
+fn write_to(stderr: &mut dyn Write, category: &str, message: &str) {
     let line = format!("{} {category} {message}\n", clock());
-    eprintln!("threadbear: {category} {message}");
+    let _ = writeln!(stderr, "threadbear: {category} {message}");
     let Ok(mut guard) = FILE.lock() else { return };
     let Some(log) = guard.as_mut() else { return };
     if log.bytes + line.len() as u64 > MAX_BYTES {
@@ -95,8 +99,23 @@ fn clock() -> String {
 mod tests {
     use super::*;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct BrokenPipe;
+
+    impl Write for BrokenPipe {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+    }
+
     #[test]
     fn writes_lines_and_starts_again_past_the_limit() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("tb-app-log-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("desktop.log");
@@ -108,7 +127,8 @@ mod tests {
                 .open(p)
         })
         .unwrap();
-        write("connection", "connected to runner 1.2.3");
+        let mut sink = std::io::sink();
+        write_to(&mut sink, "connection", "connected to runner 1.2.3");
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(
             text.ends_with(" connection connected to runner 1.2.3\n"),
@@ -121,10 +141,34 @@ mod tests {
         // Past the limit the file is moved aside and begun again.
         let big = "x".repeat(1024);
         for _ in 0..(MAX_BYTES / 1024 + 2) {
-            write("rpc", &big);
+            write_to(&mut sink, "rpc", &big);
         }
         assert!(std::fs::metadata(&path).unwrap().len() < MAX_BYTES);
         assert!(dir.join("desktop.log.1").exists());
+        *FILE.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_handles_broken_pipe_and_missing_file() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        *FILE.lock().unwrap() = None;
+        write_to(&mut BrokenPipe, "test", "message without log file");
+
+        let dir = std::env::temp_dir().join(format!("tb-app-log-epipe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("desktop.log");
+        std::fs::create_dir_all(&dir).unwrap();
+        open(&path, |p| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+        })
+        .unwrap();
+        write_to(&mut BrokenPipe, "test", "still written to file");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.ends_with(" test still written to file\n"), "{text}");
         *FILE.lock().unwrap() = None;
         let _ = std::fs::remove_dir_all(&dir);
     }

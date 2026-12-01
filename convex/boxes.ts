@@ -5,10 +5,12 @@
 // report. A box's lifecycle is its state machine (boxMachine.ts); the
 // service's actions that call the provider are in boxService.ts.
 //
-// Randomness and sealing happen in actions only: Convex seeds Math.random
-// and crypto.getRandomValues inside queries and mutations so they replay
-// the same, which is wrong for keys, tokens and IVs. Mutations only store
-// hashes and sealed values, and change state atomically.
+// Sealing stays in actions, where the Web Crypto operations it needs are
+// available. Convex's mutation getRandomValues is replayable, but not
+// predictable: the backend seeds ChaCha12 from fresh cryptographic entropy
+// per execution (convex-backend crates/function_runner/src/server.rs and
+// crates/isolate/src/environment/udf/phase.rs). Determinism alone is not a
+// reason to move atomic capability issuance out of mutations.
 //
 // Not built yet (docs/virtual-runners.md, "What's built"): starting or
 // waking one from the phone.
@@ -23,10 +25,10 @@ import { commandArgs } from './relay';
 import { isPinnedImage, PROVIDERS } from './boxProviders/types';
 import { followMainImage } from './boxImage';
 import { FLY_SUSPEND_MAX_MB } from './boxProviders/fly';
-import { UNSTARTED, WAKES_FROM } from './boxHooks';
+import { PUT_AWAY, UNSTARTED, WAKES_FROM } from './boxHooks';
 import { MOVE_GOING } from './moves';
 import { BOX_KEY_DEAD, BOX_KEY_PREFIX, isThreadId, mayUseStorage } from './runnerAccess';
-import { deleteIfUnused, endCommandFiles, finishedArgs, MAX_RUNNER_UPLOAD_BYTES, uploadedBy } from './sync';
+import { commandStorageIds, deleteIfUnused, endCommandFiles, finishedArgs, MAX_RUNNER_UPLOAD_BYTES, moveView, uploadedBy } from './sync';
 import { HELD_BACK, scrubText } from './redaction';
 
 // A virtual runner's limits when it's made (runnerServices.limits).
@@ -825,8 +827,8 @@ export const archiveBox = mutation({
   handler: async (ctx, { key, threadId }) => {
     await runnerAuth(ctx, key, 'archiveBox');
     const row = await boxOf(ctx, threadId);
-    if (ARCHIVED_ALREADY.includes(row.boxState.kind)) return null;
-    if (!(await archive(ctx, row))) throw conflict(`The box is ${row.boxState.kind}, so it can't be archived.`);
+    if (!PUT_AWAY.includes(row.boxState.kind) && !(await archive(ctx, row))) throw conflict(`The box is ${row.boxState.kind}, so it can't be archived.`);
+    await archiveMirrorRows(ctx, row);
     return null;
   },
 });
@@ -911,10 +913,23 @@ export const wakeFor = machines.internalMutation({
   handler: async (machineCtx, { runnerId, commandId }) => {
     const ctx = machineCtx as unknown as MutationCtx;
     const row = await ctx.db.query('boxes').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).first();
-    if (!row || !WAKES_FROM.includes(row.boxState.kind)) return false;
+    if (!row) return false;
+    // A deleted thread never wakes again (boxes.ts deleteThread): fail any
+    // command still waiting and ignore stale wakes scheduled before delete.
+    if (row.deletedAt !== undefined) {
+      await failExpiredRun(ctx, runnerId, commandId);
+      return false;
+    }
+    if (!WAKES_FROM.includes(row.boxState.kind)) return false;
     if (row.boxState.kind === 'expired') {
       await failExpiredRun(ctx, runnerId, commandId);
       return false;
+    }
+    // A wake scheduled for a command that is no longer pending (cancelled or
+    // failed before this ran) must not resurrect the box.
+    if (commandId) {
+      const cmd = await ctx.db.get('commands', commandId);
+      if (!cmd || cmd.runnerId !== runnerId || cmd.state !== 'pending') return false;
     }
     const why = await wakeBlocked(ctx, row);
     // Past its hours it waits for tomorrow's, apart from those waiting for room (wakeWaiting).
@@ -993,6 +1008,7 @@ export const wakePastHours = mutation({
   handler: async (ctx, { key, threadId }) => {
     await runnerAuth(ctx, key, 'wakePastHours');
     const row = await boxOf(ctx, threadId);
+    if (row.deletedAt !== undefined) throw conflict('This thread has been deleted.');
     await ctx.db.patch("boxes", row._id, { hoursWaivedOn: day(Date.now()), waitsForHours: undefined });
     await ctx.scheduler.runAfter(0, internal.boxes.wakeFor, { runnerId: row.runnerId });
     return null;
@@ -1014,12 +1030,16 @@ export const wakeWaiting = machines.internalMutation({
     const ctx = machineCtx as unknown as MutationCtx;
     const now = Date.now();
     for (const row of await ctx.db.query('boxes').withIndex('by_service_hours', (q) => q.eq('serviceId', serviceId).gt('waitsForHours', '').lt('waitsForHours', day(now))).take(WAKE_BATCH)) {
+      if (row.deletedAt !== undefined) {
+        await ctx.db.patch("boxes", row._id, { waitsForHours: undefined, wantsWakeAt: undefined });
+        continue;
+      }
       await ctx.db.patch("boxes", row._id, { waitsForHours: undefined, ...(row.wantsWakeAt === undefined ? { wantsWakeAt: now } : {}) });
     }
     let woken = 0;
     for (const row of await ctx.db.query('boxes').withIndex('by_service_wants', (q) => q.eq('serviceId', serviceId).gt('wantsWakeAt', 0)).take(WAKE_BATCH)) {
-      if (!WAKES_FROM.includes(row.boxState.kind) || row.boxState.kind === 'expired') {
-        await ctx.db.patch("boxes", row._id, { wantsWakeAt: undefined });
+      if (row.deletedAt !== undefined || !WAKES_FROM.includes(row.boxState.kind) || row.boxState.kind === 'expired') {
+        await ctx.db.patch("boxes", row._id, { wantsWakeAt: undefined, ...(row.deletedAt !== undefined ? { waitsForHours: undefined } : {}) });
         continue;
       }
       const why = await wakeBlocked(ctx, row);
@@ -1085,6 +1105,7 @@ async function failExpiredRun(ctx: MutationCtx, runnerId: string, commandId?: Id
     await commandMachine.send(ctx, c._id, { type: 'THREAD_ELSEWHERE' });
     await ctx.db.patch("commands", c._id, { args: finishedArgs(c.args), note: EXPIRED_NOTE });
     await endCommandFiles(ctx, c._id);
+    for (const storageId of new Set(commandStorageIds(c.args))) await deleteIfUnused(ctx, storageId);
   }
   if (batch.length > todo.length || batch.length > FAIL_BATCH) await ctx.scheduler.runAfter(0, internal.boxes.failExpired, { runnerId });
 }
@@ -1106,16 +1127,28 @@ export async function askToSave(ctx: MutationCtx, row: Pick<Doc<'boxes'>, 'runne
   await queued(ctx, { runnerId: row.runnerId, threadId: row.threadId, kind: 'save', args: {}, createdAt: Date.now() });
 }
 
-// The states archiving does nothing more in.
-const ARCHIVED_ALREADY: readonly string[] = ['archiving', 'shelved', 'destroying', 'gone', 'expired'];
+// Moves a virtual runner thread's mirror rows (phone `threads` and Mac
+// `threadIndex`) to archived when the backend archives or puts away its box
+// without the box's runner doing so.
+async function archiveMirrorRows(ctx: MutationCtx, row: Pick<Doc<'boxes'>, 'runnerId' | 'threadId'>): Promise<void> {
+  const now = Date.now();
+  const nowIso = new Date(now).toISOString();
+  const thread = await ctx.db.query('threads').withIndex('by_threadId', (q) => q.eq('threadId', row.threadId)).unique();
+  if (thread && thread.runnerId === row.runnerId && thread.view !== 'den') {
+    const from = thread.view;
+    await ctx.db.patch('threads', thread._id, { view: 'den', wantView: undefined, archivedAt: thread.archivedAt ?? nowIso, status: 'idle', needsYou: false, updatedMs: now });
+    await moveView(ctx, row.runnerId, from, 'den');
+  }
+  const index = await ctx.db.query('threadIndex').withIndex('by_runner_thread', (q) => q.eq('runnerId', row.runnerId).eq('threadId', row.threadId)).unique();
+  if (index && !index.archivedAt && !index.deleted) await ctx.db.patch('threadIndex', index._id, { archivedAt: nowIso, status: 'idle', updatedMs: now });
+}
 
 /**
- * Mike archived a thread whose box never started (boxHooks.ts UNSTARTED):
- * it ends (ARCHIVE, to expired: nothing was made or saved), the archive
- * command that asked is done here, as no runner will ever take it, and the
- * thread's sidebar row is archived, so it goes to Archived everywhere.
- * What else was waiting for it (its create) fails, saying it can't come
- * back (failExpired, scheduled by the machine's step, after this).
+ * Mike archived a thread whose box never started (boxHooks.ts UNSTARTED) or
+ * is already put away (PUT_AWAY): an unstarted box ends (ARCHIVE, to expired:
+ * nothing was made or saved), the archive command that asked is done here as
+ * no runner will take it, and any stale mirror row (threads and threadIndex)
+ * moves to archived so it leaves the phone's inbox and the Mac's sidebar.
  */
 export const archiveUnstarted = internalMutation({
   args: { threadId: v.string(), commandId: v.optional(v.id('commands')) },
@@ -1124,14 +1157,45 @@ export const archiveUnstarted = internalMutation({
     const row = await ctx.db.query('boxes').withIndex('by_threadId', (q) => q.eq('threadId', threadId)).unique();
     if (!row) return null;
     if (UNSTARTED.includes(row.boxState.kind) && (await boxMachine.send(ctx, row._id, { type: 'ARCHIVE' })).status !== 'done') return null;
-    if (row.boxState.kind !== 'expired' && !UNSTARTED.includes(row.boxState.kind)) return null;
+    if (!PUT_AWAY.includes(row.boxState.kind) && !UNSTARTED.includes(row.boxState.kind)) return null;
     const c = commandId ? await ctx.db.get('commands', commandId) : null;
     if (c && c.runnerId === row.runnerId && c.state === 'pending') {
       await commandMachine.send(ctx, c._id, { type: 'TAKE' });
       await commandMachine.send(ctx, c._id, { type: 'FINISH', ok: true });
     }
+    await archiveMirrorRows(ctx, row);
+    return null;
+  },
+});
+
+/**
+ * An archived thread on a virtual runner was deleted from the app. No box
+ * runs it and no Mac has its files, so the backend does all of it: what's
+ * waiting for its box fails (so nothing wakes it again), the thread's
+ * sidebar row goes now (a tombstone, as a runner's own delete leaves), and
+ * its save, any kept box, its rows and its runner follow at once rather
+ * than after deleteAfterDays twice over (boxService.ts deleteNow, whose
+ * runs carry `deleted` to purgeStep). The main Mac's key only.
+ */
+export const deleteThread = mutation({
+  args: { key: v.string(), threadId: v.string() },
+  returns: v.null(),
+  handler: async (ctx, { key, threadId }) => {
+    await runnerAuth(ctx, key, 'deleteThread');
+    const row = await boxOf(ctx, threadId);
+    const thread = await ctx.db.query('threads').withIndex('by_threadId', (q) => q.eq('threadId', threadId)).unique();
+    if (thread && thread.view !== 'den' && !PUT_AWAY.includes(row.boxState.kind)) throw conflict('Archive it first, then delete it.');
+    // Mark deleted durably first so any stale wakeFor / wakeWaiting / cron sees
+    // it immediately and never resurrects the thread or waits out deleteAfterDays.
+    if (row.deletedAt === undefined || row.wantsWakeAt !== undefined || row.waitsForHours !== undefined) {
+      await ctx.db.patch('boxes', row._id, { deletedAt: row.deletedAt ?? Date.now(), wantsWakeAt: undefined, waitsForHours: undefined });
+    }
+    await failExpiredRun(ctx, row.runnerId);
+    if (!PUT_AWAY.includes(row.boxState.kind) && !(await archive(ctx, row))) throw conflict('Its machine is still being put away. Try again in a minute.');
+    await archiveMirrorRows(ctx, row);
     const index = await ctx.db.query('threadIndex').withIndex('by_runner_thread', (q) => q.eq('runnerId', row.runnerId).eq('threadId', threadId)).unique();
-    if (index && !index.archivedAt && !index.deleted) await ctx.db.patch('threadIndex', index._id, { archivedAt: new Date().toISOString(), status: 'idle', updatedMs: Date.now() });
+    if (index && !index.deleted) await ctx.db.patch('threadIndex', index._id, { deleted: true, updatedMs: Date.now() });
+    await ctx.scheduler.runAfter(0, internal.boxService.deleteNow, { boxId: row._id });
     return null;
   },
 });
@@ -1144,7 +1208,7 @@ export const archiveIfStill = internalMutation({
     const t = await ctx.db.query('threads').withIndex('by_threadId', (q) => q.eq('threadId', threadId)).unique();
     if (t && t.view !== 'den') return null;
     const row = await ctx.db.query('boxes').withIndex('by_threadId', (q) => q.eq('threadId', threadId)).unique();
-    if (!row || ARCHIVED_ALREADY.includes(row.boxState.kind)) return null;
+    if (!row || PUT_AWAY.includes(row.boxState.kind)) return null;
     await archive(ctx, row);
     return null;
   },

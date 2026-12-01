@@ -114,8 +114,15 @@ code, pre { font-family: var(--mono); font-size: 13px; }
 .md h1, .md h2, .md h3 { font-size: 1.05em; margin: 16px 0 6px; }
 .md pre { background: var(--code); border-radius: 8px; padding: 10px 12px; overflow-x: auto; }
 .md :not(pre) > code { background: var(--code); border-radius: 5px; padding: 1px 5px; font-size: 0.87em; }
-.md table { border-collapse: collapse; display: block; overflow-x: auto; margin-bottom: 10px; }
-.md th, .md td { border: 1px solid var(--line); padding: 4px 8px; text-align: left; }
+.md .md-table-slot { margin: 0 0 12px; max-width: 100%; }
+.md .md-table-scroll { max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+.md table { border-collapse: collapse; width: auto; font-size: 14px; line-height: 1.45; margin: 0; }
+.md th, .md td { padding: 6px 12px; text-align: left; vertical-align: top; }
+.md th { font-size: 13px; font-weight: 600; color: var(--muted); border-bottom: 1px solid var(--line-strong); white-space: nowrap; vertical-align: bottom; }
+.md td { border-bottom: 1px solid var(--line); overflow-wrap: break-word; word-break: normal; max-width: 420px; }
+.md tbody tr:last-child td { border-bottom: 0; }
+.md th:first-child, .md td:first-child { padding-left: 2px; }
+.md th:last-child, .md td:last-child { padding-right: 4px; }
 /* A ```slack, ```email or ```draft block (draft.ts): the code block's box,
    with a header and the draft in the body font, line for line. */
 .md .draft { background: var(--code); border-radius: 8px; margin: 0 0 10px; }
@@ -178,12 +185,12 @@ code, pre { font-family: var(--mono); font-size: 13px; }
 /* ================================================================
    The shared page (share.tsx): a short write-up, not a chat.
    ================================================================ */
-.doc-page { min-height: 100%; }
+.doc-page { min-height: 100%; overflow-x: clip; }
 .doc-top { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 10px; padding: 12px 24px; background: color-mix(in srgb, var(--bg) 88%, transparent); backdrop-filter: blur(12px); }
 .doc-top .spacer { flex: 1; }
 .doc-top .doc-top-title { display: none; font-weight: 600; font-size: 14px; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .doc-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 720px) minmax(0, 1fr); column-gap: 48px; padding: 8px 24px 64px; }
-.outline { grid-column: 1; justify-self: end; width: 230px; position: sticky; top: 72px; align-self: start; max-height: calc(100vh - 96px); display: flex; flex-direction: column; }
+.outline { grid-column: 1; justify-self: start; width: min(230px, 100%); position: sticky; top: 72px; align-self: start; max-height: calc(100vh - 96px); display: flex; flex-direction: column; }
 .outline h2 { font-size: 13px; font-weight: 500; color: var(--faint); margin: 0 0 10px 12px; }
 .outline ol { list-style: none; margin: 0; padding: 0; overflow-y: auto; border-left: 1px solid var(--line); }
 .outline li a { display: grid; grid-template-columns: 18px 1fr; padding: 6px 10px 6px 12px; margin-left: -1px; border-left: 2px solid transparent; color: var(--muted); font-size: 13.5px; line-height: 1.4; }
@@ -200,12 +207,23 @@ code, pre { font-family: var(--mono); font-size: 13px; }
 .byline { color: var(--muted); font-size: 14.5px; margin: 0; }
 .byline strong { color: var(--text); font-weight: 500; }
 .doc > hr { border: 0; border-top: 1px solid var(--line); margin: 26px 0 30px; }
-.turn { scroll-margin-top: 80px; display: flex; flex-direction: column; gap: 14px; }
+.turn { scroll-margin-top: 80px; display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.turn > * { min-width: 0; }
 .turn + .turn { margin-top: 44px; }
 .turn .asked { font-size: 19px; line-height: 1.45; padding: 2px 0 2px 18px; border-left: 3px solid var(--line-strong); }
 .turn .asked.from { font-size: 15px; color: var(--muted); }
 .turn .asked .who { display: block; font-size: 13px; color: var(--faint); margin-bottom: 2px; }
 .turn .reply { font-size: 15.5px; line-height: 1.6; }
+/* Wide tables in shared replies break out symmetrically past the 720 px
+   reading column while keeping clearance from the left outline; short tables
+   stay flush-left with the prose. */
+.doc .reply > .md > .md-table-slot {
+  width: max-content;
+  min-width: 100%;
+  max-width: min(1160px, max(100%, calc(100vw - 580px)));
+  margin-left: 50%;
+  transform: translateX(-50%);
+}
 .turn .picture { max-width: 100%; max-height: none; width: 100%; height: auto; }
 .turn .pictures { flex-direction: column; gap: 12px; }
 .turn .pictures .picture { max-width: 100%; }
@@ -223,6 +241,7 @@ code, pre { font-family: var(--mono); font-size: 13px; }
   .doc-grid { grid-template-columns: minmax(0, 1fr); padding: 4px 20px 48px; }
   .outline { display: none; }
   .doc { grid-column: 1; justify-self: center; width: 100%; max-width: 720px; }
+  .doc .reply > .md > .md-table-slot { max-width: min(1160px, calc(100vw - 56px)); }
   .turns-menu { display: block; }
   .doc-end { display: block; }
 }
@@ -230,6 +249,7 @@ code, pre { font-family: var(--mono); font-size: 13px; }
   .doc-top { padding: 10px 16px; }
   .doc-grid { padding: 0 16px 40px; }
   .doc h1 { font-size: 28px; margin-top: 12px; }
+  .doc .reply > .md > .md-table-slot { width: 100%; max-width: 100%; margin-left: 0; transform: none; }
   .turn .asked { font-size: 17px; padding-left: 14px; }
   .turn + .turn { margin-top: 36px; }
 }
@@ -343,6 +363,18 @@ button.fold:hover > svg:last-child, button.fold:focus-visible > svg:last-child {
 .back { display: none; }
 .messages { flex: 1; overflow-y: auto; padding: 22px 24px 8px; display: flex; flex-direction: column; gap: 16px; }
 .messages > * { width: 100%; max-width: 760px; margin-left: auto; margin-right: auto; }
+/* Assistant replies sit in a wider 1160 px container so wide tables can break
+   out symmetrically past the 760 px reading column while prose, cards,
+   pictures and short tables stay centred on the 760 px spine. */
+.messages > .msg.assistant { max-width: 1160px; }
+.messages > .msg.assistant > :not(.md) { width: 100%; max-width: 760px; margin-inline: auto; }
+.messages > .msg.assistant > .md > :not(.md-table-slot) { max-width: 760px; margin-inline: auto; }
+.messages > .msg.assistant > .md > .md-table-slot {
+  width: fit-content;
+  min-width: min(100%, 760px);
+  max-width: 100%;
+  margin-inline: auto;
+}
 .earlier { align-self: center; width: auto !important; }
 .msg.user { display: flex; flex-direction: column; align-items: flex-end; }
 .msg.user .md { background: var(--bubble); border-radius: 14px; padding: 8px 13px; max-width: min(85%, 600px); }
@@ -552,6 +584,12 @@ button.fold:hover > svg:last-child, button.fold:focus-visible > svg:last-child {
 .lab-review { font-size: 12.5px; line-height: 1.5; margin-top: 2px; margin-bottom: -4px; }
 .lab-review-head { display: block; color: var(--faint); text-decoration: none; }
 a.lab-review-head:hover { color: var(--muted); }
+.lab-review-toggle { display: flex; align-items: center; gap: 2px; padding: 0; border: 0; background: none; font: inherit; text-align: left; cursor: pointer; }
+.lab-review-toggle:hover { color: var(--muted); }
+.lab-review-chevron { flex: none; width: 12px; height: 12px; transition: transform 0.15s; }
+.lab-review-chevron.open { transform: rotate(90deg); }
+.lab-review-thread { display: block; margin: 6px 0 0 22px; color: var(--faint); text-decoration: none; }
+.lab-review-thread:hover { color: var(--muted); }
 .lab-finding { display: flex; gap: 8px; align-items: flex-start; margin-top: 4px; }
 .lab-mark { flex: none; width: 14px; height: 19px; display: flex; align-items: center; }
 .lab-mark svg { width: 13px; height: 13px; }
@@ -663,8 +701,20 @@ a.lab-review-head:hover { color: var(--muted); }
 .rb-star { color: #dbb354; }
 .rb-ring { box-sizing: border-box; border-radius: 14px; border: calc(2.5px / var(--s)) solid var(--picked); pointer-events: none; }
 .rb-shot { border-radius: 8px; overflow: hidden; background: var(--rb-shot); box-shadow: 0 0 0 calc(1px / var(--s)) var(--rb-edge); display: grid; place-items: center; }
-.rb-shot img, .rb-shot video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: fill; pointer-events: none; }
-.rb-shot video { object-fit: cover; background: #000; }
+.rb-shot img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: fill; pointer-events: none; }
+.rb-shot video, .rb-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
+.rb-page-frame { position: absolute; left: 0; top: 0; border: 0; transform-origin: 0 0; background: #fff; }
+.rb-play-center { position: relative; z-index: 2; width: calc(58px / var(--s)); height: calc(58px / var(--s)); min-width: 52px; min-height: 52px; max-width: 110px; max-height: 110px; border-radius: 50%; border: calc(1.5px / var(--s)) solid rgba(255, 255, 255, 0.35); background: rgba(18, 18, 22, 0.72); color: #fff; display: grid; place-items: center; cursor: pointer; backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); transition: transform 0.14s ease, background 0.14s ease; }
+.rb-play-center:hover { transform: scale(1.07); background: rgba(18, 18, 22, 0.88); }
+.rb-play-center svg { width: 42%; height: 42%; margin-left: 6%; }
+.rb-audio-bar { position: absolute; left: 16px; right: 16px; bottom: 16px; z-index: 2; display: flex; align-items: center; gap: 12px; padding: 10px 14px; border-radius: 12px; background: rgba(18, 18, 22, 0.84); color: #fff; backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); }
+.rb-audio-btn { width: 32px; height: 32px; border-radius: 16px; border: none; background: rgba(255, 255, 255, 0.14); color: #fff; display: grid; place-items: center; cursor: pointer; flex: none; font-size: 15px; }
+.rb-audio-btn:hover { background: rgba(255, 255, 255, 0.24); }
+.rb-audio-btn svg { width: 14px; height: 14px; }
+.rb-audio-track { flex: 1; height: 8px; border-radius: 4px; background: rgba(255, 255, 255, 0.22); overflow: hidden; cursor: pointer; }
+.rb-audio-fill { height: 100%; background: var(--mine); border-radius: 4px; }
+.rb-audio-time { font-size: 14px; font-variant-numeric: tabular-nums; color: rgba(255, 255, 255, 0.85); white-space: nowrap; }
+.rb-canvas.panning { cursor: grab; }
 .rb-still-note { color: var(--rb-faint); font-size: 24px; padding: 24px; text-align: center; }
 .rb-still-spin { width: 48px; height: 48px; }
 .rb-progress { position: absolute; left: 0; bottom: 0; height: calc(4px / var(--s)); background: var(--mine); }

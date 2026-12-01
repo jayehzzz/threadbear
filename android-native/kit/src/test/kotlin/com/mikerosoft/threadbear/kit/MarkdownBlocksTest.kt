@@ -16,6 +16,40 @@ class MarkdownBlocksTest {
     private fun rich(kind: MarkdownBlock.RichKind, source: String) = MarkdownBlock.Rich(kind, source)
     private val slack = DraftBlock.Kind.SLACK
 
+    @Test fun visibleViewsQueueAndTimeoutsDoNotRestartOnScroll() {
+        val queue = RichRenderQueue()
+        val first = Any(); val second = Any(); val third = Any()
+        val made = mutableListOf<String>()
+        assertTrue(queue.request(first, "slow") { made.add("first") })
+        assertTrue(queue.request(second, "good") { made.add("second") })
+        assertTrue(queue.request(third, "next") { made.add("third") })
+        assertEquals(listOf("first", "second"), made)
+        assertEquals(2, queue.activeCount); assertEquals(1, queue.waitingCount)
+        queue.failed("slow"); queue.release(first)
+        assertEquals(listOf("first", "second", "third"), made)
+        assertEquals(2, queue.activeCount); assertEquals(0, queue.waitingCount)
+        assertTrue(!queue.request(Any(), "slow") { made.add("automatic retry") })
+        queue.release(second); queue.release(third)
+        assertEquals(0, queue.activeCount)
+    }
+
+    @Test fun richViewsHaveOneBudgetAcrossQuotesAndLargePlans() {
+        for (bytes in listOf(10_000, 80_000)) {
+            val fence = "```html\n<b>x</b>\n```\n\n"
+            val text = fence.repeat(bytes / fence.length)
+            val blocks = parse(text)
+            assertEquals(MarkdownBlock.MAX_RICH_BLOCKS, blocks.count { it is MarkdownBlock.Rich })
+            assertTrue(blocks.count { it is MarkdownBlock.Code } > 100)
+            val quoted = parse(text.lines().joinToString("\n") { "> $it" }).first() as MarkdownBlock.Quote
+            assertEquals(MarkdownBlock.MAX_RICH_BLOCKS, quoted.blocks.count { it is MarkdownBlock.Rich })
+        }
+        val slots = RichRenderBudget()
+        val first = Any(); val second = Any(); val third = Any()
+        assertTrue(slots.claim(first)); assertTrue(slots.claim(second)); assertTrue(!slots.claim(third))
+        slots.release(first); assertTrue(slots.claim(third)); slots.release(first)
+        assertEquals(RichRenderBudget.LIMIT, slots.count)
+    }
+
     @Test fun aPictureOnItsOwnLineOrAmongWords() {
         assertEquals(listOf(img("Back screws", "/Users/m/guide/back.png")), parse("![Back screws](/Users/m/guide/back.png)"))
         assertEquals(listOf(p("Before"), img("a", "~/a b.png"), p("after")), parse("Before ![a](<~/a b.png> \"title\") after"))

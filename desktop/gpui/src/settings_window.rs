@@ -38,6 +38,7 @@ use threadbear_core::runner_settings::{
 
 pub(crate) mod devices;
 mod keyboard;
+mod plugins;
 mod pools;
 // Pools for the specs: the list as it's drawn, and a drag of one row onto
 // another's place (features/settings-pools.feature).
@@ -53,16 +54,18 @@ pub(crate) enum Tab {
     General,
     Models,
     Pools,
+    Plugins,
     Runners,
     Devices,
     Keyboard,
 }
 
 impl Tab {
-    pub(crate) const ALL: [Tab; 6] = [
+    pub(crate) const ALL: [Tab; 7] = [
         Tab::General,
         Tab::Models,
         Tab::Pools,
+        Tab::Plugins,
         Tab::Runners,
         Tab::Devices,
         Tab::Keyboard,
@@ -73,6 +76,7 @@ impl Tab {
             Tab::General => "General",
             Tab::Models => "Models",
             Tab::Pools => "Pools",
+            Tab::Plugins => "Plugins",
             Tab::Runners => "Runners",
             Tab::Devices => "Phone & browser",
             Tab::Keyboard => "Keyboard",
@@ -84,6 +88,7 @@ impl Tab {
             Tab::General => "gearshape",
             Tab::Models => "sparkles",
             Tab::Pools => "square.stack",
+            Tab::Plugins => "shippingbox",
             Tab::Runners => "server.rack",
             Tab::Devices => "iphone",
             Tab::Keyboard => "keyboard",
@@ -96,6 +101,7 @@ impl Tab {
             Tab::General => "general",
             Tab::Models => "models",
             Tab::Pools => "pools",
+            Tab::Plugins => "plugins",
             Tab::Runners => "runners",
             Tab::Devices => "devices",
             Tab::Keyboard => "keyboard",
@@ -226,6 +232,8 @@ pub(crate) struct SettingsWindow {
     resolve_error: Option<String>,
     /// Pools, as edited (`settings_window/pools.rs`).
     pools: pools::PoolsDraft,
+    /// Agent Plugins (experimental, `settings_window/plugins.rs`).
+    plugins: plugins::PluginsDraft,
     /// Phone & browser's list and pairing (`settings_window/devices.rs`).
     devices: devices::DevicesDraft,
     /// Keyboard's search and the key being listened for (`settings_window/keyboard.rs`).
@@ -296,13 +304,39 @@ fn thread_button(id: &str, title: &str, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// A section's ⓘ: what it is, then a button to start a thread about it.
+/// Docs page slug (`docs/guide.md`, checked against `site/app-doc-slugs.json`)
+/// for Settings sections that have a dedicated guide page.
+fn section_doc_slug(id: &str) -> Option<&'static str> {
+    match id {
+        "settings-plugins" => Some("agent-plugins"),
+        "settings-instructions-section" => Some("instructions"),
+        "settings-experiments" => Some("experiments"),
+        "settings-panels" => Some("panels"),
+        "settings-usage" | "settings-pools" | "settings-pool-logins" | "settings-pool-folders" => {
+            Some("accounts")
+        }
+        "settings-devices-add" | "settings-devices-paired" => Some("phone-and-browser"),
+        "settings-keys-threads"
+        | "settings-keys-edit"
+        | "settings-keys-go"
+        | "settings-keys-view" => Some("keyboard"),
+        "settings-updates" => Some("changing-threadbear"),
+        "settings-full-sync" => Some("self-hosting"),
+        _ => None,
+    }
+}
+
+/// A section's ⓘ: what it is, an optional link to its docs page, and a button
+/// to start a thread about it.
 fn section_info(id: &str, title: &str, about: &str, cx: &App) -> AnyElement {
     use gpui_kit::component::popover::Popover;
     let secondary = style::secondary_text(cx);
     let (about, title) = (SharedString::from(about.to_owned()), title.to_owned());
     let trigger_tip = about.clone();
     let button_id = SharedString::from(format!("{id}-info-thread"));
+    let doc_url =
+        section_doc_slug(id).map(|slug| format!("{}/{slug}", threadbear_core::tour::DOCS_SITE));
+    let docs_button_id = SharedString::from(format!("{id}-info-docs"));
     Popover::new(ElementId::Name(SharedString::from(format!("{id}-info"))))
         .anchor(gpui_kit::Anchor::BottomLeft)
         .trigger(crate::home_page::InfoTrigger::new(
@@ -312,23 +346,42 @@ fn section_info(id: &str, title: &str, about: &str, cx: &App) -> AnyElement {
         ))
         .content(move |_, _, _| {
             let title = title.clone();
+            let has_docs = doc_url.is_some();
+            let mut actions = h_flex().gap(px(8.)).items_center();
+            if let Some(url) = doc_url.clone() {
+                let tip = format!("Open {url} in your browser");
+                actions = actions.child(
+                    Button::new(docs_button_id.clone())
+                        .label("Read docs")
+                        .icon(icons::symbol("arrow.up.right"))
+                        .small()
+                        .secondary()
+                        .tooltip(tip)
+                        .on_click(move |_, _, cx| {
+                            crate::open_gate::open_web(&url, cx);
+                        }),
+                );
+            }
+            actions = actions.child(
+                Button::new(button_id.clone())
+                    .label(if has_docs {
+                        "Start a thread"
+                    } else {
+                        "Start a thread about this"
+                    })
+                    .icon(icons::symbol("bear.plus"))
+                    .small()
+                    .secondary()
+                    .tooltip("Opens a new thread to ask your agent about these settings")
+                    .on_click(move |_, _, cx| start_thread_about(&title, cx)),
+            );
             v_flex()
-                .w(px(280.))
+                .w(px(if has_docs { 300. } else { 280. }))
                 .p(px(12.))
                 .gap(px(10.))
                 .text_size(px(12.))
                 .child(about.clone())
-                .child(
-                    h_flex().child(
-                        Button::new(button_id.clone())
-                            .label("Start a thread about this")
-                            .icon(icons::symbol("bear.plus"))
-                            .small()
-                            .secondary()
-                            .tooltip("Opens a new thread to ask your agent about these settings")
-                            .on_click(move |_, _, cx| start_thread_about(&title, cx)),
-                    ),
-                )
+                .child(actions)
         })
         .into_any_element()
 }
@@ -432,6 +485,7 @@ impl SettingsWindow {
             resolving: false,
             resolve_error: None,
             pools: Default::default(),
+            plugins: Default::default(),
             devices: Default::default(),
             keyboard: Default::default(),
             volume,
@@ -446,13 +500,25 @@ impl SettingsWindow {
         this
     }
 
+    fn visible_tabs(&self, cx: &App) -> Vec<Tab> {
+        let plugins_on = self
+            .app
+            .upgrade()
+            .is_some_and(|a| a.read(cx).agent_plugins_enabled());
+        Tab::ALL
+            .into_iter()
+            .filter(|t| *t != Tab::Plugins || plugins_on)
+            .collect()
+    }
+
     pub(crate) fn show(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         if self.tab != tab {
             self.commit_instructions(window, cx);
             // Leaving Keyboard stops listening (`onDisappear`), and coming
-            // back to Phone & browser asks for the list again (`onAppear`).
+            // back to Phone & browser or Plugins asks for the list again (`onAppear`).
             self.stop_listening(cx);
             self.devices_hidden();
+            self.plugins_hidden();
             self.tab = tab;
             window.set_window_title(tab.title());
             self.scroll
@@ -463,8 +529,9 @@ impl SettingsWindow {
 
     /// The section above or below the one showing, stopping at the ends.
     fn step_section(&mut self, step: i32, window: &mut Window, cx: &mut Context<Self>) {
-        let at = Tab::ALL.iter().position(|t| *t == self.tab).unwrap_or(0) as i32 + step;
-        if let Some(tab) = usize::try_from(at).ok().and_then(|i| Tab::ALL.get(i)) {
+        let tabs = self.visible_tabs(cx);
+        let at = tabs.iter().position(|t| *t == self.tab).unwrap_or(0) as i32 + step;
+        if let Some(tab) = usize::try_from(at).ok().and_then(|i| tabs.get(i)) {
             self.show(*tab, window, cx);
         }
     }
@@ -681,7 +748,7 @@ impl SettingsWindow {
             .px(px(10.))
             .py(px(8.))
             .gap(px(2.))
-            .children(Tab::ALL.into_iter().map(|tab| {
+            .children(self.visible_tabs(cx).into_iter().map(|tab| {
                 let on = tab == self.tab;
                 let hovered = self.hovered == Some(tab);
                 crate::highlights::tipped(
@@ -725,6 +792,46 @@ impl SettingsWindow {
                         .child(tab.title()),
                 )
             }))
+            // macOS keeps About in its app menu; Windows and Linux have no menu bar.
+            .when(cfg!(not(target_os = "macos")), |s| {
+                s.child(div().flex_1()).child(self.about_row(hover, cx))
+            })
+    }
+
+    /// About Threadbear at the foot of Settings' sections on Windows and Linux,
+    /// where there is no menu bar to open it from.
+    fn about_row(&self, hover: Hsla, cx: &mut Context<Self>) -> impl IntoElement {
+        let secondary = style::secondary_text(cx);
+        crate::highlights::tipped(
+            h_flex()
+                .id("settings-about")
+                .h(px(30.))
+                .px(px(8.))
+                .gap(px(9.))
+                .items_center()
+                .rounded(px(7.))
+                .hover(move |s| s.bg(hover)),
+            "About Threadbear",
+        )
+        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+            if let Some(app) = this.app.upgrade() {
+                app.update(cx, |app, cx| app.show_about(window, cx));
+            }
+        }))
+        .child(
+            div().w(px(18.)).flex().justify_center().child(
+                icons::symbol("info.circle")
+                    .with_size(px(13.))
+                    .text_color(secondary),
+            ),
+        )
+        .child(
+            div()
+                .text_size(px(13.))
+                .line_height(px(16.))
+                .text_color(secondary)
+                .child("About Threadbear"),
+        )
     }
 
     #[expect(
@@ -839,6 +946,23 @@ impl SettingsWindow {
                         .into_any_element(),
                 );
             }
+        }
+        if let Some(on) = settings.quiet_inbox {
+            let switch = self.switch(
+                "settings-quiet-inbox-switch",
+                on,
+                "Archive finished threads of yours when a model judges you didn't need to see the reply",
+                cx,
+                |this, on, cx| this.update(json!({ "quietInbox": on }), cx),
+            );
+            sections.push(section(
+                "settings-quiet-inbox",
+                "Quiet inbox",
+                "Threads another thread started already archive themselves when they finish clean. With this on, when one of your own threads finishes with nothing for you, Opus (or Codex when Claude logins are out of room) judges whether you needed to read the reply, and archives routine ones with a note saying why. Threads with anything left open, a star, a pending design review, ones you had open, ones you brought back, or X bookmark reminders stay in your inbox. Right-click an archived thread and pick Should Have Shown Me to bring it back.",
+                "explain why Quiet inbox hid a thread, or turn it on or off for you.",
+                vec![row("Archive finished threads you didn't need to see", switch, cx)],
+                cx,
+            ));
         }
         // Why it's worth turning on, then what's in it, for anyone wary of
         // turning it on (the Swift app's, Mike, 29 Oct). This Mac's own
@@ -2246,10 +2370,21 @@ impl Render for SettingsWindow {
                 )
                 .child(crate::tips::window_presses());
         }
-        let mut sections = match self.tab {
+        let active_tab = if self.tab == Tab::Plugins
+            && !self
+                .app
+                .upgrade()
+                .is_some_and(|a| a.read(cx).agent_plugins_enabled())
+        {
+            Tab::General
+        } else {
+            self.tab
+        };
+        let mut sections = match active_tab {
             Tab::General => self.render_general(settings.as_ref(), window, cx),
             Tab::Models => self.render_models(settings.as_ref(), cx),
             Tab::Pools => self.render_pools(window, cx),
+            Tab::Plugins => self.render_plugins(window, cx),
             Tab::Runners => self.render_runners(window, cx),
             Tab::Devices => self.render_devices(cx),
             Tab::Keyboard => Vec::new(),
@@ -2322,6 +2457,7 @@ impl SettingsWindow {
             "keepAwake": settings.as_ref().and_then(|s| s.keep_awake),
             "fullSync": settings.as_ref().and_then(|s| s.full_sync),
             "spareWeek": settings.as_ref().and_then(|s| s.spare_week),
+            "quietInbox": settings.as_ref().and_then(|s| s.quiet_inbox),
             // Usage's switch for a model's own week, while a login has one.
             "modelWeeks": self.app.upgrade().and_then(|a| {
                 let a = a.read(cx);

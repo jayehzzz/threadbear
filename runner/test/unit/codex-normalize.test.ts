@@ -19,7 +19,7 @@ import {
 import { fileContext, type NormalizerContext } from '../../src/adapters/context.ts';
 import type { AdapterOutput } from '../../src/adapters/types.ts';
 import { checkEvent } from '../helpers/protocol-check.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { makePng } from '../helpers/png.ts';
 import { TINY_PNG_B64, leaks, localNames, sanitizeRecords, toNdjson, type Rec } from '../../scripts/sanitize-codex-recording.ts';
 
@@ -540,11 +540,23 @@ test('errors: a retry noted once per turn; a usage-limit failure gets its errorK
   assert.deepEqual(events(outs).map((x) => x.text), ['Retrying: stream disconnected']);
   const [r] = results(outs);
   assert.deepEqual([r.outcome, r.error, r.errorKind], ['failed', 'You have hit your usage limit.', 'usageLimit']);
-  const kinds = ['contextWindowExceeded', 'unauthorized', { httpConnectionFailed: { httpStatusCode: 502 } }, { httpConnectionFailed: { httpStatusCode: null } }, { responseStreamDisconnected: {} }].map((info, i) => {
+  const kinds = [
+    { info: 'contextWindowExceeded', msg: 'x' },
+    { info: 'unauthorized', msg: 'x' },
+    { info: { httpConnectionFailed: { httpStatusCode: 502 } }, msg: 'x' },
+    { info: { httpConnectionFailed: { httpStatusCode: 401 } }, msg: 'x' },
+    { info: { httpConnectionFailed: { httpStatusCode: null } }, msg: 'x' },
+    { info: { responseStreamDisconnected: {} }, msg: 'x' },
+    { info: { responseStreamDisconnected: {} }, msg: 'Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.' },
+    { info: undefined, msg: 'Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.' },
+    { info: 'other', msg: 'API error: token_expired (401 Unauthorized)' },
+    { info: undefined, msg: 'Unauthorized' },
+    { info: undefined, msg: 'HTTP error 401' },
+  ].map(({ info, msg }, i) => {
     n.handle('turn/started', { threadId: 'th', turn: { id: `k${i}` } });
-    return results(n.handle('turn/completed', { threadId: 'th', turn: { id: `k${i}`, status: 'failed', error: { message: 'x', codexErrorInfo: info } } }))[0].errorKind;
+    return results(n.handle('turn/completed', { threadId: 'th', turn: { id: `k${i}`, status: 'failed', error: { message: msg, codexErrorInfo: info } } }))[0].errorKind;
   });
-  assert.deepEqual(kinds, ['contextWindow', 'auth', undefined, 'network', 'network']);
+  assert.deepEqual(kinds, ['contextWindow', 'auth', undefined, 'auth', 'network', 'network', 'auth', 'auth', 'auth', 'auth', 'auth']);
 });
 
 test('plan updates: steps and statuses, a new explanation noted', () => {

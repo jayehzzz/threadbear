@@ -15,6 +15,7 @@ import type { Clock, TimerHandle } from '../clock.ts';
 import type { Config } from '../config.ts';
 import type { Logger } from '../log.ts';
 import { paths } from '../config.ts';
+import { AWAITING_CODEX } from '../adapters/codex/appserver.ts';
 import type { CliPolicy, CliStatus, Provider } from '../protocol.ts';
 import type { Provider as AnyProvider } from '../protocol.ts';
 import { PROVIDERS } from '../protocol.ts';
@@ -63,7 +64,7 @@ export type CliUpdatesDeps = {
   // native binary in an install, the schema gate, and the version the
   // runner was tested against (installed when the latest fails the gate on
   // a first start).
-  codex: { resolve: CodexResolver; checkSurface: SurfaceCheck; testedVersion: string };
+  codex: { resolve: CodexResolver; checkSurface: SurfaceCheck; testedVersion: string; installArtifacts?: (folder: string, version: string) => Promise<void> };
   // A runner.notice warning (a version that keeps failing to start).
   notice?: (level: 'warning' | 'info', message: string) => void;
   exec?: Exec;
@@ -122,7 +123,8 @@ export class CliUpdates {
   private listeners = new Set<(clis: CliStatus[]) => void>();
   private retryOptions: Partial<Record<Provider, UpdateOptions>> = {};
   private stopped = false;
-  // The Claude version before the newest update, for the "go back" hint.
+  // The Claude version before the one installed now, for the "go back" hint:
+  // from Threadbear's update, or seen changing under it.
   private lastClaude?: string;
   // Held Codex versions already put through the gate again since this
   // runner started (recheckHold).
@@ -159,6 +161,7 @@ export class CliUpdates {
       tmpDir: paths.run(d.cfg.home),
       env: this.env,
       now: () => d.clock.now(),
+      installArtifacts: d.codex.installArtifacts,
     });
     // A previous update that was running when the runner stopped didn't
     // finish; say so rather than show it running forever.
@@ -199,6 +202,9 @@ export class CliUpdates {
   codexBinary(): string {
     if (this.cfg.codexPath) return this.cfg.codexPath;
     if (!this.configOff('codex') && this.copies.currentVersion()) return this.copies.currentLink;
+    // With nonessential traffic off Threadbear installs nothing, so the codex
+    // you installed beside the runner's Node is the one (missingCodexNotice).
+    if (this.managedCodex() && this.policy('codex') !== 'off' && !this.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC) return path.join(this.copies.dir, AWAITING_CODEX);
     return this.fallbackCodex();
   }
 
@@ -209,7 +215,7 @@ export class CliUpdates {
   // install finished without one, or when nothing will put it there.
   missingCodexNotice(): { level: 'info' | 'warning'; message: string } | undefined {
     const start = this.codexBinary();
-    if (fs.existsSync(this.d.codex.resolve(start).command)) return undefined;
+    if (path.basename(start) !== AWAITING_CODEX && fs.existsSync(this.d.codex.resolve(start).command)) return undefined;
     if (this.cfg.codexPath) return { level: 'warning', message: `The codex CLI isn't at ${this.cfg.codexPath} (codexPath in runner.json), so Codex threads can't start.` };
     if (this.policy('codex') === 'off') return { level: 'warning', message: `The codex CLI isn't at ${start}, so Codex threads can't start. Install @openai/codex next to the runner's Node, or set codexPath in runner.json.` };
     if (this.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC) return { level: 'warning', message: `The codex CLI isn't at ${start}, so Codex threads can't start. With CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC set, Threadbear doesn't install its own copy: install @openai/codex next to the runner's Node, or set codexPath in runner.json.` };
@@ -257,27 +263,33 @@ export class CliUpdates {
 
   // The runner tells this whether a session on `version` got as far as the
   // CLI's init (Claude) or initialize (Codex). Two failures in a row on a
-  // version it just moved to send a warning, once.
+  // version it just moved to send a warning, once. The version can be
+  // unknown (Antigravity's --version gives only its build date): that warns
+  // too, by name.
   sessionStarted(p: Provider, version: string | undefined, ok: boolean): void {
-    if (!version) return;
     const s = this.ps(p);
     if (ok) {
-      if (s.startFailures?.version === version) {
+      // One that got going can say a version the failures couldn't know.
+      if (s.startFailures && (s.startFailures.version === undefined || s.startFailures.version === version)) {
         delete s.startFailures;
         this.save();
       }
       return;
     }
-    const f = s.startFailures?.version === version ? s.startFailures : { version, count: 0 };
+    const f = s.startFailures && s.startFailures.version === version ? s.startFailures : { version, count: 0 };
     f.count++;
     s.startFailures = f;
     if (f.count >= 2 && !f.warned) {
       f.warned = true;
-      const prev = p === 'codex' ? this.copies.state().previous : undefined;
+      // Going back only to a version other than the broken one, and for
+      // Codex only when Threadbear's own copy is what runs.
+      const prev = p === 'codex' && this.codexBinary() === this.copies.currentLink ? this.copies.state().previous : undefined;
+      const back = this.lastClaude && this.lastClaude !== version ? this.lastClaude : '<version>';
+      const name = version ? `${cliName(p)} ${version}` : cliName(p);
       const message =
         p === 'claude'
-          ? `Claude Code ${version} failed to start twice. To go back: claude install ${this.lastClaude ?? '<version>'}`
-          : `${cliName(p)} ${version} failed to start twice.${prev ? ` Go back to ${prev} in Usage.` : ''}`;
+          ? `${name} failed to start twice. To go back: claude install ${back}`
+          : `${name} failed to start twice.${prev && prev !== version && this.copies.has(prev) ? ` Go back to ${prev} in Usage.` : ''}`;
       this.d.notice?.('warning', message);
       this.history.append({ at: this.iso(), provider: p, action: 'notice', ok: false, version, message });
     }
@@ -348,7 +360,7 @@ export class CliUpdates {
     const now = this.installed[p];
     if (r.code !== 0) {
       this.history.append({ at: this.iso(), provider: p, action: 'update', ok: false, message: 'failed', output: r.stderr || r.stdout });
-      return this.finish(p, { state: 'failed', message: (r.stderr || r.stdout).trim().split('\n').at(-1)?.slice(0, 200) || `${cliName(p)} didn't update.` });
+      return this.finish(p, { state: 'failed', message: failureLine(r.stderr || r.stdout) || `${cliName(p)} didn't update.` });
     }
     this.history.append({ at: this.iso(), provider: p, action: 'update', ok: true, ...(now ? { version: now } : {}), message: `from ${before ?? 'unknown'}` });
     this.finish(p, { state: now && now !== before ? 'succeeded' : 'unchanged', ...(now ? { targetVersion: now } : {}) });
@@ -426,8 +438,8 @@ export class CliUpdates {
     const bin = this.codexBinary();
     const codex = bin === this.copies.currentLink ? this.copies.currentVersion() : codexPackageVersion(bin);
     const changed = claude !== this.installed.claude || codex !== this.installed.codex;
+    if (claude && this.installed.claude && claude !== this.installed.claude) this.lastClaude = this.installed.claude;
     this.installed = { ...this.installed, claude, codex };
-    if (claude) this.lastClaude ??= claude;
     if (changed) this.changed();
   }
 
@@ -465,9 +477,10 @@ export class CliUpdates {
           ? await claudeLatestVersion(this.fetchText, claudeChannel(this.cfg.claudeMainDir), LOOKUP_TIMEOUT_MS)
           : (JSON.parse(await this.fetchText(NPM_LATEST, LOOKUP_TIMEOUT_MS)) as { version?: unknown }).version;
       const s = this.ps(p);
-      if (typeof latest === 'string' && VERSION_RE.test(latest)) {
-        if (latest !== s.latestVersion) this.history.append({ at: this.iso(), provider: p, action: 'check', ok: true, version: latest });
-        s.latestVersion = latest;
+      const approved = typeof latest === 'string' && VERSION_RE.test(latest) ? p === 'codex' && this.managedCodex() ? this.copies.selectVersion(latest) : latest : undefined;
+      if (approved !== undefined) {
+        if (approved !== s.latestVersion) this.history.append({ at: this.iso(), provider: p, action: 'check', ok: true, version: approved });
+        s.latestVersion = approved;
       }
       s.checkedAt = this.iso();
       this.save();
@@ -791,6 +804,21 @@ export class CliUpdates {
   private iso(): string {
     return new Date(this.d.clock.now()).toISOString();
   }
+}
+
+// The line of an updater's output that says why it failed, as plain text.
+// Updaters draw in colour and box characters (on Windows, letters such as
+// "x" and "T" stand in for them, set off by two spaces), and often end on a
+// bare "Failed" after the line with the reason.
+export function failureLine(output: string): string {
+  const lines = output
+    .replace(/\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\)|[@-Z\\-_])/g, '')
+    .replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, '')
+    .split('\n')
+    .map((l) => l.replace(/^[^\p{L}\p{N}]+/u, '').replace(/^\S {2,}/, '').trim())
+    .filter(Boolean);
+  const line = lines.findLast((l) => /\s/.test(l)) ?? lines.at(-1) ?? '';
+  return line.slice(0, 200);
 }
 
 function stripUndefined<T extends Record<string, unknown>>(o: T): T {

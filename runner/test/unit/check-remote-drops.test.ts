@@ -63,6 +63,13 @@ test('--on-host records nothing when the run passed', () => {
   assert.ok(!fs.existsSync(kept));
 });
 
+test('--on-host finds a tool the host installed in its own bin, after the system\'s', () => {
+  const { r } = onHost(0, macDf(100 * GiB), {
+    body: '[[ "$PATH" == *":/usr/bin:"*":$HOME/.cache/threadbear-check/bin" ]] || exit 18\n',
+  });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+});
+
 // A test that timed out left a `tb land` in its temp worktree, and with the
 // run gone it sat on Tinker Desk for days (7 to 14 Nov).
 test('--on-host stops what the run left working in its temp folder or its copy', () => {

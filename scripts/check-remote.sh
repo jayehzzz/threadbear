@@ -94,7 +94,10 @@ if [ "${1:-}" = "--on-host" ]; then
   # An ssh session's PATH has no nvm, so find-node.sh looks there too.
   . "${BASH_SOURCE[0]%/*}/../runner/scripts/find-node.sh"
   NODE="$(threadbear_find_node)" || exit 1
-  export PATH="${NODE%/*}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
+  # Then the host's own bin, for a tool its owner installed without sudo
+  # (ImageMagick on a Linux box): after the system's, so it adds and never
+  # replaces.
+  export PATH="${NODE%/*}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:$base/bin"
   # Everything the tests make in a temp folder goes here and is deleted
   # with the run, so nothing piles up in /var/folders.
   export TMPDIR="$base/tmp-$id"

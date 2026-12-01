@@ -9,12 +9,12 @@ import { internal } from './_generated/api';
 import { AUTH_SECRET, P256DH, endpointProblem } from './webPushEndpoint';
 import type { Doc, Id } from './_generated/dataModel';
 import { command as commandMachine, queued } from './machines';
-import { messageButton, runnerDefaults, threadFields, usagePool, views } from './schema';
-import { checkPhoneToken, hasLiveKey, pageLimit, readRunnerOrder, runnerStatsRows, saveRunnerOrder, sha256, watchRunnersFor } from './lib';
+import { messageButton, runnerDefaults, threadFields, usagePool, userPrefsPatch, userPrefsSnapshot, views } from './schema';
+import { checkPhoneToken, hasLiveKey, pageLimit, readRunnerOrder, readStarredModels, readUserPrefs, runnerStatsRows, saveRunnerOrder, saveStarredModels, saveUserPrefs, sha256, watchRunnersFor } from './lib';
 import { API_VERSION } from './version';
 import { pushOff } from './pushHealth';
 import { imagesFrom, phoneImage, replyImagesFrom, siteUrl } from './share';
-import { deleteIfUnused, endCommandFiles, eventBodyAnswer, finishedArgs, MAX_FILES_PER_COMMAND, readEventBody, runnerName } from './sync';
+import { commandStorageIds, deleteIfUnused, endCommandFiles, eventBodyAnswer, finishedArgs, MAX_FILES_PER_COMMAND, readEventBody } from './sync';
 import { webLinksOnly, docBytes, holdReviewNumbers, holdThreadTimes, isReadableTime } from './runnerAccess';
 import { HEADS_MARK } from './projectHeads';
 import { notesOf } from './projectNotes';
@@ -25,6 +25,12 @@ import { UPLOAD_CLAIM_MS, newClaim } from './uploads';
 const ONLINE_MS = 3 * 60_000;
 const DEN_LIMIT = 100;
 const MAX_COMMAND_IMAGES = 6;
+// A phone video compressed over 10 MB splits into at most this many chunks
+// (up to 120 MB at 10 MB a chunk, matching MAX_MOVE_CHUNKS), and one command
+// carries at most 24 video chunks in all across its videos (API 114).
+export const MAX_VIDEO_CHUNKS = 12;
+export const MAX_VIDEO_CHUNKS_PER_COMMAND = 24;
+const phoneVideo = v.object({ chunks: v.array(v.id('_storage')), name: v.optional(v.string()) });
 // What may wait for one runner (queue): a runner asleep for a night gets a
 // few dozen; past these a phone's next one is refused until it takes some.
 // Bytes too, as one command can be most of a megabyte, and the runner reads
@@ -201,6 +207,46 @@ export const setRunnerOrder = mutation({
     await checkPhoneToken(ctx, token);
     await saveRunnerOrder(ctx, runnerIds);
     return null;
+  },
+});
+
+// Models starred in the model picker ("<provider>:<id>", API 116), shared with
+// the Mac app. Null until first saved so clients with local stars can seed once.
+export const starredModels = query({
+  args: { token: v.string() },
+  returns: v.union(v.object({ models: v.array(v.string()), rev: v.number() }), v.null()),
+  handler: async (ctx, { token }) => {
+    await checkPhoneToken(ctx, token);
+    return readStarredModels(ctx);
+  },
+});
+
+export const setStarredModels = mutation({
+  args: { token: v.string(), models: v.array(v.string()), onlyIfUnset: v.optional(v.boolean()) },
+  returns: v.object({ models: v.array(v.string()), rev: v.number() }),
+  handler: async (ctx, { token, models, onlyIfUnset }) => {
+    await checkPhoneToken(ctx, token);
+    return saveStarredModels(ctx, models, onlyIfUnset);
+  },
+});
+
+// Cross-device user preferences (API 118): recent slash commands, last-used
+// picker picks, accent colour, dictation custom words.
+export const userPrefs = query({
+  args: { token: v.string() },
+  returns: v.union(userPrefsSnapshot, v.null()),
+  handler: async (ctx, { token }) => {
+    await checkPhoneToken(ctx, token);
+    return readUserPrefs(ctx);
+  },
+});
+
+export const setUserPrefs = mutation({
+  args: { token: v.string(), patch: userPrefsPatch, onlyIfUnset: v.optional(v.boolean()) },
+  returns: userPrefsSnapshot,
+  handler: async (ctx, { token, patch, onlyIfUnset }) => {
+    await checkPhoneToken(ctx, token);
+    return saveUserPrefs(ctx, patch, onlyIfUnset);
   },
 });
 
@@ -688,33 +734,23 @@ export const projectThreads = query({
   },
 });
 
-// The Pocket (API 19; schema.ts, pocketCards). A card's id is its key.
+// Legacy Pocket stubs: Pocket was removed, but App Store iPhone 1.0.5/1.0.6
+// and older Android clients still subscribe to phone:pocket and call
+// phone:removePocketCard. Returning [] clears cached cards cleanly.
 export const pocket = query({
   args: { token: v.string() },
   returns: v.array(v.object({ id: v.string(), title: v.string(), text: v.string(), place: v.optional(v.string()), icon: v.optional(v.string()), threadId: v.optional(v.string()), source: v.optional(v.string()), updatedAt: v.string() })),
   handler: async (ctx, { token }) => {
     await checkPhoneToken(ctx, token);
-    const rows = await ctx.db.query('pocketCards').collect();
-    // A card a runner key filed says which Mac it's from, ahead of its
-    // source, so a card from Bruce can't pass for one from the main Mac.
-    const out = [];
-    for (const { _id, _creationTime, key, runnerId, ...card } of rows) {
-      const from = runnerId ? `From ${await runnerName(ctx, runnerId)}` : undefined;
-      out.push({ id: key, ...card, ...(from ? { source: card.source ? `${from} · ${card.source}` : from } : {}) });
-    }
-    return out;
+    return [];
   },
 });
 
-// Straight to the table, not a command for a runner: the card's on the phone
-// because Mike's out, and his Mac may well be asleep.
 export const removePocketCard = mutation({
   args: { token: v.string(), id: v.string() },
   returns: v.null(),
-  handler: async (ctx, { token, id }) => {
+  handler: async (ctx, { token }) => {
     await checkPhoneToken(ctx, token);
-    const had = await ctx.db.query('pocketCards').withIndex('by_key', (q) => q.eq('key', id)).first();
-    if (had) await ctx.db.delete(had._id);
     return null;
   },
 });
@@ -801,13 +837,16 @@ export const schedule = mutation({
 // answers (API 14): the open card's asks the message answers, as the Mac
 // app passes them to threads.send, so the transcript shows them as answers.
 // images (API 18): photos put in file storage with imageUploadUrl.
+// videos (API 114): compressed or chunked videos put in file storage with imageUploadUrl.
 export const send = mutation({
-  args: { token: v.string(), threadId: v.string(), text: v.string(), answers: v.optional(v.array(v.object({ action: v.string(), answer: v.string() }))), images: v.optional(v.array(v.id('_storage'))) },
+  args: { token: v.string(), threadId: v.string(), text: v.string(), answers: v.optional(v.array(v.object({ action: v.string(), answer: v.string() }))), images: v.optional(v.array(v.id('_storage'))), videos: v.optional(v.array(phoneVideo)) },
   returns: v.id('commands'),
-  handler: async (ctx, { token, threadId, text, answers, images }) => {
+  handler: async (ctx, { token, threadId, text, answers, images, videos }) => {
     const me = await checkPhoneToken(ctx, token);
     const t = await findThread(ctx, threadId);
-    return queue(ctx, t.runnerId, 'send', threadId, { text, ...(answers?.length ? { answers } : {}), ...(await commandImages(ctx, me.id, images)) });
+    const photoArgs = await commandImages(ctx, me.id, images);
+    const videoArgs = await commandVideos(ctx, me.id, videos, images?.length ?? 0);
+    return queue(ctx, t.runnerId, 'send', threadId, { text, ...(answers?.length ? { answers } : {}), ...photoArgs, ...videoArgs });
   },
 });
 
@@ -817,7 +856,7 @@ export const send = mutation({
 // Cancel, so several sent while the Mac is asleep don't look lost.
 export const waiting = query({
   args: { token: v.string(), threadId: v.string() },
-  returns: v.array(v.object({ commandId: v.id('commands'), state: v.union(v.literal('pending'), v.literal('taken')), text: v.string(), photos: v.number(), createdAt: v.number() })),
+  returns: v.array(v.object({ commandId: v.id('commands'), state: v.union(v.literal('pending'), v.literal('taken')), text: v.string(), photos: v.number(), videos: v.optional(v.number()), createdAt: v.number() })),
   handler: async (ctx, { token, threadId }) => {
     await checkPhoneToken(ctx, token);
     const out = [];
@@ -826,7 +865,8 @@ export const waiting = query({
       for (const c of await ctx.db.query('commands').withIndex('by_thread_state', (q) => q.eq('threadId', threadId).eq('state', state)).take(WAITING_LIMIT)) {
         // The main Mac's own sends to another runner's thread (relay.ts) aren't the phone's to list or take back.
         if (c.kind !== 'send' || c.args?.from === 'mac') continue;
-        out.push({ commandId: c._id, state, text: typeof c.args?.text === 'string' ? c.args.text : '', photos: Array.isArray(c.args?.images) ? c.args.images.length : 0, createdAt: c.createdAt });
+        const videos = Array.isArray(c.args?.videos) ? c.args.videos.length : 0;
+        out.push({ commandId: c._id, state, text: typeof c.args?.text === 'string' ? c.args.text : '', photos: Array.isArray(c.args?.images) ? c.args.images.length : 0, ...(videos ? { videos } : {}), createdAt: c.createdAt });
       }
     }
     return out.sort((a, b) => a.createdAt - b.createdAt);
@@ -835,7 +875,7 @@ export const waiting = query({
 
 // Takes back a message the runner hasn't taken yet (API 57). false once it
 // has: sync:takeCommand and this both check `pending` in one transaction, so
-// only one of them wins. The photos go too, as nothing will fetch them now.
+// only one of them wins. The photos and videos go too, as nothing will fetch them now.
 export const cancel = mutation({
   args: { token: v.string(), commandId: v.id('commands') },
   returns: v.boolean(),
@@ -846,7 +886,7 @@ export const cancel = mutation({
     if ((await commandMachine.send(ctx, commandId, { type: 'CANCEL' })).status !== 'done') return false;
     await ctx.db.patch(commandId, { note: 'Cancelled', args: finishedArgs(c.args) });
     await endCommandFiles(ctx, commandId);
-    for (const image of Array.isArray(c.args?.images) ? c.args.images : []) await deleteIfUnused(ctx, image.storageId);
+    for (const storageId of new Set(commandStorageIds(c.args))) await deleteIfUnused(ctx, storageId);
     return true;
   },
 });
@@ -1063,9 +1103,43 @@ export const update = mutation({
       throw new ConvexError({ kind: 'badArgs', message: 'nothing to change' });
     }
     const t = await findThread(ctx, threadId);
+    if ('markSeen' in change) {
+      const existing = await existingMarkSeen(ctx, t);
+      if (existing) return existing;
+    }
     return queue(ctx, t.runnerId, 'update', threadId, change);
   },
 });
+
+// A pending, in-flight or already-done markSeen that still covers this thread:
+// stops a phone re-sending markSeen (for example an older client on a thread
+// whose needsYou stays true for a pending review) from flooding the runner's
+// per-thread command queue and stalling later commands behind it.
+async function existingMarkSeen(ctx: QueryCtx, t: Doc<'threads'>) {
+  const isMarkSeen = (c: Doc<'commands'>) =>
+    c.runnerId === t.runnerId && c.kind === 'update' && (c.args as { markSeen?: unknown } | undefined)?.markSeen === true;
+  for await (const c of ctx.db.query('commands').withIndex('by_thread_state', (q) => q.eq('threadId', t.threadId).eq('state', 'pending'))) {
+    if (isMarkSeen(c)) return c._id;
+  }
+  const updatedMs = t.updatedMs;
+  if (typeof updatedMs !== 'number') return undefined;
+  for await (const c of ctx.db.query('commands').withIndex('by_thread_state', (q) => q.eq('threadId', t.threadId).eq('state', 'taken'))) {
+    if (isMarkSeen(c) && (c.takenAt ?? c.createdAt) >= updatedMs) return c._id;
+  }
+  if (!t.unread && !t.woke) {
+    const recent = await ctx.db
+      .query('commands')
+      .withIndex('by_thread_state', (q) => q.eq('threadId', t.threadId).eq('state', 'done'))
+      .order('desc')
+      .take(10);
+    for (const c of recent) {
+      // Compare takenAt (recorded before the runner ran markSeen), never doneAt:
+      // a late finish after forceUnread bumped updatedMs must not hide the new unread state.
+      if (isMarkSeen(c) && (c.takenAt ?? c.createdAt) >= updatedMs) return c._id;
+    }
+  }
+  return undefined;
+}
 
 // Shares the thread by link, stops sharing it, or gives it a new link
 // (API 8; docs/website.md, "Sharing"), from the website. The runner
@@ -1084,12 +1158,14 @@ export const share = mutation({
 // takes it, else the main runner still online (or the first one back, as
 // "any"): mainRunner.
 export const create = mutation({
-  args: { token: v.string(), text: v.string(), runnerId: v.optional(v.string()), cwd: v.optional(v.string()), accountId: v.optional(v.string()), poolId: v.optional(v.string()), provider: v.optional(v.string()), model: v.optional(v.string()), effort: v.optional(v.string()), images: v.optional(v.array(v.id('_storage'))) },
+  args: { token: v.string(), text: v.string(), runnerId: v.optional(v.string()), cwd: v.optional(v.string()), accountId: v.optional(v.string()), poolId: v.optional(v.string()), provider: v.optional(v.string()), model: v.optional(v.string()), effort: v.optional(v.string()), images: v.optional(v.array(v.id('_storage'))), videos: v.optional(v.array(phoneVideo)) },
   returns: v.id('commands'),
-  handler: async (ctx, { token, text, runnerId, cwd, accountId, poolId, provider, model, effort, images }) => {
+  handler: async (ctx, { token, text, runnerId, cwd, accountId, poolId, provider, model, effort, images, videos }) => {
     const me = await checkPhoneToken(ctx, token);
     const target = runnerId ? await knownRunner(ctx, runnerId) : await mainRunner(ctx);
-    return queue(ctx, target, 'create', undefined, { text, ...(cwd ? { cwd } : {}), ...(accountId ? { accountId } : {}), ...(poolId ? { poolId } : {}), ...(poolId && provider ? { provider } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...(await commandImages(ctx, me.id, images)) });
+    const photoArgs = await commandImages(ctx, me.id, images);
+    const videoArgs = await commandVideos(ctx, me.id, videos, images?.length ?? 0);
+    return queue(ctx, target, 'create', undefined, { text, ...(cwd ? { cwd } : {}), ...(accountId ? { accountId } : {}), ...(poolId ? { poolId } : {}), ...(poolId && provider ? { provider } : {}), ...(model ? { model } : {}), ...(effort ? { effort } : {}), ...photoArgs, ...videoArgs });
   },
 });
 
@@ -1218,10 +1294,8 @@ export const discardImage = mutation({
   },
 });
 
-// A quick ask the phone has already answered out loud (API 10), kept as a
-// thread so Mike can carry on in it. The runner writes the exchange with
-// no turn run (docs/protocol/moves.md, Sync, "quickAsk"); phone:command gives the
-// new thread's id once it's done. Targets a runner as create does.
+// Legacy Quick Ask stub: Quick Ask was removed, but older phone clients keep
+// the args validator so they receive a clean error rather than an arg crash.
 export const quickAsk = mutation({
   args: {
     token: v.string(),
@@ -1232,16 +1306,9 @@ export const quickAsk = mutation({
     runnerId: v.optional(v.string()),
   },
   returns: v.id('commands'),
-  handler: async (ctx, { token, question, answer, sources, askedAt, runnerId }) => {
+  handler: async (ctx, { token }) => {
     await checkPhoneToken(ctx, token);
-    const q = question.trim();
-    const a = answer.trim();
-    if (!q || q.length > 2000) throw new ConvexError({ kind: 'invalid', message: 'question must be 1 to 2000 characters' });
-    if (!a || a.length > 20000) throw new ConvexError({ kind: 'invalid', message: 'answer must be 1 to 20000 characters' });
-    if ((sources?.length ?? 0) > 10) throw new ConvexError({ kind: 'invalid', message: 'at most 10 sources' });
-    if (!Number.isFinite(askedAt)) throw new ConvexError({ kind: 'invalid', message: 'askedAt must be a time' });
-    const target = runnerId ? await knownRunner(ctx, runnerId) : await mainRunner(ctx);
-    return queue(ctx, target, 'quickAsk', undefined, { question: q, answer: a, sources: sources ?? [], askedAt });
+    throw new ConvexError({ kind: 'invalid', message: 'Quick Ask has been removed.' });
   },
 });
 
@@ -1460,6 +1527,43 @@ async function commandImages(ctx: QueryCtx, tokenId: Id<'tokens'>, images: Id<'_
   return { images: out };
 }
 
+// A command's videos (API 114): each is 1 to MAX_VIDEO_CHUNKS stored files
+// uploaded by this phone token (phoneUploads). Total photos + videos stays
+// within MAX_COMMAND_IMAGES, and total chunks across all videos stays within
+// MAX_VIDEO_CHUNKS_PER_COMMAND.
+function sanitizeVideoName(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const base = raw.split(/[/\\]/).pop() ?? '';
+  const cleaned = base.replace(/[^a-zA-Z0-9._ -]/g, '_').replace(/\s+/g, ' ').trim().slice(0, 100);
+  return cleaned && cleaned !== '.' && cleaned !== '..' ? cleaned : undefined;
+}
+
+async function commandVideos(ctx: QueryCtx, tokenId: Id<'tokens'>, videos: Infer<typeof phoneVideo>[] | undefined, imageCount: number) {
+  if (!videos?.length) return {};
+  if (imageCount + videos.length > MAX_COMMAND_IMAGES) throw new ConvexError({ kind: 'invalid', message: `at most ${MAX_COMMAND_IMAGES} photos and videos` });
+  let totalChunks = 0;
+  const out = [];
+  for (const video of videos) {
+    if (!video.chunks.length || video.chunks.length > MAX_VIDEO_CHUNKS) {
+      throw new ConvexError({ kind: 'invalid', message: `each video must have 1 to ${MAX_VIDEO_CHUNKS} chunks` });
+    }
+    totalChunks += video.chunks.length;
+    if (totalChunks > MAX_VIDEO_CHUNKS_PER_COMMAND) {
+      throw new ConvexError({ kind: 'invalid', message: `at most ${MAX_VIDEO_CHUNKS_PER_COMMAND} video chunks per message` });
+    }
+    const chunks = [];
+    for (const storageId of video.chunks) {
+      const upload = await ctx.db.query('phoneUploads').withIndex('by_storageId', (q) => q.eq('storageId', storageId)).first();
+      const url = upload?.tokenId === tokenId ? await ctx.storage.getUrl(storageId) : null;
+      if (!url) throw new ConvexError({ kind: 'notFound', message: 'that video has gone' });
+      chunks.push({ storageId, url });
+    }
+    const name = sanitizeVideoName(video.name);
+    out.push({ chunks, ...(name ? { name } : {}) });
+  }
+  return { videos: out };
+}
+
 // A runner the phone named for a new thread: one that has heartbeated here
 // (runners), or "any". Anything else would wait for ever, as nothing takes it.
 // Not a thread's box on a virtual runner: that runs its one thread only.
@@ -1476,7 +1580,7 @@ async function knownRunner(ctx: QueryCtx, runnerId: string): Promise<string> {
 // what the runner's own pendingCommands reads. One that waits too long goes
 // (sync:pruneFiles, COMMAND_KEEP_MS). Its photos are recorded in commandFiles
 // so a delete elsewhere sees they're still on their way (sync.ts storageInUse).
-async function queue(ctx: MutationCtx, runnerId: string, kind: 'send' | 'respond' | 'update' | 'create' | 'page' | 'share' | 'quickAsk' | 'schedule' | 'picture' | 'press' | 'slashCommands' | 'interrupt' | 'designReviews' | 'respondReview', threadId: string | undefined, args: Record<string, unknown>) {
+async function queue(ctx: MutationCtx, runnerId: string, kind: 'send' | 'respond' | 'update' | 'create' | 'page' | 'share' | 'schedule' | 'picture' | 'press' | 'slashCommands' | 'interrupt' | 'designReviews' | 'respondReview', threadId: string | undefined, args: Record<string, unknown>) {
   let n = 0;
   let bytes = docBytes(args);
   for await (const c of ctx.db.query('commands').withIndex('by_runner_state', (q) => q.eq('runnerId', runnerId).eq('state', 'pending'))) {
@@ -1484,6 +1588,6 @@ async function queue(ctx: MutationCtx, runnerId: string, kind: 'send' | 'respond
     if (++n >= WAITING_PER_RUNNER || bytes > WAITING_BYTES_PER_RUNNER) throw new ConvexError({ kind: 'tooMany', message: 'Too much is waiting for that runner: it takes it when it next comes online.' });
   }
   const commandId = await queued(ctx, { runnerId, ...(threadId ? { threadId } : {}), kind, args, createdAt: Date.now() });
-  for (const image of Array.isArray(args.images) ? (args.images as { storageId: Id<'_storage'> }[]) : []) await ctx.db.insert('commandFiles', { storageId: image.storageId, commandId });
+  for (const storageId of new Set(commandStorageIds(args))) await ctx.db.insert('commandFiles', { storageId, commandId });
   return commandId;
 }

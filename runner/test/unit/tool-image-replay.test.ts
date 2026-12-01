@@ -6,7 +6,7 @@ import { fileContext } from '../../src/adapters/context.ts';
 import { SubagentTranscripts } from '../../src/adapters/claude/subagents.ts';
 import { ToolImageQuota } from '../../src/tool-image-quota.ts';
 import { makePng } from '../helpers/png.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 test('deep review assets keep their separate allowance without disabling flat tool images', () => {
   const dir = tmpDir();

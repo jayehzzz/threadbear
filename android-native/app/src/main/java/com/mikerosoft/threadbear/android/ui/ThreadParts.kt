@@ -148,8 +148,11 @@ fun LoginNoteView(text: String) {
 /**
  * Another lab's review as a quiet row over its turn's reply, as the Mac
  * (rows/lab_review.rs), the iPhone (ReviewRow.swift) and the website draw
- * it: who reviewed and how it came out, which opens the review's thread,
- * then each finding with what was done about it. The words are
+ * it: who reviewed and how it came out, folded to that one line until
+ * tapped, then each finding with what was done about it and a line to the
+ * review's thread. A review with no findings doesn't open: its line goes
+ * straight to the review's thread. Folded since 28 Nov 2026, open findings
+ * too: nine unanswered ones ran a screen tall over the reply. The words are
  * LabReviewText's.
  */
 @Composable
@@ -157,27 +160,48 @@ fun ReviewRow(review: PhoneLabReview) {
     val colors = MaterialTheme.colorScheme
     val signals = LocalSignals.current
     val push = LocalPushThread.current
+    var open by remember(review.threadId) { mutableStateOf(false) }
+    val folds = review.findings.isNotEmpty()
     Column(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(
-            LabReviewText.heading(review), style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant,
-            modifier = if (review.threadId.isEmpty()) Modifier
-            else Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClickLabel = "Open the review's thread") { push(review.threadId) },
-        )
-        for (finding in review.findings) {
-            val kind = LabReviewText.outcome(finding)
-            val (icon, tint) = when (kind) {
-                LabReviewText.Outcome.FIXED -> Line.CheckCircle to signals.done
-                LabReviewText.Outcome.DISPUTED -> Line.MessageAlert to signals.needsYou
-                LabReviewText.Outcome.LEFT -> Line.UserCircle to signals.accent
-                LabReviewText.Outcome.NONE -> Line.Circle to colors.onSurfaceVariant
+        Row(
+            when {
+                folds -> Modifier.clip(RoundedCornerShape(6.dp))
+                    .clickable(onClickLabel = if (open) "Hide the findings" else "Show every finding") { open = !open }
+                review.threadId.isEmpty() -> Modifier
+                else -> Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClickLabel = "Open the review's thread") { push(review.threadId) }
+            },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(LabReviewText.heading(review), style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+            if (folds) {
+                Spacer(Modifier.width(3.dp))
+                Icon(Line.ChevronRight, null, Modifier.size(14.dp).rotate(if (open) 90f else 0f), tint = signals.faint)
             }
-            Row(Modifier.semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.Top) {
-                Icon(icon, kind.words, Modifier.padding(top = 2.dp).size(16.dp), tint = tint)
-                Spacer(Modifier.width(8.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                    Text(finding.claim, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
-                    Text(LabReviewText.detail(finding), style = MaterialTheme.typography.bodySmall, color = signals.faint)
+        }
+        if (open) {
+            for (finding in review.findings) {
+                val kind = LabReviewText.outcome(finding)
+                val (icon, tint) = when (kind) {
+                    LabReviewText.Outcome.FIXED -> Line.CheckCircle to signals.done
+                    LabReviewText.Outcome.DISPUTED -> Line.MessageAlert to signals.needsYou
+                    LabReviewText.Outcome.LEFT -> Line.UserCircle to signals.accent
+                    LabReviewText.Outcome.NONE -> Line.Circle to colors.onSurfaceVariant
                 }
+                Row(Modifier.semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.Top) {
+                    Icon(icon, kind.words, Modifier.padding(top = 2.dp).size(16.dp), tint = tint)
+                    Spacer(Modifier.width(8.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                        Text(finding.claim, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                        Text(LabReviewText.detail(finding), style = MaterialTheme.typography.bodySmall, color = signals.faint)
+                    }
+                }
+            }
+            if (review.threadId.isNotEmpty()) {
+                Text(
+                    "Open the review's thread", style = MaterialTheme.typography.bodySmall, color = signals.faint,
+                    modifier = Modifier.padding(start = 24.dp).clip(RoundedCornerShape(6.dp))
+                        .clickable(onClickLabel = "Open the review's thread") { push(review.threadId) },
+                )
             }
         }
     }
@@ -266,15 +290,48 @@ private fun ReviewLines(review: ReviewAnswer) {
     }
 }
 
+private val VIDEO_FILE_PATTERN = Regex("""`((?:~|/)[^`\n]+\.(?:mp4|mov|m4v))`""", RegexOption.IGNORE_CASE)
+
+private data class InlineWordChip(
+    val start: Int,
+    val end: Int,
+    val title: String,
+    val icon: androidx.compose.ui.graphics.vector.ImageVector,
+    val threadTarget: String? = null,
+)
+
+private fun findWordChips(words: String): List<InlineWordChip> {
+    val mentions = CardMentions.find(words).map { m ->
+        InlineWordChip(
+            start = m.start,
+            end = m.end,
+            title = m.title,
+            icon = if (m.isThread) Line.Message else Line.FileText,
+            threadTarget = if (m.isThread) m.url.removePrefix("thread:") else null,
+        )
+    }
+    val all = mentions.toMutableList()
+    for (match in VIDEO_FILE_PATTERN.findAll(words)) {
+        val start = match.range.first
+        val end = match.range.last + 1
+        if (mentions.any { it.start < end && start < it.end }) continue
+        val path = match.groupValues[1]
+        val name = path.substringAfterLast('/')
+        if (name.isNotEmpty()) all += InlineWordChip(start, end, name, Line.Film)
+    }
+    return all.sortedBy { it.start }
+}
+
 /**
- * A message's words with its [Picture N] markers and Notion cards drawn as
- * chips, as the Mac draws them; a thread's chip opens it.
+ * A message's words with its [Picture N], [Video N], Notion cards and
+ * backticked local video file paths drawn as chips, as the Mac and iPhone draw
+ * them; a thread's chip opens it.
  */
 @Composable
 private fun ChipText(text: String) {
     val pieces = remember(text) { InlinePictures.pieces(text) }
-    val mentions = remember(text) { CardMentions.find(text) }
-    val hasChip = pieces.any { it is InlinePictures.Piece.Picture } || mentions.isNotEmpty()
+    val allWordChips = remember(text) { findWordChips(text) }
+    val hasChip = pieces.any { it is InlinePictures.Piece.Picture || it is InlinePictures.Piece.Video } || allWordChips.isNotEmpty()
     val style = MaterialTheme.typography.bodyLarge
     if (!hasChip) {
         Text(text, style = style)
@@ -286,17 +343,16 @@ private fun ChipText(text: String) {
         for (piece in pieces) when (piece) {
             is InlinePictures.Piece.Words -> {
                 var last = 0
-                for (mention in CardMentions.find(piece.text)) {
-                    append(piece.text.substring(last, mention.start))
+                for (item in findWordChips(piece.text)) {
+                    append(piece.text.substring(last, item.start))
                     val id = "c${chips.size}"
-                    val words = mention.title.take(28)
+                    val words = item.title.take(28)
                     chips[id] = InlineTextContent(Placeholder((words.length * 0.55 + 2.4).em, 1.45.em, PlaceholderVerticalAlign.TextCenter)) {
-                        val target = mention.url.removePrefix("thread:")
-                        Chip(mention.title, if (mention.isThread) Line.Message else Line.FileText,
-                            if (mention.isThread) ({ push(target) }) else null)
+                        val target = item.threadTarget
+                        Chip(item.title, item.icon, if (target != null) ({ push(target) }) else null)
                     }
-                    appendInlineContent(id, mention.title)
-                    last = mention.end
+                    appendInlineContent(id, item.title)
+                    last = item.end
                 }
                 append(piece.text.substring(last))
             }
@@ -307,6 +363,14 @@ private fun ChipText(text: String) {
                     Chip(words, Line.Photo, null)
                 }
                 appendInlineContent(id, InlinePictures.marker(piece.number))
+            }
+            is InlinePictures.Piece.Video -> {
+                val id = "c${chips.size}"
+                val words = "Video ${piece.number}"
+                chips[id] = InlineTextContent(Placeholder((words.length * 0.55 + 2.4).em, 1.45.em, PlaceholderVerticalAlign.TextCenter)) {
+                    Chip(words, Line.Film, null)
+                }
+                appendInlineContent(id, InlinePictures.videoMarker(piece.number))
             }
         }
     }

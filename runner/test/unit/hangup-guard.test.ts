@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
+import { PATIENCE_MS } from '../helpers/patience.ts';
 
 const LIB = path.join(import.meta.dirname, '..', '..', '..', 'scripts', 'remote-guard-lib.sh');
 
@@ -26,7 +27,7 @@ const alive = (pid: number) => {
   }
 };
 
-async function until(what: string, ok: () => boolean, ms = 10_000) {
+async function until(what: string, ok: () => boolean, ms = PATIENCE_MS) {
   const end = Date.now() + ms;
   while (!ok()) {
     if (Date.now() > end) assert.fail(`timed out waiting for ${what}`);
@@ -131,7 +132,7 @@ test('something forked into the group as it stops, ignoring TERM, is still kille
       process.kill(pid, 'SIGKILL');
     } catch {}
   });
-  await until('the late worker to be killed', () => !alive(pid), 15_000);
+  await until('the late worker to be killed', () => !alive(pid));
 });
 
 test('a Desk Runner run that starts after the ssh has gone never runs', async (t) => {

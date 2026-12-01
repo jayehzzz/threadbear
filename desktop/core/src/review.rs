@@ -338,6 +338,53 @@ pub fn pending_button_title(count: u64) -> String {
     format!("Review design options ({count})")
 }
 
+/// Singular and plural noun for a review's options, based on what kind of media
+/// every shot holds: `"sound"`/`"sounds"`, `"video"`/`"videos"`, `"page"`/`"pages"`,
+/// `"image"`/`"images"`, or `"option"`/`"options"` when mixed or empty.
+pub fn options_noun(review: &DesignReview) -> (&'static str, &'static str) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        Image,
+        Video,
+        Audio,
+        Page,
+    }
+    let mut seen: Option<Kind> = None;
+    for opt in &review.options {
+        for shot in opt.all_shots() {
+            let kind = if shot.audio().is_some() {
+                Kind::Audio
+            } else if shot.video().is_some() {
+                Kind::Video
+            } else if shot.page().is_some() {
+                Kind::Page
+            } else {
+                Kind::Image
+            };
+            match seen {
+                None => seen = Some(kind),
+                Some(prev) if prev == kind => {}
+                Some(_) => return ("option", "options"),
+            }
+        }
+    }
+    match seen {
+        Some(Kind::Audio) => ("sound", "sounds"),
+        Some(Kind::Video) => ("video", "videos"),
+        Some(Kind::Page) => ("page", "pages"),
+        Some(Kind::Image) => ("image", "images"),
+        None => ("option", "options"),
+    }
+}
+
+/// Count + media-aware noun for a review's options: `"8 sounds"`, `"1 video"`,
+/// `"4 images"`, `"3 options"`.
+pub fn options_count(review: &DesignReview) -> String {
+    let n = review.options.len();
+    let (singular, plural) = options_noun(review);
+    format!("{n} {}", if n == 1 { singular } else { plural })
+}
+
 /// The review a `review:` link names (an id or the start of one), from what
 /// follows the scheme (`WorkLinks.reviewId`).
 pub fn link_review_id(rest: &str) -> Option<String> {
@@ -3683,5 +3730,71 @@ mod tests {
             (short.title, short.note),
             ("é".repeat(200), Some("ü".repeat(4000)))
         );
+    }
+
+    #[test]
+    fn options_count_matches_media_kind() {
+        let make = |medias: &[Option<(&str, &str)>]| {
+            let options: Vec<_> = medias
+                .iter()
+                .enumerate()
+                .map(|(i, media)| {
+                    let mut shot = serde_json::json!({
+                        "image": { "path": "/tmp/still.png" },
+                    });
+                    if let Some((mime, path)) = media {
+                        shot["media"] = serde_json::json!({ "path": path, "mediaType": mime });
+                    }
+                    serde_json::json!({
+                        "id": format!("O{i}"),
+                        "title": format!("Option {i}"),
+                        "image": { "path": "/tmp/still.png" },
+                        "shots": [shot],
+                    })
+                })
+                .collect();
+            let raw = serde_json::json!({
+                "id": "r",
+                "title": "Test",
+                "status": "pending",
+                "revision": 1,
+                "options": options,
+            });
+            DesignReview::decode(&raw).expect("decoded review")
+        };
+        assert_eq!(
+            options_count(&make(&[
+                Some(("audio/mpeg", "/tmp/a.mp3")),
+                Some(("audio/wav", "/tmp/b.wav")),
+            ])),
+            "2 sounds"
+        );
+        assert_eq!(
+            options_count(&make(&[Some(("audio/mpeg", "/tmp/a.mp3"))])),
+            "1 sound"
+        );
+        assert_eq!(
+            options_count(&make(&[
+                Some(("video/mp4", "/tmp/a.mp4")),
+                Some(("video/quicktime", "/tmp/b.mov")),
+            ])),
+            "2 videos"
+        );
+        assert_eq!(
+            options_count(&make(&[
+                Some(("text/html", "/tmp/a.html")),
+                Some(("text/html", "/tmp/b.html")),
+            ])),
+            "2 pages"
+        );
+        assert_eq!(options_count(&make(&[None, None, None, None])), "4 images");
+        assert_eq!(
+            options_count(&make(&[
+                Some(("text/html", "/tmp/a.html")),
+                Some(("video/mp4", "/tmp/b.mp4")),
+            ])),
+            "2 options"
+        );
+        assert_eq!(options_count(&make(&[])), "0 options");
     }
 }

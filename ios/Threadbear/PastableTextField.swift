@@ -168,13 +168,15 @@ final class PastingTextView: UITextView {
         [.font: UIFont.preferredFont(forTextStyle: .body), .foregroundColor: UIColor.label]
     }
 
-    /// The words on show, each mark a chip for its photo.
+    /// The words on show, each mark a chip for its photo or video.
     func show(_ words: String, photos: [PickedPhoto]) {
         let base = baseAttributes
         let font = UIFont.preferredFont(forTextStyle: .body)
         let out = NSMutableAttributedString()
         var run = ""
         var next = 0
+        var photoNumber = 0
+        var videoNumber = 0
         for scalar in words.unicodeScalars {
             guard scalar == InlinePictures.mark else {
                 run.unicodeScalars.append(scalar)
@@ -183,8 +185,17 @@ final class PastingTextView: UITextView {
             guard next < photos.count else { continue }
             out.append(NSAttributedString(string: run, attributes: base))
             run = ""
+            let item = photos[next]
+            let number: Int
+            if item.isVideo {
+                videoNumber += 1
+                number = videoNumber
+            } else {
+                photoNumber += 1
+                number = photoNumber
+            }
             var chip = base
-            chip[.attachment] = PhotoChipAttachment(photo: photos[next], number: next + 1, font: font, traits: traitCollection)
+            chip[.attachment] = PhotoChipAttachment(photo: item, number: number, font: font, traits: traitCollection)
             out.append(NSAttributedString(string: InlinePictures.markString, attributes: chip))
             next += 1
         }
@@ -215,12 +226,20 @@ final class PastingTextView: UITextView {
 
     /// A chip whose number isn't its place any more (one before it went).
     var chipsOutOfOrder: Bool {
-        var place = 0
+        var photoPlace = 0
+        var videoPlace = 0
         var stale = false
         attributedText?.enumerateAttribute(.attachment, in: NSRange(location: 0, length: attributedText.length)) { value, _, stop in
             guard let chip = value as? PhotoChipAttachment else { return }
-            place += 1
-            if chip.number != place {
+            let expected: Int
+            if chip.isVideo {
+                videoPlace += 1
+                expected = videoPlace
+            } else {
+                photoPlace += 1
+                expected = photoPlace
+            }
+            if chip.number != expected {
                 stale = true
                 stop.pointee = true
             }
@@ -283,7 +302,7 @@ final class PastingTextView: UITextView {
             guard let chip = value as? PhotoChipAttachment else { return }
             any = true
             out += InlinePictures.words(ns.substring(with: NSRange(location: last, length: run.location - last)))
-            out += InlinePictures.marker(chip.number)
+            out += chip.isVideo ? InlinePictures.videoMarker(chip.number) : InlinePictures.marker(chip.number)
             last = NSMaxRange(run)
         }
         out += InlinePictures.words(ns.substring(from: last))

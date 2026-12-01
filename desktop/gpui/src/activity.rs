@@ -514,7 +514,9 @@ fn write_lines(folder: PathBuf, lines: mpsc::Receiver<Write>) {
                 }
                 if f.metadata().map_or(0, |m| m.len()) > rules::MAX_DAY_BYTES {
                     full = true;
-                    eprintln!(
+                    use std::io::Write as _;
+                    let _ = writeln!(
+                        std::io::stderr(),
                         "threadbear: {name} is past {} MB; nothing more is kept today",
                         rules::MAX_DAY_BYTES / 1_048_576
                     );
@@ -522,7 +524,10 @@ fn write_lines(folder: PathBuf, lines: mpsc::Receiver<Write>) {
                 }
                 use std::io::Write as _;
                 if let Err(e) = f.write_all(format!("{line}\n").as_bytes()) {
-                    eprintln!("threadbear: couldn't write the activity log: {e}");
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "threadbear: couldn't write the activity log: {e}"
+                    );
                 }
             }
             Write::Flush(done) => {
@@ -536,7 +541,12 @@ fn open(folder: &Path, name: &str) -> Option<std::fs::File> {
     // The folder 0700 and each day's file 0600 from the start, through the
     // one place files are made (core's private_file.rs).
     if let Err(e) = threadbear_core::private_file::dir(folder) {
-        eprintln!("threadbear: couldn't make {}: {e}", folder.display());
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "threadbear: couldn't make {}: {e}",
+            folder.display()
+        );
         return None;
     }
     // Time Machine leaves it out; it's only for working on the app.
@@ -553,7 +563,8 @@ fn open(folder: &Path, name: &str) -> Option<std::fs::File> {
     match threadbear_core::private_file::append(&folder.join(name)) {
         Ok(f) => Some(f),
         Err(e) => {
-            eprintln!("threadbear: couldn't open {name}: {e}");
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "threadbear: couldn't open {name}: {e}");
             None
         }
     }

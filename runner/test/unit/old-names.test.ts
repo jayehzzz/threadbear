@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { adoptOldNames, loadConfig } from '../../src/config.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 test('THREADBARE_* (the names from before the rename) stand in for THREADBEAR_*, never over them', () => {
   const env: NodeJS.ProcessEnv = { THREADBARE_HOME: '/old', THREADBARE_THREAD_ID: 't1', THREADBEAR_THREAD_ID: 't2', OTHER: 'x' };

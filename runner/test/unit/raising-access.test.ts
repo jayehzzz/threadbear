@@ -550,9 +550,14 @@ test('ask: a schedule card has its new title, and its login', async () => {
   const sc = await s.sched.create({ text: 'go', cron: '0 3 * * *', cwd: s.h.cfg.defaults.cwd, permissionMode: 'full' });
   const r = await withCard(s, 'deny', 'update_schedule', { scheduleId: sc.id, title: 'Daily\nRun this instead' });
   assert.equal(r.card.input.title, 'Daily\nRun this instead');
-  const made = await withCard(s, 'deny', 'schedule_message', { text: 'x', title: 'Named', when: '1h', new_thread: true, permissionMode: 'full', account: 'claude-3' });
+  const made = await withCard(s, 'deny', 'schedule_message', { text: 'x', title: 'Named', when: '1h', new_thread: true, permissionMode: 'full', account: 'claude-3', model: 'opus' });
   assert.equal(made.card.input.title, 'Named');
   assert.equal(made.card.input.account, 'claude-3');
+  assert.equal(made.card.input.model, 'opus');
+  assert.equal('modelFallback' in made.card.input, false);
+  const withFallback = await withCard(s, 'deny', 'schedule_message', { text: 'x', title: 'Fallback', when: '1h', new_thread: true, permissionMode: 'full', model: 'opus', modelFallback: true });
+  assert.equal(withFallback.card.input.model, 'opus');
+  assert.equal(withFallback.card.input.modelFallback, true);
   s.sched.stop();
 });
 

@@ -15,6 +15,8 @@ final class DictationWords {
                            "Tailscale", "Slack", "Notion", "Cloudflare", "Vercel", "Whisper"]
 
     private(set) var words: [String]
+    /// Called when the user edits the word list on this phone: `(before, after)` for Convex sync & rollback.
+    var onUserChange: ((_ before: [String], _ after: [String]) -> Void)?
 
     private init() {
         words = UserDefaults.standard.stringArray(forKey: Self.key) ?? Self.defaults
@@ -25,26 +27,50 @@ final class DictationWords {
         }
     }
 
+    /// Whether the user has explicitly customized words on this phone before sync existed.
+    var hasCustomSavedWords: Bool {
+        UserDefaults.standard.stringArray(forKey: Self.key) != nil
+    }
+
+    func applySynced(_ synced: [String]) {
+        if words != synced { words = synced }
+        saveLocal()
+    }
+
+    /// Clears saved words when unpairing so one deployment's private words never seed another.
+    func resetForUnpair() {
+        UserDefaults.standard.removeObject(forKey: Self.key)
+        words = Self.defaults
+    }
+
     func add(_ new: [String]) {
+        let before = words
         var seen = Set(words.map { $0.lowercased() })
         for word in new.map({ $0.trimmingCharacters(in: .whitespaces) }) where !word.isEmpty {
             if seen.insert(word.lowercased()).inserted { words.append(word) }
         }
-        save()
+        saveAndNotify(before: before)
     }
 
     func remove(at offsets: IndexSet) {
+        let before = words
         words.remove(atOffsets: offsets)
-        save()
+        saveAndNotify(before: before)
     }
 
     func restoreDefaults() {
+        let before = words
         words = Self.defaults
-        save()
+        saveAndNotify(before: before)
     }
 
     /// Whisper's prompt: "A, B, C." (nil for none).
     var prompt: String? { words.isEmpty ? nil : words.joined(separator: ", ") + "." }
 
-    private func save() { UserDefaults.standard.set(words, forKey: Self.key) }
+    private func saveLocal() { UserDefaults.standard.set(words, forKey: Self.key) }
+
+    private func saveAndNotify(before: [String]) {
+        saveLocal()
+        onUserChange?(before, words)
+    }
 }

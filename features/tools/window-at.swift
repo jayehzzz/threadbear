@@ -43,7 +43,12 @@ func windowAt(_ windows: [[String: Any]], point: CGPoint, displays: [CGRect], do
         guard isDock || isBetterDisplay, let bounds = frame(w) else { return false }
         // Moving the pointer to an edge can reveal an auto-hidden Dock
         // after this preflight. Never allow that through the exception.
-        return displays.contains(bounds) && bounds.insetBy(dx: 24, dy: 24).contains(point)
+        if isDock { return displays.contains(bounds) && bounds.insetBy(dx: 24, dy: 24).contains(point) }
+        // BetterDisplay leaves overlays sized for a display's old mode after
+        // it changes (1600x1000 ones on a 1920x1080 screen, 1 Dec), so one
+        // need only lie within a display, the point well in from both edges.
+        guard let display = displays.first(where: { $0.contains(bounds) }) else { return false }
+        return display.insetBy(dx: 24, dy: 24).contains(point) && bounds.insetBy(dx: 24, dy: 24).contains(point)
     }
     let overlays = covering.prefix(while: passThrough)
     guard !overlays.isEmpty,

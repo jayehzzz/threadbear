@@ -330,14 +330,7 @@ mod tests {
         assert_eq!(s.saved, Saved::default(), "no file yet");
         s.set_zoom_percent(125);
         s.set_inbox_order(InboxOrder::Newest);
-        s.set_section_order(&[
-            "starred",
-            "running",
-            "inbox",
-            "coordinators",
-            "hibernating",
-            "archived",
-        ]);
+        s.set_section_order(&["starred", "running", "inbox", "hibernating", "archived"]);
         s.saved.collapsed_sections = Some(vec!["inbox".into()]);
         s.saved.window_frame = Some(WindowFrame {
             x: 10.,
@@ -351,14 +344,7 @@ mod tests {
         assert_eq!(read.inbox_order(), InboxOrder::Newest);
         assert_eq!(
             read.section_order(),
-            vec![
-                "starred",
-                "running",
-                "inbox",
-                "coordinators",
-                "hibernating",
-                "archived",
-            ]
+            vec!["starred", "running", "inbox", "hibernating", "archived",]
         );
         assert_eq!(
             read.saved.collapsed_sections,

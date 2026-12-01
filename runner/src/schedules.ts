@@ -29,6 +29,7 @@ import { CronError, checkZone, describeAt, describeCron, localZone, nextRun, nex
 import { cutSafely, firstLineSafely } from './safe-cut.ts';
 import { CEILING_REFUSED, ceilingMode, lowerMode } from './runner/ceiling.ts';
 import { raises } from './threadbear-mcp.ts';
+import { scheduleAuthority, storedScheduleAuthority } from './schedule-authority.ts';
 
 // What a check printed, carried by a run: kept (when it was kept) and the
 // command, so a sent run drops that command's kept file.
@@ -76,8 +77,8 @@ class HeldLocal extends Error {
 export type ScheduleBackend = {
   // The whole table now and whenever it changes. Returns the unsubscribe.
   subscribe(onRows: (rows: StoredSchedule[]) => void, onError: (e: Error) => void): () => void;
-  save(s: StoredSchedule): Promise<void>;
-  remove(scheduleId: string): Promise<void>;
+  save(s: StoredSchedule, expectedAuthority?: string): Promise<void>;
+  remove(scheduleId: string, expectedAuthority?: string): Promise<void>;
   // This runner's schedules.json, moved up once. `held`: ones a runner key
   // couldn't bring up (convex/sync.ts adoptSchedules), when nothing moved.
   adopt(rows: StoredSchedule[]): Promise<void | { held?: { id: string; why: string }[] }>;
@@ -94,7 +95,7 @@ export type ScheduleBackend = {
     finishedAt?: string;
     request?: string;
   }): Promise<void>;
-  requestRun(scheduleId: string, at: string): Promise<boolean>;
+  requestRun(scheduleId: string, at: string, authority: string, by: PermissionMode): Promise<boolean>;
   runners(): Promise<BackendRunner[]>;
 };
 
@@ -125,7 +126,7 @@ const ONLINE_MS = 3 * 60_000;
 // offered in runners.list: an old install, or a test's.
 const FORGET_MS = 30 * 86_400_000;
 
-export type ScheduleRunner = Pick<Runner, 'createAfterModelProbe' | 'send' | 'sendScheduled' | 'dropScheduled' | 'get' | 'list' | 'hello' | 'onNotification' | 'publish' | 'patchTrust'> & Partial<Pick<Runner, 'accessOf' | 'scheduleHeld'>> & { cfg?: Pick<Runner['cfg'], 'defaults'> };
+export type ScheduleRunner = Pick<Runner, 'createAfterModelProbe' | 'send' | 'sendScheduled' | 'dropScheduled' | 'dropDeferredSchedule' | 'activeScheduledThread' | 'get' | 'list' | 'hello' | 'onNotification' | 'publish' | 'patchTrust'> & Partial<Pick<Runner, 'accessOf' | 'scheduleHeld'>> & { cfg?: Pick<Runner['cfg'], 'defaults'> };
 
 export type CreateScheduleParams = {
   // A card's approval of `check` (patch-trust.ts, approveCheck). Not from a client.
@@ -142,6 +143,7 @@ export type CreateScheduleParams = {
   // With poolId: the kind of login in a pool of several kinds.
   provider?: Provider;
   model?: string;
+  modelFallback?: boolean;
   effort?: EffortLevel;
   permissionMode?: PermissionMode;
   // Each new thread starts starred. Only without threadId.
@@ -168,6 +170,7 @@ export type UpdateScheduleParams = {
   // carrying a check to a new folder, whose card showed this one). Not
   // from a client.
   ifCheck?: string;
+  expectedAuthority?: string;
   title?: string;
   text?: string;
   at?: string;
@@ -182,6 +185,7 @@ export type UpdateScheduleParams = {
   // it, so it never sends a model to a login of another kind.
   provider?: Provider | null;
   model?: string | null;
+  modelFallback?: boolean;
   effort?: EffortLevel | null;
   permissionMode?: PermissionMode;
   starThreads?: boolean;
@@ -198,6 +202,10 @@ export type UpdateScheduleParams = {
   // RPC gate and the schedule tools say so; over RPC, ceiling left out
   // would otherwise be Mike's).
   keepCeiling?: boolean;
+  // The thread changing it (the RPC gate and update_schedule say which;
+  // left out, Mike): one that changes what its runs are told, where or
+  // when becomes one of its authors ("authors" in Scheduler).
+  by?: string;
 };
 
 // The Mac sleeps and timers stop with it, so check often rather than
@@ -207,7 +215,6 @@ const TICK_MS = 30_000;
 const KEEP_FINISHED_MS = 7 * 86_400_000;
 // How soon a save that failed is tried again.
 export const SAVE_RETRY_MS = 5000;
-const BUSY = new Set(['starting', 'running', 'waiting']);
 
 export class Scheduler {
   private runner: ScheduleRunner;
@@ -218,6 +225,9 @@ export class Scheduler {
   private items = new Map<string, ScheduleRecord>();
   // Checks under way in this process, with where they run (localChecks).
   private runningChecks = new Map<string, { command: string; cwd: string }>();
+  // Thread folders snapshotted on stop(), so localChecks() keeps guarding
+  // thread-bound checks after a handover drops idle threads and peers.
+  private stoppedFolders = new Map<string, string>();
   private timer?: TimerHandle;
   private saveRetry?: TimerHandle;
   private saveFailed = false;
@@ -335,6 +345,7 @@ export class Scheduler {
     this.savedModeElsewhere = deps.savedModeElsewhere;
     this.dropElsewhere = deps.dropElsewhere;
     this.ceilingsFile = path.join(deps.home, 'schedule-ceilings.json');
+    this.authorsFile = path.join(deps.home, 'schedule-authors.json');
     this.moving = deps.moving ?? (() => undefined);
     this.file = path.join(deps.home, 'schedules.json');
     this.runsDir = path.join(deps.home, 'schedule-runs');
@@ -421,6 +432,82 @@ export class Scheduler {
     if (!(scheduleId in all)) return;
     delete all[scheduleId];
     this.writeCeilings();
+  }
+
+  // ------------------------------------------------------------- authors
+  //
+  // Threads that changed what a schedule's runs are told (its words, title
+  // or check) or where and when they run, after it was made: the threads it
+  // starts answer for them as for its maker (memory-vault.ts threadTaint),
+  // so a thread started from outside can't put its words in Mike's schedule
+  // and have them arrive clean. Kept on this Mac beside schedules.json, as
+  // ceilings are, never in the backend's row, whose snapshots replace the
+  // record (onRows); bound to the schedule's id and creation time, and
+  // never dropped for a later author. A schedule changed here that runs on
+  // another runner doesn't carry them there (memoryVault.md, "Limits").
+  private readonly authorsFile: string;
+  private authors?: Record<string, { createdAt: string; by: string[] }>;
+  private authorsMtime?: number;
+  private readAuthors(): Record<string, { createdAt: string; by: string[] }> {
+    let mtime: number | undefined;
+    try {
+      mtime = fs.statSync(this.authorsFile).mtimeMs;
+    } catch {
+      mtime = undefined;
+    }
+    if (this.authors && mtime === this.authorsMtime) return this.authors;
+    this.authorsMtime = mtime;
+    const out: Record<string, { createdAt: string; by: string[] }> = {};
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.authorsFile, 'utf8')) as unknown;
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        for (const [id, v] of Object.entries(raw as Record<string, unknown>)) {
+          const e = v as { createdAt?: unknown; by?: unknown } | null;
+          if (e && typeof e.createdAt === 'string' && Array.isArray(e.by)) out[id] = { createdAt: e.createdAt, by: e.by.filter((x): x is string => typeof x === 'string') };
+        }
+      }
+    } catch {
+      // None yet.
+    }
+    this.authors = out;
+    return out;
+  }
+
+  private addAuthor(rec: ScheduleRecord, by: string): void {
+    const all = this.readAuthors();
+    const had = this.authorsOf(rec);
+    if (had.includes(by)) return;
+    all[rec.id] = { createdAt: rec.createdAt, by: [...had, by] };
+    try {
+      atomicWriteFileSync(this.authorsFile, JSON.stringify(all));
+      this.authorsMtime = fs.statSync(this.authorsFile).mtimeMs;
+    } catch (e) {
+      // Kept in memory meanwhile.
+      this.log.warn("couldn't save schedule-authors.json", { error: String((e as Error)?.message ?? e) });
+    }
+  }
+
+  private authorsOf(rec: ScheduleRecord): string[] {
+    const kept = this.readAuthors()[rec.id];
+    return kept && kept.createdAt === rec.createdAt ? kept.by : [];
+  }
+
+  /** The threads that changed a schedule after it was made (above), for its runs' startedBy. */
+  editedBy(scheduleId: string): string[] {
+    const rec = this.items.get(scheduleId);
+    return rec ? [...this.authorsOf(rec)] : [];
+  }
+
+  private dropAuthors(scheduleId: string): void {
+    const all = this.readAuthors();
+    if (!(scheduleId in all)) return;
+    delete all[scheduleId];
+    try {
+      atomicWriteFileSync(this.authorsFile, JSON.stringify(all));
+      this.authorsMtime = fs.statSync(this.authorsFile).mtimeMs;
+    } catch {
+      // Bound to the creation time, so a stale entry never applies to another.
+    }
   }
 
   // A schedule's ceiling by id, for a reminder queued before ceilings
@@ -586,6 +673,14 @@ export class Scheduler {
   }
 
   stop(): void {
+    // Snapshot thread folders before handover drops idle threads and peers
+    // (main.ts calls stop() before peers.close() and beginDrain()), so
+    // localChecks() keeps guarding their checks for kept threads while draining.
+    for (const rec of this.items.values()) {
+      if (!rec.threadId || !this.mine(rec)) continue;
+      const cwd = this.checkFolder(rec);
+      if (cwd) this.stoppedFolders.set(rec.threadId, cwd);
+    }
     this.stopped = true;
     this.timer?.cancel();
     this.saveRetry?.cancel();
@@ -795,11 +890,11 @@ export class Scheduler {
 
   // Writes a made or changed schedule: to the backend, which answers once
   // it has it, or straight into the file.
-  private async put(rec: ScheduleRecord): Promise<void> {
+  private async put(rec: ScheduleRecord, expectedAuthority?: string): Promise<void> {
     if (this.mode === 'backend') {
       const b = this.mustHaveBackend();
       try {
-        await b.save(this.stored({ ...rec, runnerId: rec.runnerId ?? this.self.id }));
+        await b.save(this.stored({ ...rec, runnerId: rec.runnerId ?? this.self.id }), expectedAuthority);
       } catch (e) {
         throw new RpcError(ErrorCode.other, `Couldn't save the schedule to the backend: ${(e as Error).message ?? e}`);
       }
@@ -922,6 +1017,7 @@ export class Scheduler {
     const away = runnerId !== this.self.id;
     if (p.accountId && p.poolId) throw bad('Give accountId or poolId, not both: a pool picks the login.');
     if (p.provider && !p.poolId) throw bad('provider is for a schedule with a poolId: a login has its own.');
+    if (p.modelFallback && (p.threadId || !p.poolId || !p.model?.trim())) throw bad('modelFallback needs a named pool and model on a new-thread schedule.');
     if (away && p.threadId) throw bad("A schedule that sends to a thread runs on that thread's runner; leave runnerId out.");
     if (p.threadId && p.starThreads) throw bad("starThreads is for a schedule that starts a new thread each time; star the thread itself instead.");
     const now = this.iso();
@@ -962,6 +1058,7 @@ export class Scheduler {
       if (p.permissionMode) rec.permissionMode = p.permissionMode;
       if (p.starThreads) rec.starThreads = true;
     }
+    if (p.modelFallback) rec.modelFallback = true;
     if (p.check?.trim()) rec.check = checkedCheck(p.check);
     if (p.checkTimeoutSecs !== undefined) rec.checkTimeoutSecs = checkedTimeout(p.checkTimeoutSecs);
     if (p.createdBy) rec.createdBy = p.createdBy;
@@ -992,14 +1089,23 @@ export class Scheduler {
 
   update(p: UpdateScheduleParams): Promise<Schedule> {
     if (this.refuse) return Promise.reject(new RpcError(ErrorCode.badParams, this.refuse));
-    const run = this.updating.then(() => this.updateNow(p));
+    return this.serialize(() => this.updateNow(p));
+  }
+
+  private serialize<T>(operation: () => Promise<T>): Promise<T> {
+    const run = this.updating.then(operation);
     this.updating = run.catch(() => undefined);
     return run;
+  }
+
+  private checkAuthority(rec: ScheduleRecord, expected?: string): void {
+    if (expected !== undefined && scheduleAuthority(this.view(rec), rec.threadId ? this.accessNow(rec.threadId) : undefined) !== expected) throw bad("The schedule changed while this request waited, so nothing changed. Read it again and retry.");
   }
 
   private async updateNow(p: UpdateScheduleParams): Promise<Schedule> {
     // A copy, so a write the backend turns down changes nothing here.
     const rec: ScheduleRecord = structuredClone(this.mustGet(p.scheduleId));
+    this.checkAuthority(rec, p.expectedAuthority);
     // The bundle has it as it was: a change now wouldn't go with it.
     if (rec.threadId && this.mine(rec)) this.refusePacked(rec.threadId);
     if (p.ifCheck !== undefined && rec.check !== p.ifCheck) throw bad("The schedule's check changed while the approval card was up, so nothing changed. Look at it again and ask again.");
@@ -1070,17 +1176,25 @@ export class Scheduler {
         if (p.provider) throw bad('provider is for a schedule with a poolId: a login has its own.');
         delete rec.provider;
       }
+      if (p.modelFallback && (!rec.poolId || !rec.model?.trim())) throw bad('modelFallback needs a named pool and model on a new-thread schedule.');
+      if (p.modelFallback === true) rec.modelFallback = true;
+      else if (p.modelFallback === false || !rec.poolId || !rec.model?.trim()) delete rec.modelFallback;
       if (p.effort !== undefined) setOrDelete(rec, 'effort', p.effort);
       if (p.permissionMode !== undefined) rec.permissionMode = p.permissionMode;
       if (p.starThreads === true) rec.starThreads = true;
       else if (p.starThreads === false) delete rec.starThreads;
     } else if (p.starThreads) {
       throw bad("starThreads is for a schedule that starts a new thread each time; star the thread itself instead.");
-    } else if ([p.cwd, p.accountId, p.poolId, p.provider, p.model, p.effort, p.permissionMode].some((x) => x !== undefined)) {
+    } else if ([p.cwd, p.accountId, p.poolId, p.provider, p.model, p.modelFallback, p.effort, p.permissionMode].some((x) => x !== undefined)) {
       throw bad("This schedule sends to a thread, so it has no folder, account or model of its own; change the thread's.");
     }
     rec.updatedAt = this.iso();
     if (replan) this.plan(rec);
+    // A thread that changes what its runs are told (a check's output goes
+    // into each run's message too), where or when is an author of them, as
+    // its maker is ("authors" above).
+    const authored = [p.text, p.title, p.check, p.at, p.cron, p.cwd, p.timezone].some((x) => x !== undefined);
+    if (p.by && authored && p.by !== rec.createdBy) this.addAuthor(rec, p.by);
     // New words, or resuming it, are the changer's: Mike's lift its ceiling,
     // a thread's lower it to its own if that's less ("Ceilings").
     const was = this.items.get(rec.id);
@@ -1098,23 +1212,26 @@ export class Scheduler {
     // A lowered one before the save, a lifted one after it: a run in
     // between goes by the lower.
     if (ceiling !== undefined && raises(this.ceilingOf(rec), ceiling)) this.setCeiling(rec, ceiling);
-    await this.put(rec);
+    await this.put(rec, p.expectedAuthority);
     if (ceiling !== undefined && ceiling !== this.ceilingOf(rec)) this.setCeiling(rec, ceiling);
     this.tick();
     return this.view(rec);
   }
 
-  async delete(scheduleId: string): Promise<Record<string, never>> {
-    this.refused();
-    const rec = this.mustGet(scheduleId);
-    if (rec.threadId && this.mine(rec)) this.refusePacked(rec.threadId);
-    return this.deleteRecord(rec);
+  delete(scheduleId: string, expectedAuthority?: string): Promise<Record<string, never>> {
+    return this.serialize(async () => {
+      this.refused();
+      const rec = this.mustGet(scheduleId);
+      this.checkAuthority(rec, expectedAuthority);
+      if (rec.threadId && this.mine(rec)) this.refusePacked(rec.threadId);
+      return this.deleteRecord(rec, expectedAuthority);
+    });
   }
 
-  private async deleteRecord(rec: ScheduleRecord): Promise<Record<string, never>> {
+  private async deleteRecord(rec: ScheduleRecord, expectedAuthority?: string): Promise<Record<string, never>> {
     if (this.mode === 'backend') {
       try {
-        await this.mustHaveBackend().remove(rec.id);
+        await this.mustHaveBackend().remove(rec.id, expectedAuthority);
       } catch (e) {
         if (e instanceof RpcError) throw e;
         throw new RpcError(ErrorCode.other, `Couldn't delete the schedule from the backend: ${(e as Error).message ?? e}`);
@@ -1123,6 +1240,7 @@ export class Scheduler {
     this.items.delete(rec.id);
     this.dropKept(rec.id);
     this.dropCeiling(rec.id);
+    this.dropAuthors(rec.id);
     this.deleted.add(rec.id);
     this.dropQueued(rec);
     this.changed();
@@ -1137,7 +1255,10 @@ export class Scheduler {
   // with it, rather than arriving after delete_schedule said Deleted.
   private dropQueued(rec: ScheduleRecord): void {
     const threadId = rec.threadId;
-    if (!threadId) return;
+    if (!threadId) {
+      this.runner.dropDeferredSchedule(rec.id);
+      return;
+    }
     const failed = (e: unknown) => this.log.warn("could not drop a deleted schedule's queued messages", { scheduleId: rec.id, threadId, error: String(e) });
     if (this.elsewhere(threadId)) {
       void this.dropElsewhere?.(threadId, rec.id).catch(failed);
@@ -1156,24 +1277,28 @@ export class Scheduler {
   // the words as theirs, so this run goes by the higher of that and the
   // schedule's own. Left out, Mike (full), as from the app or tb; the RPC
   // gate says a thread's own.
-  async runNow(scheduleId: string, by: PermissionMode = 'full'): Promise<{ schedule: Schedule; threadId?: string; turnId?: string; queued?: boolean }> {
+  async runNow(scheduleId: string, by: PermissionMode = 'full', expectedAuthority?: string): Promise<{ schedule: Schedule; threadId?: string; turnId?: string; queued?: boolean }> {
     this.refused();
     if (this.runningNow.has(scheduleId)) throw new RpcError(ErrorCode.busy, 'This schedule is already being run; try again in a moment.');
     this.runningNow.add(scheduleId);
     try {
-      return await this.runNowOnce(scheduleId, by);
+      const started = await this.serialize(async () => {
+        this.checkAuthority(this.mustGet(scheduleId), expectedAuthority);
+        return { run: this.runNowOnce(scheduleId, by, expectedAuthority) };
+      });
+      return await started.run;
     } finally {
       this.runningNow.delete(scheduleId);
     }
   }
 
-  private async runNowOnce(scheduleId: string, by: PermissionMode): Promise<{ schedule: Schedule; threadId?: string; turnId?: string; queued?: boolean }> {
+  private async runNowOnce(scheduleId: string, by: PermissionMode, expectedAuthority?: string): Promise<{ schedule: Schedule; threadId?: string; turnId?: string; queued?: boolean }> {
     const rec = this.mustGet(scheduleId);
     if (this.mine(rec) && this.frozenForMove(rec.threadId)) throw new RpcError(ErrorCode.busy, 'That thread is moving to another runner; this runs once the move is done.');
     if (!this.mine(rec)) {
       const at = this.iso();
       const ok = await this.mustHaveBackend()
-        .requestRun(rec.id, at)
+        .requestRun(rec.id, at, expectedAuthority ?? scheduleAuthority(this.view(rec)), by)
         .catch((e) => {
           throw new RpcError(ErrorCode.other, `Couldn't ask its runner to run it: ${(e as Error).message ?? e}`);
         });
@@ -1282,7 +1407,7 @@ export class Scheduler {
         rec.lastRun = { ...run.lastRun };
         if (run.sent) rec.runs += 1;
       }
-      if (run.request !== undefined && rec.runRequestedAt === run.request) delete rec.runRequestedAt;
+      if (run.request !== undefined && rec.runRequestedAt === run.request) { delete rec.runRequestedAt; delete rec.runRequestedAuthority; delete rec.runRequestedBy; }
       // As scheduleRan does: a change since worked out its own next time.
       if (rec.updatedAt === run.expectUpdatedAt) {
         if (run.nextRunAt) rec.nextRunAt = run.nextRunAt;
@@ -1565,7 +1690,7 @@ export class Scheduler {
         if (sending.check !== checkedAs.command || (sending.check && this.checkFolder(sending) !== checkedAs.folder)) {
           // What it printed was for that command in that folder: the next
           // try checks afresh rather than carry it.
-          if (sending.check === checkedAs.command) this.dropKept(rec.id);
+          if (!(checked && 'preSkipped' in checked) && sending.check === checkedAs.command) this.dropKept(rec.id);
           await this.release(backend, rec.id);
           continue;
         }
@@ -1617,6 +1742,8 @@ export class Scheduler {
   // A schedules.run another runner asked for: sent as if run here.
   private async runRequested(backend: ScheduleBackend, row: ScheduleRecord): Promise<void> {
     const request = row.runRequestedAt!;
+    // An old backend cannot bind this request: leave it for an explicit rerun.
+    if (!row.runRequestedAuthority || !row.runRequestedBy) return;
     if (this.ranElsewhere(row.id, (r) => r.request === request)) return;
     const claimed = await backend.claim(row.id, 'request', request).catch(() => false);
     if (!claimed || this.stopped) return;
@@ -1636,7 +1763,18 @@ export class Scheduler {
     let res: Awaited<ReturnType<Scheduler['send']>>;
     try {
       this.notMidCheck(rec);
-      res = await this.send(rec, true, this.keptFor(rec), `request:${request}`);
+      const binding = rec.runRequestedAuthority;
+      const by = rec.runRequestedBy;
+      const will = rec.threadId ? this.accessNow(rec.threadId) : rec.permissionMode ?? this.runner.cfg?.defaults?.permissionMode ?? 'full';
+      if (!binding || !by || crypto.createHash('sha256').update(storedScheduleAuthority(rec)).digest('hex') !== binding || (by !== 'full' && (Boolean(rec.check) || raises(will ?? 'full', by)))) {
+        rec.lastRun = { at: this.iso(), outcome: 'skipped', note: 'The schedule or its execution authority changed before this request arrived. Read it and run it again.' };
+        delete rec.runRequestedAt;
+        delete rec.runRequestedAuthority;
+        delete rec.runRequestedBy;
+        await this.recordRun(rec, false, request);
+        return;
+      }
+      res = await this.send(rec, true, this.keptFor(rec), `request:${request}`, by);
     } catch (e) {
       // Busy (a restart, or its thread finishing on the old runner): leave
       // the request for the next look.
@@ -1649,6 +1787,8 @@ export class Scheduler {
     const slot = res.outcome === 'sent' && rec.at ? rec.nextRunAt : undefined;
     if (res.outcome === 'sent' && rec.at) this.finish(rec);
     delete rec.runRequestedAt;
+    delete rec.runRequestedAuthority;
+    delete rec.runRequestedBy;
     await this.recordRun(rec, res.outcome === 'sent', request, slot);
   }
 
@@ -1689,9 +1829,13 @@ export class Scheduler {
   // Its check, when it has one and checks are on (schedule-check.ts):
   // undefined to run as usual.
   // 'later': not now, leave it due (its check is running in another runner
-  // process, or the check was changed while it ran).
-  private async checked(rec: ScheduleRecord): Promise<{ skip: string } | Carried | 'later' | undefined> {
+  // process, the check was changed while it ran, or send() would retry).
+  // { preSkipped: true }: send() is already guaranteed to skip this due run,
+  // so don't run the check or stash stale output into keptCheckFile.
+  private async checked(rec: ScheduleRecord): Promise<{ skip: string } | Carried | { preSkipped: true } | 'later' | undefined> {
     if (!rec.check) return undefined;
+    const pre = this.skipReason(rec, false);
+    if (pre) return pre.outcome === 'retry' ? 'later' : { preSkipped: true };
     const cwd = this.checkFolder(rec);
     // A handover can briefly have neither a local thread nor its peer's
     // summary. Wait for its real folder rather than run or approve in home.
@@ -1766,9 +1910,11 @@ export class Scheduler {
   private checkFolder(rec: ScheduleRecord): string | undefined {
     if (rec.threadId) {
       try {
-        return this.runner.get(rec.threadId).cwd;
+        const cwd = this.runner.get(rec.threadId).cwd;
+        if (this.stopped) this.stoppedFolders.set(rec.threadId, cwd);
+        return cwd;
       } catch {
-        return this.folderElsewhere?.(rec.threadId);
+        return this.folderElsewhere?.(rec.threadId) ?? (this.stopped ? this.stoppedFolders.get(rec.threadId) : undefined);
       }
     }
     return rec.cwd ? path.resolve(expandHome(rec.cwd)) : this.home;
@@ -1844,8 +1990,51 @@ export class Scheduler {
     }
   }
 
+  // Whether a run is already known not to send (retry or skip), checked
+  // before running a schedule's check (so a skipped run never runs the check
+  // or stashes stale output in keptCheckFile) and again in send() (for
+  // schedules without a check, manual runs' ceilings, and anything that
+  // changed while a check ran or a backend claim was confirmed).
+  private skipReason(
+    rec: ScheduleRecord,
+    manual: boolean,
+    ceiling?: PermissionMode,
+  ):
+    | { outcome: 'retry'; manualError?: string }
+    | { outcome: 'skipped'; threadId: string; note: string; ceiling?: boolean }
+    | undefined {
+    if (rec.threadId) {
+      const cap = ceiling ?? this.ceilingOf(rec);
+      // On a draining runner that doesn't say what it has (busy there, or
+      // not listed yet): tried again, as that runner would refuse a busy
+      // thread anyway, rather than held on a guess.
+      if (cap !== 'full' && this.elsewhere(rec.threadId) && this.accessElsewhere?.(rec.threadId) === undefined) {
+        return { outcome: 'retry', manualError: 'That thread is busy on the old runner; try again in a moment.' };
+      }
+      if (raises(this.accessNow(rec.threadId), cap)) {
+        return {
+          outcome: 'skipped',
+          threadId: rec.threadId,
+          note: `Paused, not sent: its thread has more access now than the thread that set this up had. Read it, and resume it (or run it now) if it's still wanted.`,
+          ceiling: true,
+        };
+      }
+      if (!manual && (this.sending.has(rec.id) || (this.elsewhere(rec.threadId) && !this.sendElsewhere))) {
+        return { outcome: 'retry' };
+      }
+      return undefined;
+    }
+    if (manual) return undefined;
+    // Don't pile up new threads behind one that's still going.
+    const busyThread = rec.cron ? this.runner.activeScheduledThread(rec.id) : undefined;
+    if (busyThread) return { outcome: 'skipped', threadId: busyThread, note: 'The thread from the last run was still going.' };
+    const out = this.signedOutAgain(rec);
+    if (out) return { outcome: 'skipped', threadId: out.threadId, note: out.note };
+    return undefined;
+  }
+
   // `by`: Run now's presser (runNow).
-  private async send(rec: ScheduleRecord, manual: boolean, checked?: { skip: string } | Carried, requestedRun?: string, by?: PermissionMode): Promise<{ outcome: 'sent' | 'skipped' | 'failed' | 'retry'; threadId?: string; turnId?: string; note?: string }> {
+  private async send(rec: ScheduleRecord, manual: boolean, checked?: { skip: string } | Carried | { preSkipped: true }, requestedRun?: string, by?: PermissionMode): Promise<{ outcome: 'sent' | 'skipped' | 'failed' | 'retry'; threadId?: string; turnId?: string; note?: string }> {
     // Run now consumes an unfinished one-off's due slot too. A cron's
     // explicit runs have their own identity and leave the next slot alone.
     const run = rec.at && !rec.finishedAt ? `due:${rec.at}#${rec.runs}` : requestedRun ?? (manual ? `manual:${crypto.randomUUID()}` : `due:${rec.nextRunAt}`);
@@ -1880,20 +2069,21 @@ export class Scheduler {
     }
     // Its thread raised above what set it up ("Ceilings"): not sent, and a
     // repeating one paused until Mike resumes it.
-    const ceiling = rec.threadId ? (by && raises(by, this.ceilingOf(rec)) ? by : this.ceilingOf(rec)) : undefined;
-    // On a draining runner that doesn't say what it has (busy there, or
-    // not listed yet): tried again, as that runner would refuse a busy
-    // thread anyway, rather than held on a guess.
-    if (rec.threadId && ceiling && ceiling !== 'full' && this.elsewhere(rec.threadId) && this.accessElsewhere?.(rec.threadId) === undefined) {
-      if (manual) throw new RpcError(ErrorCode.busy, 'That thread is busy on the old runner; try again in a moment.');
-      return { outcome: 'retry' };
+    const ceiling = rec.threadId ? by ?? this.ceilingOf(rec) : undefined;
+    const skip = this.skipReason(rec, manual, ceiling);
+    if (skip) {
+      if (skip.outcome === 'retry') {
+        if (manual) throw new RpcError(ErrorCode.busy, skip.manualError ?? 'This scheduled message is being sent.');
+        return { outcome: 'retry' };
+      }
+      record('skipped', skip.threadId, skip.note);
+      if (skip.ceiling) this.heldForCeiling(rec, skip.note);
+      return { outcome: 'skipped', note: skip.note };
     }
-    if (rec.threadId && ceiling && raises(this.accessNow(rec.threadId), ceiling)) {
-      const note = `Paused, not sent: its thread has more access now than the thread that set this up had. Read it, and resume it (or run it now) if it's still wanted.`;
-      record('skipped', rec.threadId, note);
-      this.heldForCeiling(rec, note);
-      return { outcome: 'skipped', note };
-    }
+    // The check was skipped because a pre-check skip held, but that cleared
+    // before send() (e.g. while confirming a backend claim): retry so the
+    // next tick runs the check afresh rather than sending without it.
+    if (checked && 'preSkipped' in checked) return { outcome: 'retry' };
     try {
       if (rec.threadId) {
         if (this.sending.has(rec.id)) throw new RpcError(ErrorCode.busy, 'This scheduled message is being sent.');
@@ -1914,18 +2104,6 @@ export class Scheduler {
         record('sent', rec.threadId);
         return { outcome: 'sent', threadId: rec.threadId, turnId };
       }
-      // Don't pile up new threads behind one that's still going.
-      const last = rec.lastRun?.outcome === 'sent' ? rec.lastRun.threadId : undefined;
-      if (last && !manual && rec.cron && this.isBusy(last)) {
-        const note = 'The thread from the last run was still going.';
-        record('skipped', last, note);
-        return { outcome: 'skipped', note };
-      }
-      const out = manual ? undefined : this.signedOutAgain(rec);
-      if (out) {
-        record('skipped', out.threadId, out.note);
-        return { outcome: 'skipped', note: out.note };
-      }
       const r = await this.runner.createAfterModelProbe({
         text,
         title: rec.title,
@@ -1935,11 +2113,15 @@ export class Scheduler {
         poolId: rec.poolId,
         ...(rec.poolId && rec.provider ? { provider: rec.provider } : {}),
         model: rec.model,
+        modelFallback: rec.modelFallback,
         effort: rec.effort,
-        permissionMode: rec.permissionMode,
+        permissionMode: by && by !== 'full' ? lowerMode(rec.permissionMode ?? this.runner.cfg?.defaults?.permissionMode ?? 'full', by) : rec.permissionMode,
         ...(rec.starThreads ? { starred: true } : {}),
         origin: 'schedule',
         scheduleId: rec.id,
+        // Which thread made it, so what that thread could only offer to
+        // memory its scheduled children can't write live (threadTaint).
+        startedBy: { kind: 'schedule', label: 'Schedule', ...(rec.createdBy ? { scheduledBy: rec.createdBy } : {}), ...(this.authorsOf(rec).length ? { editedBy: [...this.authorsOf(rec)] } : {}) },
       });
       record('sent', r.thread.id);
       return { outcome: 'sent', threadId: r.thread.id, turnId: r.turnId };
@@ -2001,14 +2183,6 @@ export class Scheduler {
     return { note: `${login.title} is signed out. The last run's thread says so and offers the sign-in.`, threadId: newest.id };
   }
 
-  private isBusy(threadId: string): boolean {
-    try {
-      return BUSY.has(this.runner.get(threadId).status);
-    } catch {
-      return false;
-    }
-  }
-
   // Works out nextRunAt from now: a one-off's time (even if it's passed,
   // so it runs), or a cron's next time after now, however many it missed.
   private plan(rec: ScheduleRecord): void {
@@ -2036,6 +2210,7 @@ export class Scheduler {
         this.items.delete(rec.id);
         this.dropKept(rec.id);
         this.dropCeiling(rec.id);
+        this.dropAuthors(rec.id);
         gone = true;
       }
     }
@@ -2200,6 +2375,7 @@ export function scheduleMethods(s: Scheduler): Record<string, (p: Record<string,
         poolId: str(p, 'poolId'),
         provider: provider(p.provider) ?? undefined,
         model: str(p, 'model'),
+        modelFallback: bool(p, 'modelFallback'),
         effort: effort(p.effort) ?? undefined,
         permissionMode: mode(p.permissionMode),
         starThreads: bool(p, 'starThreads'),
@@ -2225,6 +2401,7 @@ export function scheduleMethods(s: Scheduler): Record<string, (p: Record<string,
       if (p.timezone !== undefined) upd.timezone = p.timezone === null ? null : str(p, 'timezone');
       if (p.poolId !== undefined) upd.poolId = p.poolId === null ? null : str(p, 'poolId');
       if (p.model !== undefined) upd.model = p.model === null ? null : str(p, 'model');
+      if (p.modelFallback !== undefined) upd.modelFallback = bool(p, 'modelFallback');
       if (p.provider !== undefined) upd.provider = provider(p.provider);
       if (p.effort !== undefined) upd.effort = effort(p.effort);
       if (p.permissionMode !== undefined) upd.permissionMode = mode(p.permissionMode);
@@ -2234,15 +2411,18 @@ export function scheduleMethods(s: Scheduler): Record<string, (p: Record<string,
       Object.assign(upd, checkCardOf(p));
       // Like the card, it can only refuse.
       if (p.ifCheck !== undefined) upd.ifCheck = reqStr(p, 'ifCheck');
+      if (p.expectedAuthority !== undefined) upd.expectedAuthority = reqStr(p, 'expectedAuthority');
       if (p.checkTimeoutSecs !== undefined) upd.checkTimeoutSecs = p.checkTimeoutSecs === null ? null : num(p, 'checkTimeoutSecs');
+      // The changing thread, as the RPC gate stamps it; left out, Mike.
+      if (p.by !== undefined) upd.by = reqStr(p, 'by');
       // Left out, the app's or tb's: Mike's (the RPC gate sets a thread's,
       // or keepCeiling for the thread it sends to).
       if (p.keepCeiling === true) upd.keepCeiling = true;
       else upd.ceiling = ceilingParam(p.ceiling) ?? 'full';
       return { schedule: await s.update(upd) };
     },
-    'schedules.delete': (p) => s.delete(reqStr(p, 'scheduleId')),
-    'schedules.run': (p) => s.runNow(reqStr(p, 'scheduleId'), ceilingParam(p.by) ?? 'full'),
+    'schedules.delete': (p) => s.delete(reqStr(p, 'scheduleId'), str(p, 'expectedAuthority')),
+    'schedules.run': (p) => s.runNow(reqStr(p, 'scheduleId'), ceilingParam(p.by) ?? 'full', str(p, 'expectedAuthority')),
     'schedules.preview': (p) => {
       const count = p.count;
       if (count !== undefined && (typeof count !== 'number' || !Number.isInteger(count))) throw bad('count must be a whole number');

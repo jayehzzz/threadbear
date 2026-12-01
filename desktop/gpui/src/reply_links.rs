@@ -661,6 +661,7 @@ pub(crate) fn link_aware(
     let menu_row = row.clone();
     div()
         .id(("reply-links", ix))
+        .w_full()
         .on_mouse_move(move |event: &MouseMoveEvent, window, cx| {
             pointer_moved(&moved_pane, &moved_thread, &moved_row, event, window, cx)
         })

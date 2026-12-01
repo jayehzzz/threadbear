@@ -9,6 +9,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import type { Runner, Notification, CliControl } from './runner.ts';
 import type { Logger } from './log.ts';
 import { ARCHIVE_VERDICTS, UNARCHIVE_VERDICTS, CLI_POLICIES, EFFORT_LEVELS, ErrorCode, PROVIDERS, RpcError, isEffortLevel, isPermissionMode, isProvider } from './protocol.ts';
+import type { AskViews } from './rule-cards.ts';
 import type { Account, ArchiveVerdict, UnarchiveVerdict, ApprovalDecision, AskAnswer, CliPolicy, EffortLevel, ImageRef, PermissionMode, Provider, ShareAccess, ThreadStartedBy, ThreadSummary } from './protocol.ts';
 import { MAX_BYLINE } from './needs.ts';
 import { isMoved, mergeSummaries, type Bucket } from './handover.ts';
@@ -31,6 +32,7 @@ type Conn = {
   clientPid?: number;
   drainLink?: boolean;
   drainMutationGuard?: boolean;
+  drainScheduleGuard?: boolean;
   since: number;
   browserPanel?: boolean;
   authTimer?: AwakeTimer;
@@ -725,6 +727,10 @@ export class RpcServer {
           if (drain) conn.drainLink = true;
           if (drain && !conn.drainMutationGuard) throw new RpcError(ErrorCode.notAllowed, 'This older runner cannot change or stop other threads safely. Wait for its turn to finish and move to the new runner.');
         }
+        if (['schedules.update', 'schedules.delete', 'schedules.run'].includes(method)) {
+          const drain = conn.drainLink || conn.ownerPids?.some((pid) => this.opts.isDrainingPid?.(pid));
+          if (drain && !conn.drainScheduleGuard) throw new RpcError(ErrorCode.notAllowed, 'This older runner cannot change or run schedules safely. Wait for its turn to finish and move to the new runner.');
+        }
         return p;
       }
       // Not a thread and not known to be the owner: the lookup never said
@@ -814,6 +820,7 @@ export class RpcServer {
           conn.drainHelloSeen = true;
           conn.drainLink = conn.owner === true && (conn.client === 'threadbear-drain' || Boolean(conn.ownerPids?.some((pid) => this.opts.isDrainingPid?.(pid))));
           conn.drainMutationGuard = conn.owner === true && conn.client === 'threadbear-drain' && p.threadMutationGuard === 1;
+          conn.drainScheduleGuard = conn.owner === true && conn.client === 'threadbear-drain' && p.scheduleMutationGuard === 1;
         }
         conn.browserPanel = conn.caller === undefined && p.browserPanel === true;
         // Only the Mac apps' own builds, the Swift app's and the GPUI app's,
@@ -932,7 +939,7 @@ export class RpcServer {
         return r.pressButton(reqString(p, 'threadId'), reqString(p, 'buttonId'));
       case 'threads.send':
         // `ceiling`: set by the RPC gate for a thread's own key (runner/ceiling.ts).
-        return r.send(reqString(p, 'threadId'), optString(p, 'text') ?? '', optImages(p) ?? [], { ...optAnswers(p), ...optSendOrigin(p), ...(isPermissionMode(p.ceiling) ? { ceiling: p.ceiling } : {}) });
+        return r.send(reqString(p, 'threadId'), optString(p, 'text') ?? '', optImages(p) ?? [], { ...optAnswers(p), ...optAskViews(p), ...optSendOrigin(p), ...(isPermissionMode(p.ceiling) ? { ceiling: p.ceiling } : {}) });
       case 'threads.edit':
         return r.editMessage(reqString(p, 'threadId'), reqNumber(p, 'seq'), optString(p, 'text') ?? '', optImages(p) ?? [], { stopBackground: p.stopBackground === true });
       case 'threads.interrupt':
@@ -970,7 +977,7 @@ export class RpcServer {
           upd.archivedBy = p.archivedBy;
         }
         if (p.verdict !== undefined) {
-          // An unarchive takes its own: "Should have shown me" (quietInboxMine).
+          // An unarchive takes its own: "Should have shown me" (Quiet inbox).
           if (p.archived === false) {
             if (!UNARCHIVE_VERDICTS.includes(p.verdict as UnarchiveVerdict)) throw bad(`with archived: false, verdict must be one of ${UNARCHIVE_VERDICTS.join(', ')}`);
             upd.verdict = p.verdict as UnarchiveVerdict;
@@ -1018,8 +1025,11 @@ export class RpcServer {
         const backlog = r.backlog(threadId, optInt(p, 'afterSeq') ?? 0);
         conn.subs.add(threadId);
         // Opened: the done card's loose ends may have moved since (a land
-        // from a terminal, another thread's turn).
-        r.recheckLooseEnds(r.threads.get(threadId), true);
+        // from a terminal, another thread's turn), and an archived thread
+        // whose patches were deferred on list() loads them now.
+        const st = r.threads.get(threadId);
+        r.recheckLooseEnds(st, true);
+        if (st) r.warmPatches(st);
         return backlog;
       }
       case 'threads.unsubscribe':
@@ -1362,7 +1372,9 @@ function optStartedBy(p: Record<string, unknown>): { startedBy?: ThreadStartedBy
   const icon = words(o.icon, 60);
   const why = words(o.why, MAX_BYLINE);
   const threadId = words(o.threadId, 60);
-  return { startedBy: { kind: o.kind as ThreadStartedBy['kind'], label, ...(icon ? { icon } : {}), ...(threadId ? { threadId } : {}), ...(why ? { why } : {}) } };
+  const scheduledBy = words(o.scheduledBy, 60);
+  const editedBy = Array.isArray(o.editedBy) ? o.editedBy.map((x) => words(x, 60)).filter(Boolean).slice(0, 200) : [];
+  return { startedBy: { kind: o.kind as ThreadStartedBy['kind'], label, ...(icon ? { icon } : {}), ...(threadId ? { threadId } : {}), ...(scheduledBy ? { scheduledBy } : {}), ...(editedBy.length ? { editedBy } : {}), ...(why ? { why } : {}) } };
 }
 
 function optMode(p: Record<string, unknown>): PermissionMode | undefined {
@@ -1414,6 +1426,17 @@ function optAnswers(p: Record<string, unknown>): { answers?: AskAnswer[] } {
     return { action: r.action.slice(0, 500), answer: r.answer.slice(0, 4000) };
   });
   return answers.length ? { answers } : {};
+}
+
+// How a phone command's answers named their asks (rule-cards.ts AskViews),
+// passed on to a draining runner (handover.ts): only ever more cautious.
+function optAskViews(p: Record<string, unknown>): { askViews?: AskViews } {
+  const v = p.askViews;
+  if (!v || typeof v !== 'object') return {};
+  const list = (x: unknown) => (Array.isArray(x) ? x.filter((s): s is string => typeof s === 'string').slice(0, 20).map((s) => s.slice(0, 500)) : undefined);
+  const { partial, unclear } = v as Record<string, unknown>;
+  const views: AskViews = { ...(list(partial)?.length ? { partial: list(partial) } : {}), ...(list(unclear)?.length ? { unclear: list(unclear) } : {}) };
+  return views.partial || views.unclear ? { askViews: views } : {};
 }
 
 function optImages(p: Record<string, unknown>): ImageRef[] | undefined {

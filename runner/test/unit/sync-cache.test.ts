@@ -6,8 +6,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { makeHarness, tmpDir } from '../helpers/fakes.ts';
-import { ConvexSync, BACKEND_API_VERSION, REMOVE_OWN_ROWS_API_VERSION, HEARTBEAT_MS, MISSING_GRACE_MS, PREVIEW_HOLD_MS, SETTLE_MS, USAGE_COPY_MS, PROJECT_ACTIVITY_MS, type ThreadDoc } from '../../src/sync.ts';
-import { loadSyncCache, SYNC_CACHE_MAX_AGE_MS } from '../../src/sync-cache.ts';
+import { ConvexSync, BACKEND_API_VERSION, MOBILE_PICKER_API_VERSION, REMOVE_OWN_ROWS_API_VERSION, HEARTBEAT_MS, MISSING_GRACE_MS, PREVIEW_HOLD_MS, SETTLE_MS, USAGE_COPY_MS, PROJECT_ACTIVITY_MS, THREAD_DOC_SHAPE, forBackend, rowDigest, toThreadDoc, type ThreadDoc } from '../../src/sync.ts';
+import { digest, loadSyncCache, projectByShape, saveSyncCache, SYNC_CACHE_MAX_AGE_MS } from '../../src/sync-cache.ts';
 import { nullLogger } from '../../src/log.ts';
 
 type Call = { kind: string; fn: string; args: Record<string, unknown> };
@@ -1067,4 +1067,274 @@ test("a kept thread's handover gap whose log can't be read when it comes across 
   const sent = s.named('sync:appendMessages').flatMap((c) => c.args.messages as { threadId: string; text: string }[]).filter((m) => m.threadId === t.id).map((m) => m.text);
   assert.ok(sent.includes('written during the handover'), JSON.stringify(sent));
   await again.stop();
+});
+
+test('a release adding a thread field updates active threads without rewriting archived rows', async () => {
+  const s = setup({ apiVersion: MOBILE_PICKER_API_VERSION - 1 });
+  const active = s.h.runner.create({ text: 'open', cwd: s.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  s.h.adapter.last.init();
+  s.h.adapter.last.result();
+  const archived = s.h.runner.create({ text: 'done', cwd: s.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  s.h.adapter.last.init();
+  s.h.adapter.last.result();
+  // Populate fields gated on MOBILE_PICKER_API_VERSION on both threads.
+  for (const id of [active.id, archived.id]) {
+    const st = s.h.runner.threads.get(id)!;
+    st.rec.poolId = 'personal';
+    st.rec.modelInUse = 'claude-opus-4-6';
+    st.rec.effort = 'high';
+    st.rec.effortInUse = 'high';
+  }
+  s.h.runner.update({ threadId: archived.id, archived: true });
+  await firstStart(s);
+
+  // Upgrade the backend to the release that accepts those fields.
+  s.apiVersion.value = MOBILE_PICKER_API_VERSION;
+  s.calls.length = 0;
+  const again = s.make();
+  again.start();
+  await settle();
+  s.h.clock.advance(SETTLE_MS + 2500);
+  await settle();
+  await again.flushNow();
+
+  const writtenIds = [...new Set(s.docs().map((d) => d.threadId))];
+  assert.deepEqual(writtenIds, [active.id], 'only the active thread is rewritten for the new fields');
+  assert.equal(s.docs().at(-1)?.modelInUse, 'claude-opus-4-6');
+  const indexIds = s.named('sync:setThreadIndex').flatMap((c) => (c.args.rows as { threadId: string }[]).map((r) => r.threadId));
+  assert.ok(!indexIds.includes(archived.id), 'archived sidebar row is not rewritten either');
+
+  // A genuine edit to the archived thread still writes it, with all new fields.
+  s.calls.length = 0;
+  s.h.runner.update({ threadId: archived.id, title: 'Renamed in den' });
+  await settle();
+  await again.flushNow();
+  assert.equal(s.docs().at(-1)?.threadId, archived.id);
+  assert.equal(s.docs().at(-1)?.title, 'Renamed in den');
+  assert.equal(s.docs().at(-1)?.modelInUse, 'claude-opus-4-6');
+
+  // Unarchiving brings it back as an active row with the new fields.
+  s.calls.length = 0;
+  s.h.runner.update({ threadId: archived.id, archived: false });
+  await settle();
+  await again.flushNow();
+  assert.equal(s.docs().at(-1)?.threadId, archived.id);
+  assert.equal(s.docs().at(-1)?.view, 'inbox');
+  assert.equal(s.docs().at(-1)?.modelInUse, 'claude-opus-4-6');
+  await again.stop();
+});
+
+test('editing effort, poolId or ask ticks on an archived thread still writes to Convex', async () => {
+  const s = setup();
+  const archived = s.h.runner.create({ text: 'done', cwd: s.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  s.h.adapter.last.init();
+  s.h.adapter.last.result();
+  const st = s.h.runner.threads.get(archived.id)!;
+  st.rec.effort = 'medium';
+  st.rec.poolId = 'personal';
+  st.rec.needs = { seq: st.rec.lastTurnCompletedSeq, needs: 'you', asks: [{ action: 'Check it' }], ticked: [] };
+  s.h.runner.update({ threadId: archived.id, archived: true });
+  await firstStart(s);
+
+  s.calls.length = 0;
+  const again = s.make();
+  again.start();
+  await settle();
+  s.h.clock.advance(SETTLE_MS + 2500);
+  await settle();
+  await again.flushNow();
+  assert.deepEqual(s.docs(), [], 'nothing written on clean restart');
+
+  // Changing effort alone writes.
+  s.h.runner.update({ threadId: archived.id, effort: 'high' });
+  await settle();
+  await again.flushNow();
+  assert.equal(s.docs().at(-1)?.effort, 'high');
+
+  // Changing poolId alone writes.
+  s.calls.length = 0;
+  st.rec.poolId = 'work';
+  s.h.runner.markDirty(st);
+  s.h.runner.flush();
+  await settle();
+  await again.flushNow();
+  assert.equal(s.docs().at(-1)?.poolId, 'work');
+
+  // Ticking an ask on an archived thread writes.
+  s.calls.length = 0;
+  st.rec.needs = { seq: st.rec.lastTurnCompletedSeq, needs: 'you', asks: [{ action: 'Check it' }], ticked: [0] };
+  s.h.runner.markDirty(st);
+  s.h.runner.flush();
+  await settle();
+  await again.flushNow();
+  assert.equal(s.docs().at(-1)?.asks?.[0]?.ticked, true);
+  await again.stop();
+});
+
+test('legacy unprefixed archived digests migrate in place while threads archived while down still write', async () => {
+  const s = setup();
+  const keptArchived = s.h.runner.create({ text: 'already in den', cwd: s.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  s.h.adapter.last.init();
+  s.h.adapter.last.result();
+  const newlyArchived = s.h.runner.create({ text: 'archived while down', cwd: s.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  s.h.adapter.last.init();
+  s.h.adapter.last.result();
+  s.h.runner.update({ threadId: keptArchived.id, archived: true });
+  await firstStart(s);
+
+  // Rewrite the saved cache so keptArchived uses the old unprefixed digest format.
+  const cached = loadSyncCache(s.cachePath, { url: 'https://x.convex.cloud', runnerId: 'r1', now: s.h.clock.now() })!;
+  const keptRow = forBackend(
+    toThreadDoc(s.h.runner.get(keptArchived.id), 'r1', s.h.clock.now(), undefined, 1),
+    BACKEND_API_VERSION,
+    s.h.clock.now(),
+  );
+  cached.threads[keptArchived.id] = digest(JSON.stringify(keptRow));
+  saveSyncCache(s.cachePath, cached);
+
+  // Archive the second thread while the runner is down.
+  s.h.runner.update({ threadId: newlyArchived.id, archived: true });
+
+  s.calls.length = 0;
+  const again = s.make();
+  again.start();
+  await settle();
+  s.h.clock.advance(SETTLE_MS + 2500);
+  await settle();
+  await again.flushNow();
+
+  assert.deepEqual([...new Set(s.docs().map((d) => d.threadId))], [newlyArchived.id]);
+  assert.equal(s.docs().at(-1)?.view, 'den');
+  await again.stop();
+  const after = loadSyncCache(s.cachePath, { url: 'https://x.convex.cloud', runnerId: 'r1', now: s.h.clock.now() })!;
+  assert.ok(after.threads[keptArchived.id]?.startsWith('a:'), 'legacy archived digest promoted in place');
+  assert.ok(after.threads[newlyArchived.id]?.startsWith('a:'));
+});
+
+test('unchanged archived rows skip event log reads on restart and omit patch links', async () => {
+  const s = setup();
+  const archived = s.h.runner.create({ text: 'in den', cwd: s.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  s.h.adapter.last.init();
+  s.h.adapter.last.result();
+  s.h.runner.update({ threadId: archived.id, archived: true });
+  const withAction = {
+    ...s.h.runner.get(archived.id),
+    actions: [{ id: 'a1', patch: 'p', title: 'Open', kind: 'url' as const, url: 'https://example.com' }],
+  };
+  assert.equal(toThreadDoc(withAction, 'r1', s.h.clock.now()).links, undefined, 'archived rows carry no patch links');
+  assert.ok(rowDigest(toThreadDoc(withAction, 'r1', s.h.clock.now())).entry.startsWith('a:'));
+
+  await firstStart(s);
+  s.calls.length = 0;
+  const origEvents = s.h.runner.events.bind(s.h.runner);
+  let archivedEventReads = 0;
+  s.h.runner.events = (id, opts) => {
+    if (id === archived.id) archivedEventReads++;
+    return origEvents(id, opts);
+  };
+  const again = s.make();
+  again.start();
+  await settle();
+  s.h.clock.advance(SETTLE_MS + 2500);
+  await settle();
+  await again.flushNow();
+  assert.deepEqual(s.docs(), []);
+  assert.equal(archivedEventReads, 0, 'cached archived row did not open events log');
+  await again.stop();
+});
+
+test('a failed full flush does not force folder patch loads on untouched archived threads', async () => {
+  const s = setup();
+  const archived = s.h.runner.create({ text: 'in den', cwd: s.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  s.h.adapter.last.init();
+  s.h.adapter.last.result();
+  s.h.runner.update({ threadId: archived.id, archived: true });
+  s.h.runner.flush();
+  // Simulate a fresh restart where archived's rt.patches is unset.
+  s.h.runner.threads.get(archived.id)!.rt.patches = undefined;
+  s.failing.value = 'sync:prune';
+
+  const sync = s.make();
+  sync.start();
+  await settle();
+  await sync.flushNow();
+  assert.equal(s.h.runner.threads.get(archived.id)?.rt.patches, undefined, 'failed flush catch path did not warm archived patches');
+  s.failing.value = undefined;
+  await sync.stop();
+});
+
+test('THREAD_DOC_SHAPE preserves every populated top-level and nested field, and active rows hash the whole row', () => {
+  const base: ThreadDoc = {
+    threadId: 't1',
+    runnerId: 'r1',
+    title: 'Title',
+    cwd: '/w',
+    accountId: 'claude-3',
+    poolId: 'personal',
+    provider: 'claude',
+    model: 'opus',
+    modelInUse: 'claude-opus-4-6',
+    effort: 'high',
+    effortInUse: 'high',
+    status: 'idle',
+    needsYou: false,
+    unread: false,
+    preview: 'hi',
+    createdAt: '2026-11-30T00:00:00.000Z',
+    lastActivityAt: '2026-11-30T00:00:00.000Z',
+    lastActivityMs: 1,
+    snoozedUntil: '2026-12-01T00:00:00.000Z',
+    snoozedUntilRestart: true,
+    wakeNote: 'until ready',
+    woke: { at: '2026-11-30T00:00:00.000Z', since: '2026-11-29T00:00:00.000Z' },
+    startedBy: { kind: 'thread', label: 'Agent', icon: 'bolt', why: 'follow-up' },
+    asked: 'ship it',
+    keywords: 'sync convex',
+    archivedAt: '2026-11-30T01:00:00.000Z',
+    starredAt: '2026-11-30T00:30:00.000Z',
+    coordinatorProjectId: 'p1',
+    costUsd: 1.25,
+    projects: [{ id: 'p1', title: 'Threadbear' }],
+    working: 'Testing',
+    earliestSeq: 1,
+    share: { access: 'link', slug: 'abc' },
+    asks: [{ action: 'Pick one', why: 'Why', reply: 'ok', options: ['A', 'B'], optionNotes: ['n1', 'n2'], suggested: 0, links: [{ title: 'PR', url: 'https://example.com' }], ticked: true }],
+    asksSeq: 5,
+    next: ['A', 'B'],
+    nextPick: 'one',
+    nextSuggested: 1,
+    looseEnds: [{ kind: 'thread', text: 'check', threadId: 't2', at: '2026-11-30T00:00:00.000Z' }],
+    review: {
+      reviewer: 'Codex',
+      independent: true,
+      rounds: 2,
+      threadId: 'r-thread',
+      panel: [{ reviewer: 'Codex', threadId: 'r-thread', independent: true }],
+      passed: true,
+      unstructured: true,
+      unchecked: true,
+      findings: [{ id: 1, round: 1, severity: 'medium', claim: 'c', where: 'a.ts:1', case: 'case', outcome: 'fixed', note: 'n', by: 'Codex' }],
+    },
+    cardTurn: 'turn1',
+    needs: 'nothing',
+    pendingReviews: 1,
+    waitingForRoom: { until: '2026-11-30T02:00:00.000Z', accountId: 'claude-3' },
+    waitingForNetwork: { since: '2026-11-30T00:00:00.000Z' },
+    waitState: 'done',
+    links: [{ title: 'Docs', url: 'https://example.com', icon: 'book' }],
+    view: 'den',
+  };
+  const approvals: NonNullable<ThreadDoc['pendingApproval']>[] = [
+    { approvalId: 'a1', kind: 'approval', seq: 2, name: 'Bash', title: 'Run', options: ['allow', 'deny'], inputSummary: 'ls', planSeq: 1, reason: 'shell' },
+    { approvalId: 'a2', kind: 'question', seq: 3, questions: [{ question: 'Pick?', header: 'H', multiSelect: false, options: [{ label: 'Yes', description: 'do it' }] }] },
+    { approvalId: 'a3', kind: 'secret', seq: 4, label: 'API key', reason: 'needed', placeholder: 'sk-...', key: 'pub' },
+  ];
+  for (const pendingApproval of approvals) {
+    const full: ThreadDoc = { ...base, pendingApproval };
+    assert.deepEqual(projectByShape(full, THREAD_DOC_SHAPE), full);
+  }
+  // Active rows hash the whole row directly so even an undeclared nested field triggers a write.
+  const active: ThreadDoc = { ...base, archivedAt: undefined, view: 'inbox' };
+  const withExtraNested = { ...active, review: { ...active.review!, futureField: 'v2' } } as ThreadDoc;
+  assert.notEqual(rowDigest(active).entry, rowDigest(withExtraNested).entry);
 });

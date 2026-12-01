@@ -8,7 +8,7 @@ import { spawn } from 'node:child_process';
 import { nullLogger } from '../../src/log.ts';
 import { coalesce, snapshotOwners, threadOfSocket } from '../../src/peer.ts';
 import { ProcessRegistry, StaleProcess, processInfo, startedAt } from '../../src/proc.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import path from 'node:path';
 import { HELPER_SCRIPT, Win32Helper, parseProcesses, parseSnapshot, powershellPath, winAddress } from '../../src/win32-helper.ts';
 import fs from 'node:fs';

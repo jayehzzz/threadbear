@@ -4,8 +4,8 @@ import Foundation
 /// browser draws a QR code of `TBPAIR1_` and the base64url of
 /// `url=…&code=<one-use code>&key=<runnerId>:<key>` (runner/src/devices.ts,
 /// pairingText), which only the app's own scanner reads: it trades the code
-/// for the phone's token (`claimed`). Quick Ask's lesson: never route a token
-/// through the Mac clipboard.
+/// for the phone's token (`claimed`). Never route a token through the Mac
+/// clipboard.
 ///
 /// It used to be a `threadbear://pair?url=…&token=…` link the Camera opened,
 /// and any app can register that scheme, so another app could be handed the

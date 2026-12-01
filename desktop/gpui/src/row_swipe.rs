@@ -23,7 +23,7 @@ use crate::style::{self, px};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use threadbear_core::row_swipe::{Phase, RowSwipe};
@@ -113,14 +113,18 @@ pub(crate) struct RowGestures {
     /// After a swipe the trackpad keeps sending its momentum as more moves:
     /// they're the row's, or the list would scroll once the fingers lift.
     eating_momentum: bool,
-    /// When the last of that momentum came.
+    /// When the last of that momentum came (platforms without ScrollSource::Momentum).
+    #[cfg(not(target_os = "macos"))]
     momentum_at: Option<Instant>,
     spring: Option<Settling>,
     leaving: Option<Settling>,
     /// A row's width, as last drawn: every row's is the list's.
     width: Rc<Cell<f32>>,
-    /// The row under the pointer, if it swipes (`RowSwipeController.isHovered`).
-    hovered: Option<String>,
+    /// Live hitboxes of swipeable rows rendered in the sidebar's current frame.
+    /// Queried against the window's hit test on scroll dispatch instead of
+    /// relying on `on_hover` callbacks, which never fire hover-off when a row
+    /// unmounts (e.g. clicking Hide Archived, archiving, filtering, or folding).
+    swipe_hitboxes: Rc<RefCell<Vec<HitboxId>>>,
     /// When the swipe last moved, for how fast it's going (a flick).
     moved_at: Option<Instant>,
     /// The row a click last sent off, for the dump.
@@ -132,20 +136,42 @@ impl RowGestures {
         self.last_slid.as_deref()
     }
 
-    /// The pointer's on a row that swipes: a gesture starting now is the
-    /// row's to look at too, so a page swipe doesn't hold it back.
-    pub(crate) fn pointer_on_swipe_row(&self) -> bool {
-        self.hovered.is_some()
+    /// Placed at the start of the sidebar view so each sidebar prepaint clears
+    /// the previous frame's swipeable row hitboxes before the rows register
+    /// their current ones. When GPUI replays a cached sidebar frame, this
+    /// prepaint does not run and the cached frame's live hitboxes stay intact.
+    pub(crate) fn clear_hitboxes_marker(&self) -> AnyElement {
+        let hitboxes = self.swipe_hitboxes.clone();
+        canvas(
+            move |_, _, _| {
+                hitboxes.borrow_mut().clear();
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_0()
+        .into_any_element()
     }
 
-    /// The pointer came onto a row or left it; `action` is what its swipe
-    /// does, if it has one.
-    pub(crate) fn row_hovered(&mut self, id: &str, hovered: bool, action: Option<SwipeAction>) {
-        if hovered && action.is_some() {
-            self.hovered = Some(id.to_owned());
-        } else if self.hovered.as_deref() == Some(id) {
-            self.hovered = None;
+    /// Returns a prepaint recorder that registers a swipeable row's hitbox so
+    /// [`Self::pointer_on_swipe_row`] reflects the exact live scroll target.
+    pub(crate) fn swipe_hitbox_recorder(&self) -> impl Fn(Bounds<Pixels>, &mut Window) + 'static {
+        let hitboxes = self.swipe_hitboxes.clone();
+        move |bounds, window| {
+            let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+            hitboxes.borrow_mut().push(hitbox.id);
         }
+    }
+
+    /// The pointer's on a row that swipes: a gesture starting now is the
+    /// row's to look at too, so a page swipe doesn't hold it back.
+    pub(crate) fn pointer_on_swipe_row(&self, window: &Window) -> bool {
+        self.leaving.is_none()
+            && self
+                .swipe_hitboxes
+                .borrow()
+                .iter()
+                .any(|id| id.should_handle_scroll(window))
     }
 
     /// Following the fingers, springing back or going: its hover buttons stay
@@ -206,10 +232,12 @@ impl RowGestures {
 /// Momentum comes a frame at a time until it stops, so a longer quiet means
 /// it has (the kit's MOMENTUM_GAP): smooth-scrolling mouse drivers send
 /// movements with no phase, so never the start that otherwise ends it.
+#[cfg(not(target_os = "macos"))]
 const MOMENTUM_GAP: Duration = Duration::from_millis(250);
 
 /// Whether the momentum last heard at `at` is over by now, noting now as
 /// when it was last heard.
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn momentum_over(at: &mut Option<Instant>) -> bool {
     let now = Instant::now();
     let over = at.is_some_and(|at| now.saturating_duration_since(at) > MOMENTUM_GAP);
@@ -296,11 +324,15 @@ impl Threadbear {
             ));
         }
         let measured = gestures.width.clone();
+        let record_hitbox = action.map(|_| gestures.swipe_hitbox_recorder());
         // Every row's width is the list's; a frame at a time while the row
         // springs back or goes.
         let measure = canvas(
             move |bounds, window, _| {
                 measured.set(f32::from(bounds.size.width));
+                if let Some(record) = &record_hitbox {
+                    record(bounds, window);
+                }
                 if animating {
                     window.request_animation_frame();
                 }
@@ -383,7 +415,15 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        // A mouse wheel moves in lines and isn't a swipe.
+        // A mouse wheel (even a pixel-reporting one) or coasting momentum isn't
+        // a finger swipe on a row; post-swipe momentum is eaten in
+        // `row_swipe_scrolled` above.
+        if matches!(
+            event.source,
+            ScrollSource::Wheel | ScrollSource::Momentum { .. }
+        ) {
+            return false;
+        }
         let ScrollDelta::Pixels(delta) = event.delta else {
             return false;
         };
@@ -415,7 +455,9 @@ impl Threadbear {
             }
             TouchPhase::Moved => {
                 self.sidebar.gestures.touched = false;
-                // Momentum after a swipe: nothing else's to scroll with.
+                // Momentum after a swipe on platforms without ScrollSource::Momentum:
+                // nothing else's to scroll with.
+                #[cfg(not(target_os = "macos"))]
                 if self.sidebar.gestures.eating_momentum {
                     return true;
                 }
@@ -425,8 +467,8 @@ impl Threadbear {
                 self.sidebar.gestures.touched = false;
                 self.swipe_let_go(id, window, cx)
             }
-            // The system took it (macOS sends its cancel as a movement, so
-            // this is the other platforms'): never archives.
+            // The system took it (or fingers touched and lifted without moving):
+            // never archives.
             TouchPhase::Cancelled => {
                 let gestures = &mut self.sidebar.gestures;
                 gestures.touched = false;
@@ -435,7 +477,12 @@ impl Threadbear {
                 };
                 let (was, at) = (gestures.swipe.is_swiping(), gestures.swipe.offset() as f32);
                 gestures.swipe.cancel();
-                self.spring_back(&row, action, at, cx);
+                if was {
+                    self.spring_back(&row, action, at, cx);
+                } else {
+                    gestures.row = None;
+                    gestures.swipe.reset();
+                }
                 was
             }
         }
@@ -453,14 +500,29 @@ impl Threadbear {
         cx: &mut Context<Self>,
     ) -> Option<bool> {
         let gestures = &mut self.sidebar.gestures;
-        // A mouse wheel's lines are never momentum: they scroll as ever.
-        let trackpad = matches!(event.delta, ScrollDelta::Pixels(_));
-        if gestures.eating_momentum
-            && trackpad
-            && event.touch_phase == TouchPhase::Moved
-            && !momentum_over(&mut gestures.momentum_at)
-        {
+        if let ScrollSource::Momentum { ended } = event.source {
+            if !gestures.eating_momentum {
+                return None;
+            }
+            if ended {
+                gestures.eating_momentum = false;
+            }
             return Some(true);
+        }
+        if event.source == ScrollSource::Wheel {
+            return None;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // A mouse wheel's lines are never momentum: they scroll as ever.
+            let trackpad = matches!(event.delta, ScrollDelta::Pixels(_));
+            if gestures.eating_momentum
+                && trackpad
+                && event.touch_phase == TouchPhase::Moved
+                && !momentum_over(&mut gestures.momentum_at)
+            {
+                return Some(true);
+            }
         }
         // Fingers back on the trackpad, or a quiet moment: the momentum's over.
         gestures.eating_momentum = false;
@@ -506,7 +568,10 @@ impl Threadbear {
         let at = gestures.swipe.offset() as f32;
         let archive = gestures.end_swipe();
         gestures.eating_momentum = was;
-        gestures.momentum_at = Some(Instant::now());
+        #[cfg(not(target_os = "macos"))]
+        {
+            gestures.momentum_at = Some(Instant::now());
+        }
         if archive {
             self.finish_swipe(row, action, at, window, cx);
         } else if was {
@@ -562,6 +627,10 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if action == SwipeAction::Archive && self.guard_active_coordinator_archive(&id, cx) {
+            self.spring_back(&id, action, at, cx);
+            return;
+        }
         let busy = action == SwipeAction::Archive
             && self
                 .threads
@@ -635,6 +704,9 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.guard_active_coordinator_archive(&id, cx) {
+            return;
+        }
         let open = self.selected.as_deref() == Some(id.as_str());
         if open || self.sidebar.gestures.leaving.is_some() {
             self.archive_row(id, window, cx);
@@ -1105,4 +1177,308 @@ pub(crate) async fn row_drag_command(
         "ok {along}, let go: {}",
         if archived { "archived" } else { "not archived" }
     )))
+}
+
+#[cfg(all(test, feature = "automation"))]
+mod tests {
+    use super::RowGestures;
+    use gpui_kit::prelude::*;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{
+        canvas, div, point, size, AnyView, AnyWindowHandle, Bounds, Context, DispatchPhase, Entity,
+        InputEvent as _, IntoElement, Modifiers, Point, Render, ScrollDelta, ScrollEvent,
+        ScrollSource, StyleRefinement, TestAppContext, TouchPhase, Window, WindowBounds,
+        WindowOptions,
+    };
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    struct SidebarStub {
+        gestures: Rc<RefCell<RowGestures>>,
+        show_archived: bool,
+        occlude_row: bool,
+        scroll_row_out: bool,
+    }
+
+    impl Render for SidebarStub {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let clear = self.gestures.borrow().clear_hitboxes_marker();
+            let record_archived = self.gestures.borrow().swipe_hitbox_recorder();
+            let record_scrolled = self.gestures.borrow().swipe_hitbox_recorder();
+
+            let mut list = div().flex().flex_col().w(gpui_kit::px(200.));
+            if self.show_archived {
+                // Swipeable row at y = [0, 40)
+                list = list.child(
+                    div()
+                        .relative()
+                        .w(gpui_kit::px(200.))
+                        .h(gpui_kit::px(40.))
+                        .child(
+                            canvas(
+                                move |bounds, window, _| {
+                                    record_archived(bounds, window);
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full(),
+                        ),
+                );
+            }
+            // Non-swipeable row (action == None): occupies 40px, records no hitbox.
+            list = list.child(div().w(gpui_kit::px(200.)).h(gpui_kit::px(40.)));
+
+            // Clipped scroll viewport containing a swipeable row that sits below
+            // the viewport when `scroll_row_out` is true.
+            let clipped_list = div()
+                .id("test-sidebar-scroll")
+                .w(gpui_kit::px(200.))
+                .h(gpui_kit::px(40.))
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .when(self.scroll_row_out, |d| {
+                            d.child(div().w(gpui_kit::px(200.)).h(gpui_kit::px(120.)))
+                        })
+                        .child(
+                            div()
+                                .relative()
+                                .w(gpui_kit::px(200.))
+                                .h(gpui_kit::px(40.))
+                                .child(
+                                    canvas(
+                                        move |bounds, window, _| {
+                                            record_scrolled(bounds, window);
+                                        },
+                                        |_, _, _, _| {},
+                                    )
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .size_full(),
+                                ),
+                        ),
+                );
+
+            div()
+                .relative()
+                .w(gpui_kit::px(200.))
+                .h(gpui_kit::px(300.))
+                .child(clear)
+                .child(list)
+                .child(clipped_list)
+                .when(self.occlude_row, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w(gpui_kit::px(200.))
+                            .h(gpui_kit::px(40.))
+                            .occlude(),
+                    )
+                })
+        }
+    }
+
+    struct Host {
+        sidebar: Entity<SidebarStub>,
+        gestures: Rc<RefCell<RowGestures>>,
+        show_sidebar: bool,
+        last_over_row: Rc<Cell<bool>>,
+        ticks: u32,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let gestures = self.gestures.clone();
+            let last_over_row = self.last_over_row.clone();
+            let watch = canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    window.on_mouse_event(move |_: &ScrollEvent, phase, window, _| {
+                        if phase == DispatchPhase::Capture {
+                            last_over_row.set(gestures.borrow().pointer_on_swipe_row(window));
+                        }
+                    });
+                },
+            )
+            .size_0();
+
+            div()
+                .flex()
+                .flex_row()
+                .size_full()
+                .child(watch)
+                .when(self.show_sidebar, |d| {
+                    d.child(
+                        AnyView::from(self.sidebar.clone())
+                            .cached(StyleRefinement::default().w(gpui_kit::px(200.)).h_full()),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .child(format!("tick {}", self.ticks)),
+                )
+        }
+    }
+
+    fn open_host(
+        cx: &mut TestAppContext,
+    ) -> (
+        AnyWindowHandle,
+        Entity<Host>,
+        Entity<SidebarStub>,
+        Rc<Cell<bool>>,
+    ) {
+        cx.update(gpui_kit::init);
+        let gestures = Rc::new(RefCell::new(RowGestures::default()));
+        let last_over_row = Rc::new(Cell::new(false));
+        let mut sidebar_out = None;
+        let mut host_out = None;
+        let window = cx.update(|cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: Point::default(),
+                    size: size(gpui_kit::px(500.), gpui_kit::px(300.)),
+                })),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |_, cx| {
+                let g = gestures.clone();
+                let sidebar = cx.new(|_| SidebarStub {
+                    gestures: g,
+                    show_archived: true,
+                    occlude_row: false,
+                    scroll_row_out: false,
+                });
+                sidebar_out = Some(sidebar.clone());
+                let host = cx.new(|_| Host {
+                    sidebar,
+                    gestures,
+                    show_sidebar: true,
+                    last_over_row: last_over_row.clone(),
+                    ticks: 0,
+                });
+                host_out = Some(host.clone());
+                host
+            })
+            .expect("test window")
+            .0
+        });
+        (
+            window,
+            host_out.expect("host"),
+            sidebar_out.expect("sidebar"),
+            last_over_row,
+        )
+    }
+
+    fn probe_scroll_at(
+        window: AnyWindowHandle,
+        x: f32,
+        y: f32,
+        last_over_row: &Cell<bool>,
+        cx: &mut TestAppContext,
+    ) -> bool {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let event = ScrollEvent {
+                position: point(gpui_kit::px(x), gpui_kit::px(y)),
+                delta: ScrollDelta::Pixels(point(gpui_kit::px(-10.), gpui_kit::px(0.))),
+                modifiers: Modifiers::default(),
+                touch_phase: TouchPhase::Started,
+                source: ScrollSource::Pointer,
+            };
+            window.dispatch_event(event.to_platform_input(), cx);
+        })
+        .expect("window update");
+        last_over_row.get()
+    }
+
+    #[gpui_kit::test]
+    fn disappearing_hovered_row_does_not_leave_over_row_stuck(cx: &mut TestAppContext) {
+        let (window, _host, sidebar, last_over_row) = open_host(cx);
+
+        // Pointer is on the archived swipeable row (y = 20): over_row is true.
+        assert!(probe_scroll_at(window, 50., 20., &last_over_row, cx));
+        // Pointer on the non-swipeable row (y = 60) or transcript (x = 300): false.
+        assert!(!probe_scroll_at(window, 50., 60., &last_over_row, cx));
+        assert!(!probe_scroll_at(window, 300., 20., &last_over_row, cx));
+
+        // Move back over the archived row, then hide archived rows without
+        // moving the pointer away (simulating Hide Archived / archiving / filter).
+        assert!(probe_scroll_at(window, 50., 20., &last_over_row, cx));
+        cx.update(|cx| {
+            sidebar.update(cx, |s, cx| {
+                s.show_archived = false;
+                cx.notify();
+            });
+        });
+
+        // The non-swipeable row now occupies y = [0, 40); over_row must be false
+        // both at the old row's position and anywhere over the transcript.
+        assert!(!probe_scroll_at(window, 50., 20., &last_over_row, cx));
+        assert!(!probe_scroll_at(window, 300., 120., &last_over_row, cx));
+    }
+
+    #[gpui_kit::test]
+    fn cached_sidebar_clipped_occluded_and_hidden_rows_match_live_hit_test(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, host, sidebar, last_over_row) = open_host(cx);
+
+        // Initial render: archived row at y = 20, clipped viewport's row at y = 100.
+        assert!(probe_scroll_at(window, 50., 20., &last_over_row, cx));
+        assert!(probe_scroll_at(window, 50., 100., &last_over_row, cx));
+
+        // Re-render host while sidebar stays cached: cached hitboxes remain live.
+        cx.update(|cx| {
+            host.update(cx, |h, cx| {
+                h.ticks += 1;
+                cx.notify();
+            });
+        });
+        assert!(probe_scroll_at(window, 50., 20., &last_over_row, cx));
+        assert!(!probe_scroll_at(window, 350., 20., &last_over_row, cx));
+
+        // Occlude the top row with a blocking overlay: over_row becomes false.
+        cx.update(|cx| {
+            sidebar.update(cx, |s, cx| {
+                s.occlude_row = true;
+                cx.notify();
+            });
+        });
+        assert!(!probe_scroll_at(window, 50., 20., &last_over_row, cx));
+
+        // Push the row inside the scrolling viewport outside its clip bounds:
+        // over_row becomes false at y = 100 and below the clip at y = 210.
+        cx.update(|cx| {
+            sidebar.update(cx, |s, cx| {
+                s.occlude_row = false;
+                s.scroll_row_out = true;
+                cx.notify();
+            });
+        });
+        assert!(probe_scroll_at(window, 50., 20., &last_over_row, cx));
+        assert!(!probe_scroll_at(window, 50., 100., &last_over_row, cx));
+        assert!(!probe_scroll_at(window, 50., 210., &last_over_row, cx));
+
+        // Hide the entire sidebar without re-rendering SidebarStub: stale
+        // HitboxIds are no longer in the window's frame, so over_row is false.
+        cx.update(|cx| {
+            host.update(cx, |h, cx| {
+                h.show_sidebar = false;
+                cx.notify();
+            });
+        });
+        assert!(!probe_scroll_at(window, 50., 20., &last_over_row, cx));
+    }
 }

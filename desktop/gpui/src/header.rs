@@ -13,8 +13,9 @@ use crate::tips::Tip as _;
 use crate::{call, icons};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use serde_json::{json, Value};
@@ -509,6 +510,59 @@ impl Threadbear {
         cx.notify();
     }
 
+    /// A menu's Rename: a small box over the window that renames that thread
+    /// where it is. The bar's title only shows the open thread, and not at
+    /// all when its panel's title is hidden, so opening the thread to edit it
+    /// there switched away from what Mike was on (ryryo, 29 Nov).
+    pub(crate) fn rename_in_box(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(title) = self.threads.get(&id).map(|t| t.title.clone()) else {
+            return;
+        };
+        let field = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Thread title")
+                .default_value(title)
+        });
+        crate::unsent::watch_in(&field, "the rename box", Some(id.clone()), cx);
+        // Selected, so typing replaces it, as in the bar.
+        field.update(cx, |s, cx| s.select_all(window, cx));
+        let (entity, typed) = (cx.entity().downgrade(), field.clone());
+        // Return is the dialog's OK and Escape its Cancel: the field passes
+        // both on. The new name shows at once (`rename_thread`).
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let (entity, field, id) = (entity.clone(), typed.clone(), id.clone());
+            dialog
+                .title("Rename thread")
+                .width(px(380.))
+                .child(
+                    div()
+                        .id("rename-box")
+                        .tip("Return saves, Escape cancels")
+                        .child(Input::new(&typed)),
+                )
+                .button_props(
+                    DialogButtonProps::default()
+                        .ok_text("Rename")
+                        .show_cancel(true),
+                )
+                .on_ok(move |_, _, cx| {
+                    let title = field.read(cx).value().to_string();
+                    entity
+                        .update(cx, |this, cx| this.rename_thread(&id, &title, cx))
+                        .ok();
+                    true
+                })
+        });
+        let handle = field.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        crate::web_panels::keyboard_to_app(window);
+    }
+
     /// Return or clicking away saves, Escape puts it back. A name given here
     /// is Mike's, so the runner won't let a model or an agent rename it after.
     pub(crate) fn finish_rename(&mut self, save: bool, cx: &mut Context<Self>) {
@@ -714,7 +768,7 @@ impl Threadbear {
         let on = share_is_on(thread);
         let link = self.share_link(thread);
         let id = thread.id.clone();
-        let busy = self.share_busy;
+        let busy = self.share_busy.contains(&id);
         let (secondary, bg, border) = (
             style::secondary_text(cx),
             cx.theme().popover,
@@ -748,7 +802,7 @@ impl Threadbear {
                 .when(selected, |s| s.bg(style::primary_opacity(cx, 0.08)))
                 .text_size(px(style::size::LABEL))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    if !this.share_busy {
+                    if !this.share_busy.contains(&id) {
                         this.set_share(id.clone(), access, false, cx);
                     }
                 }))
@@ -794,7 +848,7 @@ impl Threadbear {
                     "arrow.triangle.2.circlepath",
                     "Make a new link. The old one stops working.",
                     cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if !this.share_busy {
+                        if !this.share_busy.contains(&id_for_new) {
                             this.set_share(id_for_new.clone(), "link", true, cx)
                         }
                     }),
@@ -928,26 +982,40 @@ impl Threadbear {
         new_link: bool,
         cx: &mut Context<Self>,
     ) {
-        // One at a time: a second New link while the first is on its way
-        // made two, and the link shown first stopped working.
-        if self.share_busy {
+        // One at a time per thread: a second New link while the first is on its
+        // way made two, and the link shown first stopped working.
+        if !self.share_busy.insert(id.clone()) {
             return;
         }
         let params = json!({ "threadId": id, "access": access, "newLink": new_link });
         let going = crate::call_action(self.client.clone(), "threads.share", params);
-        self.share_busy = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let res = going.await;
             this.update(cx, |this, cx| {
-                this.share_busy = false;
+                this.share_busy.remove(&id);
                 match res {
                     Ok(v) => {
-                        // Another runner's thread stays that runner's,
-                        // shared (the relay answers for it; 23 Nov review).
-                        if let Ok(t) = serde_json::from_value::<ThreadSummary>(v["thread"].clone())
+                        // Apply ONLY the share field (shielded in Settling on
+                        // remote threads) so a slow reply can't overwrite an
+                        // already-settled archive/star/title.
+                        if let Ok(reply) =
+                            serde_json::from_value::<ThreadSummary>(v["thread"].clone())
                         {
-                            this.store_reply_summary(t);
+                            if let Some(current) = this.threads.get(&id).cloned() {
+                                if let Some(val) = this.pending_updates.confirm_untracked_share(
+                                    &current,
+                                    &reply,
+                                    crate::now_ms(),
+                                ) {
+                                    if let Some(t) =
+                                        this.threads.get_mut(&id).map(std::sync::Arc::make_mut)
+                                    {
+                                        threadbear_core::pending_updates::apply_fields(t, &[val]);
+                                    }
+                                    this.notify_panes_summary(&id, cx);
+                                }
+                            }
                         }
                     }
                     Err(e) => this.show_error(e.message, cx),
@@ -1187,7 +1255,7 @@ impl Threadbear {
             };
             if update.state == "failed" {
                 let key = cli_failure_key(cli);
-                if self.dismissed_cli_failures.contains(&key) {
+                if self.new_thread.prefs.dismissed_cli_failures.contains(&key) {
                     continue;
                 }
                 return Some(Banner {
@@ -1286,7 +1354,14 @@ impl Threadbear {
                             "Hide this until it happens again"
                         )
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.dismissed_cli_failures.insert(key.clone());
+                            let dismissed = &mut this.new_thread.prefs.dismissed_cli_failures;
+                            if !dismissed.contains(&key) {
+                                // Keep one entry per provider so old failures don't pile up.
+                                let provider = key.split('|').next().unwrap_or_default();
+                                dismissed.retain(|k| k.split('|').next() != Some(provider));
+                                dismissed.push(key.clone());
+                                crate::prefs::save(&this.new_thread.prefs);
+                            }
                             cx.notify();
                         }))
                         .child("Dismiss"),

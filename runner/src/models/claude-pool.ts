@@ -10,7 +10,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import type { Account } from '../protocol.ts';
 import { cliEnv } from '../adapters/claude/adapter.ts';
-import { USAGE_LIMIT_TEXT } from '../adapters/claude/normalize.ts';
+import { AUTH_TEXT, USAGE_LIMIT_TEXT } from '../adapters/claude/normalize.ts';
 import { followUpKillDue, hasExited, killGroup } from '../proc.ts';
 
 export type CliRequest = {
@@ -31,7 +31,8 @@ export type CliRequest = {
 export type CliResponse =
   | { ok: true; text: string; model?: string; inputTokens?: number; outputTokens?: number; notionalUsd?: number }
   // limit: the login said it's out of room, so another one may answer.
-  | { ok: false; timedOut: boolean; limit: boolean; message: string };
+  // auth: the login was refused as signed out/expired, so mark it signed out and try another.
+  | { ok: false; timedOut: boolean; limit: boolean; auth?: boolean; message: string };
 
 export type AskCli = (req: CliRequest) => Promise<CliResponse>;
 
@@ -137,12 +138,15 @@ export function readReply(stdout: string, stderr: string, code: number | null): 
   }
   if (!json) {
     const why = (stderr.trim() || stdout.trim()).split('\n').pop()?.slice(0, 200);
-    return { ok: false, timedOut: false, limit: USAGE_LIMIT_TEXT.test(stderr), message: `claude exited ${code ?? 'on a signal'} with no answer${why ? `: ${why}` : ''}` };
+    const limit = USAGE_LIMIT_TEXT.test(stderr);
+    const auth = !limit && AUTH_TEXT.test(stderr);
+    return { ok: false, timedOut: false, limit, ...(auth ? { auth: true } : {}), message: `claude exited ${code ?? 'on a signal'} with no answer${why ? `: ${why}` : ''}` };
   }
   const result = typeof json.result === 'string' ? json.result : '';
   if (json.is_error || json.subtype !== 'success') {
     const limit = json.api_error_status === 429 || USAGE_LIMIT_TEXT.test(result);
-    return { ok: false, timedOut: false, limit, message: `claude: ${result.slice(0, 200) || json.subtype || 'error'}` };
+    const auth = !limit && (json.api_error_status === 401 || AUTH_TEXT.test(result));
+    return { ok: false, timedOut: false, limit, ...(auth ? { auth: true } : {}), message: `claude: ${result.slice(0, 200) || json.subtype || 'error'}` };
   }
   const text = json.structured_output !== undefined ? JSON.stringify(json.structured_output) : result;
   const u = json.usage;

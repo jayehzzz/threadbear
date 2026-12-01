@@ -519,7 +519,14 @@ export type Carried =
 // Touches no working tree. A commit made empty is dropped, as rebase drops
 // it, unless it was empty to start with. `tip` must have no merges past
 // `base`.
-export async function carryAcross(cwd: string, a: { base: string; tip: string; onto: string; formatter: TreeFormatter }): Promise<Carried> {
+export type MergeDriverFlags = { args: readonly string[]; env?: Record<string, string> };
+
+function mergeRun(cwd: string, args: string[], mergeDriver?: MergeDriverFlags): Promise<Run> {
+  if (!mergeDriver) return git(cwd, args);
+  return git(cwd, [...mergeDriver.args, ...args], mergeDriver.env ?? {});
+}
+
+export async function carryAcross(cwd: string, a: { base: string; tip: string; onto: string; formatter: TreeFormatter; mergeDriver?: MergeDriverFlags }): Promise<Carried> {
   const notes: string[] = [];
   const list = (await out(cwd, ['rev-list', '--reverse', '--topo-order', `${a.base}..${a.tip}`])).split('\n').filter(Boolean);
   if ((await out(cwd, ['rev-list', '--merges', `${a.base}..${a.tip}`])) !== '') {
@@ -552,7 +559,7 @@ export async function carryAcross(cwd: string, a: { base: string; tip: string; o
     const subject = await out(cwd, ['log', '-1', '--format=%s', c]);
     const formatted = await formatCommit(cwd, a.formatter, c, prev, notes, subject);
     const fc = await asCommit(formatted.tree);
-    const merged = await git(cwd, ['merge-tree', '--write-tree', '--name-only', `--merge-base=${prevCommit}`, tip, fc]);
+    const merged = await mergeRun(cwd, ['merge-tree', '--write-tree', '--name-only', `--merge-base=${prevCommit}`, tip, fc], a.mergeDriver);
     if (!merged.ok) {
       if (merged.code === 1) {
         const lines = merged.stdout.split('\n');
@@ -731,7 +738,7 @@ function recipe(e: FormatEntry): string {
 // other that would have to be run comes back as `untrusted`, before anything
 // has run, for a person to make again by hand. One the branch already made
 // on `onto` as it is now needs no running: it's picked as it is.
-export async function remakeOwn(cwd: string, onto: string, tip: string, opts: { toolsOnly?: boolean } = {}): Promise<Remade | undefined> {
+export async function remakeOwn(cwd: string, onto: string, tip: string, opts: { toolsOnly?: boolean; mergeDriver?: MergeDriverFlags } = {}): Promise<Remade | undefined> {
   const list = await git(cwd, ['show', `${tip}:${FORMAT_LIST}`]);
   if (!list.ok) return undefined;
   // Not one already on `onto` (a later commit reusing its words isn't it),
@@ -797,7 +804,7 @@ export async function remakeOwn(cwd: string, onto: string, tip: string, opts: { 
       }
       remade.push(c);
     } else {
-      const merged = await git(cwd, ['merge-tree', '--write-tree', '--name-only', `--merge-base=${c}^`, cur, c]);
+      const merged = await mergeRun(cwd, ['merge-tree', '--write-tree', '--name-only', `--merge-base=${c}^`, cur, c], opts.mergeDriver);
       if (!merged.ok) {
         if (merged.code !== 1) return { ok: false, error: `git merge-tree failed on ${short(c)}: ${(merged.stderr || merged.stdout).trim().split('\n')[0]}` };
         const files: string[] = [];
@@ -867,7 +874,7 @@ export type Merged = { ok: true; notes: string[] } | { ok: false; conflict: stri
 // both sides have). Then `target` merges as usual, both sides formatted.
 // Runs in the checkout at `cwd`, which must be clean. A conflict is left
 // in place for a person when `leave` is set, and undone otherwise.
-export async function mergeAcross(cwd: string, target: string, opts: { message?: string; leave?: boolean; final?: boolean } = {}): Promise<Merged> {
+export async function mergeAcross(cwd: string, target: string, opts: { message?: string; leave?: boolean; final?: boolean; mergeDriver?: MergeDriverFlags } = {}): Promise<Merged> {
   const notes: string[] = [];
   try { await verifyGitObjects(cwd, ['HEAD', target], true); }
   catch (error) { return { ok: false, error: String(error), notes }; }
@@ -884,7 +891,7 @@ export async function mergeAcross(cwd: string, target: string, opts: { message?:
   const merge = async (what: string, message: string, step: string): Promise<Merged | undefined> => {
     try { await verifyGitObjects(cwd, ['HEAD', what], true); }
     catch (error) { return failWith(String(error)); }
-    const m = await git(cwd, ['merge', '--no-ff', '-m', message, what]);
+    const m = await mergeRun(cwd, ['merge', '--no-ff', '-m', message, what], opts.mergeDriver);
     if (m.ok) {
       try { await verifyGitObjects(cwd); return undefined; }
       catch (error) { return failWith(String(error)); }

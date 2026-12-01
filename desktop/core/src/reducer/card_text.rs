@@ -1,5 +1,7 @@
 // Words for approval and plan cards: a port of Transcript/CardText.swift.
-use super::event::{ApprovalDecision, ApprovalRequest, PlanEntry, PlanStatus, QuestionRequest};
+use super::event::{
+    ApprovalDecision, ApprovalOption, ApprovalRequest, PlanEntry, PlanStatus, QuestionRequest,
+};
 use super::text;
 use super::tool_presentation::Field;
 use serde_json::Value;
@@ -91,6 +93,35 @@ impl ApprovalText {
         }
         let reason = request.reason.as_deref()?.trim();
         (!reason.is_empty() && reason != request.title.trim()).then(|| Self::shown(reason))
+    }
+
+    /// Why a remote card offers only Deny: `sync.ts` appends `remoteAllowRefused`
+    /// to `request.title`, which `title()` replaces with "Run this command?" or
+    /// "Edit ...?". Only returned when the card has no Allow option and matches
+    /// the runner's own notice, so untrusted tools cannot inject text on
+    /// approvable cards, and skipped for `mcp__threadbear__` cards whose
+    /// `runner_reason` already shows `request.title`.
+    pub fn remote_only_note(request: &ApprovalRequest) -> Option<String> {
+        if request.name.starts_with("mcp__threadbear__")
+            || request.options.contains(&ApprovalOption::Allow)
+            || request.options.contains(&ApprovalOption::AllowAlways)
+        {
+            return None;
+        }
+        const PREFIX: &str = "It can't be shown in full here, so ";
+        const GENERIC: &str = "It can't be shown in full here, so it can only be allowed in the Mac app connected straight to its runner.";
+        const NAMED_PREFIX: &str = "It can't be shown in full here, so only the Threadbear app on ";
+        const NAMED_SUFFIX: &str = " can allow it.";
+
+        let title = request.title.trim();
+        let start = title.rfind(PREFIX)?;
+        let note = &title[start..];
+        let valid = note == GENERIC
+            || note
+                .strip_prefix(NAMED_PREFIX)
+                .and_then(|rest| rest.strip_suffix(NAMED_SUFFIX))
+                .is_some_and(|runner| !runner.trim().is_empty() && !runner.contains(['\n', '\r']));
+        valid.then(|| Self::shown(note))
     }
 
     /// The decision in a word or two.

@@ -82,6 +82,10 @@ const ALLOWED_LINES: &[(&str, &str, usize)] = &[
     ("gpui/src/app_update.rs", "let out = Command::new(\"/usr/bin/git\").args([\"-C\", checkout, \"rev-parse\", \"--verify\", \"-q\", \"refs/heads/main\"]).stdin(Stdio::null()).output().ok()?;", 1),
     ("gpui/src/app_update.rs", "let status = Command::new(\"/usr/bin/git\").args([\"-C\", checkout, \"merge-base\", \"--is-ancestor\", want, build]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().ok()?;", 1),
     ("gpui/src/app_update.rs", "let child = Command::new(program).args(arguments).current_dir(installed::home_dir()).stdin(Stdio::null()).stdout(out).stderr(err).spawn();", 1),
+    // Copies the installed web runtime's framework into an app bundle as
+    // APFS clones (put_in_app, only from make-bundle.sh). A fixed program,
+    // and paths the app works out itself; it opens nothing.
+    ("core/src/web_runtime.rs", r#"let cloned = std::process::Command::new("/bin/cp").arg("-cR").arg("--").arg(from).arg(to).status().is_ok_and(|s| s.success());"#, 1),
     // Build-time SDK/compiler discovery and the fixed Translate source compile.
     // No app runtime, link, file or runner content supplies these commands.
     ("gpui/build.rs", "let sdk = Command::new(\"xcrun\").args([\"--sdk\", \"macosx\", \"--show-sdk-path\"]).output().expect(\"find macOS SDK\");", 1),

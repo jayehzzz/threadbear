@@ -11,7 +11,6 @@ import com.mikerosoft.threadbear.kit.PhoneBackend
 import com.mikerosoft.threadbear.kit.PhoneThread
 import com.mikerosoft.threadbear.kit.ReplyButtons
 import com.mikerosoft.threadbear.kit.SlashCommand
-import com.mikerosoft.threadbear.kit.SlashPalette
 import java.util.WeakHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -29,9 +28,8 @@ import kotlinx.coroutines.withTimeoutOrNull
  * and the ones used lately. Kept beside the AppModel (one per model, see
  * [extras]) rather than in it, as AppModel.kt is shared by other work.
  */
-class ThreadExtras(private val model: AppModel, context: Context) {
+class ThreadExtras(private val model: AppModel, @Suppress("UNUSED_PARAMETER") context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private val prefs = context.getSharedPreferences("thread", Context.MODE_PRIVATE)
     /** The backend these were for: a new pairing starts them again. */
     private var forBackend: PhoneBackend? = null
 
@@ -83,14 +81,13 @@ class ThreadExtras(private val model: AppModel, context: Context) {
     /** Why a thread's list didn't come: its runner is away, or it failed. */
     val slashProblem = MutableStateFlow<Map<String, String>>(emptyMap())
     private val slashLoading = HashSet<String>()
-    /** The commands picked from the palette lately, newest first. */
-    val recentSlash = MutableStateFlow(prefs.getString("recentSlashCommands", null)?.split('\n')?.filter { it.isNotEmpty() } ?: emptyList())
+    /** The commands picked from the palette lately, newest first (synced via AppModel). */
+    val recentSlash get() = model.recentSlash
 
     val canUseSlashCommands get() = model.apiVersion >= BackendApi.SLASH_COMMANDS
 
     fun used(command: SlashCommand) {
-        recentSlash.value = SlashPalette.used(command.name, recentSlash.value)
-        prefs.edit().putString("recentSlashCommands", recentSlash.value.joinToString("\n")).apply()
+        model.recordSlashCommand(command.name)
     }
 
     /**

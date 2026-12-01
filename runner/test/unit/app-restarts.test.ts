@@ -461,6 +461,23 @@ test('a done turn waiting on the app restart hibernates until it comes, then wak
   assert.match(said(h, thread.id).message, /Check Edit shows beside Copy\./);
 });
 
+test('a done turn waiting on the app restart stays up while its own work runs, as hibernating would stop it', () => {
+  let watcher!: AppRestarts;
+  const h = makeHarness(undefined, {}, { awaitingAppRestart: (id) => watcher.isWatching(id) });
+  watcher = new AppRestarts({ runner: h.runner, home: h.home, clock: h.clock, log: nullLogger });
+  const { thread } = h.runner.create({ text: 'Add Edit to draft boxes', accountId: 'claude-3' });
+  const s = h.adapter.last;
+  s.init();
+  watcher.appHello(D1, 'desktop');
+  watcher.watch(thread.id);
+  s.out({ kind: 'tasks', tasks: [{ id: 'a1', type: 'local_agent', kind: 'agent', description: 'Fix the dock' }] });
+  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e1', name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
+  s.text('m1', 'Landed; the dock fix is still going.');
+  s.result('completed');
+  assert.equal(h.runner.get(thread.id).snoozedUntil, undefined);
+  assert.equal(s.killed, false);
+});
+
 test("Mike hibernating a thread that waits on the app makes it his own snooze", () => {
   let watcher!: AppRestarts;
   const h = makeHarness(undefined, {}, { awaitingAppRestart: (id) => watcher.isWatching(id) });

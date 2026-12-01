@@ -36,6 +36,7 @@ public indirect enum MarkdownBlock: Sendable, Hashable {
 
     /// Past this a fence stays code (Pele refuses more itself).
     public static let maxRichSource = 50_000
+    public static let maxRichBlocks = 4
 
     /// Quotes nest this deep at most; a `>` past it is words. Each level
     /// was parsed again from its text, and drawn as a view inside the one
@@ -107,7 +108,21 @@ public indirect enum MarkdownBlock: Sendable, Hashable {
     public static func parse(_ text: String) -> [MarkdownBlock] {
         var cellsLeft = maxTableCells
         var picturesLeft = maxPictures
-        return capPictures(parse(text, depth: 0, cellsLeft: &cellsLeft), left: &picturesLeft)
+        var richLeft = maxRichBlocks
+        return capRich(capPictures(parse(text, depth: 0, cellsLeft: &cellsLeft), left: &picturesLeft), left: &richLeft)
+    }
+
+    static func capRich(_ blocks: [MarkdownBlock], left: inout Int) -> [MarkdownBlock] {
+        blocks.map { block in
+            switch block {
+            case let .rich(kind, source):
+                guard left > 0 else { return .code(source, language: kind.rawValue) }
+                left -= 1
+                return block
+            case let .quote(inner): return .quote(capRich(inner, left: &left))
+            default: return block
+            }
+        }
     }
 
     /// The first `left` pictures in reading order, quotes included, stay

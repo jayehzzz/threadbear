@@ -15,10 +15,11 @@ import { parseEnviron, parseJobs, parseProcesses, parseSnapshot, win32Helper, wi
 export type PeerDeps = {
   // threadOfPid gets the process's start time where the lookup has one
   // (Windows), so a CLI's pid taken by a newer process doesn't count.
-  registry: { threadOfPid(pid: number, created?: bigint): string | undefined | Promise<string | undefined> } & Partial<Pick<ProcessRegistry, 'threadOfGroup' | 'threadOfJob'>>;
+  registry: { threadOfPid(pid: number, created?: bigint): string | undefined | Promise<string | undefined> } & Partial<Pick<ProcessRegistry, 'threadOfGroup'>> & { threadOfJob?(name: string): string | undefined | Promise<string | undefined> };
   // A thread this runner or a draining one really has (a registry entry can
   // be a job's label, like models:<account>).
   known: (threadId: string) => boolean;
+  legacyDraining?: (threadId: string) => boolean;
   log: Logger;
   // Tests pass stand-ins: the processes holding this exact client socket.
   lsof?: (sock: PeerSocket) => Promise<number[]>;
@@ -512,11 +513,16 @@ export async function threadOfSocket(sock: PeerSocket, deps: PeerDeps): Promise<
       const names = jobs.get(h.pid);
       if (names === undefined) throw new UnresolvedPeer(`process ${h.pid} went before its jobs could be read`);
       for (const name of names) {
-        const t = deps.registry.threadOfJob?.(name);
+        const t = await deps.registry.threadOfJob?.(name);
         if (t !== undefined && deps.known(t)) {
           if (h.thread !== undefined && h.thread !== t) throw new ForeignPeer(`process ${h.pid} is in another thread's job`);
           threads.add(t);
         } else if (!own.has(name)) {
+          // First upgrade: old drains cannot sign their jobs yet. A real
+          // inherited thread key can still name an unsigned draining thread,
+          // whose CallerGate authority is permanently capped at Ask.
+          const legacy = threads.size === 1 ? [...threads][0] : undefined;
+          if (legacy && deps.legacyDraining?.(legacy)) continue;
           deps.log.warn("an RPC client is in another runner's thread's job; closing it", { pid: h.pid });
           throw new ForeignPeer("this connection comes from under a thread of another runner on this machine, which didn't start this one");
         }
@@ -824,7 +830,7 @@ async function threadOfPid(peer: number, table: ProcRow[], deps: PeerDeps, windo
     if (!rows.has(p) && !windows) throw new UnresolvedPeer(`process ${p}, a parent of ${peer}, isn't in the process table`);
     seen.add(p);
     const t = await deps.registry.threadOfPid(p, rows.get(p)?.created);
-    if (t && deps.known(t)) return { thread: t, below };
+    if (t && deps.known(t)) return { thread: t, below: below.length ? below : [p] };
     below.push(p);
   }
   // Left its parents behind (a nohup or a backgrounded subshell), but still

@@ -623,12 +623,14 @@ impl Threadbear {
             .as_ref()
             .map(|s| rules::stats(s, self.librarian.projects_made, &threads))
             .unwrap_or_default();
-        let mut about = v_flex().gap(px(12.)).child(home_title(
-            "Librarian",
-            "Keeps your projects tidy as your threads go.",
-            MORE,
-            cx,
-        ));
+        let subtitle = if self.memory_vault.enabled() {
+            "Keeps your projects and shared memory tidy as your threads go."
+        } else {
+            "Keeps your projects tidy as your threads go."
+        };
+        let mut about = v_flex()
+            .gap(px(12.))
+            .child(home_title("Librarian", subtitle, MORE, cx));
         if let Some(status) = &status {
             about = about.child(home_status_line(
                 &rules::state_text(status),
@@ -636,9 +638,18 @@ impl Threadbear {
                 cx,
             ));
         }
-        let below = status
-            .as_ref()
-            .map(|status| self.render_librarian_settings(status, cx));
+        let memory_on = self.memory_vault.enabled();
+        let below = status.as_ref().map(|status| {
+            if memory_on {
+                v_flex()
+                    .gap(px(16.))
+                    .child(self.render_librarian_memory_section(cx))
+                    .child(self.render_librarian_settings(status, cx))
+                    .into_any_element()
+            } else {
+                self.render_librarian_settings(status, cx)
+            }
+        });
         self.render_home_page(Art::Librarian, about.into_any_element(), &stats, below, cx)
     }
 

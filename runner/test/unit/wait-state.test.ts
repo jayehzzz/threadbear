@@ -127,3 +127,50 @@ test('the first schedule removed after a start re-sends its thread', async () =>
   h.runner.publish({ method: 'schedules.updated', params: { schedules } });
   await until(() => sent.includes('done'), 'the re-sent summary');
 });
+
+test('a message from Mike waiting in the queue is Running, not the last turn\'s Inbox', () => {
+  const asked: WaitInputs = { status: 'idle', needsYou: true, needs: 'you', asks: [{}] };
+  assert.equal(waitStateOf(asked, { now, scheduled: false }), 'needsYou');
+  assert.equal(waitStateOf(asked, { now, scheduled: false, queued: true }), 'working');
+  assert.equal(waitStateOf({ status: 'idle', needsYou: false, needs: 'nothing' }, { now, scheduled: true, queued: true }), 'working');
+  assert.equal(waitStateOf({ ...asked, pendingReviews: 1 }, { now, scheduled: false, queued: true }), 'working');
+  // Still behind a card, a snooze or a usage limit.
+  assert.equal(waitStateOf({ ...asked, status: 'waiting' }, { now, scheduled: false, queued: true }), 'card');
+  assert.equal(waitStateOf({ ...asked, snoozedUntil: '2999-01-01T00:00:00Z' }, { now, scheduled: false, queued: true }), 'hibernating');
+  assert.equal(waitStateOf({ ...asked, waitingForRoom: { until: '2999-01-01T00:00:00Z' } }, { now, scheduled: false, queued: true }), 'needsYou');
+  assert.equal(waitStateOf({ status: 'idle', needsYou: false, waitingForRoom: {} }, { now, scheduled: false, queued: true }), 'limit');
+});
+
+test('a summary says working as soon as a message of Mike\'s is queued for an idle thread, unless it won\'t start by itself', async () => {
+  const h = makeHarness(tmpDir());
+  const { thread } = h.runner.create({ text: 'Fix it', accountId: 'claude-main' });
+  const s = h.adapter.sessions.at(-1)!;
+  s.init();
+  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e1', name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'you', asks: [{ question: 'Which bed?' }] } } });
+  s.text('m1', 'Which one?');
+  s.result('completed');
+  await until(() => h.runner.get(thread.id).waitState === 'needsYou', 'needs you');
+  // Something brief holds it back (an edit going in), so the message waits
+  // in the queue rather than starting a turn.
+  const st = h.runner.threads.get(thread.id)!;
+  st.rt.editing = true;
+  h.runner.send(thread.id, 'The king one');
+  assert.equal(st.rec.queue.length, 1);
+  assert.equal(h.runner.get(thread.id).waitState, 'working');
+  // Nothing starts it by itself: back on Mike.
+  st.rt.queueFailed = true;
+  assert.equal(h.runner.get(thread.id).waitState, 'needsYou');
+  st.rt.queueFailed = undefined;
+  h.runner.holdTurns(thread.id, 'save');
+  assert.equal(h.runner.get(thread.id).waitState, 'needsYou');
+  h.runner.releaseTurns(thread.id, 'save');
+  assert.equal(h.runner.get(thread.id).waitState, 'working');
+  // A deferred schedule at the front waits for Mike's next message; one
+  // from another thread doesn't move it on.
+  st.rec.queue.unshift({ turnId: 'sched', text: 'look again', images: [], origin: 'schedule', waitForRoom: 'message' });
+  assert.equal(h.runner.get(thread.id).waitState, 'needsYou');
+  // Nor one set back to 'reset' with no wait running (Carry on at reset
+  // turned off and on): nothing kicks it.
+  st.rec.queue[0]!.waitForRoom = 'reset';
+  assert.equal(h.runner.get(thread.id).waitState, 'needsYou');
+});

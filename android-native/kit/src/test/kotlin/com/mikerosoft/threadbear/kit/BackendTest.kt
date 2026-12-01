@@ -79,6 +79,53 @@ class BackendTest {
         assertFailsWith<TransportError.Unauthorized> { PhoneBackend(t, "x").runners().toList() }
     }
 
+    @Test fun runnersSnapshotReadsOneShotRunnersQuery() = runTest {
+        val t = FakeTransport()
+        t.queries = { name, _ ->
+            assertEquals("phone:runners", name)
+            """[{"runnerId":"m5","name":"M5","lastSeenAt":"2026-11-29T10:02:06.000Z"}]"""
+        }
+        val list = PhoneBackend(t, "tb_tok").runnersSnapshot()
+        assertEquals(1, list.size)
+        assertEquals("m5", list[0].runnerId)
+        assertEquals("M5", list[0].name)
+        assertEquals("\"tb_tok\"", t.calls.last().second["token"].toString())
+    }
+
+    @Test fun runnersSnapshotPrefersUncachedHttpQueryAndUnwrapsEnvelopes() = runTest {
+        val t = FakeTransport()
+        val http = PhoneBackend(t, "tb_tok") { name, args ->
+            assertEquals("phone:runners", name)
+            assertEquals("\"tb_tok\"", args["token"].toString())
+            PhoneBackend.unwrapHttpQuery("""{"status":"success","value":[{"runnerId":"m5","name":"M5","lastSeenAt":"2026-11-29T10:02:06.000Z"}]}""")
+        }
+        val list = http.runnersSnapshot()
+        assertEquals(1, list.size)
+        assertEquals("m5", list[0].runnerId)
+        // Transport was bypassed completely.
+        assertEquals(0, t.calls.size)
+
+        val authErr = assertFailsWith<TransportError.Unauthorized> {
+            PhoneBackend.unwrapHttpQuery("""{"status":"error","errorMessage":"Server Error","errorData":{"kind":"auth","message":"bad or expired phone token"}}""", 200)
+        }
+        assertEquals("Not paired: bad or expired phone token", authErr.message)
+
+        // Convex function errors can also come back with HTTP 560.
+        val auth560 = assertFailsWith<TransportError.Unauthorized> {
+            PhoneBackend.unwrapHttpQuery("""{"status":"error","errorMessage":"Server Error","errorData":{"kind":"auth","message":"bad or expired phone token"}}""", 560)
+        }
+        assertEquals("Not paired: bad or expired phone token", auth560.message)
+
+        val srvErr = assertFailsWith<TransportError.Server> {
+            PhoneBackend.unwrapHttpQuery("""{"status":"error","errorMessage":"boom"}""", 560)
+        }
+        assertEquals("boom", srvErr.message)
+
+        assertFailsWith<TransportError.Network> {
+            PhoneBackend.unwrapHttpQuery("unavailable", 503)
+        }
+    }
+
     @Test fun convexErrorsAreSortedByKind() {
         assertIs<TransportError.Unauthorized>(TransportError.fromConvexError("""{"kind":"auth","message":"Token expired"}"""))
         assertIs<TransportError.NotFound>(TransportError.fromConvexError("""{"kind":"notFound","message":"No thread"}"""))

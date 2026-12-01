@@ -78,6 +78,7 @@ export const prWatchPart = {
 
   /** Books the next look: from start(), after a wand, and after each look. */
   armPrWatch(this: Runner, ms = LOOK_MS, sooner = false): void {
+    if (this.stopping || this.draining) return;
     if (!Object.keys(this.prWatchState()).length) return;
     if (this.prWatchTimer && !sooner) return;
     this.prWatchTimer?.cancel();
@@ -86,12 +87,13 @@ export const prWatchPart = {
 
   async lookAtPrWatch(this: Runner): Promise<void> {
     this.prWatchTimer = undefined;
-    if (this.prWatchBusy) return;
+    if (this.stopping || this.draining || this.prWatchBusy) return;
     const state = this.prWatchState();
     if (!Object.keys(state).length) return;
     this.prWatchBusy = true;
     try {
       const prs = await fetchWatched(Object.values(state).map((e) => e.url), this.prWatchGh ?? realGh);
+      if (this.stopping || this.draining) return;
       const threadOf = (id: string) => {
         const st = this.threads.get(id);
         if (!st || st.rt.deleted) return undefined;

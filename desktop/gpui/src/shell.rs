@@ -51,7 +51,7 @@ pub(crate) enum SidebarMode {
     Scheduled,
     Projects,
     Librarian,
-    /// The `recipes` experiment's view (recipes.rs).
+    /// The Recipes view (recipes.rs).
     Recipes,
 }
 
@@ -1267,6 +1267,12 @@ impl Threadbear {
         if let Some(t) = self.threads.get(id) {
             let section = if t.is_archived() {
                 Some("archived")
+            } else if t.is_coordinator() {
+                let asleep = match t.wait_state() {
+                    Some(state) => threadbear_core::inbox::wait_section(state) == "hibernating",
+                    None => t.snoozed(crate::now_ms()) && !t.waiting_on_work(),
+                };
+                asleep.then_some("hibernating")
             } else if t.is_starred() {
                 None
             } else if t.snoozed(crate::now_ms()) && t.waiting_on_work() {

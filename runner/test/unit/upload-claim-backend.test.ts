@@ -90,7 +90,7 @@ function body(n: number, opts: { breakAt?: number } = {}) {
 
 // What takeUpload reads of a Request (a real one buffers its body ahead of the reader).
 function post(url: string, stream: ReadableStream<Uint8Array>, headers: Record<string, string> = {}): Request {
-  return { url, method: 'POST', body: stream, headers: new Headers({ 'Content-Type': 'image/png', ...headers }) } as unknown as Request;
+  return { url, method: 'POST', body: stream, headers: new Headers({ 'Content-Type': 'application/octet-stream', ...headers }) } as unknown as Request;
 }
 
 type Route = { name: string; url: (s: S) => Promise<string>; claim: unknown; finish: unknown; maxBytes: number };
@@ -255,5 +255,20 @@ test("an upload is kept as a picture's or video's type, anything else as plain b
   assert.equal(storedType('Video/MP4; codecs=avc1'), 'video/mp4');
   for (const said of ['text/html', 'text/html; charset=utf-8', 'image/svg+xml', 'application/xhtml+xml', 'text/xml', '', null]) {
     assert.equal(storedType(said), 'application/octet-stream', String(said));
+  }
+});
+
+
+test('a runner upload validates image bytes even under an octet-stream label', async () => {
+  for (const type of ['image/png', 'application/octet-stream']) {
+    const s = await setup(); const a = actionCtx(s); const route = ROUTES[0];
+    const url = await route.url(s);
+    const png = new Uint8Array(24); const v = new DataView(png.buffer);
+    v.setUint32(0, 0x89504e47); v.setUint32(4, 0x0d0a1a0a); v.setUint32(16, 65535); v.setUint32(20, 65535);
+    const stream = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(png); c.close(); } });
+    const answer = await take(a, route, post(url, stream, { 'Content-Type': type }));
+    assert.equal(answer.status, 415); assert.equal(a.stores.length, 0);
+    const replay = await take(a, route, post(url, new ReadableStream({ start(c) { c.close(); } })));
+    assert.equal(replay.status, 403, 'refused image still spends the upload ticket');
   }
 });

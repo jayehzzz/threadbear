@@ -4,7 +4,7 @@ import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_MAC_ICON, detectMachineIcon, iconForMachine, machineIcon } from '../../src/machine.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 test('a runner\'s icon is the kind of Mac it is on', () => {
   assert.equal(iconForMachine('MacBook Pro'), 'laptopcomputer');

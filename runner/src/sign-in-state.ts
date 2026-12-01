@@ -12,9 +12,10 @@
 // loginExpiresAt), which reads its own sign-in locally and quickly. Never
 // the Keychain: tokens stay the CLI's business.
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { onPath } from './adapters/acp/agents.ts';
+import { onPath } from './platform.ts';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
 import type { Account } from './protocol.ts';
 import type { Clock, TimerHandle } from './clock.ts';
@@ -41,11 +42,29 @@ export const REFUSAL_HOLD_MS = 60 * 60_000;
 // turn, and signing in again won't help: it's held out a day, then a turn may
 // try it again.
 export const ACCESS_OFF_TEXT = /disabled claude subscription access|can't use your claude subscription|payment is past due/i;
+// A Codex refresh token that OpenAI already rotated/revoked can never heal on
+// its own until `codex login` rewrites auth.json; hold it out a day (while
+// clearing immediately when auth.json's mtime changes or a turn works).
+export const CODEX_TOKEN_SPENT_TEXT = /refresh token (?:was )?(?:already used|expired|invalid|revoked)|refresh_token_(?:reused|expired|invalid)|please log out and sign in again/i;
 export const ACCESS_OFF_HOLD_MS = 24 * 3600_000;
+
+export function refusalHoldMs(error: string | undefined): number | undefined {
+  if (!error) return undefined;
+  return ACCESS_OFF_TEXT.test(error) || CODEX_TOKEN_SPENT_TEXT.test(error) ? ACCESS_OFF_HOLD_MS : undefined;
+}
 // Refusals still held, kept in the data dir across restarts, and read by
 // test-login.ts so the dev runner and e2e tests don't pick such a login.
 export const REFUSALS_FILE = 'sign-in-refusals.json';
-type Refusal = { endsAt?: number; at: number; holdMs?: number };
+type Refusal = { endsAt?: number; at: number; holdMs?: number; authMtime?: number };
+
+// Stats a file's mtimeMs without opening or reading any bytes (never reads OAuth tokens).
+function defaultStatMtime(file: string): number | undefined {
+  try {
+    return fs.statSync(file).mtimeMs;
+  } catch {
+    return undefined;
+  }
+}
 
 const holding = (r: Refusal, now: number) => now - r.at < (r.holdMs ?? REFUSAL_HOLD_MS);
 
@@ -138,6 +157,8 @@ export type SignInOptions = {
   file?: string;
   // Existing directory the CLI runs from (paths.run(home)); defaults to os.homedir().
   cwd?: string;
+  // Injectable mtime stat for tests (default: fs.statSync(file).mtimeMs; never reads file contents).
+  statMtime?: (file: string) => number | undefined;
 };
 
 export class SignInState {
@@ -184,10 +205,52 @@ export class SignInState {
   }
 
   view(account: Account): SignInView {
-    if (account.provider !== 'claude') return {};
     const now = this.o.clock.now();
     const refusal = this.refused.get(account.id);
+    if (account.provider === 'codex') {
+      if (!refusal || !holding(refusal, now)) return {};
+      if (this.codexAuthUpdated(account, refusal)) return {};
+      return { signedOut: true };
+    }
+    if (account.provider !== 'claude') return {};
     return viewOf(this.reading(account), !!refusal && holding(refusal, now) && (!account.yearToken || refusal.endsAt === this.reading(account)?.endsAt), now);
+  }
+
+  // Stats auth.json's mtimeMs without ever opening or reading token bytes.
+  private codexAuthMtime(account: Account): number | undefined {
+    if (account.provider !== 'codex' || !account.configDir) return undefined;
+    try {
+      return (this.o.statMtime ?? defaultStatMtime)(path.join(account.configDir, 'auth.json'));
+    } catch {
+      return undefined;
+    }
+  }
+
+  // True when `codex login` has written (or created) auth.json since the refusal.
+  // Deleting auth.json (`codex logout`) gives undefined and keeps it signed out.
+  private codexAuthUpdated(account: Account, refusal: Refusal): boolean {
+    const current = this.codexAuthMtime(account);
+    if (current === undefined) return false;
+    return refusal.authMtime === undefined || current !== refusal.authMtime;
+  }
+
+  // Drops expired or re-signed-in Codex refusals from memory and disk.
+  // Returns true if any tracked Codex refusal was cleared.
+  private pruneCodexRefusals(accountId?: string): boolean {
+    const now = this.o.clock.now();
+    const accounts = this.o.accounts();
+    let changed = false;
+    for (const a of accounts) {
+      if (a.provider !== 'codex' || (accountId !== undefined && a.id !== accountId)) continue;
+      const r = this.refused.get(a.id);
+      if (!r) continue;
+      if (!holding(r, now) || this.codexAuthUpdated(a, r)) {
+        this.refused.delete(a.id);
+        changed = true;
+      }
+    }
+    if (changed) this.save();
+    return changed;
   }
 
   // A year-long token's reading is the runner's own count: `auth status`
@@ -199,13 +262,23 @@ export class SignInState {
   }
 
   // A turn on this login failed with its login refused: it counts as signed
-  // out now (for holdMs, REFUSAL_HOLD_MS when not given), and the CLI is
-  // asked again for its end date.
+  // out now (for holdMs, REFUSAL_HOLD_MS when not given), and for Claude the
+  // CLI is asked again for its end date. For Codex, auth.json's mtimeMs is
+  // recorded (never read) so `codex login` clears the refusal automatically.
   noteRefused(accountId: string, holdMs?: number): void {
     const account = this.o.accounts().find((a) => a.id === accountId);
     const before = account ? JSON.stringify(this.view(account)) : '';
     const endsAt = account ? this.reading(account)?.endsAt : this.readings.get(accountId)?.endsAt;
-    this.refused.set(accountId, { ...(endsAt !== undefined ? { endsAt } : {}), at: this.o.clock.now(), ...(holdMs ? { holdMs } : {}) });
+    const authMtime = account?.provider === 'codex' ? this.codexAuthMtime(account) : undefined;
+    // Only allow a longer-than-default hold on a Codex login when auth.json is
+    // present to detect re-login immediately; Keychain logins keep REFUSAL_HOLD_MS.
+    const effectiveHold = account?.provider === 'codex' && authMtime === undefined && holdMs && holdMs > REFUSAL_HOLD_MS ? REFUSAL_HOLD_MS : holdMs;
+    this.refused.set(accountId, {
+      ...(endsAt !== undefined ? { endsAt } : {}),
+      ...(authMtime !== undefined ? { authMtime } : {}),
+      at: this.o.clock.now(),
+      ...(effectiveHold ? { holdMs: effectiveHold } : {}),
+    });
     this.save();
     // The sweep every CHECK_MS tells listeners when the hold runs out.
     if (account && JSON.stringify(this.view(account)) !== before) this.changed();
@@ -221,8 +294,10 @@ export class SignInState {
 
   // Asked now rather than at the next sweep: the app's Sign in… has just
   // run Terminal on a login's sign-in (accounts.recheck), and the setup
-  // card spins until the runner sees it. One login, or every Claude one.
+  // card spins until the runner sees it. One login, or every Claude/Codex one.
   async checkNow(accountId?: string): Promise<void> {
+    const pruned = this.pruneCodexRefusals(accountId);
+    if (pruned) this.changed();
     const list = this.o.accounts().filter((a) => a.provider === 'claude' && (accountId === undefined || a.id === accountId));
     await this.queue(async () => {
       for (const a of list) {
@@ -239,13 +314,14 @@ export class SignInState {
     this.timer?.cancel();
     this.timer = undefined;
     const before = this.viewsKey();
+    const pruned = this.pruneCodexRefusals();
     await this.queue(async () => {
       for (const a of this.o.accounts().filter((x) => x.provider === 'claude')) {
         if (this.stopped) return;
         await this.check(a, false);
       }
     });
-    if (this.viewsKey() !== before) this.changed();
+    if (pruned || this.viewsKey() !== before) this.changed();
     if (!this.stopped) this.timer = this.o.clock.setTimeout(() => void this.checkAll(), CHECK_MS);
   }
 

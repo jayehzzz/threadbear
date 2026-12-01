@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { untrustedGit } from './safe-git.ts';
+import { checkMoveGitBundle, checkMoveGitTree } from './move-git-budget.ts';
 
 // A full SHA-1 or SHA-256 commit id.
 export function isObjectId(v: unknown): v is string {
@@ -291,8 +292,20 @@ export async function unpackGit(worktree: string, meta: GitMeta, bundleFile?: st
   // tips, trustTouchedByMove): only a full commit id, so none can be an
   // option such as --ext-diff (Muse's review, 11 Nov 2026).
   if (!isObjectId(meta.head) || (meta.wip !== undefined && !isObjectId(meta.wip))) return { ok: false, reason: "The move's git work didn't name its commits properly, so none of it was brought in." };
+  const format = await out(worktree, ['rev-parse', '--show-object-format']);
+  if (format !== 'sha1' && format !== 'sha256') return { ok: false, reason: 'Could not establish the destination Git object format.' };
+  const hashBytes = format === 'sha1' ? 20 : 32;
+  if (meta.head.length !== hashBytes * 2 || (meta.wip !== undefined && meta.wip.length !== hashBytes * 2)) return { ok: false, reason: 'The moved Git commits do not match the destination object format.' };
+  const before = await out(worktree, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']);
+  const baseline = before
+    ? await untrustedGit(worktree, ['ls-tree', '-r', '-t', '-l', '-z', '--full-tree', before], { timeoutMs: 5_000, maxOutputBytes: 16 * 1024 * 1024, bytes: true })
+    : { ok: true, bytes: Buffer.alloc(0) }; // An empty destination has no trusted exemptions.
+  if (!baseline.ok || !baseline.bytes) return { ok: false, reason: 'Could not bound the destination repository before receiving Git work.' };
+  const traversalBytes = baseline.bytes.length + 2 * 1024 * 1024;
   const fetchBundle = () => run(worktree, ['fetch', '--quiet', '--no-tags', bundleFile!, `+${MOVE_REFS}*:${MOVE_REFS}*`], {}, 'bundle');
   if (bundleFile) {
+    try { await checkMoveGitBundle(bundleFile, hashBytes); }
+    catch (error) { return { ok: false, reason: `The moved Git bundle exceeds its budget: ${String(error)}` }; }
     let r = await fetchBundle();
     if (!r.ok) {
       // Most likely the commits it starts from: they're on origin.
@@ -305,6 +318,18 @@ export async function unpackGit(worktree: string, meta: GitMeta, bundleFile?: st
   }
   try {
     if (!(await out(worktree, ['rev-parse', '--verify', '--quiet', `${meta.head}^{commit}`]))) return { ok: false, reason: `This machine's copy of the repo doesn't have ${meta.head.slice(0, 12)}, and origin didn't either.` };
+    // Source-controlled Git content is another archive inside the move.
+    // Charge changed checkout content before Git writes, using the destination
+    // commit captured before import as the only source of exemptions.
+    for (const tip of [meta.head, ...(meta.wip ? [meta.wip] : [])]) {
+      const listed = await untrustedGit(worktree, ['ls-tree', '-r', '-t', '-l', '-z', '--full-tree', tip], { timeoutMs: 5_000, maxOutputBytes: traversalBytes, bytes: true });
+      if (!listed.ok || !listed.bytes) return { ok: false, reason: 'Could not bound the moved Git tree.' };
+      try {
+        const budget = checkMoveGitTree(listed.bytes, baseline.bytes);
+        const free = fs.statfsSync(worktree);
+        if (free.bavail * free.bsize < budget.bytes + 100 * 1024 * 1024 || (free.files > 0 && free.ffree < budget.files + budget.directories + 128)) throw new Error('not enough free disk space or file slots');
+      } catch (error) { return { ok: false, reason: `The moved Git tree exceeds its budget: ${String(error)}` }; }
+    }
     let r = await run(worktree, ['reset', '--quiet', '--hard', meta.head]);
     if (!r.ok) return { ok: false, reason: `Couldn't put the branch where it was: ${why(r)}` };
     if (meta.wip) {

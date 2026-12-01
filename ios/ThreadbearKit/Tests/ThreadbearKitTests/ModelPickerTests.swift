@@ -232,4 +232,51 @@ import Testing
             break
         }
     }
+
+    @Test func starredModelsFilterByPoolAndResolveInitialTab() {
+        let now = utc(2026, 11, 29, 10)
+        let f = fixture(now: now)
+        var starred: [String] = []
+        starred = ModelPicker.toggleStarred(starred, provider: "codex", id: "gpt-6-astra")
+        starred = ModelPicker.toggleStarred(starred, provider: "claude", id: "opus")
+        #expect(ModelPicker.isStarred(starred, provider: "claude", id: "opus"))
+        #expect(ModelPicker.isStarred(starred, provider: "", id: "opus"))
+
+        let ctx = ModelPickerContext(
+            pools: f.pools,
+            accounts: f.accounts,
+            defaults: f.defaults,
+            accountId: "claude-main",
+            provider: "claude",
+            poolId: "main",
+            model: "opus",
+            effort: "high",
+            isNew: false
+        )
+        let inMain = ctx.starredRows(for: "main", starred: starred)
+        #expect(inMain.map { "\($0.provider):\($0.row.id)" } == ["codex:gpt-6-astra", "claude:opus"])
+        #expect(inMain[1].row.isSelected)
+
+        // Opens on Starred when the thread's active model is starred.
+        #expect(ctx.resolvePickerProvider(for: "main", picked: nil, starred: starred) == ModelPicker.starredProvider)
+
+        // Work pool only has Claude, so Codex star is filtered out.
+        let inWork = ctx.starredRows(for: "work", starred: starred)
+        #expect(inWork.map { "\($0.provider):\($0.row.id)" } == ["claude:opus"])
+
+        // Unstarred active model opens on its own provider.
+        let onSonnet = ModelPickerContext(
+            pools: f.pools,
+            accounts: f.accounts,
+            defaults: f.defaults,
+            accountId: "claude-main",
+            provider: "claude",
+            poolId: "main",
+            model: "sonnet",
+            effort: "high",
+            isNew: false
+        )
+        #expect(onSonnet.resolvePickerProvider(for: "main", picked: nil, starred: starred) == "claude")
+        #expect(onSonnet.resolvePickerProvider(for: "main", picked: ModelPicker.starredProvider, starred: []) == ModelPicker.starredProvider)
+    }
 }

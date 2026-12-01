@@ -17,7 +17,18 @@ drive Threadbear itself: `list_threads`, `read_thread`, `list_accounts`,
 and `list_projects`, `read_project`, `create_project`, `update_project`,
 `join_project` and `leave_project` (see Projects), and `pin` and
 `unpin` (see Highlights), `show_panel` (see Showing panels), and
-`wait_for_app_restart` (see App restarts).
+`wait_for_app_restart` (see App restarts). With the memoryVault experiment
+on, also `remember` (saves a topic to the memory vault: `scope` `repo`,
+`project` or `global`, `project`, `topic`, `type`, `hook`, `text`) and
+`propose_rule` (`scope` `global` or `project`, `project`, `topic`, an
+existing topic's name or a new lowercase one, for a global rule topic once
+a `RULES.md` is approved,
+`rule`, one line: only ever a proposal the user approves, which appends just that line; its answer says when he gets
+an Add or Skip card for it under the reply, which the runner adds, so the
+agent doesn't ask about it itself: needs-you.md, "Rule asks"; one already in
+the rules isn't proposed again), neither for coordinators or their helpers
+(runner/src/experiments/memoryVault.md has who reaches live memory and who
+only `memory-offers/`).
 `list_accounts` shows each account's provider, note and room left, then
 the pools with their logins and room, and which pool a new thread starts
 on; `create_thread` and `move_thread` take Codex accounts, and
@@ -124,3 +135,46 @@ still gets the release this Mac runs now; a runner run from source, and any
 runner on Windows, gives its own `bin/`. Like every variable here, the
 value is from when the CLI started: `THREADBEAR_RUNNER_VERSION` is the
 version of the runner that started it, which may since have updated.
+
+## Agent plugins
+
+Experimental support for local [agent-plugins.org](https://agent-plugins.org/)
+v1.0.0 folders (`runner/src/agent-plugins.ts`, `agentPlugins` experiment). Off
+by default; turn on `experiments.agentPlugins` in `runner.json` (or Settings >
+General > Experiments) to show Settings > Plugins.
+
+- **`plugins.list`** `{}` -> `{ enabled: boolean, plugins: PluginView[] }`.
+  Each entry carries `id`, `dir`, `name`, optional `version` and
+  `description`, `enabled`, `valid`, `trustState` (`"not-needed"`,
+  `"untrusted"`, `"changed"`, `"trusted"`), `mcpCommands`, `skills`,
+  `mcpServers`, `ignoredExtensions`, `warnings` and `errors`.
+- **`plugins.add`** `{ dir }` -> `{ plugin, list }`. Validates `plugin.json`,
+  `skills/` and `mcp.json` under v1.0.0. Skills-only plugins start enabled;
+  plugins declaring MCP servers start disabled until trusted.
+- **`plugins.trust`** `{ id, enable? }` -> `PluginsListResponse`. Records a
+  SHA-256 digest over `mcp.json` and referenced local plugin files, and turns
+  the plugin on unless `enable` is `false`. Editing `mcp.json` or a bundled
+  script moves `trustState` to `"changed"` and stops MCP injection until
+  trusted again.
+- **`plugins.setEnabled`** `{ id, enabled }` -> `PluginsListResponse`. Refuses
+  enabling an invalid, untrusted or changed plugin.
+- **`plugins.remove`** `{ id }` -> `PluginsListResponse`. Unlinks managed
+  skill symlinks and removes the plugin from `agent-plugins.json`.
+- **`plugins.reload`** `{}` -> `PluginsListResponse`. Re-reads every plugin
+  folder from disk and re-syncs skill symlinks.
+- **Notification:** `plugins.updated` carries the same payload as
+  `plugins.list`.
+- **Access:** `plugins.list` is readable by thread callers (`rpc-gate.ts`).
+  All mutating `plugins.*` methods are refused to thread callers (even on Full
+  access) so only the user in Settings > Plugins can add, trust or toggle
+  plugins. Read-only project coordinators never receive plugin MCP servers.
+
+Restricted schedule updates include an expected authority snapshot (revision,
+thread, runner, folder, effective mode and check). Scheduler compares it inside its
+serialized mutation slot and rejects a concurrent change without applying any part
+of the requested update.
+
+The same serialization protects restricted delete/run requests and binds the target
+thread's current authority. A draining runner advertises `scheduleMutationGuard: 1`
+in its owner hello before forwarding schedule mutations; older drains wait until
+their current turn finishes instead of forwarding an unbound permission decision.

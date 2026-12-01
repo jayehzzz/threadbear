@@ -1791,7 +1791,7 @@ pub fn link_question(url: &str, app: &str) -> Question {
     }
 }
 
-/// Threadbear's own scheme: only ever a thread, never handed back to the system.
+/// Threadbear's own scheme, never handed back to the system.
 pub fn is_own_scheme(url: &str) -> bool {
     scheme(url).is_some_and(|s| s == "threadbear")
 }

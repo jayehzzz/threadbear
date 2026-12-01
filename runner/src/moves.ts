@@ -15,7 +15,7 @@
 // failed or cancelled before the switch: S unfreezes it, T throws its
 // staging away. The runner-specific work is MovesHost's (runner/moves.ts).
 import type { PackEntry } from './move-pack.ts';
-import { archive, chunks, MAX_SEALED_BYTES, sealInfo, sha256, unarchive, biggest } from './move-pack.ts';
+import { archive, chunks, MAX_SEALED_BYTES, sealInfo, sha256, unarchive, biggest, receiveMove } from './move-pack.ts';
 import { sealBytes } from './secrets.ts';
 import { createHash, randomBytes } from 'node:crypto';
 import { withoutCredentials } from './move-git.ts';
@@ -342,6 +342,7 @@ export type MovesBackend = {
   call(fn: 'moveInfo' | 'moveReady' | 'moveFrozen' | 'moveChunkUrl' | 'movePacked' | 'moveChunks' | 'moveClaim' | 'moveDone' | 'moveFailed' | 'moveDropChunks', args: Record<string, unknown>): Promise<unknown>;
   upload(url: string, bytes: Buffer): Promise<string>;
   download(url: string): Promise<Buffer>;
+  stream?(url: string): AsyncIterable<Uint8Array>;
 };
 
 export type MovesHost = {
@@ -368,6 +369,7 @@ export type MovesHost = {
   discard(row: MoveRow): Promise<void>;
   sealKey(): string;
   open(sealed: Buffer, info: string): Buffer;
+  openFile?(sealed: string, plain: string, info: string): Promise<void>;
   runnerName(runnerId: string): string;
 };
 
@@ -672,14 +674,32 @@ export class Moves {
         if ('problem' in plan) throw new Error(plan.problem);
         this.mustMatchPreview(row, plan);
         const urls = (await backend.call('moveChunks', { moveId: row.moveId })) as string[];
-        const parts: Buffer[] = [];
-        for (const url of urls) parts.push(await backend.download(url));
-        const sealed = Buffer.concat(parts);
-        if (row.sha256 && sha256(sealed) !== row.sha256) throw new Error("The moved thread's bundle didn't arrive whole.");
-        const entries = unarchive(host.open(sealed, sealInfo(row.moveId)));
+        let entries: PackEntry[] = [];
+        let placed = false;
+        if (backend.stream && host.openFile) {
+          entries = await receiveMove({ urls, digest: row.sha256, download: (url) => backend.stream!(url), openFile: (sealed, plain) => host.openFile!(sealed, plain, sealInfo(row.moveId)), use: async (received) => {
+            if (this.ended.has(row.moveId)) throw new Error('The move ended while its thread was on its way.');
+            await host.place(row, received);
+          } });
+          placed = true;
+        } else {
+          // Compatibility for embedded hosts; production uses the streaming receiver.
+          if (!urls.length || urls.length > 12) throw new Error('The moved bundle has too many chunks.');
+          const parts: Buffer[] = [];
+          let bytes = 0;
+          for (const url of urls) {
+            const part = await backend.download(url);
+            bytes += part.length;
+            if (bytes > MAX_SEALED_BYTES || part.length > 10 * 1024 * 1024) throw new Error('The moved bundle is too big.');
+            parts.push(part);
+          }
+          const sealed = Buffer.concat(parts);
+          if (row.sha256 && sha256(sealed) !== row.sha256) throw new Error("The moved thread's bundle didn't arrive whole.");
+          entries = unarchive(host.open(sealed, sealInfo(row.moveId)));
+        }
         // Cancelled while it downloaded: nothing placed.
         if (this.ended.has(row.moveId)) throw new Error('The move ended while its thread was on its way.');
-        await host.place(row, entries);
+        if (!placed) await host.place(row, entries);
         this.placed.add(row.moveId);
         await backend.call('moveClaim', { moveId: row.moveId });
         return;

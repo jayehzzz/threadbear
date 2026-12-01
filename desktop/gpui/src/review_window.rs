@@ -36,6 +36,8 @@ use threadbear_core::review::{
 
 mod band;
 mod canvas;
+#[cfg(target_os = "macos")]
+mod html_canvas;
 mod parts;
 pub(crate) use band::inline_note;
 mod reply_pictures;
@@ -74,13 +76,15 @@ pub(crate) fn edit_page_command(handle: AnyWindowHandle, command: &str, cx: &App
         .values()
         .find(|(w, _)| *w == handle)?;
     let review = view.read(cx);
-    Some(review.stage.page.as_ref().is_some_and(|(_, page)| {
-        if page.hidden() || !page.has_keyboard() {
-            return false;
-        }
-        page.edit(command);
-        true
-    }))
+    Some(
+        review.stage.page.as_ref().is_some_and(|(_, page)| {
+            if page.hidden() || !page.has_keyboard() {
+                return false;
+            }
+            page.edit(command);
+            true
+        }) || review.canvas_edit_command(command),
+    )
 }
 
 /// Runs before GPUI dispatches command/control keys through its last frame's
@@ -129,6 +133,28 @@ fn reviews(cx: &mut App) -> &mut Reviews {
     cx.global_mut::<Reviews>()
 }
 
+/// From `reviews.respond`'s answer, its `queued`: an answer the runner
+/// holds behind the running turn, with the id of the turn it goes as. None
+/// from an older runner, or one that started it at once.
+fn queued_answer(v: &Value) -> Option<crate::thread::QueuedAnswer> {
+    let queued = &v["queued"];
+    let images = queued
+        .get("images")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(threadbear_core::reducer::ImageRef::decode)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(crate::thread::QueuedAnswer {
+        turn_id: v.get("turnId")?.as_str()?.to_owned(),
+        text: queued.get("text")?.as_str()?.to_owned(),
+        images,
+        after_seq: queued.get("afterSeq")?.as_i64()?,
+    })
+}
+
 fn window_key(thread_id: &str, review_id: &str) -> String {
     format!("{thread_id}/{review_id}")
 }
@@ -158,7 +184,11 @@ fn write_drafts(cx: &mut App) {
         )
     };
     if let Err(e) = result {
-        eprintln!("threadbear: couldn't save the review drafts: {e}");
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "threadbear: couldn't save the review drafts: {e}"
+        );
     }
 }
 
@@ -588,7 +618,11 @@ impl ReviewWindow {
             window,
             |this, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Change => this.reply_to_draft(window, cx),
-                InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                InputEvent::Focus => {
+                    crate::web_panels::keyboard_to_app(window);
+                    cx.notify();
+                }
+                InputEvent::Blur => cx.notify(),
                 _ => {}
             },
         )];
@@ -622,6 +656,7 @@ impl ReviewWindow {
         let poll = cx.spawn(async move |this, cx| loop {
             let waiting = this.update(cx, |this, cx| {
                 this.refresh(cx);
+                this.canvas_check_changed(cx);
                 this.session.review().is_pending()
             });
             if !matches!(waiting, Ok(true)) {
@@ -856,6 +891,11 @@ impl ReviewWindow {
             match riding_out(client.clone(), "reviews.respond", params, cx).await {
                 Ok(v) => {
                     let answered = DesignReview::decode(&v["review"]);
+                    // Behind the running turn: shown in the thread now, even
+                    // with this window closed meanwhile.
+                    if let Some(queued) = answered.as_ref().and_then(|_| queued_answer(&v)) {
+                        cx.update(|cx| crate::thread::review_answer_queued(&thread_id, queued, cx));
+                    }
                     this.update(cx, |this, cx| {
                         match answered {
                             Some(answered) => this.session.submit_done(answered),
@@ -934,10 +974,13 @@ impl ReviewWindow {
             PromptButton::cancel("Keep it"),
             PromptButton::new("Cancel review"),
         ];
+        let (_, plural) = rules::options_noun(self.session.review());
         let answer = window.prompt(
             PromptLevel::Warning,
             "Cancel this review?",
-            Some("The agent won\u{2019}t get a reply. You can still look at the images."),
+            Some(&format!(
+                "The agent won\u{2019}t get a reply. You can still look at the {plural}."
+            )),
             &answers,
             cx,
         );
@@ -953,13 +996,16 @@ impl ReviewWindow {
     // ------------------------------------------------------------ closing
 
     /// The window's going (its red button): its last edit is saved, and the
-    /// window stays alive until that's done, as the save needs it.
+    /// window stays alive until that's done, as the save needs it, and until
+    /// an answer on its way has its reply, whose task (`call_task`) shows a
+    /// queued answer in the thread (`review_answer_queued`).
     fn closing(&mut self, cx: &mut Context<Self>) {
         if self.closed {
             return;
         }
         self.closed = true;
         self.canvas_stop_playing(cx);
+        self.canvas_close_html();
         self.drop_page(cx);
         // Its clips stop and go with it.
         crate::media_view::close_window(self.handle.window_id());
@@ -969,7 +1015,9 @@ impl ReviewWindow {
         write_drafts(cx);
         let keep = cx.entity();
         cx.spawn(async move |_, cx| {
-            while keep.read_with(cx, |this, _| this.session.saving()) {
+            while keep.read_with(cx, |this, _| {
+                this.session.saving() || this.session.submitting()
+            }) {
                 cx.background_executor()
                     .timer(Duration::from_millis(50))
                     .await;
@@ -1106,6 +1154,7 @@ impl ReviewWindow {
             .page
             .as_ref()
             .is_some_and(|(_, page)| !page.hidden() && page.has_keyboard())
+            || self.canvas_has_keys()
     }
 
     /// Only GPUI focus moves: the browser retains AppKit's first responder.
@@ -1120,6 +1169,7 @@ impl ReviewWindow {
         if let Some(c) = self.canvas.as_mut() {
             c.playing.stop();
         }
+        self.html_canvas_command(serde_json::json!({ "kind": "stopActive" }));
         self.drop_page(cx);
         cx.notify();
     }
@@ -1507,7 +1557,7 @@ impl ReviewWindow {
                 div()
                     .text_size(px(17.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("No images to compare"),
+                    .child("No options to compare"),
             )
             .into_any_element()
     }
@@ -1758,7 +1808,7 @@ impl Threadbear {
                 .gap(px(6.))
                 .items_center()
                 .cursor_pointer(),
-            "Compare the images the agent made side by side, and reply",
+            "Compare the options the agent made side by side, and reply",
         )
         .on_click(
             cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_pending_reviews(&id, cx)),
@@ -1882,7 +1932,7 @@ impl Threadbear {
                     div()
                         .flex_none()
                         .text_color(secondary)
-                        .child(format!("{} images", review.options.len())),
+                        .child(rules::options_count(review)),
                 ),
             );
         }
@@ -2105,6 +2155,8 @@ pub(crate) async fn automation(
                 if cmd["canvasFocusPage"].as_bool() == Some(true) {
                     if let Some((_, page)) = &v.stage.page {
                         page.focus();
+                    } else {
+                        v.canvas_focus_html();
                     }
                 }
                 if let Some(at) = cmd["canvasDoubleClick"].as_array() {
@@ -2115,8 +2167,45 @@ pub(crate) async fn automation(
                         v.script_canvas_double_click(option as usize, shot as usize, cx);
                     }
                 }
+                if let Some(at) = cmd["canvasPlay"].as_array() {
+                    if let (Some(option), Some(shot)) = (
+                        at.first().and_then(Value::as_u64),
+                        at.get(1).and_then(Value::as_u64),
+                    ) {
+                        v.html_canvas_command(json!({
+                            "kind": "playMedia",
+                            "option": option,
+                            "shot": shot,
+                        }));
+                    }
+                }
+                if let Some(at) = cmd["canvasActivate"].as_array() {
+                    if let (Some(option), Some(shot)) = (
+                        at.first().and_then(Value::as_u64),
+                        at.get(1).and_then(Value::as_u64),
+                    ) {
+                        v.html_canvas_command(json!({
+                            "kind": "activateCard",
+                            "option": option,
+                            "shot": shot,
+                        }));
+                    }
+                }
+                if cmd["canvasStop"].as_bool() == Some(true) {
+                    v.canvas_stop_playing(cx);
+                }
                 if let Some(factor) = cmd["canvasZoom"].as_f64() {
                     v.script_canvas_zoom(factor as f32, cx);
+                }
+                // Wheel notches through the board window's own dispatch, the
+                // pointer left where it is: [x, y as fractions of the board, notches].
+                #[cfg(target_os = "macos")]
+                if let Some(at) = cmd["canvasWheel"].as_array() {
+                    v.script_canvas_wheel(
+                        at.first().and_then(Value::as_f64).unwrap_or(0.5),
+                        at.get(1).and_then(Value::as_f64).unwrap_or(0.5),
+                        at.get(2).and_then(Value::as_i64).unwrap_or(-3) as i32,
+                    );
                 }
                 if let Some(pan) = cmd["canvasPan"].as_array() {
                     v.script_canvas_pan(

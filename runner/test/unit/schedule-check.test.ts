@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
+import { FakeAccounts, makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { sleepCommand } from '../helpers/platform.ts';
 import { Scheduler } from '../../src/schedules.ts';
 import { nullLogger } from '../../src/log.ts';
@@ -199,6 +199,9 @@ test('scheduleChecks: what a check printed survives the runner stopping mid-chec
   assert.equal(seen.length, 1, 'not run again');
   assert.match(sentText(h)[0] ?? '', /3 new commits/);
   assert.equal(next.find(sc.id).runs, 1);
+  // Finish the thread from the kept run so the next due run isn't skipped as busy.
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
   // Once sent it's gone: the next run asks the check again.
   h.clock.advance(5 * MIN);
   await tick(6);
@@ -514,4 +517,208 @@ test('checkLimitMs: a value from the backend that is not a positive number is th
   for (const v of [undefined, -1, 0, NaN, '180', null]) assert.equal(checkLimitMs(v), 60_000, String(v));
   assert.equal(checkLimitMs(180), 180_000);
   assert.equal(checkLimitMs(9999), 300_000);
+});
+
+// 30 Nov 2026: schedule 7a3a98d9 (Slack watch) came due while the previous
+// run's thread was still running; running the check anyway stashed pre-fix
+// error output into keptCheckFile and replayed it an hour later after the
+// issue was fixed.
+test('scheduleChecks: skips running the check when the previous cron thread is still going, and runs fresh once it finishes', async () => {
+  const h = makeHarness();
+  const seen: string[] = [];
+  let output = 'broken slack error';
+  const sched = schedulerOn(h, () => ({ ok: true, output }), seen);
+  const sc = await sched.create({ text: 'Check Slack', title: 'Watch Sentry', cron: '*/5 * * * *', check: 'slack-check' });
+
+  // First due run starts a thread and stays running.
+  h.clock.advance(5 * MIN);
+  await tick(6);
+  assert.equal(seen.length, 1);
+  assert.equal(newThreads(h).length, 1);
+  const first = newThreads(h)[0];
+  assert.ok(!fs.existsSync(keptCheckFile(h.home, sc.id, 'slack-check')));
+
+  // Next due run while the previous thread is still going: skips without
+  // running the check or stashing stale output.
+  h.clock.advance(5 * MIN);
+  await tick(6);
+  assert.equal(seen.length, 1, 'check did not run while previous thread was busy');
+  assert.ok(!fs.existsSync(keptCheckFile(h.home, sc.id, 'slack-check')), 'no stale kept check file written');
+  const skipped = sched.find(sc.id);
+  assert.equal(skipped.lastRun?.outcome, 'skipped');
+  assert.equal(skipped.lastRun?.threadId, first.id);
+  assert.match(skipped.lastRun?.note ?? '', /still going/);
+  assert.ok(Date.parse(skipped.nextRunAt!) > h.clock.now(), 'planned for next slot');
+
+  // Previous thread fixes the problem and finishes; check now finds nothing new.
+  output = '';
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  await tick(6);
+
+  // Next due run runs the check fresh instead of replaying stale output.
+  h.clock.advance(5 * MIN);
+  await tick(6);
+  assert.equal(seen.length, 2, 'check ran fresh once previous thread finished');
+  assert.equal(newThreads(h).length, 1, 'no stale thread started');
+  assert.match(sched.find(sc.id).lastRun?.note ?? '', /nothing new/);
+  sched.stop();
+});
+
+test('scheduleChecks: skipping while a previous thread is still going preserves an already-kept check file until sent', async () => {
+  const h = makeHarness();
+  const seen: string[] = [];
+  const sched = schedulerOn(h, () => ({ ok: true, output: 'fresh news' }), seen);
+  const sc = await sched.create({ text: 'Look', title: 'Watch Sentry', cron: '*/5 * * * *', check: 'fork-watch' });
+
+  // Start a thread for this schedule and leave it running.
+  h.clock.advance(5 * MIN);
+  await tick(6);
+  assert.equal(seen.length, 1);
+  assert.equal(newThreads(h).length, 1);
+
+  // Simulate output already kept from an earlier refused send.
+  const keptPath = keptCheckFile(h.home, sc.id, 'fork-watch');
+  fs.mkdirSync(path.dirname(keptPath), { recursive: true });
+  fs.writeFileSync(keptPath, JSON.stringify({ check: 'fork-watch', at: '2026-10-26T12:00:00.000Z', extra: '\n\nIts check found this:\n```\nearlier kept news\n```' }));
+
+  // Due run while thread is busy skips without running the check or dropping the kept file.
+  h.clock.advance(5 * MIN);
+  await tick(6);
+  assert.equal(seen.length, 1);
+  assert.equal(sched.find(sc.id).lastRun?.outcome, 'skipped');
+  assert.ok(fs.existsSync(keptPath), 'existing kept check file preserved across skip');
+
+  // Once the thread finishes, the next due run delivers the preserved kept output.
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  await tick(6);
+  h.clock.advance(5 * MIN);
+  await tick(6);
+  assert.equal(seen.length, 1, 'sent kept output without running check again');
+  assert.equal(newThreads(h).length, 2);
+  assert.match(sentText(h)[0] ?? '', /earlier kept news/);
+  assert.ok(!fs.existsSync(keptPath), 'kept file dropped once delivered');
+  sched.stop();
+});
+
+test('scheduleChecks: if a thread becomes busy mid-check, output from that check is still kept and delivered next time', async () => {
+  const h = makeHarness();
+  const seen: string[] = [];
+  let finish!: (r: CheckResult) => void;
+  let slow = false;
+  const sched = schedulerOn(h, () => (slow ? new Promise<CheckResult>((r) => (finish = r)) : { ok: true, output: 'first news' }), seen);
+  const sc = await sched.create({ text: 'Look', title: 'Watch Sentry', cron: '*/5 * * * *', check: 'fork-watch' });
+
+  // Run 1 finishes cleanly so no thread is active when Run 2 starts.
+  h.clock.advance(5 * MIN);
+  await tick(6);
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  await tick(6);
+  const first = newThreads(h)[0];
+
+  // Run 2 starts its check while no thread is busy.
+  slow = true;
+  h.clock.advance(5 * MIN);
+  await tick(6);
+  assert.equal(seen.length, 2, 'check started while idle');
+
+  // Mid-check, user replies to the first thread so it becomes busy again.
+  h.runner.send(first.id, 'Follow-up');
+  finish({ ok: true, output: 'stateful news from mid-check' });
+  await tick(6);
+  assert.equal(sched.find(sc.id).lastRun?.outcome, 'skipped');
+  assert.match(sched.find(sc.id).lastRun?.note ?? '', /still going/);
+  assert.ok(fs.existsSync(keptCheckFile(h.home, sc.id, 'fork-watch')), 'mid-check output kept');
+
+  // Once the thread finishes, the kept output is delivered without re-running the check.
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  await tick(6);
+  slow = false;
+  h.clock.advance(5 * MIN);
+  await tick(6);
+  assert.equal(seen.length, 2, 'not run again');
+  assert.equal(newThreads(h).length, 2);
+  assert.match(sentText(h)[0] ?? '', /stateful news from mid-check/);
+  sched.stop();
+});
+
+test('scheduleChecks: skips running the check when the pinned login is signed out again', async () => {
+  const fake = new FakeAccounts();
+  const pools = [
+    { id: 'claude', title: 'Claude', accountIds: ['claude-main'] },
+    { id: 'work', title: 'Work', accountIds: ['claude-3'] },
+  ];
+  const h = makeHarness(undefined, { pools }, { accounts: fake });
+  const signOut = (out: boolean) => (fake.base = fake.base.map((a) => (a.id === 'claude-3' ? { ...a, signedOut: out || undefined } : a)));
+  signOut(true);
+  const seen: string[] = [];
+  let output = 'pre-signin news';
+  const sched = schedulerOn(h, () => ({ ok: true, output }), seen);
+  const sc = await sched.create({ text: 'Daily brief', title: 'Watch Sentry', cron: '*/5 * * * *', accountId: 'claude-3', check: 'daily-check' });
+
+  // First due run runs the check and creates the signed-out thread.
+  h.clock.advance(5 * MIN);
+  await tick(6);
+  assert.equal(seen.length, 1);
+  assert.equal(newThreads(h).length, 1);
+  h.adapter.last.init();
+  h.adapter.last.result('failed', undefined, 'Not logged in', { errorKind: 'auth' });
+  await tick(6);
+
+  // Next due run while still signed out: skips without running check or stashing kept output.
+  h.clock.advance(5 * MIN);
+  await tick(6);
+  assert.equal(seen.length, 1, 'check did not run while signed out');
+  assert.ok(!fs.existsSync(keptCheckFile(h.home, sc.id, 'daily-check')));
+  assert.equal(sched.find(sc.id).lastRun?.outcome, 'skipped');
+  assert.match(sched.find(sc.id).lastRun?.note ?? '', /three@example\.com is signed out/);
+
+  // Once signed back in, the next due run checks fresh.
+  output = 'post-signin news';
+  signOut(false);
+  h.clock.advance(5 * MIN);
+  await tick(6);
+  assert.equal(seen.length, 2, 'check ran fresh once signed back in');
+  assert.equal(newThreads(h).length, 2);
+  assert.match(sentText(h)[0] ?? '', /post-signin news/);
+  sched.stop();
+});
+
+test('scheduleChecks: skips running the check when a thread schedule is above its ceiling', async () => {
+  const h = makeHarness();
+  const target = h.runner.create({ text: 'Careful work', accountId: 'claude-main', permissionMode: 'ask' }).thread.id;
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  await tick(6);
+
+  const seen: string[] = [];
+  let output = 'stale check output';
+  const sched = schedulerOn(h, () => ({ ok: true, output }), seen);
+  const sc = await sched.create({ text: 'Check deploy', title: 'Deploy watch', cron: '*/5 * * * *', threadId: target, createdBy: 'some-ask-thread', ceiling: 'ask', check: 'deploy-check' });
+
+  // Raise target thread above schedule's ceiling before the run is due.
+  h.runner.update({ threadId: target, permissionMode: 'full' });
+  h.clock.advance(5 * MIN);
+  await tick(6);
+
+  assert.equal(seen.length, 0, 'check did not run when thread exceeded ceiling');
+  assert.ok(!fs.existsSync(keptCheckFile(h.home, sc.id, 'deploy-check')), 'no kept check file written');
+  const held = sched.find(sc.id);
+  assert.equal(held.lastRun?.outcome, 'skipped');
+  assert.equal(held.lastRun?.threadId, target);
+  assert.match(held.lastRun?.note ?? '', /Paused, not sent/);
+  assert.equal(held.paused, true);
+
+  // Once Mike resumes it (lifting the ceiling), the next due run checks fresh.
+  output = 'fresh post-resume output';
+  await sched.update({ scheduleId: sc.id, paused: false, ceiling: 'full' });
+  h.clock.advance(5 * MIN);
+  await tick(6);
+  assert.equal(seen.length, 1, 'check ran fresh after resume');
+  const sent = h.events(target).filter((e) => e.type === 'user.message').at(-1)?.text as string;
+  assert.match(sent ?? '', /fresh post-resume output/);
+  sched.stop();
 });

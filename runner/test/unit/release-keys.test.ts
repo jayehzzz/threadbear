@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { ADD_DELAY_MS, KeysBusy, applyKeyChanges, keyOf, keyStatePath, readRevoked, signerKey } from '../../src/release-keys.ts';
 
 // A real key: its public line and its "type base64".

@@ -97,10 +97,6 @@ import Testing
         case "waiting":
             let w = try decoder.decode(WaitingSend.self, from: data)
             f = ["commandId": .string(w.commandId), "state": .string(w.state.rawValue), "text": .string(w.text), "photos": n(w.photos), "createdAt": n(w.createdAt)]
-        case "pocket":
-            let p = try decoder.decode(PocketCard.self, from: data)
-            f = ["id": .string(p.id), "title": .string(p.title), "text": .string(p.text), "place": s(p.place), "icon": s(p.icon),
-                 "threadId": s(p.threadId), "source": s(p.source), "updatedAt": .string(p.updatedAt)]
         case "account":
             let a = try decoder.decode(PhoneAccount.self, from: data)
             f = ["id": .string(a.id), "runnerId": s(a.runnerId), "provider": .string(a.provider), "title": .string(a.title),

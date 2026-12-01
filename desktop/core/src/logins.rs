@@ -369,6 +369,25 @@ impl RunnerLogins {
         self.pools = pools_from(pools);
     }
 
+    /// `settings.get` / `settings.update` / `settings.updated`: keeps
+    /// `defaults.cwd` current when the default folder changes (including from
+    /// `tb rpc settings.update`) without restarting the app (#78). Returns true
+    /// when `defaults.cwd` changed.
+    pub fn apply_settings(&mut self, settings: &Value) -> bool {
+        let Some(cwd) = settings["defaultCwd"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        if self.defaults.cwd == cwd {
+            return false;
+        }
+        self.defaults.cwd = cwd.to_owned();
+        true
+    }
+
     pub fn account(&self, id: &str) -> Option<&Account> {
         self.accounts.iter().find(|a| a.id == id)
     }
@@ -402,6 +421,40 @@ impl RunnerLogins {
 /// Sentinel pool column for the "No pool" tab when pools are in use and at
 /// least one login isn't in any pool.
 pub const UNPOOLED_COLUMN: &str = "@unpooled";
+
+/// Synthetic provider id for the left rail's Starred tab, which lists starred
+/// models across every provider available in the active pool (or runner).
+pub const STARRED_PROVIDER: &str = "@starred";
+
+/// Canonical key for a starred model in user preferences: `"<provider>:<id>"`.
+/// Empty provider ids normalize to `"claude"`, matching `Account::provider_id`.
+pub fn starred_model_key(provider: &str, id: &str) -> String {
+    let provider = if provider.is_empty() {
+        "claude"
+    } else {
+        provider
+    };
+    format!("{provider}:{id}")
+}
+
+/// Whether `(provider, id)` is present in `starred`.
+pub fn is_model_starred(starred: &[String], provider: &str, id: &str) -> bool {
+    let key = starred_model_key(provider, id);
+    starred.iter().any(|k| k == &key)
+}
+
+/// Toggles `(provider, id)` in `starred`, appending newly starred models so
+/// their order stays stable. Returns `true` when the model is now starred.
+pub fn toggle_starred_model(starred: &mut Vec<String>, provider: &str, id: &str) -> bool {
+    let key = starred_model_key(provider, id);
+    if let Some(pos) = starred.iter().position(|k| k == &key) {
+        starred.remove(pos);
+        false
+    } else {
+        starred.push(key);
+        true
+    }
+}
 
 fn accounts_from(v: &Value) -> Vec<Account> {
     let mut accounts: Vec<Account> = lossy(v);
@@ -481,6 +534,13 @@ pub struct PickerSection {
     pub provider: String,
     pub title: Option<String>,
     pub rows: Vec<PickerRow>,
+}
+
+/// One model row in the Starred tab, paired with the provider it belongs to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StarredPickerRow {
+    pub provider: String,
+    pub row: PickerRow,
 }
 
 /// ComposerChips.choice: the picker row an id belongs to.
@@ -1084,6 +1144,85 @@ impl<'a> ChipSettings<'a> {
             return Some(self.provider.clone());
         }
         providers.into_iter().next()
+    }
+
+    /// Like `resolve_picker_provider`, plus the rail's Starred tab:
+    /// - an explicit `STARRED_PROVIDER` stays on Starred;
+    /// - when nothing is explicitly picked yet (`picked == None`) and the
+    ///   thread's current model is starred in `column`, opens directly on
+    ///   Starred so the current selection is checked and all other starred
+    ///   models across providers are one click away;
+    /// - otherwise falls back to `resolve_picker_provider`.
+    pub fn resolve_picker_provider_with_starred(
+        &self,
+        column: &str,
+        picked: Option<&str>,
+        starred: &[String],
+    ) -> Option<String> {
+        if picked == Some(STARRED_PROVIDER) {
+            return Some(STARRED_PROVIDER.to_owned());
+        }
+        if picked.is_none()
+            && self
+                .starred_rows(column, starred)
+                .iter()
+                .any(|item| item.row.is_selected)
+        {
+            return Some(STARRED_PROVIDER.to_owned());
+        }
+        self.resolve_picker_provider(column, picked)
+    }
+
+    /// Starred models available in `column`, preserving the order the user
+    /// starred them in and skipping models whose provider isn't in `column`.
+    pub fn starred_rows(&self, column: &str, starred: &[String]) -> Vec<StarredPickerRow> {
+        if starred.is_empty() {
+            return Vec::new();
+        }
+        let by_provider: Vec<(String, Vec<PickerRow>)> = self
+            .picker_providers(column)
+            .into_iter()
+            .map(|provider| {
+                let rows = if !self.uses_pools() {
+                    self.rows(&provider, "")
+                } else if column == UNPOOLED_COLUMN {
+                    self.unpooled_provider_rows(&provider, "")
+                } else if let Some(pool) = self.logins.pool(column) {
+                    self.pool_provider_rows(pool, &provider, "")
+                } else if provider == self.provider {
+                    self.rows(&self.provider, "")
+                } else {
+                    Vec::new()
+                };
+                (provider, rows)
+            })
+            .collect();
+
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for key in starred {
+            let Some((provider, id)) = key.split_once(':') else {
+                continue;
+            };
+            let provider = if provider.is_empty() {
+                "claude"
+            } else {
+                provider
+            };
+            let Some((_, rows)) = by_provider.iter().find(|(p, _)| p == provider) else {
+                continue;
+            };
+            if let Some(row) = rows.iter().find(|r| r.id == id) {
+                let dedup = starred_model_key(provider, &row.id);
+                if seen.insert(dedup) {
+                    out.push(StarredPickerRow {
+                        provider: provider.to_owned(),
+                        row: row.clone(),
+                    });
+                }
+            }
+        }
+        out
     }
 
     /// The model sections shown in the Pool -> Provider -> Model picker:
@@ -1848,5 +1987,104 @@ mod tests {
             RunnerLogins::default().provider_title("antigravity"),
             "Gemini"
         );
+    }
+
+    #[test]
+    fn starred_models_filter_by_column_keep_order_and_resolve_initial_tab() {
+        let mut l = logins();
+        l.accounts.push(Account {
+            id: "opencode-main".into(),
+            provider: "opencode".into(),
+            models: vec![ModelChoice {
+                id: "google/gemini-4-neon".into(),
+                model: "google/gemini-4-neon".into(),
+                title: "Gemini 4 Neon".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        l.pools.push(Pool {
+            id: "mixed".into(),
+            title: "Mixed".into(),
+            account_ids: vec![
+                "codex-main".into(),
+                "claude-main".into(),
+                "opencode-main".into(),
+            ],
+            ..Default::default()
+        });
+
+        let mut starred = Vec::new();
+        assert!(toggle_starred_model(
+            &mut starred,
+            "opencode",
+            "google/gemini-4-neon"
+        ));
+        assert!(toggle_starred_model(&mut starred, "claude", "opus"));
+        assert!(toggle_starred_model(&mut starred, "codex", "gpt-6.1-sol"));
+        assert!(is_model_starred(&starred, "claude", "opus"));
+        assert!(is_model_starred(&starred, "", "opus"));
+        assert!(!toggle_starred_model(&mut starred, "codex", "gpt-6.1-sol"));
+        assert!(!is_model_starred(&starred, "codex", "gpt-6.1-sol"));
+        assert!(toggle_starred_model(&mut starred, "codex", "gpt-6.1-sol"));
+
+        // Preserves user's starred order across providers in the mixed pool.
+        let mut s = settings(&l);
+        s.pool_id = Some("mixed".into());
+        s.model = Some("opus".into());
+        let in_mixed = s.starred_rows("mixed", &starred);
+        assert_eq!(
+            in_mixed
+                .iter()
+                .map(|r| (r.provider.as_str(), r.row.id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("opencode", "google/gemini-4-neon"),
+                ("claude", "opus"),
+                ("codex", "gpt-6.1-sol"),
+            ]
+        );
+        assert!(in_mixed[1].row.is_selected);
+
+        // In the Claude-only pool, Codex and OpenCode stars are filtered out.
+        let in_claude = s.starred_rows("claude", &starred);
+        assert_eq!(in_claude.len(), 1);
+        assert_eq!(in_claude[0].provider, "claude");
+        assert_eq!(in_claude[0].row.id, "opus");
+
+        // Initial tab opens on Starred when the thread's current model is starred.
+        assert_eq!(
+            s.resolve_picker_provider_with_starred("mixed", None, &starred)
+                .as_deref(),
+            Some(STARRED_PROVIDER)
+        );
+        // When the thread's current model isn't starred, opens on its provider.
+        s.model = Some("sonnet".into());
+        assert_eq!(
+            s.resolve_picker_provider_with_starred("mixed", None, &starred)
+                .as_deref(),
+            Some("claude")
+        );
+        // Explicitly picking Starred stays on Starred even when nothing is starred.
+        assert_eq!(
+            s.resolve_picker_provider_with_starred("mixed", Some(STARRED_PROVIDER), &[])
+                .as_deref(),
+            Some(STARRED_PROVIDER)
+        );
+    }
+
+    #[test]
+    fn apply_settings_updates_default_cwd_and_ignores_missing_or_blank() {
+        let mut l = logins();
+        l.defaults.cwd = "/Users/alex/old".into();
+
+        assert!(!l.apply_settings(&json!({})));
+        assert!(!l.apply_settings(&json!({ "defaultCwd": "   " })));
+        assert_eq!(l.defaults.cwd, "/Users/alex/old");
+
+        assert!(l.apply_settings(&json!({ "defaultCwd": " /Users/alex/new " })));
+        assert_eq!(l.defaults.cwd, "/Users/alex/new");
+
+        assert!(!l.apply_settings(&json!({ "defaultCwd": "/Users/alex/new" })));
     }
 }

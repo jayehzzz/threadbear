@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { testSkippedOnWindows } from '../helpers/platform.ts';
 
 const test = testSkippedOnWindows('it fixes copies on the Mac and Linux check hosts, with links and bash');

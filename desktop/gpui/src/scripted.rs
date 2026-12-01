@@ -197,7 +197,8 @@ pub(crate) fn guard() {
     use threadbear_client::config::{default_home, scripted_refusal, RunnerConfig};
     let allowed = std::env::var("THREADBEAR_AUTOMATION_LIVE").as_deref() == Ok("1");
     if let Some(why) = scripted_refusal(&RunnerConfig::from_env(), &default_home(), allowed) {
-        eprintln!("{why}");
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), "{why}");
         std::process::exit(2);
     }
     // The web runtime is the machine's, in the real data folder, with the
@@ -234,7 +235,8 @@ pub(crate) fn guard() {
         for var in ["THREADBEAR_WEB_RUNTIME_DIR", "THREADBEAR_AUTOMATION"] {
             if let Some(path) = std::env::var_os(var) {
                 if resolved(std::path::Path::new(&path)).starts_with(&real) {
-                    eprintln!("A scripted app won't keep {var} in the real data folder ({}). Give it a folder of its own (desktop/scripts/dev-app.sh does).", real.display());
+                    use std::io::Write as _;
+                    let _ = writeln!(std::io::stderr(), "A scripted app won't keep {var} in the real data folder ({}). Give it a folder of its own (desktop/scripts/dev-app.sh does).", real.display());
                     std::process::exit(2);
                 }
             }

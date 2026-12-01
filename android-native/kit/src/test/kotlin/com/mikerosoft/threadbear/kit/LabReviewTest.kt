@@ -78,6 +78,38 @@ class LabReviewTest {
         assertNull(LabReviewText.replySeq(messages, null))
     }
 
+    @Test fun foldedReviewRoundSitsOverInitialReply() {
+        val messages = listOf(
+            msg(1, Role.USER, "Fix it", 0.0, turn = "t1"),
+            msg(2, Role.TOOL, "Edit a.ts", 5.0, turn = "t1"),
+            msg(3, Role.ASSISTANT, "Fixed and landed.", 60.0, turn = "t1"),
+            msg(4, Role.NOTE, "Hibernating until \"Review: Fix it\" finishes, or tomorrow at the latest.", 61.0),
+            msg(5, Role.USER, "Codex reviewed the change you just made (thread 8fe27872). Its findings, numbered:\n\n#1 [high] a.ts:1: Bug.", 420.0, origin = "runner", turn = "t2"),
+            msg(6, Role.TOOL, "Edit a.ts", 450.0, turn = "t2"),
+            msg(7, Role.ASSISTANT, "Fixed #1.", 600.0, turn = "t2"),
+        )
+        val folded = Turns.fold(messages, busy = false)
+        assertEquals(3, LabReviewText.replySeq(messages, "t2", folded))
+        val kept = Turns.fold(messages, busy = false, keepTurn = "t2")
+        assertEquals(7, LabReviewText.replySeq(messages, "t2", kept))
+
+        val multi = listOf(
+            msg(1, Role.USER, "Ship it", 0.0, turn = "t1"),
+            msg(2, Role.ASSISTANT, "Landed.", 30.0, turn = "t1"),
+            msg(3, Role.USER, "The app restarted.", 100.0, origin = "runner", turn = "t2"),
+            msg(4, Role.ASSISTANT, "Verified live.", 120.0, turn = "t2"),
+            msg(5, Role.USER, "Codex reviewed the change you just made (thread 8fe27872). Its findings, numbered:\n\n#1 [high] a.ts:1: Bug.", 200.0, origin = "runner", turn = "t3"),
+            msg(6, Role.ASSISTANT, "Fixed #1.", 250.0, turn = "t3"),
+        )
+        assertEquals(4, LabReviewText.replySeq(multi, "t3", Turns.fold(multi, busy = false)))
+
+        val answered = messages + listOf(
+            msg(8, Role.USER, "Approve?\nYes", 700.0, turn = "t3").copy(answers = listOf(AskAnswer("Approve?", "Yes"))),
+            msg(9, Role.ASSISTANT, "Done.", 710.0, turn = "t3"),
+        )
+        assertTrue(Turns.fold(answered, busy = false).any { it is ThreadItem.Message && it.message.seq == 7 })
+    }
+
     @Test fun aThreadRowCarriesItsReviewAndTurn() {
         val row = """{"threadId":"t","runnerId":"mac","title":"t","cwd":"/x","accountId":"a","provider":"claude","status":"idle","needsYou":false,
             "unread":false,"preview":"","lastActivityAt":0,"cardTurn":"abcd1234",

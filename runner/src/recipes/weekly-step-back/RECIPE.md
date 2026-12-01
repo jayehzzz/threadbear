@@ -18,6 +18,13 @@ week in Threadbear and brings me a few things worth changing, and I pick which
 ones it does. The first one I ran found a complaint I'd made about twice a day
 for two weeks, which no single thread had noticed.
 
+## What it sets up
+
+- Schedule: Weekly on Sundays at 19:00 on a stronger model
+- Folder: Local folder for TASK.md and memory.md (remembers what you picked or turned down)
+- Reads: Your messages from the past week's threads and your schedule run history
+- Safe: Defaults to asking first and only acts on the items you pick in its card
+
 ## Example
 
 Title: Weekly step back

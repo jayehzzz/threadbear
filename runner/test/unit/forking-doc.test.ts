@@ -21,7 +21,7 @@ function iPhoneRow(): string {
 // Tracked files under ios/ with the team id or the app group in them, apart
 // from Mike's own App Store listing and notes.
 function filesWith(pattern: string): string[] {
-  const r = spawnSync('git', ['grep', '-l', '-I', '-E', pattern, '--', 'ios', ':!ios/appstore', ':!*.md'], { cwd: REPO, encoding: 'utf8' });
+  const r = spawnSync('git', ['grep', '-l', '-I', '-E', '-e', pattern, '--', 'ios', ':!ios/appstore', ':!*.md'], { cwd: REPO, encoding: 'utf8' });
   assert.ok(r.status === 0 || r.status === 1, r.stderr);
   return r.stdout.split('\n').filter(Boolean);
 }
@@ -36,7 +36,7 @@ test("forking.md's iPhone row names every file with the team id or the app group
 
 test("forking.md's iPhone row names every iPhone script that names the app", () => {
   const row = iPhoneRow();
-  const r = spawnSync('git', ['grep', '-l', '-I', '-E', String.raw`com\.mikecann\.threadbear([^.a-zA-Z]|$)|4DTAZSZL6B`, '--', 'ios/scripts'], { cwd: REPO, encoding: 'utf8' });
+  const r = spawnSync('git', ['grep', '-l', '-I', '-E', '-e', String.raw`com\.mikecann\.threadbear([^.a-zA-Z]|$)|4DTAZSZL6B`, '--', 'ios/scripts'], { cwd: REPO, encoding: 'utf8' });
   const files = r.stdout.split('\n').filter(Boolean);
   assert.ok(files.includes('ios/scripts/install-phone.sh'), 'the search finds them');
   const missing = files.filter((f) => !row.includes(`\`${f}\``));

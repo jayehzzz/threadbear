@@ -23,7 +23,12 @@ pub(crate) fn window_appearance_from_native(appearance: Option<&NSAppearance>) -
         } else if name_ptr == NSAppearanceNameDarkAqua {
             WindowAppearance::Dark
         } else {
-            println!("unknown appearance: {:?}", name_ptr.cast_mut().to_str());
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "unknown appearance: {:?}",
+                name_ptr.cast_mut().to_str()
+            );
             WindowAppearance::Light
         }
     }

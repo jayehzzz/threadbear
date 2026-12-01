@@ -5,11 +5,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { CANCELLED_LOOKED_AT, FRESH_MS, filesThatRunIt, holdingWorkflows, keptVerdict, lastVerdict, pushPaths, STALE_MS, watchedWorkflows, type Gh } from '../../src/land-gate.ts';
 import { sayRedOnLanding } from '../../src/red-watch.ts';
 import { land } from '../../src/worktrees.ts';
-import { capture, commit, makeBranch, makeRepo, sh } from '../helpers/worktrees-harness.ts';
+import { capture, commit, makeBranch, makeRepo, sh } from '../helpers/worktrees-git.ts';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
@@ -87,6 +87,12 @@ test("this repo's Desktop app workflow is watched for landings to desktop/ and f
   assert.equal(desktop.name, 'Desktop app');
   assert.equal(desktop.onlyIn, 'mikecann/threadbear', "its jobs don't run in forks");
   assert.deepEqual(filesThatRunIt(desktop.paths, ['desktop/gpui/src/terminal.rs', 'features/terminal.feature', 'runner/src/cli.ts', 'docs/guide.md']), ['desktop/gpui/src/terminal.rs', 'features/terminal.feature']);
+  const boxImage = held.find((w) => w.file === 'box-image.yml');
+  assert.ok(boxImage, 'box-image.yml has the mark');
+  assert.equal(boxImage.name, 'Box image');
+  assert.deepEqual(filesThatRunIt(boxImage.paths, ['runner/src/cli.ts', 'runner/box/Dockerfile', '.github/workflows/box-image.yml', 'docs/guide.md']), ['runner/src/cli.ts', 'runner/box/Dockerfile', '.github/workflows/box-image.yml']);
+  const boxYaml = fs.readFileSync(path.join(repoRoot, '.github/workflows/box-image.yml'), 'utf8');
+  assert.match(boxYaml, /cancel-in-progress:\s*false/, "watched main runs must finish rather than cancel on newer pushes");
 });
 
 test('only marked workflows are watched, and their paths say which files', () => {

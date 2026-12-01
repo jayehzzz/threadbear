@@ -22,6 +22,16 @@ Feature: Design reviews
     When I press the picture of "C. Account pools" on the review's card
     Then the review window is open on option "C"
 
+  # The native fallback's first layout used to consume the requested option
+  # before WebKit was ready, so a fresh comparison sometimes opened on A.
+  @review.window @transcript.review @swift-pending
+  Scenario: Reopening from another picture starts the new comparison there
+    When I press the picture of "C. Account pools" on the review's card
+    Then the review window is open on option "C"
+    When I close the review
+    And I press the picture of "B. One picker" on the review's card
+    Then the review window is open on option "B"
+
   @review.window
   Scenario: A review: link in the agent's reply opens that review
     When I follow the link "review:review_account" in the agent's last reply

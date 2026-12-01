@@ -817,7 +817,84 @@ impl Composer {
 
     /// Whether there's anything to send (ComposerView.canSend).
     fn can_send(&self, cx: &App) -> bool {
-        !self.loading_pictures(cx) && self.has_send_content(cx)
+        !self.loading_pictures(cx)
+            && self.has_send_content(cx)
+            && self.paused_coordinator(cx).is_none()
+    }
+
+    /// Paused project coordinator for this thread, plus whether Pause/Resume
+    /// is currently in flight.
+    fn paused_coordinator(
+        &self,
+        cx: &App,
+    ) -> Option<(threadbear_core::coordinators::Coordinator, bool)> {
+        let id = self.thread_id.as_deref()?;
+        let app = self.app.upgrade()?;
+        let t = app.read(cx);
+        let coordinator = t.coordinator_for_thread(id)?;
+        if coordinator.state != threadbear_core::coordinators::State::Paused {
+            return None;
+        }
+        let busy = t
+            .coordinators
+            .busy
+            .contains(&format!("pause:{}", coordinator.project_id));
+        Some((coordinator.clone(), busy))
+    }
+
+    /// Quiet banner at the top of the composer when this thread's project
+    /// coordinator is paused, with a one-click Resume button.
+    fn render_paused_coordinator_box(&self, cx: &App) -> Option<AnyElement> {
+        use gpui_kit::component::button::{Button, ButtonVariants as _};
+        use gpui_kit::component::Disableable as _;
+        let (coordinator, busy) = self.paused_coordinator(cx)?;
+        let app = self.app.clone();
+        let secondary = style::secondary_text(cx);
+        let text = "This coordinator is paused. Resume it to send work, or hibernate or archive it from the sidebar.";
+        let row = h_flex()
+            .w_full()
+            .px(px(style::COMPOSER_PADDING))
+            .py(px(10.))
+            .gap(px(8.))
+            .items_center()
+            .text_size(px(style::size::LABEL))
+            .line_height(px(16.))
+            .child(
+                div().flex_none().child(
+                    crate::icons::symbol("pause.circle")
+                        .with_size(px(13.))
+                        .text_color(secondary),
+                ),
+            )
+            .child(
+                div()
+                    .id("composer-coordinator-paused-text")
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(secondary)
+                    .child(text),
+            )
+            .child(
+                Button::new("composer-coordinator-resume")
+                    .label("Resume")
+                    .small()
+                    .secondary()
+                    .loading(busy)
+                    .disabled(busy)
+                    .tooltip("Resume this coordinator and its helpers")
+                    .on_click(move |_, _, cx| {
+                        if let Some(app) = app.upgrade() {
+                            app.update(cx, |this, cx| this.pause_coordinator(&coordinator, cx));
+                        }
+                    }),
+            );
+        Some(
+            v_flex()
+                .w_full()
+                .child(row)
+                .child(div().w_full().h(gpui_kit::px(1.)).bg(style::hairline(cx)))
+                .into_any_element(),
+        )
     }
 
     fn has_send_content(&self, cx: &App) -> bool {
@@ -847,11 +924,19 @@ impl Composer {
         if self.moving_line(cx).is_some() {
             return;
         }
+        // A paused coordinator rejects messages on the runner; the banner over
+        // the composer has Resume so Return doesn't fire a doomed send.
+        if self.paused_coordinator(cx).is_some() {
+            return;
+        }
         if self.thread_id.is_none() {
             return self.send_new_thread(window, cx);
         }
         if self.editing.is_some() {
             return self.send_edit(cx);
+        }
+        if self.run_bang_command(window, cx) {
+            return;
         }
         let (draft_text, images) = self.draft(cx);
         // Pictures from the asks' boxes come first, numbered as the answers
@@ -906,6 +991,69 @@ impl Composer {
             crate::draft_boxes::note_edits_sent(&thread, cx);
         }
         cx.notify();
+    }
+
+    /// A message that starts with `!` (and has no pictures) is a command for
+    /// the thread's Terminal, as in Claude Code's bash mode: the Terminal
+    /// opens, it runs there with Return pressed, and the agent never sees
+    /// it. Only ever what's typed in this box: a command out of a reply
+    /// waits at the prompt for Return. A card of asks stays as it was, as a
+    /// `!` line is never an answer (Ville, 25 Nov: it went out as one). The
+    /// box empties at once; the words come back with a note when the shell
+    /// can't take them. False when it isn't one, so it sends as usual.
+    fn run_bang_command(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (text, images) = self.draft(cx);
+        let Some(command) = threadbear_core::terminal::bang_command(&text) else {
+            return false;
+        };
+        if !images.is_empty() {
+            return false;
+        }
+        let (Some(thread), Some(app)) = (self.thread_id.clone(), self.app.upgrade()) else {
+            return false;
+        };
+        let block = threadbear_core::terminal::ShellBlock {
+            command: command.to_owned(),
+        };
+        let task = app.update(cx, |a, cx| {
+            crate::terminal::put_in_terminal(a, block, &thread, true, window, cx)
+        });
+        let Some(task) = task else {
+            // Where a play icon would be missing: the words stay in the box.
+            app.update(cx, |a, cx| {
+                a.show_error(
+                    "A ! command runs in the thread's Terminal, which only a thread on this Mac, open in the main panel, has. The words are still in the box."
+                        .into(),
+                    cx,
+                )
+            });
+            return true;
+        };
+        let typed = self.input.read(cx).value().to_string();
+        self.input.update(cx, |s, cx| s.set_value("", window, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            use crate::terminal::PutOutcome;
+            let why = match task.await {
+                Some(PutOutcome::Typed | PutOutcome::AlreadyThere) => return,
+                Some(PutOutcome::Occupied) => {
+                    "Another command is waiting for Return in the Terminal, so this one is back in the box."
+                }
+                _ => "The Terminal is busy, so the command is back in the box.",
+            };
+            this.update_in(cx, |this, window, cx| {
+                // Not over anything typed since.
+                if this.input.read(cx).value().is_empty() {
+                    this.input.update(cx, |s, cx| s.set_value(typed, window, cx));
+                }
+                if let Some(app) = this.app.upgrade() {
+                    app.update(cx, |a, cx| a.show_error(why.into(), cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+        true
     }
 
     /// `AppModel.send(threadId: nil)`: the new-thread page's box. The words
@@ -2262,7 +2410,9 @@ impl Composer {
                 ))
                 .into_any_element();
         }
-        let tip = if running {
+        let tip = if self.paused_coordinator(cx).is_some() {
+            "Resume this coordinator before sending work"
+        } else if running {
             "Send (into this turn)"
         } else {
             "Send (Return)"
@@ -2512,9 +2662,11 @@ impl Render for Composer {
         // With answers picked the box is for anything else; under asks with
         // none picked it's the way to answer in other words.
         let moving = self.moving_line(cx);
+        let paused_coordinator = self.paused_coordinator(cx).is_some();
         let placeholder: SharedString = match &moving {
             Some(line) => line.clone().into(),
             None if self.editing.is_some() => "Your message…".into(),
+            None if paused_coordinator => "Coordinator is paused. Resume above to send…".into(),
             None => self.card_placeholder(cx).into(),
         };
         if self.shown_placeholder != placeholder {
@@ -2534,8 +2686,9 @@ impl Render for Composer {
         // Right-click it to send the message later (composer_send.rs).
         let send_button = self.with_send_menu(send_button, cx);
         let controls = self.render_controls(send_button, window, cx);
-        // The box: the limit box and the open card, each over a line, then
-        // the message.
+        // The box: the limit box, paused coordinator banner and open card, each
+        // over a line, then the message.
+        let paused_banner = self.render_paused_coordinator_box(cx);
         let limit = self.render_limit_box(window, cx);
         // A thread on a virtual runner whose login needs a cloud token
         // (token_card.rs), in the same place.
@@ -2699,6 +2852,7 @@ impl Render for Composer {
                                 }),
                             )
                             .children(token_card)
+                            .children(paused_banner)
                             .children(limit)
                             .children(card)
                             .child(body)

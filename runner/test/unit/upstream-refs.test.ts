@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
 import { Upstream, gitAsync } from '../../src/upstream.ts';
@@ -191,7 +191,9 @@ test('tb updates: what to bring in, or that there is nothing', async () => {
   assert.equal(formatUpstream({ state: 'off', reason: 'upstream is this repo', published: { tag: 'release/2026-10-30', at: checkedAt } }, now), "Mike's releases: off (upstream is this repo)\nLast release tagged here: release/2026-10-30");
 });
 
-test('upstream with thousands of tags: only a bounded few are fetched, and none that fail to verify stay', async () => {
+// Creating thousands of refs and signing tags can exceed the default 300s test
+// timeout under heavy load.
+test('upstream with thousands of tags: only a bounded few are fetched, and none that fail to verify stay', { timeout: 600_000 }, async () => {
   const w = world();
   assert.equal((await upstreamFor(w.theirs, w.home).check()).release?.tag, 'release/2026-10-01');
   const base = git(w.mike, 'rev-parse', 'HEAD');

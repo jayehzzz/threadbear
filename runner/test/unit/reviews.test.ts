@@ -75,6 +75,10 @@ test('response queues after busy turn, includes metadata and duplicate retries n
   const result=h.runner.respondReview(thread.id,review.id,review.revision,draft);
   assert.equal(h.adapter.last.sent.length,1);
   assert.equal(h.store.load(thread.id)?.queue.length,1);
+  // What the app shows meanwhile (Mike, 1 Dec 2026: a second pick showed nowhere for 40 s).
+  assert.match(result.queued!.text,/Picked B/);
+  assert.equal(result.queued!.text,h.store.load(thread.id)!.queue[0].text);
+  assert.equal(result.queued!.afterSeq,h.runner.get(thread.id).lastSeq);
   assert.deepEqual(h.runner.respondReview(thread.id,review.id,review.revision,draft),result);
   assert.throws(()=>h.runner.respondReview(thread.id,review.id,1,{pickedId:'A',notes:{}}),/answered/i);
   h.adapter.last.result(); await tick();
@@ -82,6 +86,7 @@ test('response queues after busy turn, includes metadata and duplicate retries n
   const messages=h.runner.events(thread.id,{limit:1000}).events.filter(e=>e.type==='user.message');
   assert.equal(messages.length,2);
   const reply=messages[1];
+  assert.equal(reply.text,result.queued!.text,"the words the app's queued bubble lands on");
   assert.equal(reply.reviewId,review.id);
   assert.deepEqual(reply.reviewResponse,draft);
   assert.match(reply.text,/Account picker/);
@@ -93,13 +98,25 @@ test('response queues after busy turn, includes metadata and duplicate retries n
   assert.equal(h.runner.get(thread.id).pendingReviews,undefined);
 });
 
+test('an answer that starts a turn at once has no queued bubble to show', () => {
+  const {h,thread,input}=fixture();
+  const {review}=h.runner.createReview(thread.id,input);
+  h.adapter.last.result();
+  const result=h.runner.respondReview(thread.id,review.id,review.revision,{pickedId:'A',notes:{}});
+  assert.equal(result.queued,undefined);
+  assert.equal(h.adapter.last.sent.at(-1)!.text.includes('Picked A'),true);
+});
+
 test('accepted review reply survives restart before a busy turn finishes', async () => {
   const {h,thread,input}=fixture();
   const {review}=h.runner.createReview(thread.id,input);
   const draft={pickedId:'A',notes:{}};
   const sent=h.runner.respondReview(thread.id,review.id,review.revision,draft);
+  assert.ok(sent.queued,'behind the running turn');
   const again=h.restart(); await tick();
-  assert.deepEqual(again.runner.respondReview(thread.id,review.id,0,draft),sent);
+  // It went once the new runner was up, so nothing's left to show as queued.
+  const {queued:_,...rest}=sent;
+  assert.deepEqual(again.runner.respondReview(thread.id,review.id,0,draft),rest);
   assert.equal(again.adapter.last.sent.length,1);
   assert.match(again.adapter.last.sent[0].text,/Picked A/);
   assert.equal(again.runner.events(thread.id,{limit:1000}).events.filter(e=>e.type==='user.message'&&e.reviewId===review.id).length,1);
@@ -226,8 +243,11 @@ test('review reply survives a failed turn.started append after its user.message 
   const log=h.store.log(thread.id);
   const append=log.append.bind(log);
   log.append=(event)=>{if(event.type==='turn.started') throw new Error('disk full');append(event)};
-  h.runner.respondReview(thread.id,review.id,0,{pickedId:'B',notes:{}});
+  const result=h.runner.respondReview(thread.id,review.id,0,{pickedId:'B',notes:{}});
   assert.equal(h.adapter.last.sent.length,1,'no second message reached the CLI');
+  const live=(h.runner as unknown as {threads: Map<string, {rec: {queue: unknown[]}}>}).threads.get(thread.id)!;
+  assert.equal(live.rec.queue.length,1,'still to go');
+  assert.equal(result.queued,undefined,'its row is in the thread already: no bubble as well');
   log.append=append;
   const again=h.restart();await tick();
   assert.equal(again.adapter.last.sent.length,1);

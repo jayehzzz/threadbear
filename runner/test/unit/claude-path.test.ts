@@ -10,7 +10,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { loadConfig } from '../../src/config.ts';
-import { makeHarness, tmpDir } from '../helpers/fakes.ts';
+import { makeHarness } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 function executable(file: string, mode = 0o755): string {
   fs.mkdirSync(path.dirname(file), { recursive: true });

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { capLog, tidy } from '../../src/housekeeping.ts';
 import { ensureHome, paths } from '../../src/config.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 const DAY = 86_400_000;
 const NOW = Date.parse('2026-12-01T00:00:00.000Z');

@@ -743,6 +743,24 @@ test('sessions tell CliUpdates whether they got going, on the version new sessio
   ]);
 });
 
+// Antigravity says no version at startup: it got going all the same, and a
+// failure later on isn't a failed start.
+test('a CLI that starts without saying its version still counts as started', async () => {
+  const h = codexHarness();
+  const f = fakeClis([codexStatus('0.165.0')]);
+  const told: [string, string | undefined, boolean][] = [];
+  f.clis.sessionStarted = (p, v, ok) => void told.push([p, v, ok]);
+  h.runner.attachClis(f.clis);
+  const { thread } = h.runner.create({ text: 'x', accountId: 'codex-main' });
+  const s = h.codex.last;
+  s.init('019a-noversion', 'gpt-6.1-sol');
+  s.out({ kind: 'cliVersion' });
+  s.sink.exited(new Error('codex crashed'));
+  await tick();
+  assert.deepEqual(told, [['codex', '0.165.0', true]]);
+  assert.ok(!notes(h, thread.id).some((n) => /from this turn on/.test(n)));
+});
+
 // ------------------------------------------------------- review fixes
 
 test('a failed turn keeps its errorKind on turn.completed', () => {

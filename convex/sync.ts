@@ -1,4 +1,6 @@
+import { matchesScheduleAuthority, storedScheduleAuthority } from '../runner/src/schedule-authority';
 import { keepBackupChoices } from './poolBackups';
+import { boundedReviewResult } from './reviewResult';
 // What the runner writes (runner/src/sync.ts). Every mutation carries the
 // runner key (lib.ts). Rows are current state, so writing the same thing
 // twice is harmless, and a runner that was offline writes each changed
@@ -7,18 +9,19 @@ import { ConvexError, v } from 'convex/values';
 import { internalMutation, internalQuery, mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
-import { messageButton, resetHint, runnerDefaults, threadFields, updateFailedValidator, usagePool, usageResets, views } from './schema';
+import { messageButton, projectTask, resetHint, runnerDefaults, threadFields, updateFailedValidator, usagePool, usageResets, userPrefsPatch, userPrefsSnapshot, views } from './schema';
 import { API_VERSION } from './version';
+import { badProjectTask, MAX_TASKS_PER_CALL, MAX_TASKS_PER_RUNNER } from '../runner/src/project-task-limits';
 import { endpointProblem } from './webPushEndpoint';
 import { clear, command, machines } from './machines';
 import { CLEAR_RETRY_MS, clearStateFrom } from './clearStates';
 import { steppingFor } from './stepping';
 import { COMMAND_KEEP_MS as KEEP_MS, TAKEN_LEASE_MS as LEASE_MS } from './commandMachine';
-import { actAs, checkRunnerId, withoutCredentials, forbidden, hasAllowance, hasLiveKey, ownerFenced, SHARE_REKEY_DONE, SHARE_REKEY_STALE_MS, SHARE_REKEY_STARTED, isSeq, pageLimit, PRESENCE_FRESH_MS, presentAt, readRunnerOrder, runnerAuth, runnerStatsRows, saveRunnerOrder, sha256, watchRunnersFor, boxOfRunner, MACHINE_ID } from './lib';
+import { actAs, checkRunnerId, withoutCredentials, forbidden, hasAllowance, hasLiveKey, ownerFenced, SHARE_REKEY_DONE, SHARE_REKEY_STALE_MS, SHARE_REKEY_STARTED, isSeq, pageLimit, PRESENCE_FRESH_MS, presentAt, readRunnerOrder, readStarredModels, readUserPrefs, runnerAuth, runnerStatsRows, saveRunnerOrder, saveStarredModels, saveUserPrefs, sha256, watchRunnersFor, boxOfRunner, MACHINE_ID } from './lib';
 import { scrubDoc, scrubEveryString, SCRUB_RULES_VERSION, HELD_BACK } from './redaction';
 import { dropHead, seedHeads, syncHead, syncHeads } from './projectHeads';
 import { dropNotes, putNotes, syncNotes } from './projectNotes';
-import { badRunnerStats, cutBytes, docBytes, fitUsage, holdReviewNumbers, holdThreadTimes, impossibleUsage, isIsoTime, LOGIN_EMAIL, LOGIN_PROVIDER, loginKey, isThreadId, mayClaim, NAME_CHARS, mayFinish, mayTake, mayTouch, mayUseStorage, mayWrite, nameSkeleton, webLinksOnly, normalName, ownsCard, ownThreadOnly, SCHEDULE_ID, utf8Bytes, wholeIn, type Caller, type UsageDoc } from './runnerAccess';
+import { badRunnerStats, cutBytes, docBytes, fitUsage, holdReviewNumbers, holdThreadTimes, impossibleUsage, isIsoTime, LOGIN_EMAIL, LOGIN_PROVIDER, loginKey, isThreadId, mayClaim, NAME_CHARS, mayFinish, mayTake, mayTouch, mayUseStorage, mayWrite, nameSkeleton, webLinksOnly, normalName, ownThreadOnly, SCHEDULE_ID, utf8Bytes, wholeIn, type Caller, type UsageDoc } from './runnerAccess';
 import { dropWake, seedWakes, syncWake } from './wakes';
 import { badMemoryFile, batchBytes, bumpOfferCount, MAX_BATCH_BYTES, MAX_MEMORY_BATCH, MAX_OFFERS_PER_RUNNER, memoryAfter, offerCount, OFFER_PAGE, putMemoryFiles } from './memorySync';
 import { pushFailing, pushOff } from './pushHealth';
@@ -27,12 +30,20 @@ import { UPLOAD_CLAIM_MS, newClaim } from './uploads';
 import { issueToken as makeToken, issuePairingCode as makePairingCode, listTokens as allTokens, revokeToken as revokeOne, tokenInfo, tokenKind, MAX_DAYS } from './tokens';
 import {
   artifactChange,
+  artifactDataRequest,
+  artifactDataResponse,
   artifactManageResult,
+  artifactTableSpec,
   artifactVisibility,
   consumeViewTicket,
+  consumeViewTicketAndMintDataToken,
   issueViewTicket,
   manageArtifact as manageHostedArtifact,
+  readArtifactDataHttp,
+  readArtifactTables,
   readPublished as readPublishedArtifact,
+  runArtifactData,
+  runArtifactDataHttp,
 } from './artifacts';
 
 export const manageArtifact = mutation({
@@ -47,6 +58,15 @@ export const manageArtifact = mutation({
   },
 });
 
+export const artifactData = mutation({
+  args: { key: v.string(), slug: v.string(), req: artifactDataRequest },
+  returns: artifactDataResponse,
+  handler: async (ctx, { key, slug, req }) => {
+    await runnerAuth(ctx, key, 'artifactData');
+    return runArtifactData(ctx, { slug, isOwner: true, req });
+  },
+});
+
 export const hostedArtifact = internalQuery({
   args: { slug: v.string() },
   returns: v.union(
@@ -56,9 +76,16 @@ export const hostedArtifact = internalQuery({
       html: v.optional(v.string()),
       storageId: v.optional(v.id('_storage')),
       visibility: artifactVisibility,
+      hasTables: v.optional(v.boolean()),
     }),
   ),
   handler: (ctx, { slug }) => readPublishedArtifact(ctx, slug),
+});
+
+export const artifactTablesForViewer = internalQuery({
+  args: { slug: v.string() },
+  returns: v.array(artifactTableSpec),
+  handler: (ctx, { slug }) => readArtifactTables(ctx, slug),
 });
 
 export const issueArtifactView = internalMutation({
@@ -74,6 +101,25 @@ export const consumeArtifactView = internalMutation({
   args: { ticket: v.string(), slug: v.string() },
   returns: v.boolean(),
   handler: (ctx, { ticket, slug }) => consumeViewTicket(ctx, ticket, slug),
+});
+
+export const consumeArtifactViewWithData = internalMutation({
+  args: { ticket: v.string(), slug: v.string(), mintDataToken: v.boolean() },
+  returns: v.object({ allowed: v.boolean(), dataToken: v.optional(v.string()) }),
+  handler: (ctx, { ticket, slug, mintDataToken }) =>
+    consumeViewTicketAndMintDataToken(ctx, ticket, slug, mintDataToken),
+});
+
+export const artifactDataHttpRead = internalQuery({
+  args: { slug: v.string(), token: v.optional(v.string()), req: artifactDataRequest },
+  returns: artifactDataResponse,
+  handler: (ctx, { slug, token, req }) => readArtifactDataHttp(ctx, { slug, token, req }),
+});
+
+export const artifactDataHttp = internalMutation({
+  args: { slug: v.string(), token: v.optional(v.string()), req: artifactDataRequest },
+  returns: artifactDataResponse,
+  handler: (ctx, { slug, token, req }) => runArtifactDataHttp(ctx, { slug, token, req }),
 });
 
 // The second pass on anything a runner sends (docs/convex-backend.md, "Secret
@@ -117,7 +163,31 @@ export function finishedArgs(args: Record<string, unknown> | undefined): Record<
   // The main Mac needs to bind a successful confirmation to this exact
   // request and claim. The queue only lets this call carry those three ids.
   if (args?.method === 'requests.confirmStart') return { method: args.method, params: args.params };
-  return Array.isArray(args?.images) ? { images: args.images } : {};
+  const out: Record<string, unknown> = {};
+  if (Array.isArray(args?.images)) out.images = args.images;
+  if (Array.isArray(args?.videos)) out.videos = args.videos;
+  // Kept so phone:update can recognize a markSeen that already finished for an unchanged row.
+  if (args?.markSeen === true) out.markSeen = true;
+  return out;
+}
+
+/** Every stored file a command carries: its photos (`images`) and video chunks (`videos`). */
+export function commandStorageIds(args: Record<string, unknown> | undefined): Id<'_storage'>[] {
+  const out: Id<'_storage'>[] = [];
+  if (Array.isArray(args?.images)) {
+    for (const image of args.images as { storageId?: Id<'_storage'> }[]) {
+      if (image?.storageId) out.push(image.storageId);
+    }
+  }
+  if (Array.isArray(args?.videos)) {
+    for (const video of args.videos as { chunks?: { storageId?: Id<'_storage'> }[] }[]) {
+      if (!Array.isArray(video?.chunks)) continue;
+      for (const chunk of video.chunks) {
+        if (chunk?.storageId) out.push(chunk.storageId);
+      }
+    }
+  }
+  return out;
 }
 
 // A lapsed command's args (lapseCommands): its words go as a finished one's,
@@ -281,7 +351,7 @@ export async function storageInUse(ctx: QueryCtx | MutationCtx, storageId: Id<'_
     if ((budget.oldCommands ?? 0) > OLD_COMMANDS_READ) return true;
     for (const state of ['pending', 'taken'] as const) {
       for await (const c of ctx.db.query('commands').withIndex('by_state', (q) => q.eq('state', state))) {
-        if (Array.isArray(c.args?.images) && c.args.images.some((i: { storageId?: string }) => i?.storageId === storageId)) return true;
+        if (commandStorageIds(c.args).includes(storageId)) return true;
         if ((budget.oldCommands = (budget.oldCommands ?? 0) + docBytes(c)) > OLD_COMMANDS_READ) return true;
       }
     }
@@ -290,14 +360,20 @@ export async function storageInUse(ctx: QueryCtx | MutationCtx, storageId: Id<'_
 }
 const OLD_COMMANDS_READ = 2 * 1024 * 1024;
 
-// A command is over (finished, failed, cancelled, expired): its photos are no
-// longer on their way. Call before deleteIfUnused on them.
+// A command is over (finished, failed, cancelled, expired): its photos and
+// video chunks are no longer on their way. Call before deleteIfUnused on them.
 export const MAX_COMMAND_FILES = 6;
-// The most files any one command names: a review answer's mark cut-outs
-// (phone.ts respondReview, API 106) go past a message's 6.
+// The most files a review answer's mark cut-outs (phone.ts respondReview, API 106)
+// may carry. Video chunks on a send/create go past this (up to 24 chunks + 6
+// photos), so endCommandFiles drains every row for the command.
 export const MAX_FILES_PER_COMMAND = 20;
+const COMMAND_FILES_PAGE = 64;
 export async function endCommandFiles(ctx: MutationCtx, commandId: Id<'commands'>): Promise<void> {
-  for (const f of await ctx.db.query('commandFiles').withIndex('by_commandId', (q) => q.eq('commandId', commandId)).take(MAX_FILES_PER_COMMAND)) await ctx.db.delete(f._id);
+  for (;;) {
+    const batch = await ctx.db.query('commandFiles').withIndex('by_commandId', (q) => q.eq('commandId', commandId)).take(COMMAND_FILES_PAGE);
+    if (!batch.length) return;
+    for (const f of batch) await ctx.db.delete(f._id);
+  }
 }
 
 export async function uploadedBy(ctx: QueryCtx | MutationCtx, storageId: Id<'_storage'>): Promise<string | undefined> {
@@ -566,8 +642,7 @@ async function dropThread(ctx: MutationCtx, threadId: string, row: Doc<'threads'
 // accounts, its heartbeat, a run recorded on a schedule) is trimmed to fit,
 // or skipped and said back (`skipped`), never refused, so one odd row can't
 // stall the rest of a legitimate runner's mirror. Only what an agent asks for
-// directly (a Pocket card, a schedule) is refused when it's too big, so the
-// agent hears why.
+// directly (a schedule) is refused when it's too big, so the agent hears why.
 // With four runner keys all at their caps, the database holds at most about
 // 4 x 75 MB of theirs (messages 48 MB, threads 3,000 x 8 KB, the rest under
 // 5 MB) and file storage 4 x 150 MB: inside Convex's free plan (0.5 GB and
@@ -612,11 +687,6 @@ export const RUNNER_KEY_CAPS = {
   indexRows: 800, // every row, tombstones too, archived ones too (API 54)
   // How many of its oldest rows a write past that looks through for an archived one to give way.
   indexEvictScan: 100,
-  cardTitle: 60,
-  cardText: 2_000,
-  cardPlace: 100,
-  cardSource: 200,
-  cards: 50,
   // The longest real prompt on 5 Nov was 2,286 bytes (M5 and Bruce): 5x that.
   scheduleDoc: 16_384,
   scheduleText: 12_000,
@@ -1058,6 +1128,15 @@ export const upsertThreads = mutation({
     const closed: string[] = [];
     const now = Date.now();
     const skipped: string[] = [];
+    const callerBox = caller.box ? await ctx.db.get('boxes', caller.box.id as Id<'boxes'>) : undefined;
+    const boxesByRunner = new Map<string, Doc<'boxes'> | null>();
+    const boxFor = async (runnerId: string) => {
+      if (callerBox !== undefined) return callerBox;
+      if (boxesByRunner.has(runnerId)) return boxesByRunner.get(runnerId)!;
+      const row = await ctx.db.query('boxes').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).first();
+      boxesByRunner.set(runnerId, row);
+      return row;
+    };
     for (const given of threads) {
       checkRunnerId(given.runnerId);
       // Every runner's links are held to web pages, the main Mac's too (webLinksOnly).
@@ -1072,6 +1151,13 @@ export const upsertThreads = mutation({
       // and carries its secret card's key (docs/protocol/keys.md, "Runner keys").
       // A box key only its one thread (runnerAccess.ts ownThreadOnly).
       if (!mayWrite(caller, t.runnerId, existing?.runnerId, t.threadId)) throw forbidden(`write thread ${t.threadId}`);
+      // A deleted box's thread stays archived/deleted (boxes.ts deleteThread):
+      // a final save-time sync while archiving must never resurface it.
+      const boxRow = await boxFor(t.runnerId);
+      if (boxRow?.deletedAt !== undefined && boxRow.threadId === t.threadId) {
+        skipped.push(t.threadId);
+        continue;
+      }
       // Only its own runner's projects (heldElsewhere), and only so many: each
       // is a lookup when the phones read the thread (phone.ts projectOwners).
       if (t.projects?.length && !caller.owner) {
@@ -1144,13 +1230,7 @@ export const upsertThreads = mutation({
       // The owner making a thread, or taking one over: any other runner's
       // sidebar row for it goes, a fresh insert's included.
       if (caller.owner && (transfer || !existing)) await buryIndexRows(ctx, t.threadId, t.runnerId);
-      if (transfer) {
-        // That runner's Pocket cards on the thread go too: its text mustn't
-        // pass for the new thread's own.
-        for (const c of await ctx.db.query('pocketCards').withIndex('by_runnerId', (q) => q.eq('runnerId', existing.runnerId)).collect()) {
-          if (c.threadId === t.threadId) await ctx.db.delete(c._id);
-        }
-      } else if (existing?.share?.slug && existing.share.slug !== slug) await retireSlug(ctx, t.threadId, existing.runnerId, existing.share.slug);
+      if (!transfer && existing?.share?.slug && existing.share.slug !== slug) await retireSlug(ctx, t.threadId, existing.runnerId, existing.share.slug);
       // A link is one thread's: any other row with it (from before this
       // check) loses it to the owner's.
       if (slug && caller.owner) {
@@ -1298,6 +1378,15 @@ export const sendStaleHeldPushes = internalMutation({
   },
 });
 
+export const THREAD_REMOVALS_PER_CALL = 100;
+export const INDEX_ROWS_PER_CALL = 100;
+export const INDEX_KEEP_PER_CALL = 20_000;
+
+function threadIdsForCall(ids: string[], max: number): string[] {
+  if (ids.length > max || !ids.every(isThreadId)) throw new ConvexError({ kind: 'badArgs', message: `Send at most ${max} valid thread ids at a time` });
+  return [...new Set(ids)];
+}
+
 export const removeThreads = mutation({
   // `runnerId` (API 92): the runner whose threads went. A row that's
   // another runner's is left alone, whatever the key: the main Mac's owner
@@ -1306,6 +1395,7 @@ export const removeThreads = mutation({
   args: { key: v.string(), threadIds: v.array(v.string()), runnerId: v.optional(v.string()) },
   returns: v.null(),
   handler: async (ctx, { key, threadIds, runnerId }) => {
+    threadIds = threadIdsForCall(threadIds, THREAD_REMOVALS_PER_CALL);
     const caller = await runnerAuth(ctx, key, 'removeThreads');
     if (runnerId !== undefined) await actAs(ctx, caller, runnerId);
     for (const threadId of threadIds) {
@@ -1797,15 +1887,23 @@ export const bye = mutation({
 // For the runner's own checks and tests: what's mirrored for a runner.
 export const threadsOf = query({
   args: { key: v.string(), runnerId: v.string() },
-  returns: v.array(v.object({ ...threadFields, view: v.union(...views.map((x) => v.literal(x))) })),
+  returns: v.array(v.object({ ...threadFields, view: v.union(...views.map((x) => v.literal(x))), permissionMode: v.optional(v.string()) })),
   handler: async (ctx, { key, runnerId }) => {
     const caller = await runnerAuth(ctx, key, 'threadsOf');
     await actAs(ctx, caller, runnerId);
     const out = [];
     for await (const row of ctx.db.query('threads').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId))) {
       if (!ownThreadOnly(caller, row.threadId)) continue;
+      const index = await ctx.db
+        .query('threadIndex')
+        .withIndex('by_runner_thread', (q) => q.eq('runnerId', runnerId).eq('threadId', row.threadId))
+        .unique();
       const { _id, _creationTime, pushedAt: _p, pushHeldAt: _h, alertedAt: _a, updatedMs: _u, wantView, ...rest } = row;
-      out.push({ ...rest, view: rest.view === 'overflow' ? (wantView ?? 'inbox') : rest.view });
+      out.push({
+        ...rest,
+        view: rest.view === 'overflow' ? (wantView ?? 'inbox') : rest.view,
+        ...(index?.permissionMode ? { permissionMode: index.permissionMode } : {}),
+      });
     }
     return out;
   },
@@ -2719,11 +2817,14 @@ const ownedScheduleDoc = v.object({
   permissionMode: v.optional(v.string()),
   createdBy: v.optional(v.string()),
   runRequestedAt: v.optional(v.string()),
+  runRequestedAuthority: v.optional(v.string()),
+  runRequestedBy: v.optional(v.union(v.literal('full'), v.literal('ask'), v.literal('auto'))),
   poolId: v.optional(v.string()),
   check: v.optional(v.string()),
   checkTimeoutSecs: v.optional(v.number()),
   provider: v.optional(v.string()),
   starThreads: v.optional(v.boolean()),
+  modelFallback: v.optional(v.boolean()),
 });
 
 const lastRunDoc = v.object({ at: v.string(), outcome: v.string(), threadId: v.optional(v.string()), note: v.optional(v.string()) });
@@ -2863,12 +2964,16 @@ export const schedulesSince = query({
 // schedules.update has it. A change to when it runs drops a claim on the
 // old time.
 export const saveSchedule = mutation({
-  args: { key: v.string(), schedule: ownedScheduleDoc },
+  args: { key: v.string(), schedule: ownedScheduleDoc, expectedAuthority: v.optional(v.string()) },
   returns: v.null(),
-  handler: async (ctx, { key, schedule }) => {
+  handler: async (ctx, { key, schedule, expectedAuthority }) => {
     const caller = await runnerAuth(ctx, key, 'saveSchedule');
     schedule = clean(schedule);
+    delete schedule.runRequestedAt;
+    delete schedule.runRequestedAuthority;
+    delete schedule.runRequestedBy;
     const row = await scheduleRow(ctx, schedule.id);
+    if (expectedAuthority !== undefined && (!row || !matchesScheduleAuthority(row, expectedAuthority))) throw new ConvexError({ kind: 'staleAuthority', message: 'The schedule changed. Read it again and retry.' });
     // A schedule is its runner sending that text with those permissions,
     // so a runner key puts one only on its own runner (schedules.create
     // with another runnerId needs the main Mac's key).
@@ -2884,6 +2989,16 @@ export const saveSchedule = mutation({
       await ctx.db.insert('schedules', { ...schedule, owned: true, updatedMs: Date.now() });
       return null;
     }
+    // A legacy save cannot strip a pending request's authority while retaining it.
+    if (row.runRequestedAt && row.runRequestedAuthority === await sha256(storedScheduleAuthority(schedule))) {
+      schedule.runRequestedAt = row.runRequestedAt;
+      schedule.runRequestedAuthority = row.runRequestedAuthority;
+      schedule.runRequestedBy = row.runRequestedBy;
+    } else {
+      schedule.runRequestedAt = undefined;
+      schedule.runRequestedAuthority = undefined;
+      schedule.runRequestedBy = undefined;
+    }
     const claim = row.claim && row.nextRunAt === schedule.nextRunAt ? { claim: row.claim } : {};
     // Moved to another runner: the one it was on follows only its own rows.
     if (row.runnerId !== schedule.runnerId) await ctx.db.insert('scheduleGone', { id: row.id, runnerId: row.runnerId, at: Date.now() });
@@ -2893,14 +3008,15 @@ export const saveSchedule = mutation({
 });
 
 export const deleteSchedule = mutation({
-  args: { key: v.string(), scheduleId: v.string() },
+  args: { key: v.string(), scheduleId: v.string(), expectedAuthority: v.optional(v.string()) },
   returns: v.boolean(),
-  handler: async (ctx, { key, scheduleId }) => {
+  handler: async (ctx, { key, scheduleId, expectedAuthority }) => {
     const caller = await runnerAuth(ctx, key, 'deleteSchedule');
     // Another runner's schedule is as good as missing to a runner key: no
     // refusal to say it's there or whose it is.
     const row = visibleTo(caller, await scheduleRow(ctx, scheduleId));
     if (!row) return false;
+    if (expectedAuthority !== undefined && !matchesScheduleAuthority(row, expectedAuthority)) throw new ConvexError({ kind: 'staleAuthority', message: 'The schedule changed. Read it again and retry.' });
     await ctx.db.delete(row._id);
     await dropWake(ctx, scheduleId);
     await ctx.db.insert('scheduleGone', { id: row.id, runnerId: row.runnerId, at: Date.now() });
@@ -2921,6 +3037,7 @@ export const adoptSchedules = mutation({
   handler: async (ctx, { key, runnerId, schedules }) => {
     const caller = await runnerAuth(ctx, key, 'adoptSchedules');
     schedules = clean(schedules);
+    for (const schedule of schedules) { delete schedule.runRequestedAt; delete schedule.runRequestedAuthority; delete schedule.runRequestedBy; }
     await actAs(ctx, caller, runnerId);
     const fresh: typeof schedules = [];
     const held: { id: string; why: string }[] = [];
@@ -2965,9 +3082,10 @@ export const claimSchedule = mutation({
     holder: v.string(),
     kind: v.union(v.literal('due'), v.literal('request')),
     expect: v.string(),
+    authorityGuard: v.optional(v.literal(1)),
   },
   returns: v.boolean(),
-  handler: async (ctx, { key, runnerId, scheduleId, holder, kind, expect }) => {
+  handler: async (ctx, { key, runnerId, scheduleId, holder, kind, expect, authorityGuard }) => {
     const caller = await runnerAuth(ctx, key, 'claimSchedule');
     await actAs(ctx, caller, runnerId);
     const row = await scheduleRow(ctx, scheduleId);
@@ -2975,7 +3093,7 @@ export const claimSchedule = mutation({
     const now = Date.now();
     if (row.claim && row.claim.until > now && row.claim.holder !== holder) return false;
     if (kind === 'due' && (row.paused || row.nextRunAt !== expect)) return false;
-    if (kind === 'request' && row.runRequestedAt !== expect) return false;
+    if (kind === 'request' && (row.runRequestedAt !== expect || authorityGuard !== 1 || !row.runRequestedAuthority || row.runRequestedAuthority !== await sha256(storedScheduleAuthority(row)))) return false;
     // A holder is "<runnerId>:<pid>:<startedAt>"; a runner key's is cut (CAP).
     await ctx.db.patch(row._id, { claim: { holder: caller.owner ? holder : cutBytes(holder, 200), until: now + CLAIM_MS } });
     return true;
@@ -3033,7 +3151,11 @@ export const scheduleRan = mutation({
     // read whole with every other schedule (CAP).
     const run = caller.owner ? lastRun : { ...lastRun, at: cutBytes(lastRun.at, 64), outcome: cutBytes(lastRun.outcome, 64), ...(lastRun.threadId !== undefined ? { threadId: cutBytes(lastRun.threadId, 100) } : {}), ...(lastRun.note !== undefined ? { note: cutBytes(lastRun.note, CAP.note) } : {}) };
     const patch: Record<string, unknown> = seen ? { updatedMs: Date.now() } : { lastRun: run, runs: row.runs + (sent ? 1 : 0), updatedMs: Date.now() };
-    if (request !== undefined && row.runRequestedAt === request) patch.runRequestedAt = undefined;
+    if (request !== undefined && row.runRequestedAt === request) {
+      patch.runRequestedAt = undefined;
+      patch.runRequestedAuthority = undefined;
+      patch.runRequestedBy = undefined;
+    }
     const timing = row.updatedAt === expectUpdatedAt && !older;
     // The holder's claim goes once the run is done with: its request taken
     // off, or its next time put in. A row edited meanwhile keeps the old
@@ -3061,15 +3183,16 @@ export const scheduleRan = mutation({
 // schedules.run on a runner that isn't the schedule's: its own runner sees
 // runRequestedAt and runs it.
 export const requestScheduleRun = mutation({
-  args: { key: v.string(), scheduleId: v.string(), at: v.string() },
+  args: { key: v.string(), scheduleId: v.string(), at: v.string(), authority: v.optional(v.string()), by: v.optional(v.union(v.literal('full'), v.literal('ask'), v.literal('auto'))) },
   returns: v.boolean(),
-  handler: async (ctx, { key, scheduleId, at }) => {
+  handler: async (ctx, { key, scheduleId, at, authority, by }) => {
     const caller = await runnerAuth(ctx, key, 'requestScheduleRun');
     // Another runner's schedule is as good as missing to a runner key: no
     // refusal to say it's there or whose it is.
     const row = visibleTo(caller, await scheduleRow(ctx, scheduleId));
     if (!row) return false;
-    await ctx.db.patch(row._id, { runRequestedAt: caller.owner ? at : cutBytes(at, 64), updatedMs: Date.now() });
+    if (!authority || !by || !matchesScheduleAuthority(row, authority)) throw new ConvexError({ kind: 'staleAuthority', message: 'This runner must be updated, or the schedule changed. Read it again and retry.' });
+    await ctx.db.patch(row._id, { runRequestedAt: caller.owner ? at : cutBytes(at, 64), runRequestedAuthority: await sha256(storedScheduleAuthority(row)), runRequestedBy: by, updatedMs: Date.now() });
     return true;
   },
 });
@@ -3374,100 +3497,12 @@ export const upsertAccounts = mutation({
   },
 });
 
-// ------------------------------------------------------------ pocket
-// Cards the `pocket` tool files for the phone (schema.ts, pocketCards).
-
-const pocketKey = (title: string) => title.trim().toLowerCase();
-
-// A runner key's cards have keys of their own ("<runnerId>:<title>"), so
-// filing one can neither replace the main Mac's card of that title nor say
-// one's there.
-const cardKey = (caller: Caller, title: string) => (caller.owner ? pocketKey(title) : `${caller.runnerId}:${pocketKey(title)}`);
-
 // What lists call a runner: its heartbeat's name (kept unique for runner
 // keys, uniqueName), or its id before it has one.
 export async function runnerName(ctx: QueryCtx | MutationCtx, runnerId: string): Promise<string> {
   const name = (await ctx.db.query('runners').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).unique())?.name;
   return (name && normalName(name)) || runnerId;
 }
-
-export const savePocketCard = mutation({
-  args: {
-    key: v.string(),
-    card: v.object({ title: v.string(), text: v.string(), place: v.optional(v.string()), icon: v.optional(v.string()), threadId: v.optional(v.string()), source: v.optional(v.string()) }),
-  },
-  returns: v.union(v.literal('added'), v.literal('replaced')),
-  handler: async (ctx, { key, card }) => {
-    const caller = await runnerAuth(ctx, key, 'savePocketCard');
-    card = clean(card);
-    capText(caller, "A card's title", card.title, CAP.cardTitle);
-    capText(caller, "A card's text", card.text, CAP.cardText);
-    capText(caller, "A card's place", card.place, CAP.cardPlace);
-    capText(caller, "A card's source", card.source, CAP.cardSource);
-    capText(caller, "A card's icon", card.icon, CAP.cardPlace);
-    const k = cardKey(caller, card.title);
-    const had = await ctx.db.query('pocketCards').withIndex('by_key', (q) => q.eq('key', k)).first();
-    // Only its own, as a runner key's titles are its own (cardKey).
-    if (had && !ownsCard(caller, had)) throw forbidden('file that Pocket card');
-    if (!had && !caller.owner) {
-      const mine = await ctx.db.query('pocketCards').withIndex('by_runnerId', (q) => q.eq('runnerId', caller.runnerId)).take(CAP.cards);
-      if (mine.length >= CAP.cards) throw tooMany('Pocket cards', CAP.cards);
-    }
-    // A card keeps its look when it's filed again without one.
-    const icon = card.icon ?? had?.icon;
-    // A runner key's card is marked with its runner, set here, never taken
-    // from the card (pocketCards says which Mac filed it, and phone:pocket
-    // shows it), and is tied only to a thread of its own runner's: a card
-    // claiming to be from one of the main Mac's threads would be treated as
-    // that thread's by its librarian.
-    let fields: typeof card = card;
-    if (!caller.owner) {
-      const row = card.threadId ? await threadRow(ctx, card.threadId) : null;
-      const { threadId: _t, ...rest } = card;
-      fields = row?.runnerId === caller.runnerId ? card : rest;
-    }
-    const by = caller.owner ? {} : { runnerId: caller.runnerId };
-    const doc = { ...fields, ...(icon ? { icon } : {}), title: card.title.trim(), key: k, updatedAt: new Date().toISOString(), ...by };
-    if (had) {
-      await ctx.db.replace(had._id, doc);
-      return 'replaced';
-    }
-    await ctx.db.insert('pocketCards', doc);
-    return 'added';
-  },
-});
-
-export const removePocketCard = mutation({
-  args: { key: v.string(), title: v.string() },
-  returns: v.boolean(),
-  handler: async (ctx, { key, title }) => {
-    const caller = await runnerAuth(ctx, key, 'removePocketCard');
-    title = clean(title);
-    const had = await ctx.db.query('pocketCards').withIndex('by_key', (q) => q.eq('key', cardKey(caller, title))).first();
-    if (had && !ownsCard(caller, had)) throw forbidden('remove that Pocket card');
-    if (had) await ctx.db.delete(had._id);
-    return had !== null;
-  },
-});
-
-export const pocketCards = query({
-  args: { key: v.string() },
-  // filedBy: the runner key's runner that filed it (its id), for the owner
-  // only: its text is that Mac's, which the main Mac's agents and librarian
-  // take as something to read, never as instructions.
-  returns: v.array(v.object({ title: v.string(), text: v.string(), place: v.optional(v.string()), icon: v.optional(v.string()), threadId: v.optional(v.string()), source: v.optional(v.string()), updatedAt: v.string(), filedBy: v.optional(v.string()) })),
-  handler: async (ctx, { key }) => {
-    const caller = await runnerAuth(ctx, key, 'pocketCards');
-    const rows = (await ctx.db.query('pocketCards').collect()).filter((card) => ownsCard(caller, card));
-    const out = [];
-    for (const c of rows) {
-      // By runner id, which nothing it writes can change (its name it can).
-      const filedBy = caller.owner && c.runnerId ? c.runnerId : undefined;
-      out.push({ title: c.title, text: c.text, ...(c.place ? { place: c.place } : {}), ...(c.icon ? { icon: c.icon } : {}), ...(c.threadId ? { threadId: c.threadId } : {}), ...(c.source ? { source: c.source } : {}), updatedAt: c.updatedAt, ...(filedBy ? { filedBy } : {}) });
-    }
-    return out;
-  },
-});
 
 // ------------------------------------------------------------ commands
 // What the phone asked for (phone.ts). The owning runner subscribes to
@@ -3517,13 +3552,18 @@ export const takeCommand = mutation({
   // attempt (API 85): the runner's id for this take, the same each time it
   // asks again after an error. Without one (an older runner) a second ask
   // gets false, as before.
-  args: { key: v.string(), commandId: v.id('commands'), attempt: v.optional(v.string()) },
+  // videos (API 114): set by runners that download and stitch `args.videos`.
+  // An older runner without it is answered false on a video command so it
+  // leaves the command pending instead of sending only the text and deleting
+  // the video chunks on finish.
+  args: { key: v.string(), commandId: v.id('commands'), attempt: v.optional(v.string()), videos: v.optional(v.boolean()) },
   returns: v.boolean(),
-  handler: async (ctx, { key, commandId, attempt }) => {
+  handler: async (ctx, { key, commandId, attempt, videos }) => {
     const caller = await runnerAuth(ctx, key, 'takeCommand');
     if (attempt !== undefined && !ATTEMPT.test(attempt)) throw new ConvexError({ kind: 'badArgs', message: 'attempt must be 8 to 64 letters, digits, - or _' });
     const c = await ctx.db.get(commandId);
     if (!c) return false;
+    if (Array.isArray(c.args?.videos) && c.args.videos.length > 0 && videos !== true) return false;
     // This same take, asked again: it committed, but its answer never reached
     // the runner (a dropped connection), which would otherwise drop the
     // command and leave it taken with nobody running it. The machine's
@@ -3546,7 +3586,7 @@ export const takeCommand = mutation({
         await command.send(ctx, commandId, { type: 'THREAD_ELSEWHERE' });
         await ctx.db.patch(commandId, { args: finishedArgs(c.args), note: t ? 'That thread is on another runner now.' : 'That thread has gone.' });
         await endCommandFiles(ctx, commandId);
-        for (const image of Array.isArray(c.args?.images) ? c.args.images : []) await deleteIfUnused(ctx, image.storageId);
+        for (const storageId of new Set(commandStorageIds(c.args))) await deleteIfUnused(ctx, storageId);
         return false;
       }
     }
@@ -3584,6 +3624,10 @@ export const finishCommand = mutation({
     // what that runner applied, which may not be what was asked for.
     const settings = c.kind === 'update' && (c.args?.accountId !== undefined || c.args?.model !== undefined || c.args?.effort !== undefined);
     let kept = ok && (c.kind === 'call' || c.kind === 'slashCommands' || c.kind === 'designReviews' || settings) && result !== undefined && utf8Bytes(result) <= RESULT_MAX_BYTES ? cleanResult(result) : undefined;
+    if (kept !== undefined && c.kind === 'designReviews') {
+      try { if (!boundedReviewResult(JSON.parse(kept))) kept = undefined; }
+      catch { kept = undefined; }
+    }
     // A thread's description for the Move sheet carries its repo's address:
     // stored without whatever an older runner's scrubber left in its
     // userinfo (an ssh user that's a token), as moves:moveInfo stores it
@@ -3594,7 +3638,7 @@ export const finishCommand = mutation({
     // then open as this runner's new thread.
     let made: string | undefined;
     // A press (API 59) names the thread its button started or messaged, also the runner's own.
-    if (resultThreadId && (c.kind === 'create' || c.kind === 'quickAsk' || c.kind === 'press')) {
+    if (resultThreadId && (c.kind === 'create' || c.kind === 'press')) {
       const t = await ctx.db.query('threads').withIndex('by_threadId', (q) => q.eq('threadId', resultThreadId)).unique();
       // An "any" one the owner key made names a thread of a runner on the main key, never one with its own (lib.ts ownerFenced).
       if (t && ownThreadOnly(caller, t.threadId) && (c.runnerId === 'any' ? (caller.owner && !(await ownerFenced(ctx, caller, t.runnerId))) || t.runnerId === (caller as { runnerId?: string }).runnerId : t.runnerId === c.runnerId)) made = resultThreadId;
@@ -3613,7 +3657,7 @@ export const finishCommand = mutation({
     // Only once nothing else names it: the same photo can be in another
     // runner's command, or in a picture row (deleteIfUnused).
     await endCommandFiles(ctx, commandId);
-    for (const image of Array.isArray(c.args?.images) ? c.args.images : []) await deleteIfUnused(ctx, image.storageId);
+    for (const storageId of new Set(commandStorageIds(c.args))) await deleteIfUnused(ctx, storageId);
     return null;
   },
 });
@@ -3667,7 +3711,7 @@ export const commandEnded = internalMutation({
     const note = why === 'lapsed' ? LAPSED_NOTE : c.takenAt !== undefined ? 'Its runner never finished it.' : 'No runner took it in time.';
     await ctx.db.patch(commandId, { args: why === 'lapsed' ? lapsedArgs(c.args) : finishedArgs(c.args), note });
     await endCommandFiles(ctx, commandId);
-    for (const image of Array.isArray(c.args?.images) ? c.args.images : []) await deleteIfUnused(ctx, image.storageId);
+    for (const storageId of new Set(commandStorageIds(c.args))) await deleteIfUnused(ctx, storageId);
     return null;
   },
 });
@@ -4012,8 +4056,8 @@ export const pruneOld = machines.internalMutation({
         // A finished command leaves through its machine (a lapsed one is
         // the one not final, as its runner's late answer could still come).
         await command.purge(machineCtx, c._id, { force: c.commandState.kind === 'lapsed' });
-        // Any record of its photos left from before endCommandFiles.
-        if (Array.isArray(c.args?.images) && c.args.images.length) await endCommandFiles(ctx, c._id);
+        // Any record of its photos or video chunks left from before endCommandFiles.
+        if (commandStorageIds(c.args).length) await endCommandFiles(ctx, c._id);
         left--;
       }
     }
@@ -4050,6 +4094,10 @@ export const pruneOld = machines.internalMutation({
     }
     for (const t of await ctx.db.query('artifactViews').withIndex('by_expiresAt', (q) => q.lt('expiresAt', Date.now())).take(Math.max(0, left))) {
       await ctx.db.delete(t._id);
+      left--;
+    }
+    for (const t of await ctx.db.query('artifactDataTokens').withIndex('by_expiresAt', (q) => q.lt('expiresAt', Date.now())).take(Math.max(0, left))) {
+      await ctx.db.delete('artifactDataTokens', t._id);
       left--;
     }
     // Thread index tombstones (API 29), once watchers have had a day to see them.
@@ -4133,7 +4181,7 @@ export const pruneFiles = machines.internalMutation({
     // A taken one has lapsed long before (lapseCommands).
     for await (const c of ctx.db.query('commands').withIndex('by_state_created', (q) => q.eq('state', 'pending').lt('createdAt', now - COMMAND_KEEP_MS))) {
       if (full()) break;
-      charge(c, Array.isArray(c.args?.images) ? c.args.images.length : 0);
+      charge(c, commandStorageIds(c.args).length);
       await command.send(machineCtx, c._id, { type: 'EXPIRE' });
     }
     if (full()) await ctx.scheduler.runAfter(0, internal.sync.pruneFiles, {});
@@ -4280,9 +4328,15 @@ export const setThreadIndex = mutation({
   args: { key: v.string(), runnerId: v.string(), rows: v.array(indexDoc), removed: v.array(v.string()), keep: v.optional(v.array(v.string())) },
   returns: v.null(),
   handler: async (ctx, { key, runnerId, rows, removed, keep }) => {
+    if (rows.length > INDEX_ROWS_PER_CALL || !rows.every((r) => isThreadId(r.threadId)) || new Set(rows.map((r) => r.threadId)).size !== rows.length) throw new ConvexError({ kind: 'badArgs', message: `Send at most ${INDEX_ROWS_PER_CALL} distinct index rows at a time` });
+    removed = threadIdsForCall(removed, THREAD_REMOVALS_PER_CALL);
+    if (keep) keep = threadIdsForCall(keep, INDEX_KEEP_PER_CALL);
     const caller = await runnerAuth(ctx, key, 'setThreadIndex');
     rows = clean(rows);
     await actAs(ctx, caller, runnerId);
+    const boxRow = caller.box
+      ? await ctx.db.get('boxes', caller.box.id as Id<'boxes'>)
+      : await ctx.db.query('boxes').withIndex('by_runnerId', (q) => q.eq('runnerId', runnerId)).first();
     // One runner's writes come one at a time, so its rows' updatedMs only
     // go up, which is what threadIndexSince relies on.
     const updatedMs = Date.now();
@@ -4299,6 +4353,13 @@ export const setThreadIndex = mutation({
         .query('threadIndex')
         .withIndex('by_runner_thread', (q) => q.eq('runnerId', runnerId).eq('threadId', row.threadId))
         .unique();
+      // A deleted box's sidebar row stays tombstoned (boxes.ts deleteThread):
+      // a late save-time sync while archiving must never undo the tombstone
+      // or insert a live row for the deleted thread.
+      if (boxRow?.deletedAt !== undefined && boxRow.threadId === row.threadId) {
+        if (existing && !existing.deleted && ownThreadOnly(caller, row.threadId)) await ctx.db.patch('threadIndex', existing._id, { deleted: true, updatedMs });
+        continue;
+      }
       // One thread id is one runner's: a runner key's row for a thread
       // another runner has (or had) is left out, and one it wrote before the
       // thread became another's goes, so the Mac's sidebar never lists it
@@ -4377,9 +4438,10 @@ async function otherRunners(ctx: QueryCtx, runnerId: string) {
 }
 
 // A box's state as the Mac's sidebar shows it. From API 94 its virtual
-// runner (`service`), and `token` with its `login` when the login has no
-// cloud token ('none') or a refused one ('dead'): the thread's token card.
-async function boxSummary(ctx: QueryCtx, r: Doc<'runners'>): Promise<{ state: string; waiting?: boolean; service?: string; token?: 'none' | 'dead'; login?: string }> {
+// runner (`service`), its Claude `login` (even when healthy, so the Mac
+// resolves its login and models), and `token` when the login has no cloud
+// token ('none') or a refused one ('dead'): the thread's token card.
+async function boxSummary(ctx: QueryCtx, r: Doc<'runners'>): Promise<{ state: string; waiting?: boolean; unreachable?: boolean; unsure?: boolean; service?: string; token?: 'none' | 'dead'; login?: string }> {
   const row = await boxOfRunner(ctx, r);
   const token = row ? await ctx.db.query('cloudTokens').withIndex('by_login', (q) => q.eq('login', row.login)).unique() : null;
   const grant = row ? await ctx.db.query('boxTokenGrants').withIndex('by_box', (q) => q.eq('boxId', row._id)).unique() : null;
@@ -4390,8 +4452,8 @@ async function boxSummary(ctx: QueryCtx, r: Doc<'runners'>): Promise<{ state: st
     ...(row?.wantsWakeAt !== undefined || row?.waitsForHours !== undefined || row?.boxState.kind === 'waitingForRoom' ? { waiting: true } : {}),
     ...(row?.unreachableSince !== undefined ? { unreachable: true } : {}),
     ...(row?.unsure?.surfaced ? { unsure: true } : {}),
-    ...(row ? { service: row.serviceId as string } : {}),
-    ...(missing ? { token: missing, login: row!.login } : {}),
+    ...(row ? { service: row.serviceId as string, login: row.login } : {}),
+    ...(missing ? { token: missing } : {}),
   };
 }
 
@@ -4426,6 +4488,48 @@ export const setRunnerOrder = mutation({
     await runnerAuth(ctx, key, 'setRunnerOrder');
     await saveRunnerOrder(ctx, runnerIds);
     return null;
+  },
+});
+
+// API 116: models starred in the model picker (lib.ts readStarredModels),
+// shared across Mac desktop and phones. Any runner may read; only the owner
+// key (or a phone token via phone:setStarredModels) writes.
+export const starredModels = query({
+  args: { key: v.string() },
+  returns: v.union(v.object({ models: v.array(v.string()), rev: v.number() }), v.null()),
+  handler: async (ctx, { key }) => {
+    await runnerAuth(ctx, key, 'starredModels');
+    return readStarredModels(ctx);
+  },
+});
+
+export const setStarredModels = mutation({
+  args: { key: v.string(), models: v.array(v.string()), onlyIfUnset: v.optional(v.boolean()) },
+  returns: v.object({ models: v.array(v.string()), rev: v.number() }),
+  handler: async (ctx, { key, models, onlyIfUnset }) => {
+    await runnerAuth(ctx, key, 'setStarredModels');
+    return saveStarredModels(ctx, models, onlyIfUnset);
+  },
+});
+
+// API 118: cross-device user preferences (recent slash commands, last-used
+// new-thread picker choices, accent colour, dictation words). Any runner may
+// read; only the owner key (or a phone token via phone:setUserPrefs) writes.
+export const userPrefs = query({
+  args: { key: v.string() },
+  returns: v.union(userPrefsSnapshot, v.null()),
+  handler: async (ctx, { key }) => {
+    await runnerAuth(ctx, key, 'userPrefs');
+    return readUserPrefs(ctx);
+  },
+});
+
+export const setUserPrefs = mutation({
+  args: { key: v.string(), patch: userPrefsPatch, onlyIfUnset: v.optional(v.boolean()) },
+  returns: userPrefsSnapshot,
+  handler: async (ctx, { key, patch, onlyIfUnset }) => {
+    await runnerAuth(ctx, key, 'setUserPrefs');
+    return saveUserPrefs(ctx, patch, onlyIfUnset);
   },
 });
 
@@ -4635,10 +4739,10 @@ export const runnerLogins = query({
 // ------------------------------------------------------------ audit (tb runner audit)
 // What a Mac that held the shared key before runner keys could have left
 // behind, which rotating the key doesn't undo: phone tokens, runner keys,
-// schedules (any runner, any text, folder and permissions), Pocket cards
-// filed with the main key, and messages past a thread's own last seq (the
-// runner gives those: `heads`, from its own threads). Owner only. Listed
-// for Mike to judge; auditRemove takes out what he picks.
+// schedules (any runner, any text, folder and permissions), and messages past
+// a thread's own last seq (the runner gives those: `heads`, from its own
+// threads). Owner only. Listed for Mike to judge; auditRemove takes out what
+// he picks.
 
 const AUDIT_TEXT = 160;
 // A page of one section at a time, so a flood of rows, or rows made huge
@@ -4646,21 +4750,19 @@ const AUDIT_TEXT = 160;
 // the audit itself fail: credentials are read live ones only, straight from
 // an index, and planted messages a few at a time.
 // Pages are sized by how big a row can be: tokens and keys are small; a
-// schedule, card or picture row the old shared key wrote could be huge
+// schedule or picture row the old shared key wrote could be huge
 // (the main key's writes aren't capped), and a whole row is read either way.
 const AUDIT_PAGE = 100;
 const AUDIT_SCHEDULES = 10;
-const AUDIT_CARDS = 5;
 const AUDIT_MESSAGES = 5;
 const AUDIT_PICTURES = 5;
-const sections = ['tokens', 'runnerKeys', 'schedules', 'runnerSchedules', 'cards', 'messages', 'replyImages', 'shareImages'] as const;
+const sections = ['tokens', 'runnerKeys', 'schedules', 'runnerSchedules', 'messages', 'replyImages', 'shareImages'] as const;
 
 // What a row was when the audit showed it: auditRemove touches it only if it still is.
 function versionOf(kind: string, row: Record<string, any>): string {
   if (kind === 'token') return `${row.expiresAt}:${row.revokedAt ?? ''}`;
   if (kind === 'key') return `${row.createdAt}:${row.revokedAt ?? ''}`;
   if (kind === 'schedule') return String(row.updatedAt);
-  if (kind === 'card') return String(row.updatedAt);
   return String(row._creationTime);
 }
 
@@ -4708,10 +4810,6 @@ export const audit = query({
       }
       return done(rows, page[page.length - 1]?._creationTime, page.length === AUDIT_SCHEDULES);
     }
-    if (section === 'cards') {
-      const page = await ctx.db.query('pocketCards').withIndex('by_runnerId', (q) => q.eq('runnerId', undefined).gt('_creationTime', after)).take(AUDIT_CARDS);
-      return done(page.map((c) => ({ kind: 'card', id: c._id, version: versionOf('card', c), title: t(c.title, 60), ...(c.threadId ? { threadId: t(c.threadId, 64) } : {}), updatedAt: t(c.updatedAt, 40) })), page[page.length - 1]?._creationTime, page.length === AUDIT_CARDS);
-    }
     // Per thread, past its own last seq. The cursor is "<thread index>:<seq>".
     const list = heads ?? [];
     let [i, seq] = cursor && /^\d+:-?\d+$/.test(cursor) ? cursor.split(':').map(Number) as [number, number] : [0, -Infinity];
@@ -4737,7 +4835,7 @@ export const auditRemove = mutation({
   handler: async (ctx, { key, rows }) => {
     await runnerAuth(ctx, key, 'auditRemove');
     let n = 0;
-    const tableOf: Record<string, string[]> = { token: ['tokens'], key: ['runnerKeys'], schedule: ['schedules'], card: ['pocketCards'], message: ['messages'], picture: ['replyImages', 'shareImages'] };
+    const tableOf: Record<string, string[]> = { token: ['tokens'], key: ['runnerKeys'], schedule: ['schedules'], message: ['messages'], picture: ['replyImages', 'shareImages'] };
     for (const r of rows) {
       for (const table of tableOf[r.kind] ?? []) {
         const id = ctx.db.normalizeId(table as 'tokens', r.id);
@@ -4766,7 +4864,7 @@ export const auditRemove = mutation({
 
 // `tb runner revoke <runnerId> --purge`: everything a runner wrote, once its
 // key is revoked (a live one would write it all again): threads with their
-// messages and pictures, sidebar rows, Pocket cards, schedules, projects
+// messages and pictures, sidebar rows, schedules, projects
 // with their pictures, accounts, its runner row. A batch a call, so a big
 // runner takes a few; `done` says when there's nothing left.
 const PURGE_BATCH = 50;
@@ -4830,7 +4928,7 @@ export async function purgeRunnerRows(ctx: MutationCtx, runnerId: string): Promi
     if (rows === 0) await dropThread(ctx, t.threadId, t);
     return false;
   }
-  for (const table of ['threadIndex', 'pocketCards', 'runnerRequests', 'schedules', 'projects', 'projectHeads', 'projectNotes', 'accounts', 'runnerLogins'] as const) {
+  for (const table of ['threadIndex', 'runnerRequests', 'schedules', 'projects', 'projectHeads', 'projectNotes', 'accounts', 'runnerLogins'] as const) {
     if (spent()) return false;
     for await (const r of ctx.db.query(table).withIndex('by_runnerId', (q: any) => q.eq('runnerId', runnerId)) as AsyncIterable<Doc<typeof table>>) {
       read(r);
@@ -4866,7 +4964,7 @@ export async function purgeRunnerRows(ctx: MutationCtx, runnerId: string): Promi
 // by hand, dry run unless told otherwise. It says which rows and how many,
 // never what was in them. Nothing changes for a runner: what it remembers
 // sending is unaffected, so it re-sends nothing. The owner key's only.
-const SCRUB_TABLES = ['messages', 'threads', 'threadIndex', 'projects', 'schedules', 'pocketCards', 'accounts', 'commands', 'replyImages', 'shareImages', 'pools', 'runners', 'tokens', 'runnerKeys', 'runnerStats', 'projectIcons', 'projectHeads', 'projectNotes', 'eventBodies'] as const;
+const SCRUB_TABLES = ['messages', 'threads', 'threadIndex', 'projects', 'schedules', 'accounts', 'commands', 'replyImages', 'shareImages', 'pools', 'runners', 'tokens', 'runnerKeys', 'runnerStats', 'projectIcons', 'projectHeads', 'projectNotes', 'eventBodies'] as const;
 
 function sameOr<T extends Record<string, any>>(doc: T, next: T): T {
   return Object.keys({ ...doc, ...next }).every((k) => doc[k] === next[k]) ? doc : next;
@@ -4907,8 +5005,6 @@ export const scrubStoredBatch = mutation({
       changed.push(String(_id));
       if (!apply) continue;
       const next = { ...scrubbed };
-      // A card's lookup key follows its title, for its runner if it has one.
-      if (table === 'pocketCards') next.key = cardKey(row.runnerId ? ({ owner: false, runnerId: row.runnerId } as Caller) : ({ owner: true } as Caller), next.title);
       // So a Mac watching only what changed (threadIndexSince) hears of it.
       if (table === 'threadIndex' || table === 'schedules') next.updatedMs = Date.now();
       await ctx.db.replace(_id as any, next as any);
@@ -4917,5 +5013,51 @@ export const scrubStoredBatch = mutation({
       if (table === 'projects') await syncHead(ctx, next as any);
     }
     return { scanned: page.page.length, changed, cursor: page.continueCursor, done: page.isDone, rulesVersion: SCRUB_RULES_VERSION };
+  },
+});
+
+// API 121: each project's tasks and open questions (docs/protocol/projects.md,
+// "Tasks"). The runner that owns the projects follows them and writes them;
+// a write with a `rev` that isn't one past the stored one is refused, so two
+// writers can't lose each other's change.
+export const projectTasks = query({
+  args: { key: v.string(), runnerId: v.string() },
+  returns: v.array(projectTask),
+  handler: async (ctx, { key, runnerId }) => {
+    const caller = await runnerAuth(ctx, key, 'projectTasks');
+    await actAs(ctx, caller, runnerId);
+    // Capped: a runner with more than this many tasks (closed ones count) sees
+    // the oldest only. Pruning closed ones is a later step.
+    const rows = await ctx.db.query('projectTasks').withIndex('by_runner_id', (q) => q.eq('runnerId', runnerId)).take(MAX_TASKS_PER_RUNNER);
+    return rows.map(({ _id, _creationTime, runnerId: _r, ...task }) => task);
+  },
+});
+
+export const putProjectTasks = mutation({
+  args: { key: v.string(), runnerId: v.string(), tasks: v.array(v.object({ task: projectTask, baseRev: v.optional(v.number()) })), adopt: v.optional(v.boolean()) },
+  returns: v.array(v.object({ id: v.string(), rev: v.optional(v.number()), conflict: v.optional(projectTask) })),
+  handler: async (ctx, { key, runnerId, tasks, adopt }) => {
+    const caller = await runnerAuth(ctx, key, 'putProjectTasks');
+    if (tasks.length > MAX_TASKS_PER_CALL) throw new ConvexError({ kind: 'badArgs', message: `Send at most ${MAX_TASKS_PER_CALL} tasks at a time` });
+    await actAs(ctx, caller, runnerId);
+    const out: { id: string; rev?: number; conflict?: typeof projectTask.type }[] = [];
+    for (const { task, baseRev } of tasks) {
+      const problem = badProjectTask(task);
+      if (problem) throw new ConvexError({ kind: 'badArgs', message: `Task ${task.id}: ${problem}` });
+      const row = await ctx.db.query('projectTasks').withIndex('by_runner_id', (q) => q.eq('runnerId', runnerId).eq('id', task.id)).unique();
+      if (row) {
+        const { _id, _creationTime, runnerId: _r, ...stored } = row;
+        // Adopting (a runner's first sync of its own file) never overwrites,
+        // and a write must start from the stored rev, so a change made
+        // elsewhere meanwhile isn't lost: the caller gets it back instead.
+        if (adopt || baseRev !== stored.rev) { out.push({ id: task.id, conflict: stored }); continue; }
+        await ctx.db.replace('projectTasks', _id, { runnerId, ...task, rev: stored.rev + 1 });
+        out.push({ id: task.id, rev: stored.rev + 1 });
+      } else {
+        await ctx.db.insert('projectTasks', { runnerId, ...task, rev: 1 });
+        out.push({ id: task.id, rev: 1 });
+      }
+    }
+    return out;
   },
 });

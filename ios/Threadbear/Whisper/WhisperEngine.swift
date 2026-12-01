@@ -1,6 +1,7 @@
 import Foundation
 import UIKit
 import os
+import ThreadbearKit
 import whisper
 
 /// whisper.cpp, its encoder on the Neural Engine (Core ML) once that's
@@ -118,13 +119,32 @@ nonisolated final class WhisperEngine: @unchecked Sendable {
             }
         }
         guard rc == 0 else { throw WhisperError.failed(rc) }
-        var text = ""
-        for i in 0..<whisper_full_n_segments(context) {
-            text += String(cString: whisper_full_get_segment_text(context, i))
+        let eot = whisper_token_eot(context)
+        let segments = (0..<whisper_full_n_segments(context)).map { i in
+            WhisperSegment(
+                text: String(cString: whisper_full_get_segment_text(context, i)),
+                // whisper.cpp counts time in 10 ms steps.
+                start: Double(whisper_full_get_segment_t0(context, i)) / 100,
+                end: Double(whisper_full_get_segment_t1(context, i)) / 100,
+                // Text tokens only: the special and timestamp ones come after eot.
+                tokenProbs: (0..<whisper_full_n_tokens(context, i)).compactMap { j in
+                    let token = whisper_full_get_token_data(context, i, j)
+                    return token.id < eot ? Double(token.p) : nil
+                }
+            )
         }
         runMs = Int(Date().timeIntervalSince(started) * 1000)
         log.info("Whisper: \(samples.count / 16) ms of audio in \(self.runMs) ms")
-        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Without the "Thank you." it makes up over the pause before the mic's
+        // tapped off, or over a clip that was only the room.
+        let text = MadeUpWords.keptText(segments, samples: samples)
+        #if DEBUG
+        // For -WhisperTestWAV: what Whisper typed before anything was dropped.
+        if UserDefaults.standard.string(forKey: "WhisperTestWAV") != nil {
+            FileHandle.standardError.write(Data("WHISPER-RAW: \(segments.map { "[\($0.start)-\($0.end) p0=\($0.tokenProbs.first ?? -1)]\($0.text)" }.joined())\n".utf8))
+        }
+        #endif
+        return text
     }
 }
 

@@ -27,8 +27,15 @@ const PELE: &str = include_str!("../../../../shared/rich/pele.js");
 /// A page is laid out this wide, in points; the box scales the picture to
 /// the reading column (RichRenderer.pageWidth).
 pub const PAGE_WIDTH: f64 = 720.;
+/// Widest a page with naturally wide content (wide SVG, table, mockup) is
+/// captured in points, matching the transcript's wide breakout ceiling.
+pub const PAGE_MAX_WIDTH: f64 = 1160.;
 /// The tallest a page is drawn; past it the box fades out.
 pub const PAGE_MAX_HEIGHT: f64 = 1600.;
+/// Maximum pixels per look for a page capture (`1440 * 3200`, ~18.4 MB RGBA),
+/// letting normal-height pages draw up to 3x for crisp inline zoom and wide
+/// breakout without growing the worst-case memory budget.
+const PAGE_MAX_PIXELS: f64 = PAGE_WIDTH * PAGE_MAX_HEIGHT * 4.;
 /// At most about a million points in a picture (four million pixels at two
 /// a point): more than the box ever shows (RichRenderer.snapshotPoints).
 const PICTURE_POINTS: f64 = 1_000_000.;
@@ -226,13 +233,18 @@ async fn capture(view: &Offscreen, width: f64, height: f64, scale: f64) -> Resul
     picture(view, width, height).await
 }
 
-/// Draws an agent's html in both looks. The page is laid out 720 points wide
-/// at `zoom` percent: narrower in CSS pixels and that much bigger each, as
+/// Draws an agent's html in both looks. The page is laid out at least 720
+/// points wide at `zoom` percent (expanding up to `PAGE_MAX_WIDTH` when its
+/// own content is wider): narrower in CSS pixels and that much bigger each, as
 /// the Swift app's pageZoom does.
 pub async fn draw_page(html: &str, zoom: u32, scale: f32) -> Result<Drawn, String> {
     let view = page_view(scale).await?;
     let zoom = f64::from(zoom.max(10)) / 100.;
-    let (css_width, pixels) = (PAGE_WIDTH / zoom, f64::from(scale) * zoom);
+    let (css_width, max_css_width, pixels) = (
+        PAGE_WIDTH / zoom,
+        PAGE_MAX_WIDTH / zoom,
+        f64::from(scale) * zoom,
+    );
     let page = rich::html_page(html);
     view.load(&data_url(&page))
         .await
@@ -245,16 +257,38 @@ pub async fn draw_page(html: &str, zoom: u32, scale: f32) -> Result<Drawn, Strin
         view.resize_and_paint(css_width.ceil() as i32, 1, pixels as f32)
             .await
             .map_err(|_| "the page went away".to_owned())??;
-        let metrics = call(&view, "Page.getLayoutMetrics", json!({})).await?;
+        let mut metrics = call(&view, "Page.getLayoutMetrics", json!({})).await?;
+        let content_width = metrics["cssContentSize"]["width"]
+            .as_f64()
+            .or_else(|| metrics["contentSize"]["width"].as_f64())
+            .unwrap_or(css_width)
+            .max(css_width);
+        let shown_width = content_width.min(max_css_width).ceil();
+        if shown_width > css_width.ceil() {
+            view.resize_and_paint(shown_width as i32, 1, pixels as f32)
+                .await
+                .map_err(|_| "the page went away".to_owned())??;
+            metrics = call(&view, "Page.getLayoutMetrics", json!({})).await?;
+        }
         let height = metrics["cssContentSize"]["height"]
             .as_f64()
             .or_else(|| metrics["contentSize"]["height"].as_f64())
             .unwrap_or(1.)
             .max(1.);
-        let shown = height.min(PAGE_MAX_HEIGHT / zoom).ceil();
-        // A page is at most 720 by 1600 points, a picture well within budget.
-        let png = capture(&view, css_width, shown, pixels).await?;
-        looks.push(((shown * zoom) as f32, height > PAGE_MAX_HEIGHT / zoom, png));
+        let shown_height = height.min(PAGE_MAX_HEIGHT / zoom).ceil();
+        // Up to 3x on normal-height pages for crisp zoom and wide breakout,
+        // capped to the same ~18.4 MB pixel budget on tall or wide pages.
+        let points_area = (shown_width * zoom) * (shown_height * zoom);
+        let capture_scale = (PAGE_MAX_PIXELS / points_area.max(1.))
+            .sqrt()
+            .min(f64::from(scale) * 1.5);
+        let png = capture(&view, shown_width, shown_height, capture_scale * zoom).await?;
+        looks.push((
+            (shown_width * zoom) as f32,
+            (shown_height * zoom) as f32,
+            height > PAGE_MAX_HEIGHT / zoom || content_width > max_css_width,
+            png,
+        ));
     }
     // Let go of the agent's page until the next one.
     let _ = view.load("about:blank").await;
@@ -263,11 +297,11 @@ pub async fn draw_page(html: &str, zoom: u32, scale: f32) -> Result<Drawn, Strin
         looks.pop().ok_or("no picture")?,
     );
     Ok(Drawn {
-        width: PAGE_WIDTH as f32,
-        height: dark.0.max(light.0),
-        clipped: dark.1 || light.1,
+        width: dark.0.max(light.0),
+        height: dark.1.max(light.1),
+        clipped: dark.2 || light.2,
         window_page: page,
-        dark: dark.2,
-        light: light.2,
+        dark: dark.3,
+        light: light.3,
     })
 }

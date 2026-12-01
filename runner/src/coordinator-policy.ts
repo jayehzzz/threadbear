@@ -11,10 +11,12 @@ const SUBAGENT_TOOLS = new Set(['Agent', 'Task', 'TaskOutput', 'TaskStop', 'invo
 const HELPER_BLOCKED_TOOLS = new Set(['Agent', 'Task', 'TaskOutput', 'TaskStop', 'invoke_subagent', 'define_subagent', 'manage_subagents', 'run_workflow', 'send_message', 'subagent', 'task', 'AskUserQuestion', 'ask_question', 'EnterPlanMode', 'ExitPlanMode', 'request_user_input', 'request_user_input_async']);
 const ACP_READ_KINDS = new Set(['read', 'search', 'fetch', 'think']);
 
-export const PROJECT_READS = new Set(['list_projects', 'read_project', 'list_threads', 'read_thread', 'list_schedules', 'list_accounts']);
-// add_button lets the coordinator offer an unrelated side job as a new
-// thread that only Mike's press starts, so it can't escape its own boundary.
-export const COORDINATOR_TOOLS = new Set(['update_project', 'send_message', 'end_turn', 'ask_secret', 'pin', 'unpin', 'show_options', 'show_panel', 'add_button', 'coordinator']);
+export const PROJECT_READS = new Set(['list_projects', 'read_project', 'list_tasks', 'list_threads', 'read_thread', 'list_schedules', 'list_accounts']);
+// Quiet sweeper coordinators delegate work to normal parallel project threads
+// via create_thread (auto-archived by Quiet inbox when routine) and can manage
+// their own sweep schedules and shared project tasks. add_button still lets
+// them offer unrelated side jobs that only the user's press starts.
+export const COORDINATOR_TOOLS = new Set(['create_thread', 'schedule_message', 'update_schedule', 'delete_schedule', 'update_project', 'update_tasks', 'send_message', 'end_turn', 'ask_secret', 'pin', 'unpin', 'show_options', 'show_panel', 'add_button', 'coordinator']);
 export const COORDINATOR_THREADBEAR_TOOLS = new Set([...PROJECT_READS, ...COORDINATOR_TOOLS]);
 export const HELPER_THREADBEAR_TOOLS = PROJECT_READS;
 
@@ -46,9 +48,9 @@ Do not call end_turn, ask_secret, user question tools, start another agent or cr
 // it doesn't have: what to use instead, so it doesn't retry the same call
 // another way (26 Nov: `cat plan.md | head` and `tb schedules update` were
 // refused with only "not available", five times in two coordinators).
-const OTHER_THREADS = "To change another thread's schedule, snooze or work, ask that thread with send_message; your own next wake is coordinator action update with wakeAt.";
+const OTHER_THREADS = "To change another thread's work, message it with send_message; to schedule a sweep or timed check, use schedule_message or coordinator action update with wakeAt.";
 export const COORDINATOR_SHELL_REFUSAL = (reads: string): string =>
-  `The project coordinator has no shell. Read and search files with ${reads}. ${OTHER_THREADS} Anything else that runs a command goes to a helper (coordinator action startHelper).`;
+  `The project coordinator has no shell. Read and search files with ${reads}. ${OTHER_THREADS} Anything else that runs a command goes to a spawned project thread (create_thread or coordinator action startHelper).`;
 export const COORDINATOR_TB_REFUSAL = `This Threadbear tool is not available to a project coordinator; it has ${[...COORDINATOR_THREADBEAR_TOOLS].join(', ')}. ${OTHER_THREADS}`;
 
 export function threadbearToolName(name: string): string | undefined {
@@ -69,12 +71,12 @@ export function coordinatorTool(name: string, _input: Record<string, unknown>, h
     return {};
   }
   if (name === 'Agent' || name === 'Task' || name === 'TaskOutput' || name === 'TaskStop') {
-    return { reason: 'Delegate implementation to a helper with the coordinator tool (startHelper or resumeHelper), not native sub-agents.' };
+    return { reason: 'Delegate implementation to a project thread with create_thread (or coordinator action startHelper), not native sub-agents.' };
   }
   if (READ_TOOLS.has(name) || CONTROL_TOOLS.has(name) || readOnlyMcpTool(name) || (tb !== undefined && COORDINATOR_THREADBEAR_TOOLS.has(tb))) return {};
   if (tb !== undefined) return { reason: COORDINATOR_TB_REFUSAL };
   if (name === 'Bash') return { reason: COORDINATOR_SHELL_REFUSAL('Read, Grep and Glob (Grep takes a pattern, a path and -n/-A/-B, so no cat, head or grep is needed)') };
-  return { reason: 'The project coordinator can read and orchestrate. Delegate implementation to a helper with the coordinator tool (startHelper); this tool is not available to the coordinator.' };
+  return { reason: 'The project coordinator can read and orchestrate. Delegate implementation to a project thread with create_thread (or coordinator action startHelper); this tool is not available to the coordinator.' };
 }
 
 // ACP permission policy for coordinator and helper sessions.
@@ -92,13 +94,13 @@ export function acpCoordinatorTool(p: { role: 'coordinator' | 'helper'; kind?: s
   }
   if (p.readOnlyMcp) return {};
   if (p.external) {
-    return { reason: 'The project coordinator can read and orchestrate. Delegate external tool calls to a helper with the coordinator tool (startHelper).' };
+    return { reason: 'The project coordinator can read and orchestrate. Delegate external tool calls to a project thread with create_thread (or coordinator action startHelper).' };
   }
   if (p.name && SUBAGENT_TOOLS.has(p.name)) {
-    return { reason: 'Delegate implementation to a helper with the coordinator tool (startHelper or resumeHelper), not native sub-agents.' };
+    return { reason: 'Delegate implementation to a project thread with create_thread (or coordinator action startHelper), not native sub-agents.' };
   }
   if (p.kind && ACP_READ_KINDS.has(p.kind)) return {};
   if ((p.kind === undefined || p.kind === 'other') && (p.name === 'AskUserQuestion' || p.name === 'ask_question')) return {};
   if (p.kind === 'execute') return { reason: COORDINATOR_SHELL_REFUSAL('your read and search tools') };
-  return { reason: 'The project coordinator can read and orchestrate. Delegate implementation to a helper with the coordinator tool (startHelper); this tool is not available to the coordinator.' };
+  return { reason: 'The project coordinator can read and orchestrate. Delegate implementation to a project thread with create_thread (or coordinator action startHelper); this tool is not available to the coordinator.' };
 }

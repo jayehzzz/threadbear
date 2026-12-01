@@ -216,3 +216,13 @@ test('an import whose client has gone by the time it is done is removed at once'
     await server.close();
   }
 });
+
+// Publishing a page and reading its saved data are the app's alone: an agent,
+// even with full access, is refused both (artifacts.data, API 123).
+test('agents may not publish a hosted page or read its saved data', () => {
+  const h = makeHarness();
+  const me = thread(h, 'full');
+  const gate = new CallerGate({ runner: h.runner, images: h.runner.importQuota });
+  assert.throws(() => gate.check(me.id, 'artifacts.manage', { action: 'publish', path: '/tmp/x.html' }), /Use Publish/);
+  assert.throws(() => gate.check(me.id, 'artifacts.data', { path: '/tmp/x.html', req: { op: 'list', table: 't' } }), /Data view/);
+});

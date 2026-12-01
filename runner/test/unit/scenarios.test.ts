@@ -9,11 +9,12 @@
 // A new feature that changes what a thread shows gets a scenario here. The
 // agent building it writes it; it runs in the quick check in a second or two.
 import { test } from 'node:test';
+import type { LabReviewLedger } from '../../src/protocol.ts';
 import assert from 'node:assert/strict';
 import { threeWays, type View } from '../helpers/routes.ts';
 import { SCENARIOS } from '../helpers/scenario-list.ts';
 import { phoneReviewScenario } from '../helpers/phone-review-scenario.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { makePng } from '../helpers/png.ts';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -161,5 +162,18 @@ test('a coordinator and its questions, reads and replies are the same on every r
       assert.deepEqual(view.messages, views.here.messages);
       assert.ok(view.messages.some((m) => m.role === 'user' && m.text === 'Start it.' && m.origin === 'phone'));
     }
+  }
+});
+
+// Nightly pictures capture the initial folded review, not its hidden findings.
+test('review parity checks the folded heading while every route keeps finding details', async () => {
+  const scenario = SCENARIOS.find(s => s.name.includes("another lab's review findings"))!;
+  assert.deepEqual(scenario.shows, ['Fixed the refresh bug.', 'Reviewed by Codex: all answered']);
+  const { views } = await threeWays(scenario.play);
+  for (const view of Object.values(views)) {
+    assert.deepEqual((view.review as LabReviewLedger | undefined)?.findings.map(f => ({ claim: f.claim, outcome: f.outcome, note: f.note })), [
+      { claim: 'Drops the session on refresh.', outcome: 'fixed', note: undefined },
+      { claim: 'Logs the token.', outcome: 'disputed', note: 'It logs a hash.' },
+    ]);
   }
 });

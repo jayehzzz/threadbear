@@ -111,9 +111,9 @@ pub struct Pin {
     pub top: String,
 }
 
-/// Where the runtime lives: the app's own data folder, never inside the app
-/// (an app bundle that changes after it's signed stops being the one that was
-/// signed, and a 330 MB app would be the bundled choice Mike turned down).
+/// Where the runtime is installed: the app's own data folder (an app bundle
+/// that changes after it's signed stops being the one that was signed). Each
+/// bundle make-bundle.sh makes afterwards gets a clone of it (`InApp`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
     pub root: PathBuf,
@@ -697,6 +697,218 @@ pub fn make_helpers(layout: &Layout, binary: &Path, bundle_id: &str) -> Result<P
     }
     std::fs::write(&stamp, &stamped).map_err(|e| format!("couldn't finish the helpers: {e}"))?;
     Ok(layout.helper_executable())
+}
+
+/// The runtime inside the app's own bundle, where Chromium's sandbox can
+/// reach it. On a Mac that sandbox lets a helper read only inside the bundle
+/// macOS started the app from, so with the runtime in the data folder it had
+/// to be off, and a page that broke out of Chromium had Mike's user's access
+/// (docs/live-pages-design/README.md, "For Mike"). A Mac app is built on the
+/// Mac that runs it, so make-bundle.sh puts an installed runtime into each
+/// bundle it makes (`put_in_app`, cloned on APFS so it costs no space), and
+/// the app runs Chromium sandboxed when its bundle has the build it pins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InApp {
+    pub bundle: PathBuf,
+}
+
+/// What `put_in_app` leaves in the bundle to say which build it put there.
+pub const IN_APP_MARKER: &str = "threadbear-web-runtime";
+
+/// The runtime build an app bundle has inside it: its marker's, if the
+/// framework, its sandbox library and every helper are there too. Any build,
+/// not only this binary's: an update's bundle can have a newer one. The
+/// updater tells bundles apart by it (app_update.rs, BuildInfo::identity),
+/// so a bundle with a marker but parts missing counts as having none, as
+/// `InApp` takes it, and a bundle made again to mend it is swapped in.
+pub fn bundled_runtime(bundle: &Path) -> Option<String> {
+    let in_app = InApp {
+        bundle: bundle.to_owned(),
+    };
+    let version = std::fs::read_to_string(in_app.marker()).ok()?;
+    let version = version.trim();
+    let whole = in_app.framework_binary().is_file()
+        // What each helper loads to sandbox itself (cef's Sandbox).
+        && in_app
+            .framework()
+            .join("Libraries")
+            .join("libcef_sandbox.dylib")
+            .is_file()
+        && HELPER_KINDS
+            .iter()
+            .all(|(suffix, _)| helper_executable_in(&in_app.frameworks(), suffix).is_file());
+    (whole && !version.is_empty()).then(|| version.to_owned())
+}
+
+impl InApp {
+    /// The bundle the running app is in, if its executable is in one
+    /// (`<bundle>.app/Contents/MacOS/<exe>`), and that bundle has this
+    /// build's runtime put in it.
+    pub fn for_exe(exe: &Path) -> Option<InApp> {
+        let macos = exe.parent()?;
+        let contents = macos.parent()?;
+        let bundle = contents.parent()?;
+        let in_app = (macos.file_name()? == "MacOS"
+            && contents.file_name()? == "Contents"
+            && bundle.extension()? == "app")
+            .then(|| InApp {
+                bundle: bundle.to_owned(),
+            })?;
+        in_app.has_this_build().then_some(in_app)
+    }
+
+    pub fn frameworks(&self) -> PathBuf {
+        self.bundle.join("Contents").join("Frameworks")
+    }
+
+    pub fn framework(&self) -> PathBuf {
+        self.frameworks().join(FRAMEWORK)
+    }
+
+    pub fn framework_binary(&self) -> PathBuf {
+        self.framework().join("Chromium Embedded Framework")
+    }
+
+    pub fn helper_executable(&self) -> PathBuf {
+        helper_executable_in(&self.frameworks(), "")
+    }
+
+    fn marker(&self) -> PathBuf {
+        self.bundle
+            .join("Contents")
+            .join("Resources")
+            .join(IN_APP_MARKER)
+    }
+
+    /// The marker names this build, and the framework and every helper are
+    /// there: a bundle from before a CEF bump has the old one, which this
+    /// binary's C API doesn't match.
+    pub fn has_this_build(&self) -> bool {
+        bundled_runtime(&self.bundle).as_deref() == Some(CEF_VERSION)
+    }
+}
+
+/// The installed runtime is whole enough to put in a bundle: installed, and
+/// with the sandbox library every helper loads, which `InApp` also asks
+/// for. Without the same test on both sides, a runtime missing it would be
+/// put in, not taken for this build's, and put in again at every update.
+pub fn can_go_in_app(layout: &Layout, pin: &Pin) -> bool {
+    is_installed(layout, pin)
+        && layout
+            .framework()
+            .join("Libraries")
+            .join("libcef_sandbox.dylib")
+            .is_file()
+}
+
+/// Puts the installed runtime (`layout`'s, for this build) into the app
+/// bundle `app`, as a Mac app holds CEF: the framework and the five helpers
+/// (copies of `helper`, ids under `bundle_id`) in Contents/Frameworks. Ok(false)
+/// when this build isn't installed, which leaves the bundle as it was: the
+/// app then runs Chromium unsandboxed and won't run live pages. The caller
+/// signs the bundle afterwards. Copies are APFS clones where they can be
+/// (`cp -c`), so 300 MB in every bundle costs no disk.
+pub fn put_in_app(
+    layout: &Layout,
+    pin: &Pin,
+    app: &Path,
+    helper: &Path,
+    bundle_id: &str,
+) -> Result<bool, String> {
+    // Only what the install checked against the pin and marked as this
+    // build, and the framework a real folder, not a link to somewhere else:
+    // the bundle is signed with what's copied in.
+    if !can_go_in_app(layout, pin) {
+        return Ok(false);
+    }
+    if !std::fs::symlink_metadata(layout.framework()).is_ok_and(|m| m.is_dir()) {
+        return Err("the installed framework isn't a plain folder".into());
+    }
+    // Something to make the helpers from, before anything in the bundle goes.
+    if !helper.is_file() {
+        return Err(format!("no web helper at {}", helper.display()));
+    }
+    let in_app = InApp {
+        bundle: app.to_owned(),
+    };
+    let frameworks = in_app.frameworks();
+    // Whatever an older build put here goes first, so nothing of it is left
+    // to be signed in with this one.
+    let _ = std::fs::remove_file(in_app.marker());
+    if frameworks.exists() {
+        std::fs::remove_dir_all(&frameworks)
+            .map_err(|e| format!("couldn't clear the bundle's Frameworks: {e}"))?;
+    }
+    std::fs::create_dir_all(&frameworks)
+        .map_err(|e| format!("couldn't make the bundle's Frameworks: {e}"))?;
+    clone_tree(&layout.framework(), &in_app.framework())?;
+    let bytes = std::fs::read(helper)
+        .map_err(|e| format!("couldn't read the web helper ({}): {e}", helper.display()))?;
+    for (suffix, id_end) in HELPER_KINDS {
+        let name = format!("{HELPER_NAME}{suffix}");
+        let exe = helper_executable_in(&frameworks, suffix);
+        let macos = exe.parent().ok_or("a helper's folder")?;
+        std::fs::create_dir_all(macos).map_err(|e| format!("couldn't make {name}: {e}"))?;
+        std::fs::write(&exe, &bytes).map_err(|e| format!("couldn't write {name}: {e}"))?;
+        set_mode(&exe, 0o755);
+        let contents = macos.parent().ok_or("a helper's folder")?;
+        std::fs::write(
+            contents.join("Info.plist"),
+            helper_plist(&name, &format!("{bundle_id}.helper{id_end}")),
+        )
+        .map_err(|e| format!("couldn't write {name}'s Info.plist: {e}"))?;
+    }
+    std::fs::create_dir_all(in_app.marker().parent().ok_or("Resources")?)
+        .map_err(|e| format!("couldn't make the bundle's Resources: {e}"))?;
+    std::fs::write(in_app.marker(), CEF_VERSION)
+        .map_err(|e| format!("couldn't mark the bundle's runtime: {e}"))?;
+    Ok(true)
+}
+
+/// `from` copied to `to` (which mustn't exist), as clones on APFS.
+fn clone_tree(from: &Path, to: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let cloned = std::process::Command::new("/bin/cp")
+            .arg("-cR")
+            .arg("--")
+            .arg(from)
+            .arg(to)
+            .status()
+            .is_ok_and(|s| s.success());
+        if cloned {
+            return Ok(());
+        }
+        let _ = std::fs::remove_dir_all(to);
+    }
+    copy_tree(from, to)
+}
+
+fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(from)
+        .map_err(|e| format!("couldn't read {}: {e}", from.display()))?;
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(from)
+            .map_err(|e| format!("couldn't read {}: {e}", from.display()))?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, to)
+            .map_err(|e| format!("couldn't copy {}: {e}", from.display()))?;
+        #[cfg(not(unix))]
+        let _ = target;
+        return Ok(());
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(to).map_err(|e| format!("couldn't make {}: {e}", to.display()))?;
+        for entry in
+            std::fs::read_dir(from).map_err(|e| format!("couldn't read {}: {e}", from.display()))?
+        {
+            let entry = entry.map_err(|e| format!("couldn't read {}: {e}", from.display()))?;
+            copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    std::fs::copy(from, to).map_err(|e| format!("couldn't copy {}: {e}", from.display()))?;
+    Ok(())
 }
 
 fn xml(text: &str) -> String {
@@ -1285,6 +1497,102 @@ mod tests {
             b"the library",
             "what was hashed is what was unpacked"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_runtime_goes_into_an_app_bundle_only_when_installed() {
+        let dir = temp("in-app");
+        let layout = Layout::new(dir.join("runtime"));
+        let app = dir.join("Threadbear GPUI.app");
+        let exe = app.join("Contents/MacOS/threadbear-gpui");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"app").unwrap();
+        let helper = dir.join("threadbear-web-helper");
+        std::fs::write(&helper, b"helper").unwrap();
+        // Not installed: the bundle stays as it was, and the app finds no
+        // runtime in it (so Chromium runs unsandboxed and live pages don't).
+        let pin = Pin {
+            bytes: 1,
+            sha1: "x".into(),
+            sha256: "ab".into(),
+            top: "t".into(),
+        };
+        assert_eq!(
+            put_in_app(&layout, &pin, &app, &helper, "com.example.app"),
+            Ok(false)
+        );
+        assert!(!app.join("Contents/Frameworks").exists());
+        assert_eq!(InApp::for_exe(&exe), None);
+        // Installed.
+        let framework = layout.framework();
+        std::fs::create_dir_all(framework.join("Libraries")).unwrap();
+        std::fs::write(layout.framework_binary(), b"cef").unwrap();
+        std::fs::write(framework.join("Libraries/libcef_sandbox.dylib"), b"sandbox").unwrap();
+        // A marker for another hash isn't this install.
+        std::fs::write(
+            layout.marker(),
+            serde_json::json!({ "version": CEF_VERSION, "sha256": "cd" }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            put_in_app(&layout, &pin, &app, &helper, "com.example.app"),
+            Ok(false)
+        );
+        std::fs::write(
+            layout.marker(),
+            serde_json::json!({ "version": CEF_VERSION, "sha256": "ab" }).to_string(),
+        )
+        .unwrap();
+        // No helper to make the helpers from: refused before the bundle's
+        // Frameworks is touched.
+        std::fs::create_dir_all(app.join("Contents/Frameworks/Keep.framework")).unwrap();
+        assert!(put_in_app(&layout, &pin, &app, &dir.join("missing"), "com.example.app").is_err());
+        assert!(app.join("Contents/Frameworks/Keep.framework").exists());
+        // Something an older build left goes.
+        std::fs::create_dir_all(app.join("Contents/Frameworks/Old.framework")).unwrap();
+        assert_eq!(
+            put_in_app(&layout, &pin, &app, &helper, "com.example.app"),
+            Ok(true)
+        );
+        assert!(!app.join("Contents/Frameworks/Old.framework").exists());
+        assert!(!app.join("Contents/Frameworks/Keep.framework").exists());
+        let in_app = InApp::for_exe(&exe).expect("the runtime in the bundle");
+        assert_eq!(in_app.bundle, app);
+        assert_eq!(std::fs::read(in_app.framework_binary()).unwrap(), b"cef");
+        assert_eq!(
+            std::fs::read(in_app.framework().join("Libraries/libcef_sandbox.dylib")).unwrap(),
+            b"sandbox"
+        );
+        for (suffix, id_end) in HELPER_KINDS {
+            let exe = helper_executable_in(&in_app.frameworks(), suffix);
+            assert_eq!(std::fs::read(&exe).unwrap(), b"helper");
+            // ../../.. from a helper's MacOS folder is the framework's
+            // folder, where CEF's loader and sandbox look.
+            assert_eq!(exe.ancestors().nth(4).unwrap(), in_app.frameworks());
+            let plist =
+                std::fs::read_to_string(exe.parent().unwrap().parent().unwrap().join("Info.plist"))
+                    .unwrap();
+            assert!(
+                plist.contains(&format!("<string>com.example.app.helper{id_end}</string>")),
+                "{plist}"
+            );
+        }
+        // Nor one whose sandbox library is missing.
+        let sandbox = in_app.framework().join("Libraries/libcef_sandbox.dylib");
+        std::fs::remove_file(&sandbox).unwrap();
+        assert_eq!(InApp::for_exe(&exe), None);
+        std::fs::write(&sandbox, b"sandbox").unwrap();
+        assert!(InApp::for_exe(&exe).is_some());
+        // A bundle marked with another build isn't this one's.
+        std::fs::write(
+            app.join("Contents/Resources").join(IN_APP_MARKER),
+            "155.0.1",
+        )
+        .unwrap();
+        assert_eq!(InApp::for_exe(&exe), None);
+        // Nor is an executable outside a bundle.
+        assert_eq!(InApp::for_exe(&dir.join("threadbear-gpui")), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

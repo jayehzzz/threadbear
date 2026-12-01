@@ -13,9 +13,14 @@ import { CLICKS_ONLY_NOTE } from '../platform.ts';
 import { sweepBorrows } from '../borrows.ts';
 import { openThreadFolders, runnerHomes } from '../lived-in.ts';
 import { claimsOf, readSlots, writeSlot, type SlotEvent, type SlotMove } from '../slot.ts';
+import { worktreeOpOf, worktreeRuntime, type WorktreeOpEvent, type WorktreeOpMove } from '../worktree-runtime.ts';
 import type { Logger } from '../log.ts';
 import { automaticTrust, findWorktreePatch, isInside, readWorktreePatch, runCommand, type PatchSet, type WorktreePatch, worktreePatchFiles } from '../patches.ts';
+import { repoTop } from '../module-scan.ts';
+import { sanitizeExecutionEnv } from '../script-trust.ts';
+import { plainShell } from '../system-tools.ts';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { ThreadState } from '../runner.ts';
 
@@ -38,19 +43,74 @@ export const worktreesPart = {
   // setup there. Anything going wrong is said, and the thread starts
   // where it was asked to.
   async prepareWorktree(this: Runner, st: ThreadState, turnId: string): Promise<void> {
+    await this.prepareWorktreeNow(st, turnId);
+  },
+
+  // Runs a worktree prepare step (`prepareWorktreeNow`, `leaveRemovedWorktreeNow`,
+  // `leaveLentFolderNow`) under the explicit `WorktreeOp` state machine so
+  // archives and handovers wait for it, and a delete (`trashed`) cleans up the
+  // newly made worktree atomically via `end.out.runTrashCleanup`.
+  async runPreparing<T>(this: Runner, st: ThreadState, fn: () => Promise<T>): Promise<T | undefined> {
     const { rec, rt } = st;
-    try {
-      await this.prepareWorktreeNow(st, turnId);
-    } finally {
-      // Deleted meanwhile: delete() left the worktree to this (it would
-      // have removed it from under the setup, or never known of it), so
-      // it goes now rather than be left with no thread. Not one let go to
-      // another runner, which has the worktree now (a handover keeps a
-      // thread being set up, but a crash or a move may not).
-      if (rt.trashed && rec.worktree && !rec.worktree.removedAt) {
-        await this.cleanUpWorktree(st, true).catch((e: unknown) => this.log.error('worktree cleanup failed', { threadId: rec.id, error: String(e) }));
-      }
+    while (rt.cleaning || rt.preparing) {
+      await (rt.cleaning ?? rt.preparing);
     }
+    if (rt.deleted || rt.trashed) return undefined;
+    let result!: T;
+    let err: { value: unknown } | undefined;
+    let start!: () => void;
+    const gate = new Promise<void>((resolve) => { start = resolve; });
+    let held!: Promise<void>;
+    held = gate
+      .then(fn)
+      .then(
+        (v) => { result = v; },
+        (e: unknown) => { err = { value: e }; },
+      )
+      .then(async () => {
+        const end = this.worktreeOp(st, { kind: 'endPrepare', promise: held });
+        if (!end.out.matched) return;
+        // Atomic handoff: `endPrepare` cleared `rt.preparing` and read `trashed`
+        // in one transition, so either this or `delete()` runs trash cleanup
+        // (never both, never neither).
+        if (end.out.runTrashCleanup && rec.worktree && !rec.worktree.removedAt) {
+          await this.cleanUpWorktree(st, true).catch((e: unknown) => this.log.error('worktree cleanup failed', { threadId: rec.id, error: String(e) }));
+          return;
+        }
+        if (end.out.checkArchive) this.archiveWhenGone(st);
+        if (this.draining) this.queueHandoverCheck();
+        // A restart waiting for it hears through thread.updated.
+        this.markDirty(st);
+      });
+    const begun = this.worktreeOp(st, { kind: 'beginPrepare', promise: held });
+    if (!begun.ok) return undefined;
+    start();
+    await held;
+    if (err) throw err.value;
+    return result;
+  },
+
+  // Runs a worktree cleanup or lost-cleanup settlement under `WorktreeOp`.
+  // Returns undefined when another worktree op is already active.
+  runCleaning(this: Runner, st: ThreadState, fn: () => Promise<void>): Promise<void> | undefined {
+    if (worktreeOpOf(st.rt).kind !== 'idle') return undefined;
+    let held!: Promise<void>;
+    held = Promise.resolve()
+      .then(fn)
+      .finally(() => {
+        const end = this.worktreeOp(st, { kind: 'endCleanup', promise: held });
+        if (end.out.matched && end.out.checkArchive) this.archiveWhenGone(st);
+      });
+    if (!this.worktreeOp(st, { kind: 'beginCleanup', promise: held }).ok) return undefined;
+    return held;
+  },
+
+  // Moves the thread's in-memory worktree operation state (worktree-runtime.ts):
+  // the single writer of rt.preparing, rt.cleaning, rt.archivePending and rt.trashed.
+  worktreeOp(this: Runner, st: ThreadState, e: WorktreeOpEvent): WorktreeOpMove {
+    const res = worktreeRuntime(st.rt, e);
+    if (!res.ok) this.log.warn('unexpected worktree runtime move', { threadId: st.rec.id, event: e.kind, reason: res.reason });
+    return res;
   },
 
   async prepareWorktreeNow(this: Runner, st: ThreadState, turnId: string): Promise<void> {
@@ -127,10 +187,12 @@ export const worktreesPart = {
         return;
       }
     }
+    const rawEnv = { ...process.env, ...threadEnv(rec.id, this.cfg.home) };
+    const env = setup.run ? sanitizeExecutionEnv(rawEnv, { home: os.homedir(), top: repoTop(realpath(made.worktree.path)) }) : rawEnv;
     const outcome = await runCommand(setup.run ?? setup.command, {
       cwd: made.worktree.path,
-      env: { ...process.env, ...threadEnv(rec.id, this.cfg.home) },
-      shell: this.actionShell,
+      env,
+      shell: setup.run ? (this.actionShell ?? plainShell()) : this.actionShell,
       timeoutMs: this.actionTimeoutMs,
       background: this.backgroundJobs,
     });
@@ -266,10 +328,12 @@ export const worktreesPart = {
       this.log.warn("didn't run a worktree's teardown: its folder changed", { threadId: rec.id, path: w.path });
       return;
     }
+    const rawEnv = { ...process.env, ...threadEnv(rec.id, this.cfg.home) };
+    const env = found.run ? sanitizeExecutionEnv(rawEnv, { home: os.homedir(), top: repoTop(realpath(cwd)) }) : rawEnv;
     const outcome = await runCommand(found.run ?? found.command, {
       cwd,
-      env: { ...process.env, ...threadEnv(rec.id, this.cfg.home) },
-      shell: this.actionShell,
+      env,
+      shell: found.run ? (this.actionShell ?? plainShell()) : this.actionShell,
       timeoutMs: this.actionTimeoutMs,
       background: this.backgroundJobs,
       // The cleanup, and everything waiting on it, waits for this: nothing
@@ -341,16 +405,7 @@ export const worktreesPart = {
   },
 
   async leaveRemovedWorktree(this: Runner, st: ThreadState, turnId: string): Promise<string | undefined> {
-    const { rec, rt } = st;
-    try {
-      return await this.leaveRemovedWorktreeNow(st, turnId);
-    } finally {
-      // Deleted meanwhile: delete() left the fresh worktree to this (it's
-      // held under rt.preparing, as a new thread's is), so it goes now.
-      if (rt.trashed && rec.worktree && !rec.worktree.removedAt) {
-        await this.cleanUpWorktree(st, true).catch((e: unknown) => this.log.error('worktree cleanup failed', { threadId: rec.id, error: String(e) }));
-      }
-    }
+    return await this.leaveRemovedWorktreeNow(st, turnId);
   },
 
   async leaveRemovedWorktreeNow(this: Runner, st: ThreadState, turnId: string): Promise<string | undefined> {
@@ -439,21 +494,14 @@ export const worktreesPart = {
   // A thread whose folder is a slot that isn't its own any more (lentFolder)
   // leaves it, as one brought back to a removed worktree does.
   async leaveLentFolder(this: Runner, st: ThreadState, turnId: string, lent: LentFolder): Promise<string | undefined> {
-    const { rec, rt } = st;
-    try {
-      if (rec.worktree && !rec.worktree.removedAt) return undefined;
-      if (!isInside(realpath(rec.cwd), realpath(lent.slot))) return undefined;
-      return await this.carryOnElsewhere(st, turnId, sameSubfolder(rec.cwd, lent.slot, lent.main), {
-        main: (to) => `This thread's folder ${lent.slot} ${lent.went}, so it carries on in the main checkout, ${to}.`,
-        fresh: (nw) => `This thread's folder ${lent.slot} ${lent.went}, so it carries on in a fresh worktree at ${nw.path}, on the branch ${nw.branch}, made from main. tb land puts it on main.`,
-        told: `Your folder ${lent.slot} ${lent.went}, so it isn't yours to work in any more.`,
-      });
-    } finally {
-      // Deleted meanwhile, as leaveRemovedWorktree.
-      if (rt.trashed && rec.worktree && !rec.worktree.removedAt) {
-        await this.cleanUpWorktree(st, true).catch((e: unknown) => this.log.error('worktree cleanup failed', { threadId: rec.id, error: String(e) }));
-      }
-    }
+    const { rec } = st;
+    if (rec.worktree && !rec.worktree.removedAt) return undefined;
+    if (!isInside(realpath(rec.cwd), realpath(lent.slot))) return undefined;
+    return await this.carryOnElsewhere(st, turnId, sameSubfolder(rec.cwd, lent.slot, lent.main), {
+      main: (to) => `This thread's folder ${lent.slot} ${lent.went}, so it carries on in the main checkout, ${to}.`,
+      fresh: (nw) => `This thread's folder ${lent.slot} ${lent.went}, so it carries on in a fresh worktree at ${nw.path}, on the branch ${nw.branch}, made from main. tb land puts it on main.`,
+      told: `Your folder ${lent.slot} ${lent.went}, so it isn't yours to work in any more.`,
+    });
   },
 
   // Whether an open thread other than `except` works in a folder (a
@@ -612,18 +660,15 @@ export const worktreesPart = {
       // still owed gave up waiting for its git (letGo), which may still be
       // removing the folder, and a second one beside it could read that as
       // uncommitted changes. The next start does it.
-      const check = (retry && w.cleanupOwed ? this.cleanUpWorktree(st) : worktreeGone(w).then((gone) => {
+      const check = this.runCleaning(st, () =>
+        (retry && w.cleanupOwed ? this.cleanUpWorktree(st) : worktreeGone(w).then((gone) => {
           if (!gone || rt.deleted || w.removedAt) return;
           this.slot(st, { kind: 'foundGone', taken: gone === 'taken' }, w);
           this.markDirty(st);
           this.log.info("recorded a worktree's removal the record missed", { threadId: rec.id, path: w.path });
-        }))
-        .catch((e: unknown) => this.log.warn("couldn't check an archived thread's worktree", { threadId: rec.id, error: String(e) }))
-        .finally(() => {
-          if (rt.cleaning === check) rt.cleaning = undefined;
-        });
-      rt.cleaning = check;
-      checks.push(check);
+        })).catch((e: unknown) => this.log.warn("couldn't check an archived thread's worktree", { threadId: rec.id, error: String(e) })),
+      );
+      if (check) checks.push(check);
     }
     return Promise.all(checks).then(() => undefined);
   },
@@ -677,12 +722,10 @@ export const worktreesPart = {
       const w = rec.worktree;
       if (!rec.archivedAt || !w || w.removedAt || w.cleanupOwed || rt.cleaning || rt.deleted) continue;
       const again: { reason?: string } = {};
-      const cleaning: Promise<void> = this.cleanUpWorktree(st, false, again)
-        .catch((e: unknown) => this.log.warn('archived worktree sweep failed', { threadId: rec.id, error: String(e) }))
-        .finally(() => {
-          if (rt.cleaning === cleaning) rt.cleaning = undefined;
-        });
-      rt.cleaning = cleaning;
+      const cleaning = this.runCleaning(st, () =>
+        this.cleanUpWorktree(st, false, again).catch((e: unknown) => this.log.warn('archived worktree sweep failed', { threadId: rec.id, error: String(e) })),
+      );
+      if (!cleaning) continue;
       await cleaning;
       if (w.removedAt) removed++;
       else if (again.reason) stayed.push({ st, w, reason: again.reason });

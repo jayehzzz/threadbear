@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import ThreadbearKit
 
@@ -144,4 +145,15 @@ import Testing
     private func finish(_ backend: FakeBackend, _ id: String) async throws {
         for try await status in backend.command(id) where status?.state == .done { return }
     }
+}
+
+final class RecordingTransport: ConvexTransport {
+    let calls = Mutex<[(String, [String: JSONValue])]>([])
+    func mutation(_ name: String, _ args: [String: JSONValue]) async throws -> Data {
+        calls.withLock { $0.append((name, args)) }
+        return Data("\"cmd_1\"".utf8)
+    }
+    func query(_ name: String, _ args: [String: JSONValue]) async throws -> Data { Data("null".utf8) }
+    func subscribe(_ name: String, _ args: [String: JSONValue]) -> AsyncThrowingStream<Data, Error> { AsyncThrowingStream { $0.finish() } }
+    func connectionStates() -> AsyncStream<Bool> { AsyncStream { $0.yield(true) } }
 }

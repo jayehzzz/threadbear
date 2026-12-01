@@ -55,7 +55,7 @@ const CHOSEN = Object.values(DRAWN).flatMap((row) =>
 );
 
 export type Difference = { surface: string; what: string };
-type Look = { name: string; differences: Difference[]; error?: string };
+type Look = { name: string; differences: Difference[]; error?: string; compared?: true };
 
 const SYSTEM = `You compare screenshots of one chat thread in Threadbear, an app for running AI agent threads, as drawn by different apps. The first picture is the Mac app: the reference. The others are the same thread on other apps (named before each picture). Your job is to find where another app draws the thread's content differently from the reference, in a way a careful user would call a bug.
 
@@ -166,7 +166,7 @@ async function look(i: number, name: string, tmp: string, who: ReturnType<typeof
       const parsed = JSON.parse(outermostBraces(r.text) ?? '') as { differences?: Difference[] };
       const labels = new Set<string>(others.map(([l]) => l));
       const differences = (parsed.differences ?? []).filter((d) => labels.has(d.surface) && typeof d.what === 'string' && d.what.trim());
-      return { name, differences };
+      return { name, differences, compared: true };
     } catch {
       return { name, differences: [], error: `an answer that isn't JSON: ${r.text.slice(0, 200)}` };
     }

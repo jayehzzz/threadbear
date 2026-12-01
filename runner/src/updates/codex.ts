@@ -16,7 +16,9 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { atomicWriteFileSync, readJsonSync } from '../fsutil.ts';
-import { runOnNode } from '../platform.ts';
+import { installCodexArtifacts, codexProbeEnv, pinnedCodexVersion } from './codex-artifacts.ts';
+import { CODEX_PINS } from './codex-pins.ts';
+import { CodexIntegrity, recordTestInstall, testInstallIntact } from './codex-integrity.ts';
 import { VERSION_RE, compareVersions, type Exec } from './exec.ts';
 
 export const CODEX_PACKAGE = '@openai/codex';
@@ -55,11 +57,16 @@ export type CodexCopiesOptions = {
   tmpDir?: string;
   env?: NodeJS.ProcessEnv;
   now?: () => number;
+  // Tests only: installs from somewhere other than the pinned archives, and
+  // trusts what it installed by a plain manifest. Production never sets it.
+  installArtifacts?: (folder: string, version: string) => Promise<void>;
+  arch?: string; // tests
 };
 
 export class CodexCopies {
   readonly dir: string;
   private o: CodexCopiesOptions;
+  private integrity = new CodexIntegrity();
 
   constructor(o: CodexCopiesOptions) {
     this.o = o;
@@ -95,15 +102,36 @@ export class CodexCopies {
   currentVersion(): string | undefined {
     let v: string;
     try {
-      v = (this.o.platform ?? process.platform) === 'win32' ? fs.readFileSync(this.pointer, 'utf8').trim() : path.basename(fs.readlinkSync(this.pointer));
+      v = (this.o.platform ?? process.platform) === 'win32' ? fs.readFileSync(this.pointer, 'utf8').trim() : fs.readlinkSync(this.pointer);
+      if (path.basename(v) !== v) return undefined;
     } catch {
       return undefined;
     }
-    return VERSION_RE.test(v) && fs.existsSync(path.join(this.dir, v)) ? v : undefined;
+    return this.has(v) ? v : undefined;
+  }
+
+  supports(version: string): boolean {
+    return this.o.installArtifacts !== undefined || pinnedCodexVersion(version);
+  }
+
+  selectVersion(latest: string): string | undefined {
+    if (this.o.installArtifacts) return latest;
+    return Object.keys(CODEX_PINS).filter((v) => this.supports(v) && compareVersions(v, latest) <= 0).sort(compareVersions).at(-1);
   }
 
   has(version: string): boolean {
-    return VERSION_RE.test(version) && fs.existsSync(path.join(this.dir, version, 'node_modules', ...CODEX_PACKAGE.split('/'), 'package.json'));
+    if (!VERSION_RE.test(version) || !this.supports(version)) return false;
+    const folder = path.join(this.dir, version);
+    const intact = this.o.installArtifacts ? testInstallIntact(folder) : this.integrity.check(folder, this.artifactPins(version));
+    return intact && fs.existsSync(path.join(folder, 'node_modules', ...CODEX_PACKAGE.split('/'), 'package.json'));
+  }
+
+  // The archives this platform's install is made from, and their pins.
+  private artifactPins(version: string): Record<string, string> | undefined {
+    const platform = `${this.o.platform ?? process.platform}-${this.o.arch ?? process.arch}`;
+    const pins = Object.hasOwn(CODEX_PINS, version) ? CODEX_PINS[version] : undefined;
+    if (!pins?.launcher || !pins[platform]) return undefined;
+    return { launcher: pins.launcher, [platform]: pins[platform]! };
   }
 
   versions(): string[] {
@@ -164,30 +192,17 @@ export class CodexCopies {
   // makes a version current.
   async install(version: string, opts: { force?: boolean } = {}): Promise<InstallOutcome> {
     if (!VERSION_RE.test(version)) return { kind: 'failed', message: `Not a version: ${version}`, output: '' };
+    if (!this.supports(version)) return { kind: 'failed', message: `Codex ${version} is not pinned in this runner release`, output: '' };
     fs.mkdirSync(this.dir, { recursive: true });
     const partial = path.join(this.dir, `${version}.partial`);
     fs.rmSync(partial, { recursive: true, force: true });
     let output = '';
     try {
-      const env: NodeJS.ProcessEnv = { ...(this.o.env ?? process.env) };
-      // Windows usually spells it Path, and a copy of the environment is
-      // case-sensitive: read whichever it is and put it back as PATH alone.
-      const pathKey = Object.keys(env).find((k) => k.toUpperCase() === 'PATH');
-      const inherited = pathKey ? env[pathKey] : undefined;
-      for (const k of Object.keys(env)) if (k.toUpperCase() === 'PATH') delete env[k];
-      // Public npm, whatever ~/.npmrc says: a company registry's expired token
-      // gave E401 here, and nothing in tools/codex pins it like runner/.npmrc.
-      // The runner's own Node first, so npm and the package's scripts run on it.
-      // (On Windows npmPath is npm-cli.js, deep in Node's folder.)
-      env.PATH = `${/\.[cm]?js$/i.test(this.o.npmPath) ? path.dirname(process.execPath) : path.dirname(this.o.npmPath)}${path.delimiter}${inherited ?? ''}`;
-      const npm = await this.o.exec(...runOnNode(this.o.npmPath, ['install', '--prefix', partial, '--no-save', '--no-fund', '--no-audit', '--registry', 'https://registry.npmjs.org/', `${CODEX_PACKAGE}@${version}`]), {
-        cwd: this.dir,
-        env,
-        timeoutMs: INSTALL_TIMEOUT_MS,
-      });
-      output += npm.stdout + npm.stderr;
-      if (npm.code !== 0) return this.fail(partial, `npm install failed${npm.error ? `: ${npm.error}` : ` (exit ${npm.code})`}`, output);
+      if (this.o.installArtifacts) await this.o.installArtifacts(partial, version);
+      else await installCodexArtifacts(partial, version, this.o.exec);
 
+      // Nothing extracted runs until every file matches its pinned archive.
+      if (!this.o.installArtifacts && !this.integrity.check(partial, this.artifactPins(version))) return this.fail(partial, "Codex's extracted files don't match its pinned archives", output);
       const verify = await this.verify(partial, version);
       output += verify.output;
       if (!verify.binary) return this.fail(partial, verify.message, output);
@@ -199,13 +214,16 @@ export class CodexCopies {
         if (!g.result) return this.fail(partial, g.message, output);
         gate = g.result;
       }
+      fs.rmSync(path.join(partial, '.verify-home'), { recursive: true, force: true });
+      if (this.o.installArtifacts) recordTestInstall(partial);
+      if (!this.o.installArtifacts && !this.integrity.check(partial, this.artifactPins(version))) return this.fail(partial, "Codex's files changed while it was being checked", output);
       const final = path.join(this.dir, version);
       fs.rmSync(final, { recursive: true, force: true });
       fs.renameSync(partial, final);
       if (gate.missing.length) return { kind: 'held', missing: gate.missing, added: gate.added, output };
       return { kind: 'ready', added: gate.added, output };
     } catch (e) {
-      return this.fail(partial, (e as Error).message, output);
+      return this.fail(partial, (e as Error).message, output || (e as Error).message);
     }
   }
 
@@ -223,9 +241,11 @@ export class CodexCopies {
       return { message: `Codex's binary wasn't found: ${(e as Error).message}`, output: '' };
     }
     if (!found.native) return { message: "Codex's native binary wasn't found in the install", output: '' };
-    const v = await this.o.exec(found.command, ['--version'], { timeoutMs: 30_000 });
+    const relative = path.relative(fs.realpathSync(folder), fs.realpathSync(found.command));
+    if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return { message: 'Codex resolved outside its authenticated install', output: '' };
+    const v = await this.o.exec(found.command, ['--version'], { timeoutMs: 30_000, cwd: folder, env: codexProbeEnv(folder) });
     if (v.code !== 0 || !v.stdout.includes(version)) return { message: `codex --version said ${JSON.stringify((v.stdout || v.stderr).trim().slice(0, 80))}, not ${version}`, output: v.stdout + v.stderr };
-    const help = await this.o.exec(found.command, ['app-server', '--help'], { timeoutMs: 30_000 });
+    const help = await this.o.exec(found.command, ['app-server', '--help'], { timeoutMs: 30_000, cwd: folder, env: codexProbeEnv(folder) });
     if (help.code !== 0) return { message: `codex app-server --help failed (exit ${help.code})`, output: help.stdout + help.stderr };
     return { binary: found.command, message: '', output: '' };
   }
@@ -235,7 +255,7 @@ export class CodexCopies {
   private async gate(binary: string): Promise<{ result?: { missing: string[]; added: string[] }; message: string; output: string }> {
     const out = fs.mkdtempSync(path.join(this.o.tmpDir ?? os.tmpdir(), 'tb-codex-schema-'));
     try {
-      const g = await this.o.exec(binary, ['app-server', 'generate-ts', '--experimental', '--out', out], { timeoutMs: 60_000 });
+      const g = await this.o.exec(binary, ['app-server', 'generate-ts', '--experimental', '--out', out], { timeoutMs: 60_000, cwd: out, env: codexProbeEnv(out) });
       if (g.code !== 0) return { message: `codex app-server generate-ts failed (exit ${g.code})`, output: g.stdout + g.stderr };
       return { result: this.o.checkSurface(out), message: '', output: '' };
     } catch (e) {

@@ -16,6 +16,13 @@ the people I buy presents for, it warns me three weeks out with a couple of
 gift ideas, so there's time to order something and get it posted. For friends
 it just tells me which day this week, so I can message them on the day.
 
+## What it sets up
+
+- Schedule: Weekly on Mondays at 8:00 (plus optional on-the-day nudges)
+- Folder: Private folder for TASK.md, memory.md and an optional birthdays.md list
+- Reads: Your birthday calendar, contacts or local list (your choice during setup)
+- Safe: Never buys or sends anything itself; switch off to pause anytime
+
 ## Example
 
 Title: Birthdays coming up

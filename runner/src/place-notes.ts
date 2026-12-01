@@ -57,7 +57,7 @@ export function unarchivedNote(o: { who: Who; now: number; timeZone: string; why
   return `Brought back from the archive ${byWho(o.who)} on ${shortWhen(o.now, o.timeZone)}${o.why ? `: ${o.why}` : ''}.`;
 }
 
-// The quiet inbox's own (experiment quietInboxMine, runner/inbox-guess.ts):
+// Quiet inbox's own (Settings.quietInbox, runner/inbox-guess.ts):
 // named, so Mike knows what moved it, with the model's reason. Hovering a
 // line naming Quiet inbox says what it is (the app's QUIET_INBOX_TIP).
 // `model`: who judged, Opus or Codex answering for it (inbox-guess.ts, decides).

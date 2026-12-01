@@ -3,10 +3,10 @@ import Observation
 import Speech
 import os
 
-/// Tap the mic, talk, and the words land in the new thread's text box.
+/// Tap the mic, talk, and the words land in the text box.
 /// On-device SFSpeechRecognizer where the phone has the model, Apple's
-/// servers if it won't start, as Quick Ask does (ClassicTranscriber). It
-/// never sends on its own: a new thread is worth a glance before it goes.
+/// servers if it won't start. It never sends on its own: a message is
+/// worth a glance before it goes.
 ///
 /// Or Whisper (WhisperEngine), when chosen and downloaded: it records while
 /// listening and types it all out when the mic's tapped again, as Voice Type

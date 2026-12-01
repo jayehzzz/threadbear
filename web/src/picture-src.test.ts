@@ -47,3 +47,19 @@ test('CSP origins cannot contain directive separators or whitespace', () => {
     assert.equal(imageSourcePolicy(bad, bad), "img-src 'self' data: blob:", bad);
   }
 });
+
+
+test('picture admission bounds concurrent downloads and decoded pixels, releasing offscreen work', async () => {
+  const { pictureBudget } = await import('./picture-budget.ts');
+  const budget = pictureBudget(10);
+  const a = {}, b = {}, c = {};
+  const events: string[] = [];
+  budget.show(a, (on) => events.push(`a:${on}`), 6);
+  budget.show(b, (on) => events.push(`b:${on}`), 6);
+  assert.deepEqual(events, ['a:true']);
+  assert.equal(budget.take(c, () => undefined, 5), false);
+  budget.hide(a);
+  assert.deepEqual(events, ['a:true', 'a:false', 'b:true']);
+  assert.equal(budget.take(c, () => undefined, 4), true);
+  budget.hide(b); budget.hide(c);
+});

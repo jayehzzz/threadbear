@@ -24,6 +24,7 @@ import { parseArgs } from 'node:util';
 import { ConvexAdminError, convexEnv, prodArgs, readConvexAdmin, websiteBuildAddress } from '../src/convex-admin.ts';
 import { Fail, stepRetryingNetwork } from './deploy-steps.mjs';
 import { backfillsAt, lastJson, rearmCursor, STEPPING_FILE, withStepping } from './backend-stones.mjs';
+import { FUNCTION_PATHS, SITE_PATHS, EXPORT_PATHS } from './backend-snapshot.mjs';
 
 const HELP = `deploy-backend.mjs: deploy convex/ and web/ at a commit to the runner's Convex deployment, if they changed.
 
@@ -37,14 +38,6 @@ Options:
 `;
 
 const DEFAULT_HOME = path.join(os.homedir(), 'Library', 'Application Support', 'Threadbear');
-// What each part is built from. The root package files are the Convex
-// dependency's version, so they count for both.
-// vendor/ holds packages that aren't on npm (the state machines library),
-// which package.json installs from a file, so it's part of both.
-const FUNCTION_PATHS = ['convex', 'convex.json', 'package.json', 'package-lock.json', 'vendor'];
-const SITE_PATHS = ['web', 'package.json', 'package-lock.json', 'vendor'];
-const EXPORT_PATHS = ['convex', 'convex.json', 'web', 'package.json', 'package-lock.json', '.npmrc', 'vendor'];
-
 const say = (msg) => console.log(msg);
 
 // The object hashes of the paths at the commit, joined: the same idea as a

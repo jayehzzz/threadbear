@@ -104,7 +104,7 @@ SHA-256 (`boxKeyHash`).
   runner's commands for that thread or for no thread (another thread's are
   hidden from `pendingCommands` and refused); its thread's moves only.
   Everything else is refused as `forbidden`: everything owner-only,
-  schedules, Pocket, projects, logins and usage readings (the service sets
+  schedules, projects, logins and usage readings (the service sets
   a box's login), pools, shared memory, presence, `prune` and machine
   figures. A new thread from a box goes through `fileRequest`, which asks
   Mike with a card, as from any runner key. An upload URL it asks for

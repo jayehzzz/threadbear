@@ -267,7 +267,7 @@ pub struct Project {
     pub thread_count: usize,
     pub last_activity_ms: Option<i64>,
     /// A Notion page (or database) with its task board on it, and the board
-    /// as the runner last read it (protocol "Project tasks").
+    /// as the runner last read it (protocol "Notion task boards").
     pub notion: Option<String>,
     pub tasks: Option<Tasks>,
 }

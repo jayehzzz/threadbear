@@ -3,8 +3,8 @@ import { Given, Then, When } from '@cucumber/cucumber';
 import type { Dump } from '../support/driver.ts';
 import type { ThreadbearWorld } from '../support/world.ts';
 
-// The quiet inbox for Mike's own threads (experiment quietInboxMine): an
-// archived row it hid, and its menu's Should Have Shown Me.
+// Quiet inbox for your own threads (Settings.quietInbox): an archived row it
+// hid, and its menu's Should Have Shown Me.
 Given('the quiet inbox archived {string} and {string} today', async function (this: ThreadbearWorld, first: string, second: string) {
   await this.until('the threads listed', (d) => Boolean(this.thread(d, first) && this.thread(d, second)));
   await this.app.do({ cmd: 'mock', method: 'quietArchive', params: { titles: [first, second] } });

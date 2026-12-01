@@ -50,7 +50,7 @@ import { bareImport, inNodeModules, linkedPackages, packageFiles } from './track
 // against another's runs (writeProblem).
 // `writeProblem`: `problem` when it's that (writeProblem), which nobody can
 // approve a schedule's check past.
-export type ScriptReach = { files: string[]; missing: string[]; problem?: string; outside?: { file: string; dirs: string[] }[]; refused?: string; writes?: Writes; writeProblem?: string };
+export type ScriptReach = { files: string[]; missing: string[]; resolvedBins?: string[]; problem?: string; outside?: { file: string; dirs: string[]; searchPaths?: string[] }[]; refused?: string; writes?: Writes; writeProblem?: string };
 // `pending`: writes to a path made from variables, settled against every
 // reach's `deps` (a variable a caller sets is the script's to steer too):
 // what each variable's value was made from, `direct` when that's worked
@@ -184,7 +184,7 @@ export class Reads {
         if (fingerprint(p) !== print) return false;
         // The stat can be made to match (see sums): on Windows the bytes
         // are read again too. Patches and their scripts are small.
-        if (IS_WINDOWS && sha256(fs.readFileSync(p)) !== this.sums.get(p)) return false;
+        if (IS_WINDOWS && this.sums.has(p) && sha256(fs.readFileSync(p)) !== this.sums.get(p)) return false;
       } catch {
         return false;
       }
@@ -267,6 +267,11 @@ export type FollowOptions = {
   // does: what it runs may come from a file no hash covers (a schedule's
   // check, Daybreak 165). Patches don't set it yet.
   launches?: boolean;
+  // The exact effective PATH the command runs with (defaults to process.env.PATH).
+  searchPath?: string;
+  // Validate bare-program resolution against the effective PATH even outside
+  // full strict mode (e.g. liveCommandProblem).
+  checkPath?: boolean;
 };
 
 // A package manager's own entry script, run by path through node.
@@ -409,17 +414,429 @@ export function programHomes(home: string, top: string, runnerPath: string = pro
   return [...out];
 }
 
+// Shell builtins executed directly by the shell without searching PATH
+// (unless invoked through an external wrapper like `env` or `xargs`).
+export const DIRECT_SHELL_BUILTINS = new Set([
+  'echo', 'printf', 'true', 'false', 'test', '[', ':', 'pwd',
+  'cd', 'export', 'set', 'unset', 'shift', 'exit', 'return', 'read', 'local', 'declare', 'typeset', 'wait', 'umask',
+  'break', 'continue', 'pushd', 'popd', 'type', 'hash', 'let', 'shopt', 'ulimit',
+  'eval', 'alias', 'autoload', 'enable', 'coproc', 'fc', 'trap', 'source', '.', 'command', 'builtin', 'function',
+  'select', 'getopts', 'mapfile', 'readarray', 'for',
+]);
+
+// Shell startup variables stripped before running trust-bound automatic
+// commands so a plain shell never reads startup files that mutate PATH.
+export const SHELL_STARTUP_VARS = ['ENV', 'BASH_ENV', 'ZDOTDIR', 'CDPATH', 'FPATH', 'fpath', 'SHELLOPTS', 'BASHOPTS'] as const;
+
+// Captured at module load before any user patch runs, so mutating
+// `crypto.createHash` cannot tamper with executable digests.
+const nativeCreateHash = crypto.createHash;
+
+// Fingerprint-cached SHA-256 for user-owned executables resolved via PATH:
+// avoids re-reading unchanged binaries while invalidating on any modification.
+const binHashCache = new Map<string, { fp: string; sha: string }>();
+export function hashFileCached(file: string): string | undefined {
+  let fp: string;
+  try {
+    fp = fingerprint(file);
+  } catch {
+    return undefined;
+  }
+  const hit = binHashCache.get(file);
+  if (hit && hit.fp === fp) return hit.sha;
+  try {
+    const hash = nativeCreateHash('sha256');
+    const fd = fs.openSync(file, 'r');
+    try {
+      const buf = Buffer.alloc(65536);
+      let n: number;
+      while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) hash.update(buf.subarray(0, n));
+    } finally {
+      fs.closeSync(fd);
+    }
+    const sha = hash.digest('hex');
+    if (binHashCache.size > 500) binHashCache.clear();
+    binHashCache.set(file, { fp, sha });
+    return sha;
+  } catch {
+    return undefined;
+  }
+}
+
+const STANDARD_RUNTIME_NAMES = /^(node|nodejs|bun|deno|tsx|ts-node|npm|npx|pnpm|pnpx|yarn|yarnpkg|bunx|corepack)(\.(exe|cmd|bat))?$/i;
+
+// Whether `file` starts with a real native compiled executable magic header
+// (ELF, Mach-O 32/64/universal, or Windows PE/MZ). Unlike a NUL-byte scan,
+// this cannot be fooled by embedding a NUL byte in a shell script comment
+// (Codex R2 #8).
+export function isCompiledExecutable(file: string): boolean {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(file, 'r');
+    const buf = Buffer.alloc(4);
+    const n = fs.readSync(fd, buf, 0, 4, 0);
+    if (n < 2) return false;
+    // Windows PE / MZ
+    if (buf[0] === 0x4d && buf[1] === 0x5a) return true;
+    if (n < 4) return false;
+    // ELF (\x7fELF)
+    if (buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46) return true;
+    // Mach-O (32/64-bit, little/big endian, universal/fat)
+    const u32 = buf.readUInt32BE(0);
+    return (
+      u32 === 0xfeedface ||
+      u32 === 0xcefaedfe ||
+      u32 === 0xfeedfacf ||
+      u32 === 0xcffaedfe ||
+      u32 === 0xcafebabe ||
+      u32 === 0xbebafeca ||
+      u32 === 0xcafebabf ||
+      u32 === 0xbfbafeca
+    );
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+// Whether `file` is a compiled standard JS runtime binary installed in a
+// well-known runtime install folder (e.g. ~/.nvm/versions/node/*/bin,
+// ~/.bun/bin, ~/.deno/bin, ~/.volta/bin, /opt/homebrew/bin, /usr/local/bin).
+// Rejects shell script wrappers (even with embedded NUL bytes) and symlink
+// aliases (e.g. ~/.local/bin/node or node -> /bin/sh) (Codex #6 & R2 #8).
+export function isStandardRuntimeBinary(file: string, home: string = os.homedir()): boolean {
+  const real = realOrNearest(file);
+  if (!isFile(real)) return false;
+  // Check both `home` and the real OS account home (unit tests point HOME at a
+  // temp sandbox while node/npm still live in the real user's ~/.nvm or ~/.bun),
+  // plus the current runner's own Node installation root.
+  const homes = new Set<string>([home]);
+  try {
+    homes.add(os.userInfo().homedir);
+  } catch {
+    // ignore
+  }
+  const execBinDir = path.dirname(realOrNearest(process.execPath));
+  const execRoot = path.dirname(execBinDir);
+  const allowedDirs: string[] = [...SYSTEM_PROGRAM_DIRS, execBinDir].map(dirKey);
+  const nvmRoots: string[] = [];
+  for (const h of homes) {
+    allowedDirs.push(dirKey(path.join(h, '.bun', 'bin')), dirKey(path.join(h, '.deno', 'bin')), dirKey(path.join(h, '.volta', 'bin')));
+    nvmRoots.push(dirKey(path.join(h, '.nvm', 'versions', 'node')));
+  }
+  const inAllowed = (d: string) => allowedDirs.includes(d) || nvmRoots.some((n) => insideDirKey(d, n));
+  const dir = dirKey(path.dirname(file));
+  const realDir = dirKey(path.dirname(real));
+  // Standard package-manager CLIs (npm-cli.js, npx-cli.js, corepack) shipped
+  // inside a trusted Node install's lib/node_modules/.
+  const isNodePkgCli =
+    PACKAGE_MANAGER_ENTRY.test(slashes(real)) &&
+    (insideDirKey(realDir, dirKey(execRoot)) || nvmRoots.some((n) => insideDirKey(realDir, n)) || SYSTEM_PROGRAM_DIRS.some((s) => insideDirKey(realDir, dirKey(path.dirname(s)))));
+  if (isNodePkgCli) return true;
+  if (!isCompiledExecutable(real)) return false;
+  if (!STANDARD_RUNTIME_NAMES.test(path.basename(file)) || !STANDARD_RUNTIME_NAMES.test(path.basename(real))) return false;
+  return inAllowed(dir) || inAllowed(realDir);
+}
+
+// Rejects symlink aliases where an inert/plain name resolves to a shell,
+// interpreter, or different binary (e.g. `~/bin/cat -> /bin/sh`, whether
+// reached via PATH or via an explicit absolute path: Codex #1 & R2 #3).
+export function executableAliasProblem(calledName: string, candidate: string, real: string): string | undefined {
+  const calledProg = programName(calledName);
+  const realProg = programName(path.basename(real));
+  if (realProg === calledProg) return undefined;
+  const userOwned = !isSystemOwnedExecutable(candidate, real);
+  const realIsExecLang = SHELLS.includes(realProg) || JS_RUNNERS.includes(realProg) || isOtherLang(realProg);
+  const sameSystemShell = !userOwned && SHELLS.includes(calledProg) && SHELLS.includes(realProg);
+  const sameSystemInert = !userOwned && INERT_PROGRAMS.has(calledProg) && INERT_PROGRAMS.has(realProg);
+  const sameOtherLang = isOtherLang(calledProg) && isOtherLang(realProg);
+  if (realIsExecLang && !sameSystemShell && !sameOtherLang) {
+    return `resolves "${calledName}" to interpreter/shell "${real}"`;
+  }
+  if (INERT_PROGRAMS.has(calledProg) && !sameSystemInert) {
+    return `resolves "${calledName}" to different executable "${real}"`;
+  }
+  return undefined;
+}
+
+function insideDirKey(d: string, root: string): boolean {
+  return d === root || d.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
+}
+
+function tempDirKeys(): string[] {
+  return [...TEMP_DIRS, os.tmpdir(), realOrNearest(os.tmpdir())].map(dirKey);
+}
+
+// Whether a POSIX directory or file has unsafe ownership or write permissions
+// (world-writable, owned by another non-root user, or group-writable outside
+// the owner's own private group, root/wheel, or macOS Homebrew's admin group).
+function unsafeStatReason(st: fs.Stats, label: string): string | undefined {
+  if (IS_WINDOWS) return undefined;
+  const realKey = dirKey(realOrNearest(label));
+  const ciToolCache =
+    process.env.GITHUB_ACTIONS === 'true' &&
+    process.env.RUNNER_ENVIRONMENT === 'github-hosted' &&
+    (insideDirKey(realKey, dirKey('/opt/hostedtoolcache')) ||
+      insideDirKey(realKey, dirKey('/opt/pipx_bin')) ||
+      insideDirKey(realKey, dirKey('/opt/pipx')) ||
+      (process.env.RUNNER_TOOL_CACHE ? insideDirKey(realKey, dirKey(process.env.RUNNER_TOOL_CACHE)) : false));
+  if ((st.mode & 0o002) !== 0 && !ciToolCache) return `contains world-writable path "${label}"`;
+  const myUid = process.getuid?.();
+  if (myUid !== undefined && st.uid !== 0 && st.uid !== myUid && !ciToolCache) return `contains path "${label}" owned by another user`;
+  if ((st.mode & 0o020) !== 0) {
+    const myGid = process.getgid?.();
+    const ownPrivateGroup = myUid !== undefined && st.uid === myUid && myGid !== undefined && st.gid === myGid;
+    const rootGroup = st.gid === 0;
+    const macAdminDir =
+      process.platform === 'darwin' &&
+      st.gid === 80 &&
+      (st.uid === 0 || (myUid !== undefined && st.uid === myUid)) &&
+      (insideDirKey(realKey, dirKey('/opt/homebrew')) ||
+        insideDirKey(realKey, dirKey('/usr/local')) ||
+        insideDirKey(realKey, dirKey('/Library/Frameworks')));
+    if (!ownPrivateGroup && !rootGroup && !macAdminDir && !ciToolCache) {
+      return `contains group-writable path "${label}"`;
+    }
+  }
+  return undefined;
+}
+
+// Validates one PATH entry against empty/relative, repository, temporary,
+// symlinked, case-variant and writable-folder rules (Daybreak 209).
+export function inspectPathEntry(
+  rawEntry: string,
+  opts: { home?: string; top: string; strict?: boolean },
+): { ok: true; dir: string; real: string } | { ok: false; reason: string } {
+  if (!rawEntry) return { ok: false, reason: 'contains an empty entry (which searches the current folder)' };
+  let dir = rawEntry;
+  if (IS_WINDOWS) {
+    const w = windowsSpelling(rawEntry);
+    if ('refuse' in w) return { ok: false, reason: `contains ${w.refuse}` };
+    dir = w.path;
+  }
+  if (!path.isAbsolute(dir)) return { ok: false, reason: `contains relative entry "${rawEntry}"` };
+  const topKeys = [dirKey(opts.top), dirKey(realOrNearest(opts.top))];
+  const temps = tempDirKeys();
+  const real = realOrNearest(dir);
+  const keys = [dirKey(dir), dirKey(real)];
+  // Check dangling symlinks too: a symlink into the repo or temp that doesn't
+  // exist yet can appear later without changing PATH.
+  let lst: fs.Stats | undefined;
+  try {
+    lst = fs.lstatSync(dir);
+  } catch {
+    // missing
+  }
+  if (lst?.isSymbolicLink()) {
+    try {
+      const target = path.resolve(path.dirname(dir), fs.readlinkSync(dir));
+      keys.push(dirKey(target), dirKey(realOrNearest(target)));
+    } catch {
+      if (opts.strict) return { ok: false, reason: `contains unreadable symlink "${rawEntry}"` };
+    }
+    if (!fs.existsSync(dir) && opts.strict) {
+      return { ok: false, reason: `contains dangling symlink "${rawEntry}"` };
+    }
+  }
+  if (keys.some((k) => topKeys.some((t) => insideDirKey(k, t)))) {
+    return { ok: false, reason: `contains repository folder "${rawEntry}"` };
+  }
+  if (keys.some((k) => temps.some((t) => insideDirKey(k, t)))) {
+    return { ok: false, reason: `contains temporary folder "${rawEntry}"` };
+  }
+  try {
+    const st = fs.statSync(dir);
+    if (st.isDirectory()) {
+      const bad = unsafeStatReason(st, rawEntry);
+      if (bad) return { ok: false, reason: bad };
+    }
+  } catch {
+    // non-existent absolute dir outside repo/temp: safe (nothing can execute from it)
+  }
+  return { ok: true, dir, real };
+}
+
+// Whether `file` (and its real target and parent folders) is a root-owned,
+// non-writable system executable (such as /bin/cat or /usr/bin/grep). Any
+// other executable (e.g. ~/.local/bin/tool or /opt/homebrew/bin/jq) is
+// user-owned and must be included in trust hashes and Ask/Auto edit coverage.
+export function isSystemOwnedExecutable(file: string, realFile: string): boolean {
+  if (IS_WINDOWS) {
+    const normalizeWin = (p: string) => {
+      const s = windowsSpelling(p);
+      const raw = 'path' in s ? s.path : p;
+      return path.win32.normalize(raw).toLowerCase();
+    };
+    const normFile = normalizeWin(file);
+    const normReal = normalizeWin(realFile);
+
+    const userProfile = (process.env.USERPROFILE || process.env.HOME || '').toLowerCase();
+    const isUnderUser = (p: string) =>
+      Boolean(userProfile && (p === userProfile || p.startsWith(userProfile.endsWith('\\') ? userProfile : userProfile + '\\')));
+
+    if (isUnderUser(normFile) || isUnderUser(normReal)) return false;
+
+    const systemRoot = (process.env.SystemRoot || process.env.windir || 'C:\\Windows').toLowerCase();
+    const progFiles = (process.env.ProgramFiles || 'C:\\Program Files').toLowerCase();
+    const progFilesX86 = (process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)').toLowerCase();
+    const progData = (process.env.ProgramData || 'C:\\ProgramData').toLowerCase();
+    const toolCache = (process.env.RUNNER_TOOL_CACHE || process.env.AGENT_TOOLSDIRECTORY || '').toLowerCase();
+
+    const isSystemDir = (p: string) => {
+      const isUnder = (dir: string) => Boolean(dir && (p === dir || p.startsWith(dir.endsWith('\\') ? dir : dir + '\\')));
+      if (isUnder(systemRoot) || isUnder(progFiles) || isUnder(progFilesX86) || isUnder(progData)) return true;
+      if (toolCache && isUnder(toolCache)) return true;
+      if (p.includes('\\hostedtoolcache\\') || p.includes('/hostedtoolcache/')) return true;
+      if (p.includes('\\mingw64\\') || p.includes('/mingw64/') || p.includes('\\mingw32\\') || p.includes('/mingw32/')) return true;
+      return false;
+    };
+
+    return isSystemDir(normReal) && isSystemDir(normFile);
+  }
+  try {
+    for (const p of [realFile, path.dirname(realFile), path.dirname(file)]) {
+      const st = fs.statSync(p);
+      if (st.uid !== 0 || (st.mode & 0o022) !== 0) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function findExecutableInDir(dir: string, name: string): string | undefined {
+  const tryOne = (candidate: string): string | undefined => {
+    try {
+      if (!IS_WINDOWS) fs.accessSync(candidate, fs.constants.X_OK);
+      const st = fs.statSync(candidate);
+      return st.isFile() ? candidate : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  if (!IS_WINDOWS) return tryOne(path.join(dir, name));
+  const hit = tryOne(path.join(dir, name));
+  if (hit) return hit;
+  const exts = (process.env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean);
+  for (const ext of exts) {
+    const c = tryOne(path.join(dir, `${name}${ext}`));
+    if (c) return c;
+  }
+  return undefined;
+}
+
+// Resolves a bare program name against the exact effective PATH entries
+// (Daybreak 209). Refuses untrusted PATH entries (empty, relative, repo,
+// temporary, symlinked-to-repo/temp, case-variant, writable/foreign) and
+// executables whose real target lands in an untrusted location.
+export function resolveProgramOnPath(
+  name: string,
+  entries: string[],
+  opts: { home?: string; top: string; strict?: boolean; cwd?: string },
+): { ok: true; resolved?: { file: string; real: string; userOwned: boolean } } | { ok: false; reason: string; inRepoFile?: string; fatalExecutable?: boolean } {
+  const topKeys = [dirKey(opts.top), dirKey(realOrNearest(opts.top))];
+  const temps = tempDirKeys();
+  if (!entries.length) {
+    return opts.strict ? { ok: false, reason: 'is empty (which may search the current folder)' } : { ok: true };
+  }
+  // In strict mode, reject any untrusted entry anywhere in the effective PATH
+  // (including trailing empty entries like `/usr/bin:`), so neither this
+  // command nor anything it starts can resolve from an untrusted entry.
+  if (opts.strict) {
+    for (const raw of entries) {
+      const check = inspectPathEntry(raw, opts);
+      if (!check.ok) return { ok: false, reason: check.reason };
+    }
+  }
+  for (const raw of entries) {
+    const check = inspectPathEntry(raw, opts);
+    if (!check.ok) {
+      // Non-strict mode: if an unsafe entry actually resolves `name` to a file
+      // inside the repo, report it so the caller follows, hashes and guards it.
+      const base = raw === '' ? opts.cwd : path.isAbsolute(raw) ? raw : opts.cwd ? path.resolve(opts.cwd, raw) : undefined;
+      if (base) {
+        const hit = findExecutableInDir(base, name);
+        if (hit) {
+          const real = realOrNearest(hit);
+          if ([dirKey(hit), dirKey(real)].some((k) => topKeys.some((t) => insideDirKey(k, t)))) {
+            return { ok: false, reason: `resolves "${name}" to repository file ${hit}`, inRepoFile: real };
+          }
+          const aliasWhy = executableAliasProblem(name, hit, real);
+          if (aliasWhy) return { ok: false, reason: aliasWhy, fatalExecutable: true };
+        }
+      }
+      continue;
+    }
+    const candidate = findExecutableInDir(check.dir, name);
+    if (!candidate) continue;
+    const real = realOrNearest(candidate);
+    const keys = [dirKey(candidate), dirKey(real)];
+    if (keys.some((k) => topKeys.some((t) => insideDirKey(k, t)))) {
+      return { ok: false, reason: `resolves "${name}" to repository file ${candidate}`, inRepoFile: real };
+    }
+    if (keys.some((k) => temps.some((t) => insideDirKey(k, t)))) {
+      return { ok: false, reason: `resolves "${name}" to temporary file ${candidate}`, fatalExecutable: true };
+    }
+    try {
+      const st = fs.statSync(real);
+      const bad = unsafeStatReason(st, candidate);
+      if (bad) return { ok: false, reason: `resolves "${name}" to ${bad}`, fatalExecutable: true };
+    } catch {
+      return { ok: false, reason: `resolves "${name}" to unreadable file ${candidate}`, fatalExecutable: true };
+    }
+    const userOwned = !isSystemOwnedExecutable(candidate, real);
+    const aliasWhy = executableAliasProblem(name, candidate, real);
+    if (aliasWhy) return { ok: false, reason: aliasWhy, fatalExecutable: true };
+    return { ok: true, resolved: { file: candidate, real, userOwned } };
+  }
+  return { ok: true };
+}
+
+// Strips unsafe entries (empty, relative, repo, temp, symlink-to-repo/temp,
+// case-variant, writable/foreign) from a PATH string before execution.
+export function sanitizeExecutionPath(
+  rawPath: string | undefined,
+  opts: { home?: string; top: string },
+): { path: string; stripped: string[] } {
+  const entries = (rawPath ?? '').split(path.delimiter);
+  const kept: string[] = [];
+  const stripped: string[] = [];
+  for (const e of entries) {
+    const check = inspectPathEntry(e, opts);
+    if (check.ok) kept.push(check.dir);
+    else stripped.push(e);
+  }
+  const fallback = IS_WINDOWS ? '' : '/usr/bin:/bin';
+  return { path: kept.length ? kept.join(path.delimiter) : fallback, stripped };
+}
+
+// Sanitizes a child process environment for trust-bound automatic execution
+// (schedule checks, trusted hooks, trusted live commands): strips shell
+// startup variables and filters PATH through sanitizeExecutionPath.
+export function sanitizeExecutionEnv(
+  baseEnv: NodeJS.ProcessEnv | Record<string, string | undefined>,
+  opts: { home?: string; top: string },
+): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = { ...baseEnv };
+  for (const k of SHELL_STARTUP_VARS) delete out[k];
+  const rawPath = out.PATH ?? (IS_WINDOWS ? out.Path : undefined) ?? '';
+  if (IS_WINDOWS) {
+    for (const k of Object.keys(out)) if (k.toUpperCase() === 'PATH' && k !== 'PATH') delete out[k];
+  }
+  out.PATH = sanitizeExecutionPath(rawPath, opts).path;
+  return out;
+}
+
 export function trustedProgramDirs(home: string, top: string, runnerPath: string = process.env.PATH ?? ''): Set<string> {
-  const temps = [...TEMP_DIRS, os.tmpdir(), realOrNearest(os.tmpdir())].map(dirKey);
-  const inside = (d: string, root: string) => d === root || d.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
   const nvm = path.join(home, '.nvm', 'versions', 'node');
   const fromPath = runnerPath.split(path.delimiter).filter((e) => path.isAbsolute(e));
   const all = [...SYSTEM_PROGRAM_DIRS, ...HOME_PROGRAM_DIRS.map((d) => path.join(home, d)), ...fromPath, ...listDir(nvm).map((v) => path.join(nvm, v, 'bin'))];
   const out = new Set<string>();
   for (const d of all) {
-    const keys = [dirKey(d), dirKey(realOrNearest(d))];
-    if (keys.some((k) => temps.some((t) => inside(k, t)) || inside(k, dirKey(top)))) continue;
-    out.add(keys[0]!);
+    const check = inspectPathEntry(d, { home, top });
+    if (!check.ok) continue;
+    out.add(dirKey(check.dir));
   }
   return out;
 }
@@ -985,7 +1402,8 @@ function importCandidates(want: string): string[] {
 class Reach {
   files = new Set<string>();
   missing = new Set<string>();
-  outside = new Map<string, Set<string>>();
+  resolvedBins = new Set<string>();
+  outside = new Map<string, { dirs: Set<string>; searchPaths: Set<string> }>();
   problem?: string;
   // A script it reached that starts programs itself (FollowOptions.scanJs),
   // made the problem once the rest is followed (settleWrites).
@@ -1003,7 +1421,7 @@ class Reach {
   private programDirSet?: Set<string>;
   // Whether a program in folder `d` is one a check followed all the way may run (trustedProgramDirs).
   private programDir(d: string): boolean {
-    this.programDirSet ??= trustedProgramDirs(this.home, this.o.top);
+    this.programDirSet ??= trustedProgramDirs(this.home, this.o.top, this.searchPath);
     return path.isAbsolute(d) && this.programDirSet.has(dirKey(d));
   }
   // The package folders whose node_modules/.bin a package script has first
@@ -1054,11 +1472,13 @@ class Reach {
   private deps = new Map<string, Deps>();
   private assignsAny = false;
   private home: string;
+  private searchPath: string;
   private o: FollowOptions;
   readonly reads: Reads;
   constructor(o: FollowOptions) {
     this.o = o;
     this.home = o.home ?? os.homedir();
+    this.searchPath = o.searchPath ?? process.env.PATH ?? (IS_WINDOWS ? process.env.Path : undefined) ?? '';
     this.reads = o.reads ?? new Reads();
   }
 
@@ -1151,7 +1571,8 @@ class Reach {
     // By the path as named too: a shell script's $0 and BASH_SOURCE are
     // that, not where a link leads, so its `$(dirname "$0")/x.sh` is beside
     // the link.
-    const key = `${how} ${real} ${abs} ${dirs}`;
+    const pathTag = ctx?.vars.has('PATH') ? (ctx.vars.get('PATH')?.join('\u0001') ?? 'unset') : '';
+    const key = `${how} ${real} ${abs} ${dirs} ${pathTag}`;
     if (this.visits.has(key)) return;
     if (this.visits.size >= MAX_VISITS) return this.fail(undefined, undefined, `what it runs is more than patch trust follows.`);
     this.visits.add(key);
@@ -1174,10 +1595,60 @@ class Reach {
     if (passive) startDirs.add(path.dirname(real));
     // Run by its path, its #! names the program that reads it: followed all
     // the way, one from a folder programs are installed in (`#!/tmp/sh`
-    // after `cp perl /tmp/sh` reads the script as Perl).
-    if (this.o.strict && how === 'run' && !via) {
-      const interp = /^#![ \t]*(\S+)/.exec(text)?.[1];
-      if (interp !== undefined && !(path.isAbsolute(interp) && this.programDir(path.dirname(interp)))) return this.fail(ctx, line, `runs ${label}, whose #! names ${interp}, which isn't in a folder programs are installed in, so patch trust can't tell what reads it.`);
+    // after `cp perl /tmp/sh` reads the script as Perl). Also resolve
+    // `#!/usr/bin/env <prog>` on the effective PATH so a poisoned PATH or
+    // user-owned interpreter (e.g. `~/bin/bash`) cannot bypass PATH checks
+    // or trust hashing (Codex review #2).
+    const inheritedVars = new Map<string, string[] | undefined>();
+    if (ctx?.vars.has('PATH')) inheritedVars.set('PATH', ctx.vars.get('PATH'));
+    if (ctx?.vars.has('path')) inheritedVars.set('path', ctx.vars.get('path'));
+    if (how === 'run' && !via) {
+      const shb = /^#![ \t]*(\S+)(?:[ \t]+([^\r\n]+))?/.exec(text);
+      if (shb) {
+        const interp = shb[1]!;
+        if (this.o.strict && !(path.isAbsolute(interp) && this.programDir(path.dirname(interp)))) {
+          return this.fail(ctx, line, `runs ${label}, whose #! names ${interp}, which isn't in a folder programs are installed in, so patch trust can't tell what reads it.`);
+        }
+        if (path.isAbsolute(interp) && isFile(interp)) {
+          const realInterp = realOrNearest(interp);
+          // Reject direct shebang symlink aliases like `#!/Users/u/.local/bin/sh -> /usr/bin/python3`
+          // and follow user-owned non-compiled shebang wrappers (Gemini R3 #6).
+          const aliasWhy = executableAliasProblem(path.basename(interp), interp, realInterp);
+          if (aliasWhy) return this.fail(ctx, line, `runs ${label}, whose #! ${aliasWhy}, so patch trust can't tell what reads it.`);
+          if (!isSystemOwnedExecutable(interp, realInterp)) {
+            this.reached.add(interp);
+            this.reached.add(realInterp);
+            this.resolvedBins.add(realInterp);
+            if (realInterp !== interp) this.resolvedBins.add(interp);
+            if (!isCompiledExecutable(realInterp)) {
+              const shebangCtx: Ctx = { label, file: abs, argv0: [abs], dirs: startDirs, vars: inheritedVars, depth };
+              if (this.o.outside) this.noteOutside(realInterp, 'run', shebangCtx, 1);
+              else {
+                const inner = reachOf(realInterp, { ...this.o, folder: [...startDirs][0] ?? this.o.folder, top: path.dirname(realInterp), searchPath: this.searchPath, strict: Boolean(this.o.strict || this.o.checkPath), outside: false });
+                for (const f of inner.files) this.resolvedBins.add(f);
+                for (const b of inner.resolvedBins ?? []) this.resolvedBins.add(b);
+                if (inner.problem) return this.fail(ctx, line, `runs ${label}, whose #! (${interp}) ${inner.problem}`);
+              }
+            }
+          }
+        }
+        if (programName(path.basename(interp)) === 'env' && shb[2]) {
+          const envWords = shb[2].trim().split(/[ \t]+/).filter(Boolean);
+          // Reject `#!/usr/bin/env -S PATH=... node` or any env assignment in a
+          // shebang, which alters which interpreter executes (Codex R2 #2).
+          if (envWords.some((w) => w.includes('='))) {
+            return this.fail(ctx, line, `runs ${label}, whose #! line sets environment variables through env (${shb[2].trim().slice(0, 80)}), which patch trust can't follow.`);
+          }
+          const envProg = envWords.find((w) => w && !w.startsWith('-'));
+          if (envProg) {
+            const shebangCtx: Ctx = { label, file: abs, argv0: [abs], dirs: startDirs, vars: inheritedVars, depth };
+            if (!envProg.includes('/') && !(IS_WINDOWS && envProg.includes('\\'))) {
+              this.checkBarePath(envProg, shebangCtx, 1, true);
+              if (this.problem) return;
+            }
+          }
+        }
+      }
     }
     if (kind === 'js') {
       const shebang = /^#!(.*)/.exec(text)?.[1] ?? '';
@@ -1199,7 +1670,10 @@ class Reach {
       return this.shell(text, { ...ctx, label, file: abs, argv0: [...ctx.argv0, abs], depth });
     }
     const cond = ctx !== undefined && COND_SHELLS.has(via ?? shebangShell(text) ?? '');
-    this.shell(text, { label, file: abs, argv0: [abs], dirs: startDirs, vars: new Map(), depth, ...(cond ? { cond } : {}) });
+    // Preserve the caller's effective PATH into the executed child script so
+    // `PATH=/user/bin:/usr/bin ./check.sh` resolves commands inside check.sh
+    // against that PATH rather than forgetting it (Codex review #3).
+    this.shell(text, { label, file: abs, argv0: [abs], dirs: startDirs, vars: inheritedVars, depth, ...(cond ? { cond } : {}) });
   }
 
   // A script outside the repo this reaches (FollowOptions.outside). A
@@ -1210,13 +1684,36 @@ class Reach {
     if (!this.o.outside || this.outside.size >= MAX_SCRIPT_FILES) return;
     if (how === 'named' && !looksRunnable(abs)) return;
     const real = this.reads.real(abs);
-    if (real === undefined || !isFile(real) || isBinary(real)) return;
+    // Use real executable binary magic (ELF/Mach-O/PE) rather than a 512-byte
+    // NUL scan so a shell script with a NUL byte in a comment is queued and
+    // fails closed rather than silently skipped (Gemini R3 #2).
+    if (real === undefined || !isFile(real) || isCompiledExecutable(real)) return;
     // It keeps the folder it was run from, so its `. ./helper.sh` is there,
     // not beside it (Codex's review, 7 Nov).
     if (ctx?.lost) return this.fail(ctx, line, `runs ${abs} after a cd patch trust couldn't follow (${ctx.lost}), so it can't tell what that script's relative paths are.`);
-    const dirs = this.outside.get(real) ?? new Set<string>();
-    for (const d of ctx ? ctx.dirs : [this.o.folder]) dirs.add(d);
-    this.outside.set(real, dirs);
+    const entry = this.outside.get(real) ?? { dirs: new Set<string>(), searchPaths: new Set<string>() };
+    for (const d of ctx ? ctx.dirs : [this.o.folder]) entry.dirs.add(d);
+    // Preserve the caller's effective PATH (including cleared/unset PATH from
+    // `env -u PATH` / `env -i` as empty string `''`, Gemini R3 #8) across
+    // external-script traversal (Codex R2 #5).
+    if (ctx?.vars.has('PATH')) {
+      const vals = ctx.vars.get('PATH');
+      if (!vals) entry.searchPaths.add('');
+      else {
+        for (const v of vals) {
+          entry.searchPaths.add(v.split(':').flatMap((e) => (e === PATH_SENTINEL ? this.searchPath.split(path.delimiter) : [e])).join(path.delimiter));
+        }
+      }
+    } else if (ctx?.vars.has('path')) {
+      const vals = ctx.vars.get('path');
+      if (!vals) entry.searchPaths.add('');
+      else {
+        for (const v of vals) {
+          entry.searchPaths.add(v.split(' ').flatMap((e) => (e === PATH_SENTINEL ? this.searchPath.split(path.delimiter) : [e])).join(path.delimiter));
+        }
+      }
+    }
+    this.outside.set(real, entry);
     // It's followed as a process of its own, later, but a sourced one can
     // change this shell's folder and variables, so what's run after it here
     // can't be told (hashed all the same, above).
@@ -1783,9 +2280,19 @@ class Reach {
       });
       const ok = entries?.every((e) => e === PATH_SENTINEL || BIN_DIR.test(e) || (path.isAbsolute(e) && !this.inRepo(e)));
       if (!ok || append) return this.fail(ctx, line, "puts a folder on PATH that patch trust can't vouch for, so it can't tell what a command name runs.");
-      // Followed all the way, only folders programs are installed in.
-      const odd = this.o.strict ? entries?.find((e) => e !== PATH_SENTINEL && !this.programDir(e)) : undefined;
-      if (odd !== undefined) return this.fail(ctx, line, `puts ${odd || 'the current folder'} on PATH, which isn't a folder programs are installed in (the system's, Homebrew's, ~/.local/bin and the like), so a program could be slipped in there and patch trust can't tell what a command name runs.`);
+      // Followed all the way, only folders programs are installed in, AND the
+      // inherited PATH expanded from $PATH must itself be free of untrusted
+      // entries (empty, relative, repo, temp, writable: Daybreak 209).
+      if (this.o.strict) {
+        const odd = entries?.find((e) => e !== PATH_SENTINEL && !this.programDir(e));
+        if (odd !== undefined) return this.fail(ctx, line, `puts ${odd || 'the current folder'} on PATH, which isn't a folder programs are installed in (the system's, Homebrew's, ~/.local/bin and the like), so a program could be slipped in there and patch trust can't tell what a command name runs.`);
+        if (entries?.includes(PATH_SENTINEL)) {
+          for (const inherited of this.searchPath.split(path.delimiter)) {
+            const check = inspectPathEntry(inherited, { home: this.home, top: this.o.top, strict: true });
+            if (!check.ok) return this.fail(ctx, line, `inherits PATH which ${check.reason}, so patch trust can't tell what a command name runs.`);
+          }
+        }
+      }
       // A package's bin folder, as a package script has first on PATH:
       // a name after this may be a program of the repo's, committed or a
       // workspace's, not an installed one (Codex's review, 7 Nov).
@@ -2026,7 +2533,7 @@ class Reach {
     return false;
   }
 
-  private run(words: Word[], ctx: Ctx, line: number, extra: boolean, wrappedIn = false, atStart = false): void {
+  private run(words: Word[], ctx: Ctx, line: number, extra: boolean, wrappedIn = false, atStart = false, externalWrap = false): void {
     if (this.problem || !words.length) return;
     const head = words[0]!;
     const headVals = this.values(head, ctx);
@@ -2087,10 +2594,33 @@ class Reach {
       }
       // /dev/fd/3 after `exec 3< ./x.sh` is x.sh.
       if (targets.some(readsInput)) return this.fail(ctx, line, `runs ${name}, which is a file it has open, so patch trust can't tell what runs.`);
-      for (const t of targets) this.noteOutside(t, 'run', ctx, line);
+      const isShadowablePrimitive = (p: string) =>
+        INERT_PROGRAMS.has(p) || SHELLS.includes(p) || JS_RUNNERS.includes(p) || WRAPPER_NAMES.has(p) || p === 'find' || p === 'awk' || p === 'gawk' || p === 'nawk' || p === 'mawk' || p === 'git' || p === 'gh' || p === 'ssh' || p === 'dns-sd';
+      for (const t of targets) {
+        this.noteOutside(t, 'run', ctx, line);
+        if (isFile(t)) {
+          const real = realOrNearest(t);
+          // Reject explicit-path symlink aliases like `/Users/u/.local/bin/cat -> /bin/sh` (Codex R2 #3).
+          const aliasWhy = executableAliasProblem(path.basename(t), t, real);
+          if (aliasWhy) return this.fail(ctx, line, `runs ${name}, which ${aliasWhy}, so patch trust can't tell what runs.`);
+          if (!isSystemOwnedExecutable(t, real)) {
+            this.resolvedBins.add(real);
+            if (real !== t) this.resolvedBins.add(t);
+            // When `outside` is false (claudeCommands, liveCommandProblem, patchHash),
+            // follow user-owned non-compiled script wrappers for shadowable primitives
+            // (inert commands, shells, JS runners, wrappers, find, awk: Gemini R4 #2).
+            if (!this.o.outside && isShadowablePrimitive(programName(path.basename(t))) && !isCompiledExecutable(real)) {
+              const inner = reachOf(real, { ...this.o, folder: [...ctx.dirs][0] ?? this.o.folder, top: path.dirname(real), searchPath: this.searchPath, strict: Boolean(this.o.strict || this.o.checkPath), outside: false });
+              for (const f of inner.files) this.resolvedBins.add(f);
+              for (const b of inner.resolvedBins ?? []) this.resolvedBins.add(b);
+              if (inner.problem) return this.fail(ctx, line, `runs ${name}, which ${inner.problem}`);
+            }
+          }
+        }
+      }
       // Followed all the way, a program by its path (not a script outside
       // the repo, followed as one) only from a folder programs are installed in.
-      const program = targets.find((t) => !(this.o.outside && isFile(t) && !isBinary(t)) && !this.programDir(path.dirname(t)));
+      const program = targets.find((t) => !(this.o.outside && isFile(t) && !isCompiledExecutable(t)) && !this.programDir(path.dirname(t)));
       if (this.o.strict && program) return this.fail(ctx, line, `runs ${name}, a program in ${path.dirname(program)}, which isn't a folder programs are installed in (the system's, Homebrew's, ~/.local/bin and the like), so patch trust can't tell what it is.`);
       return this.program(path.basename(name), args, ctx, line, extra);
     }
@@ -2100,7 +2630,74 @@ class Reach {
       const bin = this.repoBin(name, this.binDirs);
       if (bin) return this.follow(bin, 'run', ctx, line);
     }
+    this.checkBarePath(name, ctx, line, externalWrap);
+    if (this.problem) return;
     this.program(name, args, ctx, line, extra);
+  }
+
+  // Expands the effective PATH candidate lists from `ctx.vars` (replacing
+  // PATH_SENTINEL with the runner's real inherited PATH) and resolves a bare
+  // program name against them (Daybreak 209).
+  private checkBarePath(called: string, ctx: Ctx, line: number, externalWrap: boolean): void {
+    const prog = programName(called);
+    const defined = this.functions.get(prog);
+    if (!externalWrap && defined !== undefined && defined <= line) return;
+    if (!externalWrap && DIRECT_SHELL_BUILTINS.has(prog)) return;
+    const strictPath = Boolean(this.o.strict || this.o.checkPath);
+    const expandValue = (v: string, sep: string): string[] =>
+      v.split(sep).flatMap((e) => (e === PATH_SENTINEL ? this.searchPath.split(path.delimiter) : [e]));
+    let candidates: string[][] | undefined;
+    if (ctx.vars.has('PATH')) {
+      const raw = ctx.vars.get('PATH');
+      if (!raw) {
+        if (strictPath) this.fail(ctx, line, `runs ${called} with an unset or unknown PATH, so patch trust can't tell which program runs.`);
+        return;
+      }
+      candidates = raw.map((v) => expandValue(v, ':'));
+    } else if (ctx.vars.has('path')) {
+      const raw = ctx.vars.get('path');
+      if (!raw) {
+        if (strictPath) this.fail(ctx, line, `runs ${called} with an unset or unknown path, so patch trust can't tell which program runs.`);
+        return;
+      }
+      candidates = raw.map((v) => expandValue(v, ' '));
+    } else {
+      candidates = [this.searchPath.split(path.delimiter)];
+    }
+    const cwd = [...ctx.dirs][0];
+    const isShadowablePrimitive =
+      INERT_PROGRAMS.has(prog) || SHELLS.includes(prog) || JS_RUNNERS.includes(prog) || WRAPPER_NAMES.has(prog) || prog === 'find' || prog === 'awk' || prog === 'gawk' || prog === 'nawk' || prog === 'mawk' || prog === 'git' || prog === 'gh' || prog === 'ssh' || prog === 'dns-sd';
+    for (const entries of candidates) {
+      const res = resolveProgramOnPath(called, entries, { home: this.home, top: this.o.top, strict: strictPath, cwd });
+      if (!res.ok) {
+        // An actual resolved executable alias (e.g. `~/.local/bin/cat -> /bin/sh`),
+        // temporary target, or world-writable target fails closed even outside
+        // strict mode (Gemini R3 #3).
+        if (strictPath || res.fatalExecutable) return this.fail(ctx, line, `runs ${called}, and PATH ${res.reason}, so patch trust can't tell which program runs.`);
+        if (res.inRepoFile) this.follow(res.inRepoFile, 'run', ctx, line);
+        continue;
+      }
+      if (res.resolved?.userOwned) {
+        const { file, real } = res.resolved;
+        this.reached.add(file);
+        this.reached.add(real);
+        this.resolvedBins.add(real);
+        if (file !== real) this.resolvedBins.add(file);
+        // Follow user-owned non-compiled script wrappers shadowing known
+        // primitives (inert commands, shells, JS runners, wrappers like
+        // env/nice/xargs, find, awk) without trying to shell-parse custom
+        // user CLIs like `tandem` (which remain hashed via resolvedBins).
+        if (isShadowablePrimitive && !isCompiledExecutable(real)) {
+          if (this.o.outside) this.noteOutside(real, 'run', ctx, line);
+          else {
+            const inner = reachOf(real, { ...this.o, folder: cwd ?? this.o.folder, top: path.dirname(real), searchPath: entries.join(path.delimiter), strict: strictPath, outside: false });
+            for (const f of inner.files) this.resolvedBins.add(f);
+            for (const b of inner.resolvedBins ?? []) this.resolvedBins.add(b);
+            if (inner.problem) return this.fail(ctx, line, `runs ${called} (${file}), which ${inner.problem}`);
+          }
+        }
+      }
+    }
   }
 
   // A `[[ ]]` for a hook or a limited thread's check. Bash evaluates a
@@ -2266,7 +2863,8 @@ class Reach {
       if (this.wraps >= 8) return this.fail(ctx, line, "runs a command through more wrappers (env, nice...) than patch trust follows.");
       this.wraps++;
       try {
-        return this.run(wrapped.words, ctx, line, extra || wrapped.extra, true);
+        const nextCtx = wrapped.vars ? { ...ctx, vars: wrapped.vars } : ctx;
+        return this.run(wrapped.words, nextCtx, line, extra || wrapped.extra, true, false, Boolean(wrapped.external));
       } finally {
         this.wraps--;
       }
@@ -2279,7 +2877,7 @@ class Reach {
         if (/^-(execdir|okdir)$/.test(a(i) ?? '')) return this.fail(ctx, line, 'runs a command from each folder find finds (-execdir), which patch trust can\'t follow.');
         if (!/^-(exec|ok)$/.test(a(i) ?? '')) continue;
         const end = args.findIndex((w, j) => j > i && /^[;+]$/.test(litOf(w) ?? ''));
-        this.run(args.slice(i + 1, end < 0 ? args.length : end), ctx, line, false);
+        this.run(args.slice(i + 1, end < 0 ? args.length : end), ctx, line, false, false, false, true);
       }
       return;
     }
@@ -2753,7 +3351,7 @@ class Reach {
 
   // The command a wrapper (env, exec, nice, xargs...) runs, or undefined
   // when `name` isn't one.
-  private unwrap(name: string, args: Word[], ctx: Ctx, line: number): { words: Word[]; extra: boolean } | undefined {
+  private unwrap(name: string, args: Word[], ctx: Ctx, line: number): { words: Word[]; extra: boolean; vars?: Map<string, string[] | undefined>; external?: boolean } | undefined {
     const val = (opts: string[], flagsOk = true) => {
       let i = 0;
       for (; i < args.length; i++) {
@@ -2770,65 +3368,94 @@ class Reach {
       return i;
     };
     switch (name) {
-      case 'exec':
-        // -c clears the environment, NoDefaultCurrentDirectoryInExePath with it.
-        if (IS_WINDOWS && args.some((w) => /^-[a-z]*c/.test(litOf(w) ?? ''))) {
-          this.fail(ctx, line, "runs `exec -c`, which on Windows lets cmd.exe run a program from the folder it's in, so patch trust doesn't follow it.");
+      case 'exec': {
+        const at = val(['-a']);
+        const opts = args.slice(0, at);
+        // -c clears the environment (losing PATH and Windows NoDefaultCurrentDirectoryInExePath).
+        if ((IS_WINDOWS || this.o.strict) && opts.some((w) => /^-[a-z]*c/.test(this.str(w, ctx) ?? ''))) {
+          this.fail(ctx, line, "runs `exec -c`, which clears the environment (including PATH), so patch trust doesn't follow it.");
           return { words: [], extra: false };
         }
-        return { words: args.slice(val(['-a'])), extra: false };
+        // -l or `-a -...` prepends `-` to argv[0], starting a login shell.
+        if (this.ownRules) {
+          for (let j = 0; j < opts.length; j++) {
+            const s = this.str(opts[j], ctx);
+            if (!s) continue;
+            if (/^-[a-z]*l/.test(s)) {
+              this.fail(ctx, line, "runs `exec -l`, which starts a login shell that reads startup files first, so patch trust can't follow what runs.");
+              return { words: [], extra: false };
+            }
+            if (s === '-a' || /^-[a-z]+a$/.test(s)) {
+              const av0 = opts[j + 1] ? this.str(opts[j + 1], ctx) : undefined;
+              if (av0 === undefined || av0.startsWith('-')) {
+                this.fail(ctx, line, "runs `exec -a` with a login-style or unknown argv0, which can read startup files first, so patch trust can't follow what runs.");
+                return { words: [], extra: false };
+              }
+            }
+          }
+        }
+        return { words: args.slice(at), extra: false, external: true };
+      }
       case 'command': {
         // -v and -V only look a name up, but only as its own options: after
         // the name they're the command's (`command sh -v x.sh`).
         const at = val([]);
-        if (args.slice(0, at).some((w) => /^-[a-zA-Z]*[vV]/.test(litOf(w) ?? ''))) return { words: [], extra: false };
+        const opts = args.slice(0, at);
+        if (opts.some((w) => /^-[a-zA-Z]*[vV]/.test(litOf(w) ?? ''))) return { words: [], extra: false };
+        if (opts.some((w) => /^-[a-zA-Z]*p/.test(litOf(w) ?? ''))) {
+          const vars = new Map(ctx.vars);
+          vars.set('PATH', ['/usr/bin:/bin']);
+          return { words: args.slice(at), extra: false, vars };
+        }
         return { words: args.slice(at), extra: false };
       }
       case 'builtin':
+        return { words: args, extra: false };
       case 'nohup':
       case 'chronic':
       case 'unbuffer':
       case 'noglob':
       case 'nocorrect':
-        return { words: args.slice(name === 'builtin' ? 0 : val([])), extra: false };
+        return { words: args.slice(val([])), extra: false, external: name === 'nohup' || name === 'chronic' || name === 'unbuffer' };
       case 'time':
         return { words: args.slice(val([])), extra: false };
       case 'nice':
-        return { words: args.slice(val(['-n'])), extra: false };
+        return { words: args.slice(val(['-n'])), extra: false, external: true };
       case 'ionice':
-        return { words: args.slice(val(['-c', '-n', '-p'])), extra: false };
+        return { words: args.slice(val(['-c', '-n', '-p'])), extra: false, external: true };
       case 'caffeinate':
-        return { words: args.slice(val(['-t', '-w'])), extra: false };
+        return { words: args.slice(val(['-t', '-w'])), extra: false, external: true };
       case 'taskpolicy':
-        return { words: args.slice(val(['-c', '-d', '-g', '-t', '-l', '-p'])), extra: false };
+        return { words: args.slice(val(['-c', '-d', '-g', '-t', '-l', '-p'])), extra: false, external: true };
       case 'stdbuf':
-        return { words: args.slice(val(['-i', '-o', '-e'])), extra: false };
+        return { words: args.slice(val(['-i', '-o', '-e'])), extra: false, external: true };
       case 'doas':
-        return { words: args.slice(val(['-u', '-C'])), extra: false };
+        return { words: args.slice(val(['-u', '-C'])), extra: false, external: true };
       case 'arch':
-        return { words: args.slice(val(['-arch', '-e'])), extra: false };
+        return { words: args.slice(val(['-arch', '-e'])), extra: false, external: true };
       case 'flock': {
         const i = val(['-w', '-E', '--timeout', '--conflict-exit-code']);
         if (args.slice(i).some((w) => /^(-c|--command)$/.test(litOf(w) ?? ''))) {
           this.fail(ctx, line, 'runs a command string through flock, which patch trust doesn\'t follow.');
           return { words: [], extra: false };
         }
-        return { words: args.slice(i + 1), extra: false };
+        return { words: args.slice(i + 1), extra: false, external: true };
       }
       case 'timeout':
       case 'gtimeout': {
         const i = val(['-s', '-k', '--signal', '--kill-after']);
-        return { words: args.slice(i + 1), extra: false };
+        return { words: args.slice(i + 1), extra: false, external: true };
       }
       case 'sudo': {
         if (args.some((w) => /^-\w*[si]\w*$|^--(shell|login)$/.test(litOf(w) ?? ''))) {
           this.fail(ctx, line, "runs a shell through sudo, which patch trust can't follow.");
           return { words: [], extra: false };
         }
-        return { words: args.slice(val(['-u', '-g', '-C', '-D', '-h', '-p', '-r', '-t', '-U', '-T'])), extra: false };
+        return { words: args.slice(val(['-u', '-g', '-C', '-D', '-h', '-p', '-r', '-t', '-U', '-T'])), extra: false, external: true };
       }
       case 'env': {
         let i = 0;
+        const envVars = new Map(ctx.vars);
         for (; i < args.length; i++) {
           const s = this.str(args[i], ctx);
           if (s === undefined) break;
@@ -2846,7 +3473,10 @@ class Reach {
                 this.fail(ctx, line, `runs \`env ${s}\`, which patch trust doesn't follow.`);
                 return { words: [], extra: false };
               }
-              if (c === 'i') this.cleared.add('*');
+              if (c === 'i') {
+                this.cleared.add('*');
+                envVars.set('PATH', undefined);
+              }
               if (c !== 'u' && c !== 'a') continue;
               stop = true;
               const rest = s.slice(j + 1);
@@ -2859,6 +3489,7 @@ class Reach {
               }
               if (v && this.unfollowableVar(v, ctx, line)) return { words: [], extra: false };
               this.cleared.add(v);
+              if (v === 'PATH' || v === 'path') envVars.set(v, undefined);
             }
             continue;
           }
@@ -2870,6 +3501,7 @@ class Reach {
             }
             if (v && this.unfollowableVar(v, ctx, line)) return { words: [], extra: false };
             this.cleared.add(v);
+            if (v === 'PATH' || v === 'path') envVars.set(v, undefined);
             i++;
             continue;
           }
@@ -2878,6 +3510,7 @@ class Reach {
           if (joined) {
             if (this.unfollowableVar(joined[1]!, ctx, line)) return { words: [], extra: false };
             this.cleared.add(joined[1]!);
+            if (joined[1] === 'PATH' || joined[1] === 'path') envVars.set(joined[1], undefined);
             continue;
           }
           // A cleared environment loses NoDefaultCurrentDirectoryInExePath.
@@ -2895,7 +3528,10 @@ class Reach {
             continue;
           }
           // -i: none of the environment (Grok's review).
-          if (s === '-i' || s === '--ignore-environment' || s === '-') this.cleared.add('*');
+          if (s === '-i' || s === '--ignore-environment' || s === '-') {
+            this.cleared.add('*');
+            envVars.set('PATH', undefined);
+          }
           if (s.startsWith('-')) continue;
           let as = this.assignment(args[i]!);
           // `env 'X=1' cmd` is an assignment too, after its quotes come off
@@ -2904,10 +3540,10 @@ class Reach {
           if (!as && quoted) as = { name: quoted[1]!, append: false, value: { parts: [{ k: 'lit', s: quoted[2]!, q: true }], line } };
           if (!as && this.quotedAssignment(args[i]!, ctx, line)) return { words: [], extra: false };
           if (!as) break;
-          this.assign(as.name, as.value, as.append, { ...ctx, vars: new Map(ctx.vars) }, line);
+          this.assign(as.name, as.value, as.append, { ...ctx, vars: envVars }, line);
           if (this.problem) return { words: [], extra: false };
         }
-        return { words: args.slice(i), extra: false };
+        return { words: args.slice(i), extra: false, vars: envVars, external: true };
       }
       case 'xargs': {
         const i = val(['-I', '-n', '-P', '-L', '-s', '-E', '-d', '-J', '-R', '-S']);
@@ -2915,10 +3551,10 @@ class Reach {
           this.fail(ctx, line, "runs xargs with arguments from a file, which patch trust doesn't follow.");
           return { words: [], extra: false };
         }
-        return { words: args.slice(i), extra: true };
+        return { words: args.slice(i), extra: true, external: true };
       }
       case 'watch':
-        return { words: args.slice(val(['-n', '--interval'])), extra: false };
+        return { words: args.slice(val(['-n', '--interval'])), extra: false, external: true };
     }
     return undefined;
   }
@@ -2932,6 +3568,10 @@ class Reach {
         return file === undefined ? this.fail(ctx, line, `runs ${name} reading what to run from its input, which patch trust can't follow.`) : this.runFile(file, ctx, line, name);
       }
       if (/^[-+][a-zA-Z]*o$/.test(s) || s === '-O' || s === '+O') {
+        const opt = args[i + 1] ? this.str(args[i + 1], ctx) : undefined;
+        if (this.ownRules && (!opt || /^(login|interactive)$/i.test(opt))) {
+          return this.fail(ctx, line, `runs ${name} with ${s} ${opt ?? '...'}, which can read startup files first, so patch trust can't follow what runs.`);
+        }
         i++;
         continue;
       }
@@ -2955,7 +3595,10 @@ class Reach {
         // the caller's (Grok's review).
         const own = `${ctx.file}\u0000-c${line}`;
         this.handed(args.slice(i + 2), [own], ctx);
-        return this.shell(code, { ...ctx, file: own, argv0: [], vars: new Map(), dirs: new Set(ctx.dirs), cond: COND_SHELLS.has(name) }, line);
+        const childVars = new Map<string, string[] | undefined>();
+        if (ctx.vars.has('PATH')) childVars.set('PATH', ctx.vars.get('PATH'));
+        if (ctx.vars.has('path')) childVars.set('path', ctx.vars.get('path'));
+        return this.shell(code, { ...ctx, file: own, argv0: [], vars: childVars, dirs: new Set(ctx.dirs), cond: COND_SHELLS.has(name) }, line);
       }
       if (/^-[a-zA-Z]*s[a-zA-Z]*$/.test(s)) return this.fail(ctx, line, `runs ${name} reading what to run from its input, which patch trust can't follow.`);
       if (s.startsWith('-') || s.startsWith('+')) continue;
@@ -3817,7 +4460,9 @@ const SAFE_JS_FLAGS = /^--(no-warnings|no-deprecation|experimental-strip-types|e
 function shebangFlagsUnsafe(shebang: string): boolean {
   const words = shebang.trim().split(/\s+/).filter(Boolean);
   let i = 0;
-  if (words[i] && path.basename(words[i]!) === 'env') {
+  let usedEnv = false;
+  if (words[i] && programName(path.basename(words[i]!)) === 'env') {
+    usedEnv = true;
     i++;
     while (words[i]?.startsWith('-')) {
       if (words[i] !== '-S' && words[i] !== '--split-string') return true;
@@ -3825,8 +4470,11 @@ function shebangFlagsUnsafe(shebang: string): boolean {
     }
   }
   if (!words[i]) return false;
-  const prog = path.basename(words[i]!);
-  if (!['node', 'nodejs', 'bun', 'tsx', 'deno', 'ts-node'].includes(prog)) return false;
+  // `#!/usr/bin/env -S PATH=... node`: env assignments in shebangs alter
+  // which executable runs or loads code (Codex R2 #2).
+  if (usedEnv && words[i]!.includes('=')) return true;
+  const prog = programName(path.basename(words[i]!));
+  if (!['node', 'nodejs', 'bun', 'tsx', 'deno', 'ts-node'].includes(prog)) return usedEnv;
   for (const w of words.slice(i + 1)) {
     if (prog === 'deno' && w === 'run') continue;
     if (!w.startsWith('-')) return true;
@@ -3932,7 +4580,7 @@ export function reachOf(file: string, opts: FollowOptions): ScriptReach {
     // A bug here mustn't let the script through: it fails closed.
     r.problem ??= `couldn't be followed (${(e as Error).message}).`;
   }
-  return { files: [...r.files], missing: [...r.missing], ...(r.problem ? { problem: r.problem } : {}), ...(r.refused ? { refused: r.refused } : {}), ...outsideOf(r), writes: r.writes(), ...(r.writeFailed ? { writeProblem: r.writeFailed } : {}) };
+  return { files: [...r.files], missing: [...r.missing], ...(r.resolvedBins.size ? { resolvedBins: [...r.resolvedBins] } : {}), ...(r.problem ? { problem: r.problem } : {}), ...(r.refused ? { refused: r.refused } : {}), ...outsideOf(r), writes: r.writes(), ...(r.writeFailed ? { writeProblem: r.writeFailed } : {}) };
 }
 
 // The same for a command a patch writes (an action's `run`, a live
@@ -3948,11 +4596,13 @@ export function reachOfCommand(command: string, label: string, opts: FollowOptio
   } catch (e) {
     r.problem ??= `couldn't be followed (${(e as Error).message}).`;
   }
-  return { files: [...r.files], missing: [...r.missing], ...(r.problem ? { problem: r.problem } : {}), ...(r.refused ? { refused: r.refused } : {}), ...outsideOf(r), writes: r.writes(), ...(r.writeFailed ? { writeProblem: r.writeFailed } : {}) };
+  return { files: [...r.files], missing: [...r.missing], ...(r.resolvedBins.size ? { resolvedBins: [...r.resolvedBins] } : {}), ...(r.problem ? { problem: r.problem } : {}), ...(r.refused ? { refused: r.refused } : {}), ...outsideOf(r), writes: r.writes(), ...(r.writeFailed ? { writeProblem: r.writeFailed } : {}) };
 }
 
-function outsideOf(r: Reach): { outside?: { file: string; dirs: string[] }[] } {
-  return r.outside.size ? { outside: [...r.outside].map(([file, dirs]) => ({ file, dirs: [...dirs] })) } : {};
+function outsideOf(r: Reach): { outside?: { file: string; dirs: string[]; searchPaths?: string[] }[] } {
+  return r.outside.size
+    ? { outside: [...r.outside].map(([file, entry]) => ({ file, dirs: [...entry.dirs], ...(entry.searchPaths.size ? { searchPaths: [...entry.searchPaths] } : {}) })) }
+    : {};
 }
 
 // Whether what a reach (or several, followOutside) writes is any of what it

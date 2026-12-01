@@ -71,7 +71,88 @@ const RATE_LIMIT = /requests? per (?:minute|hour)|tokens? per (?:minute|hour)|\b
 // strings for these, and its 402; Gemini/Google quota exhaustion for
 // individual quota or subscription tier). Not a rate limit, which passes
 // by itself in seconds and the agent retries.
-const OUT_OF_USAGE = /usage balance exhausted|out of credits|run out of credits|spending[- ]limit|usage limit reached|credit limit|insufficient (?:credits|balance)|payment required|free usage limit|individual quota reached|upgrade your subscription/i;
+const OUT_OF_USAGE = /usage balance exhausted|out of credits|run out of credits|spending[- ]limit|usage limit reached|quota limit reached|reached your (?:current )?(?:quota|usage limit)|credit limit|insufficient (?:credits|balance)|payment required|free usage limit|individual quota reached|upgrade your subscription/i;
+
+// Maximum character length of a zero-tool assistant reply that can be treated
+// as a harness-synthesized usage-limit refusal (Antigravity sends
+// "Usage Limit Reached\n\nYou have reached your current quota for this period.
+// Your limit will reset in 2 days, 17 hours." as plain assistant.text with
+// stopReason 'end_turn', 30 Nov 2026). Longer outputs are normal prose.
+export const USAGE_LIMIT_REPLY_MAX = 400;
+
+// Constrained refusal sentences allowed in a harness-synthesized usage-limit
+// reply: rejects trailing explanatory prose ("This is placeholder copy...")
+// while matching real Antigravity / ACP quota banners.
+const USAGE_LIMIT_HEADING = /^(?:usage|quota) limit reached[.!?:—-]?$/i;
+const USAGE_LIMIT_CORE =
+  /^(?:you(?:'ve| have) reached your (?:current )?(?:quota|usage limit)(?: for this (?:period|billing period|window|plan))?|your (?:current )?(?:quota|usage limit) has been reached|individual quota reached)[.!]?$/i;
+const USAGE_LIMIT_RESET =
+  /^(?:(?:your )?(?:limit|quota) will reset|resets?)\s+(?:in|at|on)\s+[^\n.!?]{1,60}[.!]?$/i;
+const USAGE_LIMIT_FOLLOWUP =
+  /^(?:please upgrade your (?:subscription|plan)(?:\s+to\s+[^\n.!?]{1,60})?|please try again (?:later|after [^\n.!?]{1,40}|once [^\n.!?]{1,40}))[.!]?$/i;
+
+// If the entire assistant reply of a zero-tool ACP turn is a short
+// harness-synthesized usage-limit refusal, returns a single-line summary of it
+// for failureFor/outOfUsage; otherwise undefined.
+export function usageLimitReply(text: string | undefined): string | undefined {
+  if (!text) return undefined;
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > USAGE_LIMIT_REPLY_MAX) return undefined;
+  // Strip optional markdown heading/bold decoration on the first line only
+  // (never quotes or code fences, so quoted examples don't match).
+  const nl = trimmed.indexOf('\n');
+  const rawFirst = nl >= 0 ? trimmed.slice(0, nl).trim() : trimmed;
+  const first = rawFirst
+    .replace(/^#{1,6}\s+/, '')
+    .replace(/^\*\*(.+)\*\*$/, '$1')
+    .replace(/^__(.+)__$/, '$1')
+    .trim();
+  const normalized = nl >= 0 ? `${first}\n${trimmed.slice(nl + 1).trim()}` : first;
+  if (RATE_LIMIT.test(normalized) && !/individual quota reached|upgrade your subscription/i.test(normalized)) return undefined;
+
+  // Split into non-empty lines, and split a single line with "Usage Limit Reached: ..."
+  // into heading + body sentences so every sentence is validated individually.
+  const rawLines = normalized.split(/\n+/).map((l) => l.trim()).filter(Boolean);
+  let hasHeading = false;
+  let bodyLines = rawLines;
+  const inlineHeading = /^(?:usage|quota) limit reached\s*[:.\-—]\s*(.+)$/i.exec(rawLines[0]!);
+  if (USAGE_LIMIT_HEADING.test(rawLines[0]!)) {
+    hasHeading = true;
+    bodyLines = rawLines.slice(1);
+  } else if (inlineHeading) {
+    hasHeading = true;
+    bodyLines = [inlineHeading[1]!.trim(), ...rawLines.slice(1)];
+  }
+
+  // Split body lines into sentences on sentence-ending punctuation followed by space.
+  const sentences = bodyLines
+    .flatMap((line) => line.split(/(?<=[.!])\s+/))
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!sentences.length) return undefined;
+
+  let hasCore = false;
+  let hasReset = false;
+  for (const s of sentences) {
+    if (USAGE_LIMIT_CORE.test(s)) {
+      hasCore = true;
+    } else if (USAGE_LIMIT_RESET.test(s)) {
+      hasReset = true;
+    } else if (USAGE_LIMIT_FOLLOWUP.test(s)) {
+      // Valid follow-up alongside a core or heading+reset refusal.
+    } else {
+      // Any unrecognised trailing/explanatory sentence rejects the whole reply.
+      return undefined;
+    }
+  }
+  // Require either a core quota-reached sentence, or a heading + reset sentence.
+  if (!hasCore && !(hasHeading && hasReset)) return undefined;
+
+  if (rawLines.length >= 2 && !/[.!?:]$/.test(rawLines[0]!)) {
+    return `${rawLines[0]}: ${rawLines.slice(1).join(' ').replace(/\s+/g, ' ')}`;
+  }
+  return rawLines.join(' ').replace(/\s+/g, ' ');
+}
 
 // Fatal errors that abort the backend agent executor or harness process
 // unexpectedly, leaving the ACP bridge hanging without answering session/prompt.
@@ -242,7 +323,7 @@ export class AcpProcess {
   }
 
   // Spawns the process and completes initialize.
-  start(): Promise<InitializeResult> {
+  start(initializeTimeoutMs?: number): Promise<InitializeResult> {
     const { opts } = this;
     this.abort = new AbortController();
     const spawn = groupSpawner(opts.registry, opts.log, (line) => this.stderr(line), opts.label);
@@ -295,13 +376,17 @@ export class AcpProcess {
         }
         finishExit();
       });
-      this.request<InitializeResult>('initialize', {
-        protocolVersion: ACP_VERSION,
-        // Nothing the agent could use to read or write through the client:
-        // it works on the files itself, and asks first (AcpSession).
-        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, ...(opts.forms ? { elicitation: { form: {} } } : {}) },
-        clientInfo: { name: 'threadbear', title: 'Threadbear', version: RUNNER_VERSION },
-      })
+      this.request<InitializeResult>(
+        'initialize',
+        {
+          protocolVersion: ACP_VERSION,
+          // Nothing the agent could use to read or write through the client:
+          // it works on the files itself, and asks first (AcpSession).
+          clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, ...(opts.forms ? { elicitation: { form: {} } } : {}) },
+          clientInfo: { name: 'threadbear', title: 'Threadbear', version: RUNNER_VERSION },
+        },
+        initializeTimeoutMs,
+      )
         .then(async (init) => {
           if (init?.protocolVersion !== ACP_VERSION) {
             throw new Error(`This agent speaks ACP version ${String(init?.protocolVersion)}, and Threadbear speaks ${ACP_VERSION}.`);

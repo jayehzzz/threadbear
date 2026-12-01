@@ -1,9 +1,10 @@
 // A model's and an effort level's names, as a thread's chips show them.
 // Split out of runner.ts (24 Nov 2026) so its parts under runner/ can use them
 // without importing runner.ts back (mikecann-lint's no-import-cycle).
-import type { Account, EffortLevel, ModelChoice, Provider } from '../protocol.ts';
+import type { Account, EffortLevel, ModelChoice, Provider, UsageWindow } from '../protocol.ts';
 import { ErrorCode, RpcError } from '../protocol.ts';
 import { stripModelSuffix } from '../accounts.ts';
+import { MIN_ROOM_PERCENT } from '../usage.ts';
 
 // Routing can stop before creating a thread so the caller can wait for
 // just the catalogs it needs, then re-evaluate the pick.
@@ -49,6 +50,20 @@ export function explicitModelKind(account: Account, model: string): 'unresolved'
 export function modelAccounts(accounts: Account[], model: string): Account[] {
   const exact = accounts.filter((a) => pickerModelRow(a, model));
   return exact.length ? exact : accounts.filter((a) => modelRow(a, model));
+}
+
+export function isExhaustedModelWindow(window: UsageWindow, now: number): boolean {
+  return window.kind === 'weekly_model' && window.remainingPercent < MIN_ROOM_PERCENT
+    && !(window.resetsAt && Date.parse(window.resetsAt) <= now);
+}
+
+// Claude reports these separate weekly quotas by family, not by picker ID.
+export function exhaustedModelWindow(account: Account, model: string, now: number): UsageWindow | undefined {
+  if (account.provider !== 'claude') return undefined;
+  const id = stripModelSuffix(modelRow(account, model)?.model ?? model).toLowerCase();
+  const family = /^(?:claude-)?(fable|opus|sonnet)(?:$|-)/.exec(id)?.[1];
+  if (!family) return undefined;
+  return account.usage?.windows.find((w) => w.title.toLowerCase() === `weekly ${family}` && isExhaustedModelWindow(w, now));
 }
 
 export function modelTitle(account: Account, model: string): string {

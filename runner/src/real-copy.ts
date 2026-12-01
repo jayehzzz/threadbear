@@ -39,7 +39,7 @@ export function neutraliseCopied(rec: ThreadRecord, work: string): ThreadRecord 
   for (const k of [
     'nativeSessionId', 'sessionUsed', 'sessionCostTotal', 'contextUsage', 'turnId',
     'stoppedMidTurn', 'restartCarryOn', 'stoppedWork', 'stoppedWorkWakes',
-    'waitingForRoom', 'limitHitTurn', 'autoCarryOn', 'waitingForNetwork', 'netCarryOn',
+    'waitingForRoom', 'limitHitTurn', 'limitHitKind', 'autoCarryOn', 'waitingForNetwork', 'netCarryOn',
     'wakeWhen', 'lateChecks', 'wakeNews', 'waitingOn', 'hibernatedForApp', 'waitingOnRuns', 'ciRuns', 'labReviewOwed', 'handoff', 'moved', 'resumeAt',
     'worktree', 'worktreePending', 'schedule', 'share', 'panelRequest', 'snoozedUntilRestart', 'untilRelease',
   ]) delete r[k];

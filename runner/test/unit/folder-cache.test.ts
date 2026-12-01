@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { FolderCache } from '../../src/folder-cache.ts';
 import { loadPatchSet, projectPanels } from '../../src/patches.ts';
 

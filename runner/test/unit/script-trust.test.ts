@@ -6,9 +6,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { findWorktreePatch, loadPatchSet } from '../../src/patches.ts';
-import { namedPaths, patchHash, PatchTrust, scanModule } from '../../src/patch-trust.ts';
+import { actionCommandProblem, namedPaths, patchHash, PatchTrust, scanModule } from '../../src/patch-trust.ts';
 import { reachOf } from '../../src/script-trust.ts';
 import { IS_WINDOWS } from '../helpers/platform.ts';
 
@@ -451,11 +451,13 @@ test("a command a live function runs with sh is hashed too, and an action's that
   assert.equal((await load(odd.folder, t2)).actions.length, 0);
 });
 
-test("an action command worked out in code that runs a file the hash didn't cover is refused", async () => {
+test("an action command worked out in code is refused before trust, and actionCommandProblem still refuses unhashed scripts", async () => {
   const { folder, file } = repo("const f = ['scripts', 'deploy.mjs'].join('/');\nexport default { actions: [{ title: 'Deploy', run: 'node ' + f }] };\n", { 'scripts/deploy.mjs': '1;\n' });
   const trust = new PatchTrust();
   trust.trustCurrent([file]);
   const set = await load(folder, trust);
-  assert.match(set.patches[0].error ?? '', /^Not run: its action "Deploy" runs scripts\/deploy\.mjs, which patch trust didn't hash/);
+  assert.match(set.patches[0].error ?? '', /^Not run: patch trust can't bind `actions\[0\]\.run`/);
   assert.equal(set.actions.length, 0);
+  // Direct check at the command-problem layer still refuses unhashed repo scripts.
+  assert.match(actionCommandProblem('node scripts/deploy.mjs', folder, []) ?? '', /^runs scripts\/deploy\.mjs, which patch trust didn't hash/);
 });

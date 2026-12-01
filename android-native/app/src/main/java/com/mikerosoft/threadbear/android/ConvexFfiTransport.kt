@@ -8,13 +8,16 @@ import dev.convex.android.MobileConvexClient
 import dev.convex.android.QuerySubscriber
 import dev.convex.android.WebSocketState
 import dev.convex.android.WebSocketStateSubscriber
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 
 /**
@@ -45,8 +48,13 @@ class ConvexFfiTransport(deploymentUrl: String) : ConvexTransport, AutoCloseable
     override suspend fun action(name: String, args: Map<String, JsonElement>): String =
         call { client.action(name, jsonArgs(args)) }
 
+    // Every Rust future is awaited on IO. UniFFI can resume its caller inside
+    // its own poll, and on Dispatchers.Main.immediate that resume polls the
+    // same future again on the main thread, which then hangs for good: the
+    // app froze (an ANR) on coming back from the background (eeharumt, 30 Nov
+    // 2026). On IO a resume always goes to another thread.
     private suspend inline fun call(crossinline body: suspend () -> String): String =
-        try { body() } catch (e: ClientException) { throw map(e) }
+        withContext(Dispatchers.IO) { try { body() } catch (e: ClientException) { throw map(e) } }
 
     override fun subscribe(name: String, args: Map<String, JsonElement>): Flow<String> = callbackFlow {
         val subscriber = object : QuerySubscriber {
@@ -62,6 +70,7 @@ class ConvexFfiTransport(deploymentUrl: String) : ConvexTransport, AutoCloseable
         }
         awaitClose { handle.cancel() }
     }.buffer(1, BufferOverflow.DROP_OLDEST) // only the newest answer matters
+        .flowOn(Dispatchers.IO)
 
     override fun close() = client.close()
 

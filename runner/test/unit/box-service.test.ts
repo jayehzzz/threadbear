@@ -492,7 +492,7 @@ test('a box asleep, starting or failed counts as reachable: listed with its stat
   const { runnerId } = await s.start('T2');
   // Never heartbeated, creating: listed for the main Mac's runner with its state.
   const listed = async () => (await call(s.ctx, sync.otherRunnersList, { key: OWNER, runnerId: 'main-mac' })).find((r: { runnerId: string }) => r.runnerId === runnerId);
-  assert.deepEqual((await listed()).box, { state: 'creating', service: s.serviceId });
+  assert.deepEqual((await listed()).box, { state: 'creating', service: s.serviceId, login: LOGIN });
   // A machine's runner has no box field.
   await s.ctx.db.insert('runners', { runnerId: 'mini', name: 'mini', version: 'v', startedAt: 'x', draining: false, threadCount: 0, lastSeenAt: Date.now() - 60 * MINUTE });
   assert.equal((await call(s.ctx, sync.otherRunnersList, { key: OWNER, runnerId: 'main-mac' })).find((r: { runnerId: string }) => r.runnerId === 'mini').box, undefined);
@@ -504,7 +504,7 @@ test('a box asleep, starting or failed counts as reachable: listed with its stat
   assert.equal(await outcome(call(s.ctx, moves.startMove, { key: OWNER, threadId: 'T9', to: runnerId })), 'conflict');
   // Archived and gone: not listed as reachable.
   await call(s.ctx, boxes.archiveBox, { key: OWNER, threadId: 'T2' });
-  assert.deepEqual((await listed()).box, { state: 'destroying', service: s.serviceId });
+  assert.deepEqual((await listed()).box, { state: 'destroying', service: s.serviceId, login: LOGIN });
 });
 
 test("the phone never picks a box's runner for a new thread, and can't name one", async () => {
@@ -672,7 +672,7 @@ test('a box fetches its login\'s new token only while it\'s valid, on its own ke
   assert.equal(s.rows('cloudTokens').find((t) => t.login === LOGIN)!.tokenState.kind, 'valid');
 });
 
-test("the owner sees each box's virtual runner, and its login when it has no token or a refused one", async () => {
+test("the owner sees each box's virtual runner and login (even when healthy), plus token warning when missing or refused", async () => {
   const s = await setup();
   const waiting = await startAs(s, 'T2', OTHER_LOGIN);
   const up = await s.start('T3');
@@ -681,7 +681,11 @@ test("the owner sees each box's virtual runner, and its login when it has no tok
   const list = async () => (await call(s.ctx, sync.otherRunnersList, { key: OWNER, runnerId: 'mainmac00001' })) as { runnerId: string; box?: Record<string, unknown> }[];
   const boxOf = async (runnerId: string) => (await list()).find((r) => r.runnerId === runnerId)!.box!;
   assert.deepEqual(await boxOf(waiting.runnerId), { state: 'needsToken', service: s.serviceId, token: 'none', login: OTHER_LOGIN });
-  assert.deepEqual(await boxOf(up.runnerId), { state: 'awake', service: s.serviceId });
+  assert.deepEqual(await boxOf(up.runnerId), { state: 'awake', service: s.serviceId, login: LOGIN });
+  // Setting a healthy cloud token for the secondary login clears `token` while keeping `login`.
+  await setFor(s, OTHER_LOGIN);
+  await s.run();
+  assert.deepEqual(await boxOf(waiting.runnerId), { state: 'starting', service: s.serviceId, login: OTHER_LOGIN });
   await call(s.ctx, boxes.tokenRefused, { key: got.boxKey, setAt: got.tokenSetAt });
   assert.deepEqual(await boxOf(up.runnerId), { state: 'awake', service: s.serviceId, token: 'dead', login: LOGIN });
 });
@@ -872,7 +876,7 @@ test('a wake past maxBoxes waits, its message pending, and wakes when another bo
   assert.ok(s.rowOf('T2').wantsWakeAt);
   assert.equal(s.rows('commands').find((c) => c._id === cmd)!.state, 'pending');
   const listed = (await call(s.ctx, sync.otherRunnersList, { key: OWNER, runnerId: 'main-mac' })).find((r: { runnerId: string }) => r.runnerId === runnerId);
-  assert.deepEqual(listed.box, { state: 'asleep', waiting: true, service: s.serviceId });
+  assert.deepEqual(listed.box, { state: 'asleep', waiting: true, service: s.serviceId, login: LOGIN });
   // T3 sleeps: T2 wakes in its place.
   await s.sleepWith('T3', got3.boxKey);
   assert.equal(s.stateOf('T2'), 'awake');
@@ -978,7 +982,7 @@ test("once an archived thread's save is deleted, what's sent to it fails saying 
   assert.equal(c.state, 'failed');
   assert.match(c.note, /can't come back/);
   assert.equal(s.fly.live().length, 0);
-  assert.deepEqual((await call(s.ctx, sync.otherRunnersList, { key: OWNER, runnerId: 'main-mac' })).find((r: { runnerId: string }) => r.runnerId === runnerId).box, { state: 'expired', service: s.serviceId });
+  assert.deepEqual((await call(s.ctx, sync.otherRunnersList, { key: OWNER, runnerId: 'main-mac' })).find((r: { runnerId: string }) => r.runnerId === runnerId).box, { state: 'expired', service: s.serviceId, login: LOGIN });
 });
 
 // 7. The reaper acted on a plan the row had moved on from, and a refused RESUMED stopped the wake.
@@ -1116,6 +1120,56 @@ test("an archived thread isn't woken for marking it seen, only for unarchiving o
   await s.send(runnerId, 'T2');
   await s.run();
   assert.equal(s.stateOf('T2'), 'starting');
+});
+
+test('archiving a thread whose box is already put away settles the archive and moves a stale inbox row to den', async () => {
+  const s = await setup();
+  const { runnerId } = await s.start('T2');
+  await s.run();
+  const got = await s.boot('T2', s.fly.live()[0]!.id);
+  await call(s.ctx, sync.upsertThreads, { key: got.boxKey, threads: [{ ...THREAD_BASICS, threadId: 'T2', runnerId, title: 't', view: 'inbox', needsYou: false }] });
+  // Archive the box directly: its mirror row moves to den too.
+  await call(s.ctx, boxes.archiveBox, { key: OWNER, threadId: 'T2' });
+  assert.equal(s.rows('threads').find((r) => r.threadId === 'T2')?.view, 'den');
+  // Even if a stale mirror row is still inbox while the box is shelved, an
+  // archive command from the phone finishes done and moves it to den without waking the box.
+  Object.assign(s.rowOf('T2'), { boxState: { kind: 'shelved', at: Date.now() }, boxStateTimers: [] });
+  s.rows('threads').find((r) => r.threadId === 'T2')!.view = 'inbox';
+  const cmdId = await call(s.ctx, relay.queueCommand, { key: OWNER, runnerId, threadId: 'T2', kind: 'update', args: { archive: true } });
+  await s.run();
+  assert.equal(s.stateOf('T2'), 'shelved', 'box is not woken');
+  assert.equal(s.rows('commands').find((c) => c._id === cmdId)?.state, 'done');
+  assert.equal(s.rows('threads').find((r) => r.threadId === 'T2')?.view, 'den');
+});
+
+test('sync:threadsOf returns permissionMode from threadIndex so lost-box recovery never drops ask or plan', async () => {
+  const s = await setup();
+  const { runnerId } = await call(s.a, boxes.startThread, { key: OWNER, serviceId: s.serviceId, threadId: 'T-plan', repo: REPO, login: LOGIN, text: 'Plan it', permissionMode: 'ask', plan: true });
+  await s.run();
+  const got = await s.boot('T-plan', s.fly.live()[0]!.id);
+  const rows = (await call(s.ctx, sync.threadsOf, { key: got.boxKey, runnerId })) as { threadId: string; permissionMode?: string }[];
+  assert.equal(rows.find((r) => r.threadId === 'T-plan')?.permissionMode, 'plan');
+});
+
+test('a deleted thread hitting the 10-minute archive save timeout transitions shelve straight into deleteNow via deletedAt', async () => {
+  const s = await setup();
+  await s.start('T-timeout');
+  await s.run();
+  const m = s.fly.live()[0]!;
+  await s.boot('T-timeout', m.id);
+  // Mark thread archived (view: den) and delete while box is awake -> transitions to archiving with deletedAt set.
+  const t = s.rows('threads').find((r) => r.threadId === 'T-timeout')!;
+  await s.ctx.db.patch(t._id, { view: 'den' });
+  await call(s.ctx, boxes.deleteThread, { key: OWNER, threadId: 'T-timeout' });
+  assert.equal(s.stateOf('T-timeout'), 'archiving');
+  assert.ok(s.rowOf('T-timeout').deletedAt !== undefined);
+  // Advance past the 10-minute SAVE_TIMEOUT: boxMachine's shelve effect sees deletedAt and schedules deleteNow.
+  const before = s.scheduled.length;
+  await s.fireTimers(Date.now() + 11 * MINUTE);
+  assert.equal(s.stateOf('T-timeout'), 'shelved');
+  const added = (s.scheduled.slice(before) as { fn: string; args: Record<string, unknown> }[]).map((x) => x.fn);
+  assert.ok(added.some((fn) => fn.endsWith('deleteNow')), `shelve scheduled deleteNow on deleted box, got ${added.join(', ')}`);
+  assert.ok(!added.some((fn) => fn.endsWith('wakeFor')), 'shelve did not schedule wakeFor on deleted box');
 });
 
 // ------------------------------------------------------------ Codex's second review of the fixes (18 Nov 2026)
@@ -1593,7 +1647,7 @@ test("a box that stops heartbeating but is still running is kept, marked unreach
   assert.equal(s.stateOf('T2'), 'awake', 'the provider has it running: kept');
   assert.equal(s.rowOf('T2').boxAttempt, 1);
   const listed = (await call(s.ctx, sync.otherRunnersList, { key: OWNER, runnerId: 'main-mac' })).find((r: { runnerId: string }) => r.runnerId === runnerId);
-  assert.deepEqual(listed.box, { state: 'awake', unreachable: true, service: s.serviceId });
+  assert.deepEqual(listed.box, { state: 'awake', unreachable: true, service: s.serviceId, login: LOGIN });
   // It's back: heartbeating clears it.
   assert.equal(await outcome(s.beat(got.boxKey, runnerId)), 'ok');
   assert.equal(s.rowOf('T2').unreachableSince, undefined);

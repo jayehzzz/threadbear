@@ -444,13 +444,15 @@ export const box = defineMachine(
         if (state.kind === 'archiving') await patch(ctx, id, awakeAdded(row, state.since));
         await provide(ctx, 'sleepBox', id);
         if (['creating', 'starting', 'waking', 'archiving'].includes(state.kind)) await freed(ctx, row);
-        await wakeIfPending(ctx as never, row.runnerId, 'shelved');
+        if (row.deletedAt !== undefined) await ctx.scheduler.runAfter(0, internal.boxService.deleteNow, { boxId: id });
+        else await wakeIfPending(ctx as never, row.runnerId, 'shelved');
         return { kind: 'shelved' as const, at: Date.now() };
       },
       shelfLost: async (ctx, { id, row, event, to }) => {
         await patch(ctx, id, { ...unkept(row), ...lostBox(row, event.attempt), ...revoked });
         if (to === 'expired') await expiredNow(ctx, row);
-        else await wakeIfPending(ctx as never, row.runnerId, 'gone');
+        else if (row.deletedAt === undefined) await wakeIfPending(ctx as never, row.runnerId, 'gone');
+        if (row.deletedAt !== undefined) await ctx.scheduler.runAfter(0, internal.boxService.deleteNow, { boxId: id });
         return { kind: to, at: Date.now() };
       },
       expireShelf: async (ctx, { id, row }) => {
@@ -515,11 +517,13 @@ export const box = defineMachine(
         const now = Date.now();
         // Archived meanwhile: on to archived, its save's days from now (or it can't come back).
         if (to === 'gone') {
-          await wakeIfPending(ctx as never, row.runnerId, 'gone');
+          if (row.deletedAt !== undefined) await ctx.scheduler.runAfter(0, internal.boxService.deleteNow, { boxId: id });
+          else await wakeIfPending(ctx as never, row.runnerId, 'gone');
           return { kind: 'gone' as const, at: now };
         }
         if (to === 'expired') {
           await expiredNow(ctx, row);
+          if (row.deletedAt !== undefined) await ctx.scheduler.runAfter(0, internal.boxService.deleteNow, { boxId: id });
           return { kind: 'expired' as const, at: now };
         }
         await wakeIfPending(ctx as never, row.runnerId, 'asleep');
@@ -542,8 +546,12 @@ export const box = defineMachine(
         // A machine destroyBox kept (it may hold work) keeps its id on the row.
         const kept = row.providerAttempt !== undefined && (row.workAttempts?.includes(row.providerAttempt) ?? false);
         await patch(ctx, id, { ...revoked, ...(kept ? {} : noBox) });
-        // An unarchive (or message) sent while it was being deleted brings it back now.
-        if (to === 'gone') await wakeIfPending(ctx as never, row.runnerId, 'gone');
+        // An unarchive (or message) sent while it was being deleted brings it back now;
+        // a deleted thread continues straight to expiry and purge.
+        if (row.deletedAt !== undefined) {
+          if (to === 'expired') await expiredNow(ctx, row);
+          await ctx.scheduler.runAfter(0, internal.boxService.deleteNow, { boxId: id });
+        } else if (to === 'gone') await wakeIfPending(ctx as never, row.runnerId, 'gone');
         else await expiredNow(ctx, row);
         return { kind: to, at: Date.now() };
       },

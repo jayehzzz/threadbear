@@ -50,7 +50,7 @@ export const handoversPart = {
   // `ready` says whether the new runner is there to hear about one (it has
   // connected); until it is, threads stay here, and recheckHandovers() looks
   // again once it does.
-  async beginDrain(this: Runner, keep: Iterable<string>, opts: { onHandedOver: (threadId: string) => void; backgroundMs?: number; agentMs?: number; checkMs?: number; cardMs?: number; ready?: () => boolean }): Promise<void> {
+  async beginDrain(this: Runner, keep: Iterable<string>, opts: { onHandedOver: (threadId: string) => void; backgroundMs?: number; agentMs?: number; checkMs?: number; cardMs?: number; ready?: () => boolean; stillDraining?: () => boolean; onAbandoned?: () => void }): Promise<void> {
     if (this.draining) throw new Error('already draining');
     const d: Drain = {
       // A thread whose worktree cleanup is running stays until it's done
@@ -66,6 +66,8 @@ export const handoversPart = {
       going: new Set(),
       gone: new Set(),
       onHandedOver: opts.onHandedOver,
+      stillDraining: opts.stillDraining,
+      onAbandoned: opts.onAbandoned,
       since: this.clock.now(),
       backgroundMs: opts.backgroundMs ?? DRAIN_BACKGROUND_MS,
       agentMs: opts.agentMs ?? DRAIN_AGENT_MS,
@@ -77,14 +79,27 @@ export const handoversPart = {
       cardMs: opts.cardMs ?? DRAIN_CARD_WAIT_MS,
     };
     this.draining = d;
+    this.store.writeGuard = () => !this.drainLost();
     // New threads start on the new runner, so a CLI started ahead of one here
     // would never be used.
     this.dropSpare('handing over');
-    // Accounts are the primary's to watch now, their limits too: a recheck
-    // here would start a CLI beside the primary's, and its reading would
-    // reach the primary's store past the primary's own ranDry rules.
+    // Accounts, PR watches, CI timers and waits are the primary's now; live
+    // patch polling stays on for kept threads (via markSummaryDirty, never
+    // writing thread.json) and stops if the drain file disappears.
     this.rescanTimer?.cancel();
     this.accountsTimer?.cancel();
+    this.snoozeTimer?.cancel();
+    this.snoozeTimer = undefined;
+    this.prWatchTimer?.cancel();
+    this.prWatchTimer = undefined;
+    this.roomTimer?.cancel();
+    this.roomTimer = undefined;
+    this.netTimer?.cancel();
+    this.netTimer = undefined;
+    for (const st of this.threads.values()) {
+      st.rt.ciTimer?.cancel();
+      st.rt.ciTimer = undefined;
+    }
     this.stopLimitRecheck();
     await Promise.all([...this.threads.values()].filter((st) => !d.keep.has(st.rec.id)).map((st) => this.letGo(st)));
     this.log.info('let go of the idle threads', { keeps: [...d.keep] });
@@ -111,7 +126,7 @@ export const handoversPart = {
     // Only the requests still open as it goes, oldest first (openCardEvents
     // over the whole log), not every one the log has had.
     const open = new Map<string, PersistedEvent>();
-    for (let from = 1; from <= last; from += chunk) {
+    for (let from = log.firstSeq; from <= last; from += chunk) {
       if (Date.now() > until) throw new RpcError(ErrorCode.busy, 'Out of time reading the thread\'s open cards.');
       for (const e of log.read(from, Math.min(last, from + chunk - 1))) {
         if (e.type === 'approval.resolved') open.delete(e.approvalId);
@@ -141,11 +156,33 @@ export const handoversPart = {
     });
   },
 
+  // True if this draining runner lost ownership (its drain file disappeared
+  // because another runner already swept it). Abandons kept threads once so
+  // nothing can overwrite thread.json or events.ndjson.
+  drainLost(this: Runner): boolean {
+    const d = this.draining;
+    if (!d) return false;
+    if (d.abandoned === true) return true;
+    if (d.stillDraining?.() === false) {
+      d.abandoned = true;
+      d.timer?.cancel();
+      d.timer = undefined;
+      d.keep.clear();
+      d.going.clear();
+      this.abandonKeptThreads();
+      this.log.error('drain file is gone while draining; abandoning kept threads without saving');
+      d.onAbandoned?.();
+      return true;
+    }
+    return false;
+  },
+
   checkHandovers(this: Runner): void {
     const d = this.draining;
     if (!d || this.stopping) return;
     d.timer?.cancel();
     d.timer = undefined;
+    if (this.drainLost()) return;
     for (const id of d.ready() ? [...d.keep] : []) {
       const st = this.threads.get(id);
       if (!st) {
@@ -162,18 +199,20 @@ export const handoversPart = {
       void this.letGo(st).then(
         () => {
           d.going.delete(id);
+          if (d.abandoned === true) return;
           d.keep.delete(id);
           this.log.info('handed a thread over', { threadId: id, left: d.keep.size });
           d.onHandedOver(id);
         },
         (e: unknown) => {
           d.going.delete(id);
+          if (d.abandoned === true) return;
           this.log.error('could not hand a thread over', { threadId: id, error: String(e) });
         },
       );
     }
-    // Background work's limit, or a card's, passes without anything else happening.
-    if (d.keep.size > d.going.size) d.timer = this.clock.setTimeout(() => this.checkHandovers(), d.checkMs);
+    // Background work's limit, a card's, or drain-file loss during a long letGo.
+    if (d.keep.size > 0) d.timer = this.clock.setTimeout(() => this.checkHandovers(), d.checkMs);
   },
 
   // A kept thread that has waited only on open cards for cardMs: the cards
@@ -250,7 +289,7 @@ export const handoversPart = {
   async letGo(this: Runner, st: ThreadState): Promise<void> {
     const { rt, rec } = st;
     const hadSession = runningSession(rt);
-    const hadCleanup = Boolean(rt.cleaning);
+    let hadCleanup = Boolean(rt.cleaning);
     rt.idleTimer?.cancel();
     rt.idleTimer = undefined;
     this.flushDeltas(st);
@@ -259,20 +298,27 @@ export const handoversPart = {
       this.releaseSession(st);
     }
     if (rt.closing) await rt.closing;
-    // An archive's worktree cleanup, started as the CLI went: its removedAt
-    // and note belong in the record saved below (THREADBEAR-16). Not for
-    // ever, as git can hang (a hook): past the limit the record goes as it
-    // is, and the adopting runner settles it (settleLostCleanups).
+    // An archive's worktree cleanup, started as the CLI went (or chained from
+    // an earlier sweep's endCleanup): its removedAt and note belong in the
+    // record saved below (THREADBEAR-16). Not for ever, as git can hang (a
+    // hook): past the limit the record goes as it is, and the adopting runner
+    // settles it (settleLostCleanups).
     if (rt.cleaning) {
+      hadCleanup = true;
       let timer: { cancel(): void } | undefined;
       const late = new Promise<void>((resolve) => (timer = this.clock.setTimeout(resolve, CLEANUP_WAIT_MS)));
-      const finished = await Promise.race([rt.cleaning.then(() => true), late.then(() => false)]);
+      let finished = true;
+      const active = () => rt.cleaning;
+      while (finished) {
+        const c = active();
+        if (!c) break;
+        finished = await Promise.race([c.then(() => true), late.then(() => false)]);
+      }
       timer?.cancel();
       if (!finished) this.log.warn('handed a thread over before its worktree cleanup finished', { threadId: rec.id });
     }
-    // Deleted while it waited: its folder has gone to trash, and saving
-    // would bring it back.
-    if (rt.deleted) return;
+    // Deleted while it waited, or drain abandoned: never write back to disk.
+    if (rt.deleted || this.drainLost()) return;
     rt.deltaTimer?.cancel();
     rt.wakeTimer?.cancel();
     this.cli(st, { kind: 'drop', forget: false });
@@ -281,6 +327,7 @@ export const handoversPart = {
     }
     rt.deleted = true;
     this.dirty.delete(rec.id);
+    this.summaryDirty.delete(rec.id);
     this.threads.delete(rec.id);
     this.draining?.gone.add(rec.id);
     this.store.forget(rec.id);
@@ -357,6 +404,7 @@ export const handoversPart = {
     this.armSnoozeTimer();
     this.armRoomTimer();
     this.armNetTimer(true);
+    this.resumeRunsWait(st);
     this.log.info('adopted a thread', { threadId, crashed: Boolean(opts.crashed), queued: rec.queue.length });
     return this.summary(st);
   },

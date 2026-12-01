@@ -7,7 +7,7 @@ import { ClaudeNormalizer, wroteFromResult, type NormalizerContext } from '../..
 import type { AdapterOutput } from '../../src/adapters/types.ts';
 import { saveBase64Image } from '../../src/media.ts';
 import { checkEvent } from '../helpers/protocol-check.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 const FIX = path.join(import.meta.dirname, '..', 'fixtures');
 

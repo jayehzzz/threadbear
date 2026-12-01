@@ -15,7 +15,7 @@ import type { AccountUsage } from '../../src/protocol.ts';
 import { RpcError } from '../../src/protocol.ts';
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 const NOW = Date.parse('2026-10-29T10:30:00.000Z');
 const H = (iso: string) => Date.parse(iso);

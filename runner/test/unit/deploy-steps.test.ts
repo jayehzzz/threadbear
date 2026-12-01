@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 // A .mjs with no types, so imported by URL (typed any) rather than by name.
 const steps = await import(pathToFileURL(path.join(import.meta.dirname, '..', '..', 'scripts', 'deploy-steps.mjs')).href);
@@ -292,6 +292,15 @@ test('stepRetryingNetwork: three drops in a row fail, naming the last log', () =
     (e: Error & { logFile: string }) => /Uploading the website failed/.test(e.message) && /fetch failed/.test(fs.readFileSync(e.logFile, 'utf8')),
   );
   assert.equal(calls.length, 3);
+});
+
+test('stepRetryingNetwork: website upload retries when static-hosting cannot reach its component', () => {
+  const { io, calls } = fakeIo([
+    { status: 1, output: 'Could not reach component "staticHosting" or "selfHosting". Deploy the Convex backend first.\n' },
+    { status: 0 },
+  ]);
+  steps.stepRetryingNetwork('Uploading the website', '/opt/node/bin/npx', ['static-hosting', 'upload'], {}, { ...io, sleep: () => {} });
+  assert.equal(calls.length, 2);
 });
 
 test('stepRetryingNetwork: any other failure fails at once, with no wait', () => {

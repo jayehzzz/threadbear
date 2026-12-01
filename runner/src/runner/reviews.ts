@@ -79,7 +79,13 @@ export const reviewsPart = {
     return {review: structuredClone(next)};
   },
 
-  respondReview(this: Runner, threadId: string, reviewId: string, revision: number, raw: ReviewDraft): { review: DesignReview; turnId?: string } {
+  // `queued`: it waits behind the running turn (or anything else holding the
+  // queue), so its user.message comes when its own turn starts. The Mac app
+  // shows it meanwhile as a typed message that queued is shown, a bubble at
+  // the end marked queued that lands when that row comes (outbox.rs). Until
+  // 1 Dec 2026 nothing showed it: the card said Picked and the thread said
+  // nothing for 40 s, a second pick made during the turn the first started.
+  respondReview(this: Runner, threadId: string, reviewId: string, revision: number, raw: ReviewDraft): { review: DesignReview; turnId?: string; queued?: { text: string; images: ImageRef[]; afterSeq: number } } {
     const st = this.mustGet(threadId);
     const review = this.mustReview(st, reviewId);
     // Its pictures kept by their contents, so a retry that names the same
@@ -88,7 +94,7 @@ export const reviewsPart = {
     // A dropped WebSocket response must not send Mike's answer twice.
     if (review.status === 'answered' && sameDraft(review.response, draft)) {
       this.kickQueue(st);
-      return {review: structuredClone(review), turnId: review.replyTurnId};
+      return this.reviewAnswered(st, review, review.replyTurnId);
     }
     this.checkAccepting();
     this.checkReviewRevision(review, revision);
@@ -101,7 +107,23 @@ export const reviewsPart = {
     this.cli(st, { kind: 'stay' });
     this.markDirty(st);
     this.kickQueue(st);
-    return {review: structuredClone(next), turnId};
+    return this.reviewAnswered(st, next, turnId);
+  },
+
+  reviewAnswered(this: Runner, st: ThreadState, review: DesignReview, turnId: string | undefined): { review: DesignReview; turnId?: string; queued?: { text: string; images: ImageRef[]; afterSeq: number } } {
+    // Only behind a turn: one held a moment on an idle thread (its folder's
+    // settings looked at first) isn't waiting for a turn to finish.
+    let waiting = turnId && st.rt.turn ? st.rec.queue.find(q => q.turnId === turnId && q.reviewId === review.id) : undefined;
+    // Its row already written (a start whose turn.started failed, which
+    // goes again reusing it): the thread shows it, so no bubble.
+    if (waiting) {
+      const log = this.store.log(st.rec.id);
+      if (log.read(1, log.lastSeq).some(e => e.type === 'user.message' && e.reviewId === review.id && e.turnId === turnId)) waiting = undefined;
+    }
+    return {
+      review: structuredClone(review), turnId,
+      ...(waiting ? {queued: {text: waiting.text, images: structuredClone(waiting.images), afterSeq: st.rec.lastSeq}} : {}),
+    };
   },
 
   // A coordinator decision accepted a message already on its way to the

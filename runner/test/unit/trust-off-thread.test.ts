@@ -11,7 +11,7 @@ import { TrustOffThread } from '../../src/trust-off-thread.ts';
 import { SCAN_SHOWN_MS, codeOfUnhashedPatch } from '../../src/unhashed-scan.ts';
 import { execFileSync } from 'node:child_process';
 import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
-import { until } from '../helpers/worktrees-harness.ts';
+import { until } from '../helpers/worktrees-git.ts';
 
 // Windows has no FIFOs in folders (its named pipes live only under \\.\pipe\),
 // so a look there can't get stuck on one: Git Bash's mkfifo makes an

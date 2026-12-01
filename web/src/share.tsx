@@ -6,6 +6,7 @@
 // this browser is signed in as Mike the page also has ShareControl, so he
 // can stop sharing it or share it again.
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { BudgetedPicture } from './budgeted-picture';
 import { useConvex, useMutation, useQuery } from 'convex/react';
 import { useLiveQuery } from './live';
 import { api } from '../../convex/_generated/api';
@@ -431,7 +432,7 @@ export function ShareControl({ token, threadId, share, onSharePage, preview }: {
               </span>
               <span className="t">{preview.title}</span>
               {preview.description ? <span className="d">{preview.description}</span> : null}
-              {preview.image ? <img src={preview.image} alt="" /> : null}
+              {preview.image ? <BudgetedPicture src={preview.image} alt="" /> : null}
             </div>
           </>
         ) : null}

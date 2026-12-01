@@ -30,8 +30,6 @@ export type ModelJob = 'classify' | 'extract' | 'summarize' | 'generate' | 'deci
 // a thread).
 export const HAIKU = 'claude-haiku-5-5';
 export const OPUS = 'claude-opus-5-5';
-// The model a thread kept from Ask starts on when there's no Claude login.
-export const ASK_CODEX_MODEL = 'gpt-6-luna';
 
 export const ROUTES: Record<ModelJob, string> = {
   classify: HAIKU,
@@ -72,7 +70,9 @@ export type PoolHost = {
   // runner knows it; undefined when there's no pool by that id.
   pool(id: string): { pool: Pool; accounts: Account[] } | undefined;
   // A login that answered that it's out of room, as a turn would.
-  ranDry(accountId: string): void;
+  ranDry(accountId: string, message?: string): void;
+  // A login that was refused as signed out / expired, as a turn would.
+  signedOut?(accountId: string, message?: string): void;
 };
 
 export type ModelsOptions = {
@@ -295,8 +295,14 @@ export class Models {
           return { ok: true, value, model: `${usedModel} on ${account.id}`, ...tokensOf(res), ...(res.notionalUsd !== undefined ? { notionalUsd: res.notionalUsd } : {}) };
         }
         if (!res.ok && res.limit) {
-          this.opts.poolHost?.ranDry(account.id);
+          this.opts.poolHost?.ranDry(account.id, res.message);
           if (this.lastLogin === account.id) this.lastLogin = undefined;
+          continue;
+        }
+        if (!res.ok && res.auth) {
+          this.opts.poolHost?.signedOut?.(account.id, res.message);
+          if (this.lastLogin === account.id) this.lastLogin = undefined;
+          lastError = { ok: false, reason: 'provider', message: res.message };
           continue;
         }
         if (!res.ok && res.timedOut) return { ok: false, reason: 'timeout', message: res.message };
@@ -316,7 +322,7 @@ export class Models {
 
   // The pool's small-job providers in the order we try them: Mike's custom
   // `models.providers` order when set, else Claude first (small jobs are
-  // written for Haiku and Opus, and quietInboxMine acts only on Opus), then
+  // written for Haiku and Opus, and Quiet inbox acts on Opus or Codex), then
   // Codex, then any other small-job providers in the pool in pool order
   // (e.g. Grok, OpenCode). Never leaves the chosen pool, so separate pools
   // (e.g. work) stay isolated.

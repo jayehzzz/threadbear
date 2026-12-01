@@ -9,7 +9,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { nullLogger } from '../../src/log.ts';
 import { ProcessRegistry, approxStartTime, helperJobs, newJobName, pidExists, processInfo, type JobControl } from '../../src/proc.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { onlyOnWindows } from '../helpers/platform.ts';
 import { PATIENCE_MS } from '../helpers/patience.ts';
 
@@ -254,9 +254,12 @@ test("the helper is told the latest start the CLI can have, and an answer after 
   };
   const cli = sleeper();
   try {
+    // Read either side of add: its PowerShell probe can take seconds on a busy CI box.
+    const filetime = (ms: number) => (BigInt(ms) + 11_644_473_600_000n) * 10_000n;
+    const before = filetime(Date.now());
     reg.add(cli.pid!, 'claude', 'th1');
-    const now = (BigInt(Date.now()) + 11_644_473_600_000n) * 10_000n;
-    assert.ok(/^\d+$/.test(seen[0]!) && BigInt(seen[0]!) >= now - 10_000_000n && BigInt(seen[0]!) <= now + 10_000_000n, 'about now, as a FILETIME');
+    const after = filetime(Date.now());
+    assert.ok(/^\d+$/.test(seen[0]!) && BigInt(seen[0]!) >= before && BigInt(seen[0]!) <= after + 10_000_000n, 'about now, as a FILETIME');
     await until(() => calls.length > 0);
     assert.match(calls[0] ?? '', /^forget /);
     reg.remove(cli.pid!);
@@ -519,7 +522,7 @@ test("a thread's CLI whose first try at a job fails gets one on the second, and 
     assert.equal(asked, 2);
     assert.ok(!calls.some((c) => c.startsWith('kill')), 'not stopped');
     // The first try may have taken the CLI before it failed: its job is still the thread's.
-    assert.equal(reg.threadOfJob(names[0]!), 'th1');
+    assert.equal(await reg.threadOfJob(names[0]!), 'th1');
   } finally {
     reg.remove(cli.pid!);
     cli.kill();

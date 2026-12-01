@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { markGood, pointCurrentAt, readState, releaseHome, runnerVersion, staleRelease, statePath, takeRollbackNotice, type RunnerState } from '../../src/release.ts';
 import { restartPath, threadBinDir } from '../../src/restart.ts';
 import { execFileSync } from 'node:child_process';
@@ -105,7 +105,9 @@ function startRunner(entry: string, home: string, extra: Record<string, string> 
 
 async function connect(home: string, port: number) {
   const token = fs.readFileSync(path.join(home, 'secrets', 'runner-token'), 'utf8').trim();
-  const c = await RunnerClient.connect(`ws://127.0.0.1:${port}/rpc`, token);
+  // The runner under test runs at background priority with the rest of the
+  // check, and can take longer than the usual 5 s to prove itself.
+  const c = await RunnerClient.connect(`ws://127.0.0.1:${port}/rpc`, token, { authTimeoutMs: PATIENCE_MS });
   const notices: string[] = [];
   c.onNotification((m, p) => m === 'runner.notice' && notices.push(p.message));
   const hello = await c.call('hello', { client: 'test', version: '1' });

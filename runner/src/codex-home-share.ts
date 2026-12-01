@@ -57,20 +57,54 @@ export function sameHome(a: string, b: string): boolean {
   return realOr(a) === realOr(b);
 }
 
+// Windows needs 'junction' for directory links so unprivileged accounts
+// without Developer Mode can still share ~/.codex/skills/.
+export function symlinkTypeFor(target: string, platform: NodeJS.Platform = process.platform): fs.symlink.Type | undefined {
+  if (platform !== 'win32') return undefined;
+  try {
+    return fs.statSync(target).isDirectory() ? 'junction' : 'file';
+  } catch {
+    return undefined;
+  }
+}
+
+function stripWinPrefix(s: string): string {
+  if (s.startsWith('\\\\?\\UNC\\') || s.startsWith('\\??\\UNC\\')) return `\\\\${s.slice(8)}`;
+  if (s.startsWith('\\\\?\\') || s.startsWith('\\??\\')) return s.slice(4);
+  return s;
+}
+
+function canonicalLinkPath(value: string, base: string | undefined, p: typeof path): string {
+  const win = p === path.win32;
+  const clean = win ? stripWinPrefix(value) : value;
+  const resolved = base === undefined ? p.resolve(clean) : p.resolve(base, clean);
+  return win ? resolved.toLowerCase() : resolved;
+}
+
+// Normalizes link targets before comparing: on Windows, fs.readlinkSync on a
+// directory junction can carry a \\?\ or \??\ prefix and a trailing backslash.
+export function sameLinkTarget(linkPath: string, got: string, want: string, p: typeof path = path): boolean {
+  return canonicalLinkPath(got, p.dirname(linkPath), p) === canonicalLinkPath(want, undefined, p);
+}
+
+export function linkTargetInside(linkPath: string, got: string, dir: string, p: typeof path = path): boolean {
+  return canonicalLinkPath(got, p.dirname(linkPath), p).startsWith(canonicalLinkPath(dir, undefined, p) + p.sep);
+}
+
 // Points `link` at `target`, never over a real file someone made. A link
 // that leads nowhere (its target moved) is repointed.
 function linkTo(target: string, link: string, report: ShareReport): void {
   if (!exists(target)) {
     // Gone from the main home: so is the login's link to it, rather than
     // left leading nowhere (memory-sync.ts would keep it for good).
-    if (isLink(link) && fs.readlinkSync(link) === target) {
+    if (isLink(link) && sameLinkTarget(link, fs.readlinkSync(link), target)) {
       fs.unlinkSync(link);
       report.changes.push(`removed ${link} (${target} is gone)`);
     }
     return;
   }
   if (isLink(link)) {
-    if (fs.readlinkSync(link) === target) return;
+    if (sameLinkTarget(link, fs.readlinkSync(link), target)) return;
     if (exists(link)) {
       report.skipped.push(`${link} points somewhere else`);
       return;
@@ -81,7 +115,7 @@ function linkTo(target: string, link: string, report: ShareReport): void {
     return;
   }
   try {
-    fs.symlinkSync(target, link);
+    fs.symlinkSync(target, link, symlinkTypeFor(target));
     report.changes.push(`linked ${link} -> ${target}`);
   } catch (e) {
     // Windows without the right to make links, say.
@@ -107,7 +141,7 @@ function shareConfig(mainDir: string, loginDir: string, report: ShareReport, sta
   // The main home keeping its tokens in the Keychain would send the login
   // there too, away from its own auth.json.
   if (store !== 'file') {
-    if (isLink(link) && fs.readlinkSync(link) === target) {
+    if (isLink(link) && sameLinkTarget(link, fs.readlinkSync(link), target)) {
       fs.unlinkSync(link);
       report.changes.push(`removed ${link}: ${target} now keeps its sign-in in the ${store} store`);
       return;
@@ -191,7 +225,7 @@ function shareSkills(mainDir: string, loginDir: string, report: ShareReport): vo
   for (const name of names.sort()) if (!name.startsWith('.')) linkTo(path.join(from, name), path.join(to, name), report);
   for (const name of fs.readdirSync(to)) {
     const p = path.join(to, name);
-    if (isLink(p) && !exists(p) && fs.readlinkSync(p).startsWith(from + path.sep)) {
+    if (isLink(p) && !exists(p) && linkTargetInside(p, fs.readlinkSync(p), from)) {
       fs.unlinkSync(p);
       report.changes.push(`removed ${p} (its skill was deleted)`);
     }

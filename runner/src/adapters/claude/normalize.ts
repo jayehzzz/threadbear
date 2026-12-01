@@ -496,7 +496,7 @@ export class ClaudeNormalizer {
   private rateLimit(msg: AnyMsg, out: AdapterOutput[]): void {
     const reading = rateLimitReading(msg.rate_limit_info);
     if (!reading) return;
-    if (reading.blocked) this.limitRejected = true;
+    if (msg.rate_limit_info.status === 'rejected') this.limitRejected = true;
     out.push({ kind: 'limits', ...reading });
   }
 
@@ -572,7 +572,7 @@ export const AUTH_TEXT = /failed to authenticate|oauth (session|token) (has )?ex
 // (a 500, overloaded) isn't one: those are real answers, not a lost line.
 export const NETWORK_TEXT = /^API Error: (Can't reach the API server|No internet route|Connection dropped|Connection refused|Unable to connect to API|Connection error|Request timed out)/i;
 
-export const USAGE_LIMIT_TEXT = /hit your (usage )?limit|usage limit reached|rate_limit_error/i;
+export const USAGE_LIMIT_TEXT = /hit your (?:usage |5[- ]hour )?limit|usage limit reached|rate_limit_error/i;
 
 // Claude's single-window rateLimitType names, as protocol windows.
 const RATE_LIMIT_WINDOWS: Record<string, { kind: UsageWindow['kind']; title: string }> = {
@@ -600,7 +600,7 @@ function usageWindow(type: string, utilization: unknown, resetsAt: unknown): Usa
 // unifiedWindows (five_hour, seven_day and, for logins that have it,
 // seven_day_overage_included) though sdk.d.ts doesn't list
 // it; without it, the documented single rateLimitType and utilization.
-export function rateLimitReading(info: AnyMsg | undefined): { windows: UsageWindow[]; blocked: boolean } | undefined {
+export function rateLimitReading(info: AnyMsg | undefined): { windows: UsageWindow[]; blocked?: boolean } | undefined {
   if (!info || typeof info !== 'object') return undefined;
   const windows: UsageWindow[] = [];
   const unified = info.unifiedWindows;
@@ -615,6 +615,16 @@ export function rateLimitReading(info: AnyMsg | undefined): { windows: UsageWind
     if (win) windows.push(win);
   }
   const blocked = info.status === 'rejected';
+  const rejected = typeof info.rateLimitType === 'string' ? RATE_LIMIT_WINDOWS[info.rateLimitType] : undefined;
+  if (blocked && rejected?.kind === 'weekly_model') {
+    const at = windows.findIndex((w) => w.title === rejected.title);
+    const window = { ...usageWindow(info.rateLimitType, 1, info.resetsAt), ...windows[at], ...rejected, remainingPercent: 0 };
+    // Preserve the rejection for this turn via limitRejected, but don't
+    // publish it as blocking every model on the login.
+    if (at === -1) windows.push(window);
+    else windows[at] = window;
+    return { windows };
+  }
   if (!windows.length && typeof info.status !== 'string') return undefined;
   return { windows, blocked };
 }

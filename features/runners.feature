@@ -53,10 +53,10 @@ Feature: The Runners panel
     When I press "Make a year-long token for alex@example.com on mac-mini" in the Runners panel
     Then the Runners panel shows "  Approve it in your browser, press Copy code on the page it ends on, then Paste code." under "mac-mini"
     And the app opened the claude.ai page for that token
-    When I copy "abc123#SomeoneElsesState0000"
+    When I copy "abcdefgh123#SomeoneElsesState0000"
     And I press "Send the code you copied from the page to that runner" in the Runners panel
     Then the Runners panel shows "  That isn't the code from this page." under "mac-mini"
-    When I copy "abc123#MockState0123456789abcdef"
+    When I copy "abcdefgh123#MockState0123456789abcdef"
     And I press "Send the code you copied from the page to that runner" in the Runners panel
     Then the Runners panel shows "  Year-long token made." under "mac-mini"
 

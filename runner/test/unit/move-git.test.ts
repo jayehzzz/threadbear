@@ -201,3 +201,82 @@ test("the thread's folder is found inside the repo when one of the paths is spel
   assert.ok(again.ok, !again.ok ? again.reason : '');
   if (again.ok) assert.equal(again.meta.subdir, 'app');
 });
+
+test('empty-tree DAG fanout is bounded before checkout even when it emits no files', async () => {
+  const { root, s, t } = repos();
+  const inputGit = (input: string, ...args: string[]) => execFileSync('git', ['-C', s, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { input, encoding: 'utf8' }).trim();
+  let tree = inputGit('', 'mktree');
+  for (let depth = 0; depth < 5; depth++) {
+    tree = inputGit(Array.from({ length: 100 }, (_, i) => `040000 tree ${tree}\td${i}\n`).join(''), 'mktree');
+  }
+  const head = inputGit('bounded move\n', 'commit-tree', tree);
+  git(s, 'update-ref', 'refs/threadbear/move/head', head);
+  const bundle = path.join(root, 'dag.bundle');
+  git(s, 'bundle', 'create', bundle, 'refs/threadbear/move/head');
+  const before = git(t, 'rev-parse', 'HEAD');
+  const result = await unpackGit(t, { branch: 'main', head, subdir: '' }, bundle);
+  assert.equal(result.ok, false);
+  assert.equal(git(t, 'rev-parse', 'HEAD'), before);
+  assert.equal(fs.existsSync(path.join(t, 'd0')), false);
+});
+
+test('raw Git byte names are refused before they can borrow a decoded baseline path', async () => {
+  const { root, s, t } = repos();
+  try {
+    write(s, '\uFFFD\uFFFD\uFFFD.bin', 'existing content\n');
+    git(s, 'add', '-A');
+    git(s, 'commit', '-qm', 'trusted baseline');
+    git(s, 'push', '-q', 'origin', 'main');
+    git(t, 'fetch', '-q', 'origin');
+    git(t, 'reset', '-q', '--hard', 'origin/main');
+    const before = git(t, 'rev-parse', 'HEAD');
+    const blob = git(s, 'rev-parse', 'HEAD:\uFFFD\uFFFD\uFFFD.bin');
+    const rawTree = Buffer.concat([Buffer.from(`100644 blob ${blob}\t`), Buffer.from([0x80, 0x81, 0x82]), Buffer.from('.bin\0')]);
+    const tree = execFileSync('git', ['-C', s, 'mktree', '-z'], { input: rawTree, encoding: 'utf8' }).trim();
+    const tip = git(s, 'commit-tree', tree, '-p', before, '-m', 'raw names');
+    git(s, 'update-ref', 'refs/threadbear/move/head', tip);
+    const bundle = path.join(root, 'raw.bundle');
+    git(s, 'bundle', 'create', bundle, 'refs/threadbear/move/head', `^${before}`);
+    const result = await unpackGit(t, { head: tip, branch: 'main', subdir: '', base: tip }, bundle);
+    assert.equal(result.ok, false);
+    assert.match(!result.ok ? result.reason : '', /budget.*encoded data|budget.*encoding|budget.*UTF-8/i);
+    assert.equal(git(t, 'rev-parse', 'HEAD'), before);
+    assert.equal(fs.readFileSync(path.join(t, '\uFFFD\uFFFD\uFFFD.bin'), 'utf8'), 'existing content\n');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+
+test('Git object format mismatches are refused before importing bundle objects', async () => {
+  const { root, s, t } = repos();
+  try {
+    write(s, 'incoming.txt', 'new content\n'); git(s, 'add', '-A'); git(s, 'commit', '-qm', 'incoming');
+    const tip = git(s, 'rev-parse', 'HEAD');
+    git(s, 'update-ref', 'refs/threadbear/move/head', tip);
+    const bundle = path.join(root, 'format.bundle');
+    git(s, 'bundle', 'create', bundle, 'refs/threadbear/move/head');
+    const before = git(t, 'rev-parse', 'HEAD');
+    for (const ids of [{ head: 'a'.repeat(64) }, { head: tip, wip: 'b'.repeat(64) }]) {
+      const result = await unpackGit(t, { branch: 'main', subdir: '', ...ids }, bundle);
+      assert.equal(result.ok, false);
+      assert.match(!result.ok ? result.reason : '', /destination object format/);
+      assert.equal(git(t, 'rev-parse', 'HEAD'), before);
+      assert.throws(() => git(t, 'cat-file', '-e', tip), 'incoming commit was not imported');
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+
+test('SHA256 destinations accept matching version3 Git bundles', async () => {
+  const root = tmp(); const source = path.join(root, 'source'); const destination = path.join(root, 'destination');
+  try {
+    for (const dir of [source, destination]) { fs.mkdirSync(dir); git(dir, 'init', '-q', '--object-format=sha256'); }
+    write(source, 'content.txt', 'matching format\n'); git(source, 'add', '-A'); git(source, 'commit', '-qm', 'content');
+    const bundle = path.join(root, 'sha256.bundle');
+    const packed = await packGit(source, source, bundle);
+    assert.ok(packed.ok, !packed.ok ? packed.reason : '');
+    if (!packed.ok) return;
+    assert.equal(packed.meta.head.length, 64);
+    assert.deepEqual(await unpackGit(destination, packed.meta, packed.bundle), { ok: true });
+    assert.equal(fs.readFileSync(path.join(destination, 'content.txt'), 'utf8'), 'matching format\n');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

@@ -13,6 +13,7 @@
 //
 // The claim and finish mutations are passed in, so this has nothing of
 // Convex's own and a test can play a route with the in-memory backend.
+import { hasImageSignature, imageBudget } from '../runner/src/image-budget.ts';
 
 /** What a claim mutation answers: the claim to finish with, or why not. */
 export type Claimed = { claim: string } | false | 'later';
@@ -50,11 +51,20 @@ export async function takeUpload(ctx: UploadCtx, request: Request, route: Upload
   if (claimed === 'later') return refuse(429, LATER);
   if (!claimed) return refuse(403, 'bad or used upload ticket');
   const { claim } = claimed;
-  const body = await readCapped(request, route.maxBytes);
+  let body = await readCapped(request, route.maxBytes);
   if (typeof body === 'string') {
     // Spent and closed, nothing stored. Too big counts as past the cap.
     await ctx.runMutation(route.finish, { ticket, claim, bytes: body === 'tooBig' ? route.maxBytes + 1 : 0 });
     return body === 'tooBig' ? refuse(413, 'too big') : refuse(400, 'the upload broke off');
+  }
+  const bytes = new Uint8Array(await body.arrayBuffer());
+  if (body.type.startsWith('image/') || hasImageSignature(bytes)) {
+    const image = imageBudget(bytes);
+    if (!image) {
+      await ctx.runMutation(route.finish, { ticket, claim, bytes: body.size });
+      return refuse(415, 'The picture exceeds the decode budget or has invalid image metadata');
+    }
+    body = new Blob([bytes], { type: image.mediaType });
   }
   const storageId = await ctx.storage.store(body);
   let done: Finished = false;
@@ -88,7 +98,7 @@ export function storedType(said: string | null): string {
  * "broken" if it fails partway. Never holds more than `max` (plus the chunk
  * that went over) in memory.
  */
-export async function readCapped(request: Request, max: number): Promise<Blob | 'tooBig' | 'broken'> {
+export async function readCapped(request: Pick<Request, 'headers' | 'body'>, max: number): Promise<Blob | 'tooBig' | 'broken'> {
   const type = storedType(request.headers.get('content-type'));
   if (!request.body) return new Blob([], { type });
   const reader = request.body.getReader();

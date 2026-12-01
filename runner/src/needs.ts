@@ -171,6 +171,36 @@ export function heldNudged(events: PersistedEvent[]): boolean {
   return nudgedSince(events, HELD_NUDGE);
 }
 
+// What end_turn says, once a turn, to a call that would put the thread away
+// (snooze, archive, waitFor, waitForRuns) while background work of its own
+// still runs: a put-away thread's CLI goes as the turn ends, and its work
+// with it (runner/clis.ts, scheduleIdle). On 1 Dec 2026 a thread started
+// three sub-agents on Threadbear fixes and ended with snooze "6h": all three
+// were killed a minute in, and nothing landed. Mike putting a thread away
+// stops its work on purpose, so a repeat of the same call is taken.
+export const AWAY_NUDGE = 'Not ended: putting this thread away would stop your background work still running';
+export function awayNudge(how: string[], work: string[]): string {
+  const which = work.length ? ` (${work.slice(0, 3).map((j) => `"${cutSafely(j, 80)}"`).join(', ')}${work.length > 3 ? ` and ${work.length - 3} more` : ''})` : '';
+  const said = how.join(' and ');
+  return `${AWAY_NUDGE}${which}: with ${said} this CLI goes as the turn ends, and the work goes with it. Leave ${said} out: you get a turn when the work ends, or use schedule_message to check back later. If stopping it is really what you want, call end_turn again the same way: this note comes once a turn.`;
+}
+export function awayNudged(events: PersistedEvent[]): boolean {
+  return nudgedSince(events, AWAY_NUDGE);
+}
+// A first end_turn refused so stands as the turn's card without what would
+// put the thread away (reply-phase.ts): the agent was told to leave it out
+// and may simply stop, and the Stop hook doesn't send it back while that
+// work runs (Gemini's review).
+export function endTurnRefusedAway(result: { ok: boolean; text: string }): boolean {
+  return !result.ok && isNudgeText(result.text, AWAY_NUDGE);
+}
+export function withoutAway(input: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  if (!input) return input;
+  const rest = { ...input };
+  for (const k of ['archive', 'snooze', 'waitFor', 'waitForRuns']) delete rest[k];
+  return rest;
+}
+
 // Words worth matching on: lower case, three letters or more, so "a", "an"
 // and "to" don't tie a bullet to the wrong button.
 function matchWords(s: string): Set<string> {
@@ -1558,9 +1588,16 @@ export class WakeRead {
 // A sub-agent's end_turn mustn't use the refusal up, so only a call that
 // has reached the thread's events is checked (threadbear-mcp.ts).
 export const UNREAD_MESSAGE = 'Not ended: the user sent a message while you were writing this call, and you have not read it yet.';
-export function unreadMessageRefusal(): string {
+export const UNREAD_MESSAGE_NEXT_PROMPT = `${UNREAD_MESSAGE} This CLI cannot add it to the prompt already running, and it does not come with this result.`;
+export type UnreadRefusal = 'withResult' | 'nextPrompt';
+export function unreadMessageRefusal(kind: UnreadRefusal = 'withResult'): string {
   // Not "answer it": with one reply the answer comes after end_turn, and
   // one written before it is hidden with the work (from Codex's review).
+  // ACP sessions cannot attach a queued message to a prompt already running,
+  // so telling them it comes with this result would loop on end_turn.
+  if (kind === 'nextPrompt') {
+    return `${UNREAD_MESSAGE_NEXT_PROMPT} Do not call end_turn again in this response. Finish this response with no text and without end_turn; the message will be your next input. Read it and do any work it asks for, then call end_turn as you normally would, for the turn as a whole.`;
+  }
   return `${UNREAD_MESSAGE} It comes with this result. Read it and do any work it asks for, then call end_turn again as you normally would, for the turn as a whole.`;
 }
 
@@ -1568,6 +1605,13 @@ export function unreadMessageRefusal(): string {
 // so the runner doesn't keep it for a turn that ends with no other (runner.ts).
 export function endTurnRefusedUnread(result: { text: string }): boolean {
   return result.text.startsWith(UNREAD_MESSAGE);
+}
+
+// The ACP nextPrompt variant: the model must finish this prompt without
+// replying so the queued user message runs next; any closing yield text it
+// emits anyway is dropped (reply-phase.ts, yielding).
+export function endTurnRefusedUnreadNextPrompt(result: { text: string }): boolean {
+  return result.text.startsWith(UNREAD_MESSAGE_NEXT_PROMPT);
 }
 
 export function endedThisTurn(events: PersistedEvent[], serverName = 'threadbear'): boolean {
@@ -1581,6 +1625,23 @@ export function endedThisTurn(events: PersistedEvent[], serverName = 'threadbear
 export const END_TURN_NUDGE =
   'This turn ended without end_turn, so Threadbear has no summary or card for it. ' +
   'Call end_turn now (load it with ToolSearch first if you need to), with the summary, needs, and any asks or next follow-ups from what you just wrote. ' +
+  "Your message above is the reply: don't write it again, and write nothing after end_turn.";
+
+// The same, for an agent CLI on ACP (Gemini, OpenCode, Cursor, Grok), which
+// has no Stop hook: the adapter sends it as one more prompt in the turn
+// (acp/adapter.ts, runTurn). Those agents see the tool as the threadbear
+// server's end_turn, and have no ToolSearch.
+export const ACP_END_TURN_NUDGE =
+  'This turn ended without end_turn, so Threadbear has no summary or card for it. ' +
+  "Call the threadbear server's end_turn tool now, with the summary, needs, completion, and any asks or next follow-ups from what you just wrote. " +
+  "Your message above is the reply: don't write it again, and write nothing after end_turn.";
+
+// The same for Codex, which has no Stop hook either: the session sends it
+// as one more Codex turn (codex/adapter.ts, nudge). Codex sees the tool as
+// threadbear's end_turn.
+export const CODEX_END_TURN_NUDGE =
+  'This turn ended without end_turn, so Threadbear has no summary or card for it. ' +
+  "Call threadbear's end_turn tool now, with the summary, needs, completion, and any asks or next follow-ups from what you just wrote. " +
   "Your message above is the reply: don't write it again, and write nothing after end_turn.";
 
 export const ALREADY_ENDED = 'Already ended: this turn has had its end_turn, and the user has its summary and asks. Stop here, with no more text.';

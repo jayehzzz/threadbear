@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { onlyOnWindows, skipOnWindows } from '../helpers/platform.ts';
 import { realPathSync } from '../../src/platform.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 // These fake a Mac's disk as a set of POSIX path strings (/Users/m5-mike/...),
 // which path.resolve turns into drive-letter paths on Windows, where the same

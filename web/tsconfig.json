@@ -25,7 +25,8 @@
   },
   "include": [
     "src",
-    "vite.config.ts"
+    "vite.config.ts",
+    "vite.canvas.config.ts"
   ],
   "exclude": [
     "src/**/*.test.ts"

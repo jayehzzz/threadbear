@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Account } from '../../src/protocol.ts';
 import { pickTestLogin, testLogin } from '../../src/test-login.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { ACCESS_OFF_HOLD_MS, REFUSALS_FILE } from '../../src/sign-in-state.ts';
 
 const claude = (id: string, more: Partial<Account> = {}): Account => ({ id, provider: 'claude', title: id, configDir: `/tmp/${id}`, ...more });

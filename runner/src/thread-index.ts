@@ -11,9 +11,10 @@
 // re-runs every watching query.
 import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
+import type { ThreadMoving } from './moves.ts';
 import type { ThreadSummary } from './protocol.ts';
 import type { Notification } from './runner.ts';
-import { digest } from './sync-cache.ts';
+import { digest, formatDigest, keepUsedSchemas, parseDigest, projectByShape, schemaId, stableStringify, type DeepShape, type FieldShape } from './sync-cache.ts';
 import { forbiddenText } from './backend-errors.ts';
 import type { Post, Subscribe } from './sync.ts';
 import { isThreadIdShape } from './thread-id.ts';
@@ -54,9 +55,10 @@ export type IndexRow = {
 // `unsure`: the provider made more than one machine for its box and which
 // holds the thread's work isn't known yet; each message tries the next.
 // `unreachable`: no heartbeat for 5 minutes, but the provider still has it.
-// `service` (API 94): its virtual runner's id. `token`, with `login`: its
-// login has no cloud token ('none') or a refused one ('dead'), so the
-// thread shows the token card.
+// `service` (API 94): its virtual runner's id. `login`: the Claude login its
+// cloud token is for (even when healthy, so Relay.logins resolves that Mac
+// login and its models). `token`: its login has no cloud token ('none') or a
+// refused one ('dead'), so the thread shows the token card.
 export type BoxView = { state: string; waiting?: true; unreachable?: true; unsure?: true; service?: string; token?: 'none' | 'dead'; login?: string };
 export type RemoteRunner = { id: string; name: string; icon?: string; online: boolean; lastSeenAt: string; followProblem?: string; box?: BoxView };
 // A virtual runner, for Runs on's entries after the machines (API 94, the
@@ -64,7 +66,7 @@ export type RemoteRunner = { id: string; name: string; icon?: string; online: bo
 export type VirtualRunner = { id: string; name: string; provider: string };
 // `moving`: set by the main Mac's runner for a move it knows of (main.ts
 // remoteMoving), never by the backend's rows.
-export type RemoteThread = IndexRow & { runnerId: string; moving?: import('./moves.ts').ThreadMoving };
+export type RemoteThread = IndexRow & { runnerId: string; moving?: ThreadMoving };
 // `order`: Mike's runner order (backend API 58), every runner's id, this
 // one's too, for the app's Settings > Runners. Left out before it's heard.
 export type RemoteThreads = { runners: RemoteRunner[]; threads: RemoteThread[]; order?: string[]; ready?: boolean; services?: VirtualRunner[] };
@@ -75,14 +77,15 @@ type RawRunner = { runnerId: string; name: string; icon?: string; lastSeenAt: nu
 function boxView(b: NonNullable<RawRunner['box']>): BoxView {
   const short = (x: unknown) => (typeof x === 'string' && x.length > 0 && x.length <= 200 ? x : undefined);
   const token = b.token === 'none' || b.token === 'dead' ? b.token : undefined;
-  const login = token ? short(b.login) : undefined;
+  const login = short(b.login);
   return {
     state: typeof b.state === 'string' ? b.state : 'expired',
     ...(b.waiting === true ? { waiting: true as const } : {}),
     ...(b.unreachable === true ? { unreachable: true as const } : {}),
     ...(b.unsure === true ? { unsure: true as const } : {}),
     ...(short(b.service) ? { service: short(b.service)! } : {}),
-    ...(token && login ? { token, login } : {}),
+    ...(login ? { login } : {}),
+    ...(token && login ? { token } : {}),
   };
 }
 type SinceRow = RemoteThread & { updatedMs?: number; deleted?: boolean };
@@ -146,10 +149,74 @@ export function toIndexRow(t: ThreadSummary, withStartedBy = true, withStars = t
   return row;
 }
 
-// The part of a row that decides whether it's written.
-function writeKey(r: IndexRow): string {
+// Every top-level and nested sidebar field hashed by writeKey (excluding
+// preview and lastActivityAt), enforced by TypeScript so adding a field
+// anywhere in IndexRow requires declaring it here.
+export const INDEX_ROW_SHAPE = {
+  threadId: 1,
+  title: 1,
+  cwd: 1,
+  accountId: 1,
+  poolId: 1,
+  provider: 1,
+  model: 1,
+  status: 1,
+  needsYou: 1,
+  unread: 1,
+  createdAt: 1,
+  snoozedUntil: 1,
+  archivedAt: 1,
+  starredAt: 1,
+  coordinatorProjectId: 1,
+  startedBy: { kind: 1, label: 1, icon: 1, threadTitle: 1, why: 1 },
+  asked: 1,
+  keywords: 1,
+  permissionMode: 1,
+  waitState: 1,
+} as const satisfies DeepShape<Omit<IndexRow, 'preview' | 'lastActivityAt'>>;
+
+type IndexTakes = {
+  startedBy: boolean;
+  stars: boolean;
+  asked: boolean;
+  keywords: boolean;
+  mode: boolean;
+  waitState: boolean;
+  pool: boolean;
+  coordinator: boolean;
+};
+
+const indexSchemaMemo = new Map<string, { sid: string; shape: FieldShape }>();
+
+function indexSchemaFor(takes: IndexTakes): { sid: string; shape: FieldShape } {
+  const key = `${+takes.startedBy}${+takes.stars}${+takes.asked}${+takes.keywords}${+takes.mode}${+takes.waitState}${+takes.pool}${+takes.coordinator}`;
+  const cached = indexSchemaMemo.get(key);
+  if (cached) return cached;
+  const s: Record<string, FieldShape> = { ...INDEX_ROW_SHAPE };
+  if (!takes.startedBy) delete s.startedBy;
+  if (!takes.stars) delete s.starredAt;
+  if (!takes.asked) delete s.asked;
+  if (!takes.keywords) delete s.keywords;
+  if (!takes.mode) delete s.permissionMode;
+  if (!takes.waitState) delete s.waitState;
+  if (!takes.pool) delete s.poolId;
+  if (!takes.coordinator) delete s.coordinatorProjectId;
+  const out = { sid: schemaId(s), shape: s as FieldShape };
+  indexSchemaMemo.set(key, out);
+  return out;
+}
+
+function legacyWriteKey(r: IndexRow): string {
   const { preview: _p, lastActivityAt: _l, ...rest } = r;
   return digest(JSON.stringify(rest));
+}
+
+export function writeKey(r: IndexRow, takes: IndexTakes = { startedBy: true, stars: true, asked: true, keywords: true, mode: true, waitState: true, pool: true, coordinator: true }): { entry: string; sid: string; shape: FieldShape } {
+  const { preview: _p, lastActivityAt: _l, ...rest } = r;
+  const archived = Boolean(r.archivedAt);
+  const { sid, shape } = indexSchemaFor(takes);
+  const hash = digest(stableStringify(archived ? projectByShape(rest, shape) : rest));
+  return { entry: formatDigest(archived, sid, hash), sid, shape };
 }
 
 export class ThreadIndex {
@@ -190,13 +257,14 @@ export class ThreadIndex {
     appConnected?: () => boolean;
     // What was sent before the runner last stopped (sync-cache.ts): a start
     // then writes only what changed, and doesn't read every row to prune.
-    seed?: () => { at: number; rows: Record<string, string>; removed?: string[]; archived?: boolean } | undefined;
+    seed?: () => { at: number; rows: Record<string, string>; schemas?: Record<string, FieldShape>; removed?: string[]; archived?: boolean } | undefined;
     onSent?: () => void;
     // A thread finishing on the release that handed over (sync.ts SyncDeps).
     elsewhere?: (threadId: string) => boolean;
   };
   private running = false;
   private sent = new Map<string, string>(); // threadId -> writeKey as sent
+  private schemas = new Map<string, FieldShape>(); // schemaId -> shape for cached digests
   private fullAt = 0;
   private removing: string[] = []; // on their way: saved with the rest
   private dirty = new Map<string, IndexRow>();
@@ -244,13 +312,15 @@ export class ThreadIndex {
     if (this.running) return;
     this.running = true;
     this.full = true;
+    const all = this.deps.host.list(['inbox', 'snoozed', 'archived']);
     const seed = this.deps.seed?.();
     if (seed) {
       this.sent = new Map(Object.entries(seed.rows));
+      this.schemas = new Map(Object.entries(seed.schemas ?? {}));
       this.fullAt = seed.at;
       this.archivedSent = seed.archived === true;
       this.full = false;
-      const here = new Set(this.deps.host.list(['inbox', 'snoozed', 'archived']).map((t) => t.id));
+      const here = new Set(all.map((t) => t.id));
       for (const id of seed.removed ?? []) if (!here.has(id)) this.removed.add(id);
       // One the file says is up whose thread isn't here (nor finishing on the
       // release before): deleted while sync wasn't listening. A start from the
@@ -261,7 +331,7 @@ export class ThreadIndex {
         this.removed.add(id);
       }
     }
-    for (const t of this.deps.host.list(['inbox', 'snoozed', 'archived'])) this.mark(t);
+    for (const t of all) this.mark(t);
     this.unlisten = this.deps.host.onNotification((n) => {
       if (n.method === 'thread.updated') this.mark(n.params.thread);
       else if (n.method === 'thread.deleted') {
@@ -494,15 +564,17 @@ export class ThreadIndex {
   }
 
   /** For sync-cache.ts: undefined until a full write has finished. */
-  snapshot(): { at: number; rows: Record<string, string>; removed?: string[]; archived?: boolean } | undefined {
+  snapshot(): { at: number; rows: Record<string, string>; schemas?: Record<string, FieldShape>; removed?: string[]; archived?: boolean } | undefined {
     if (this.full || !this.fullAt) return undefined;
-    return { at: this.fullAt, rows: Object.fromEntries(this.sent), ...(this.archivedSent ? { archived: true } : {}), ...(this.removed.size || this.removing.length ? { removed: [...new Set([...this.removed, ...this.removing])] } : {}) };
+    const schemas = keepUsedSchemas(this.sent.values(), this.schemas);
+    return { at: this.fullAt, rows: Object.fromEntries(this.sent), ...(schemas ? { schemas } : {}), ...(this.archivedSent ? { archived: true } : {}), ...(this.removed.size || this.removing.length ? { removed: [...new Set([...this.removed, ...this.removing])] } : {}) };
   }
 
   /** The deployment doesn't know this runner: everything goes again. */
   forgetSent(): void {
     if (!this.running) return;
     this.sent.clear();
+    this.schemas.clear();
     this.full = true;
     for (const t of this.deps.host.list(['inbox', 'snoozed', 'archived'])) this.mark(t);
     this.schedule();
@@ -546,9 +618,48 @@ export class ThreadIndex {
     this.schedule();
   }
 
+  private takes(): IndexTakes {
+    return {
+      startedBy: this.deps.takesStartedBy?.() ?? true,
+      stars: this.deps.takesStars?.() ?? true,
+      asked: this.deps.takesAsked?.() ?? true,
+      keywords: this.deps.takesKeywords?.() ?? true,
+      mode: this.deps.takesMode?.() ?? true,
+      waitState: this.deps.takesWaitState?.() ?? true,
+      pool: this.deps.takesPool?.() ?? true,
+      coordinator: this.deps.takesCoordinator?.() ?? true,
+    };
+  }
+
   private mark(t: ThreadSummary): void {
-    const row = toIndexRow(t, this.deps.takesStartedBy?.() ?? true, this.deps.takesStars?.() ?? true, this.deps.takesAsked?.() ?? true, this.deps.takesKeywords?.() ?? true, this.deps.takesMode?.() ?? true, this.deps.takesWaitState?.() ?? true, this.deps.takesPool?.() ?? true, this.deps.takesCoordinator?.() ?? true);
-    if (this.sent.get(t.id) === writeKey(row)) {
+    const takes = this.takes();
+    const row = toIndexRow(t, takes.startedBy, takes.stars, takes.asked, takes.keywords, takes.mode, takes.waitState, takes.pool, takes.coordinator);
+    const curr = writeKey(row, takes);
+    const have = this.sent.get(t.id);
+    if (have === curr.entry) {
+      this.dirty.delete(t.id);
+      return;
+    }
+    const parsed = parseDigest(have);
+    // Archived row cached under an older release's schema: project onto that
+    // schema so a release adding a sidebar field doesn't rewrite archived rows,
+    // while real edits to any field the cached schema held still write.
+    if (row.archivedAt && parsed?.kind === 'archived') {
+      const oldShape = this.schemas.get(parsed.sid);
+      if (oldShape) {
+        const { preview: _p, lastActivityAt: _l, ...rest } = row;
+        if (digest(stableStringify(projectByShape(rest, oldShape))) === parsed.hash) {
+          this.dirty.delete(t.id);
+          return;
+        }
+      }
+    }
+    // Upgrade a legacy (unprefixed) digest of an unchanged row in place rather
+    // than rewriting every row once when schema-keyed digests land.
+    if (parsed?.kind === 'legacy' && parsed.hash === legacyWriteKey(row)) {
+      this.schemas.set(curr.sid, curr.shape);
+      this.sent.set(t.id, curr.entry);
+      this.deps.onSent?.();
       this.dirty.delete(t.id);
       return;
     }
@@ -596,17 +707,23 @@ export class ThreadIndex {
     this.removed.clear();
     try {
       const keep = full ? this.deps.host.list(['inbox', 'snoozed', 'archived']).map((t) => t.id) : undefined;
-      for (let i = 0; i < Math.max(rows.length, 1); i += BATCH) {
+      const takes = this.takes();
+      const total = Math.max(rows.length, this.removing.length, 1);
+      for (let i = 0; i < total; i += BATCH) {
         const batch = rows.slice(i, i + BATCH);
-        const last = i + BATCH >= rows.length;
+        const last = i + BATCH >= total;
         await this.deps.post('mutation', 'sync:setThreadIndex', {
           key: this.deps.key,
           runnerId: this.deps.runnerId,
           rows: batch,
-          removed: last ? this.removing : [],
+          removed: this.removing.slice(i, i + BATCH),
           ...(last && keep ? { keep } : {}),
         });
-        for (const r of batch) this.sent.set(r.threadId, writeKey(r));
+        for (const r of batch) {
+          const k = writeKey(r, takes);
+          this.schemas.set(k.sid, k.shape);
+          this.sent.set(r.threadId, k.entry);
+        }
       }
       if (full) {
         this.full = false;
@@ -617,7 +734,8 @@ export class ThreadIndex {
       if (rows.length || wentAny || full) this.deps.onSent?.();
     } catch (e) {
       // Put back what didn't go, unless something newer is waiting.
-      for (const r of rows) if (!this.dirty.has(r.threadId) && this.sent.get(r.threadId) !== writeKey(r)) this.dirty.set(r.threadId, r);
+      const takes = this.takes();
+      for (const r of rows) if (!this.dirty.has(r.threadId) && this.sent.get(r.threadId) !== writeKey(r, takes).entry) this.dirty.set(r.threadId, r);
       for (const id of this.removing) this.removed.add(id);
       this.removing = [];
       this.flushFails++;

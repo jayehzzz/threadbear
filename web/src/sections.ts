@@ -4,8 +4,8 @@
 // shared/cases/wait-states.json. No React here, so the tests can run it bare.
 import { folderName } from './format.ts';
 
-export type SectionKey = 'starred' | 'coordinators' | 'inbox' | 'running' | 'hibernating' | 'archived';
-export const SECTIONS: SectionKey[] = ['starred', 'coordinators', 'inbox', 'running', 'hibernating', 'archived'];
+export type SectionKey = 'starred' | 'inbox' | 'running' | 'hibernating' | 'archived';
+export const SECTIONS: SectionKey[] = ['starred', 'inbox', 'running', 'hibernating', 'archived'];
 
 export type InboxOrder = 'needsYou' | 'newest' | 'oldest';
 
@@ -77,6 +77,15 @@ export function waitStateOf(r: ThreadRow): WaitState | undefined {
 export function stillWorking(r: ThreadRow): boolean {
   const state = waitStateOf(r);
   return state !== undefined && WAIT_SECTION[state] === 'running';
+}
+
+// Whether a sidebar or list row shows as working (spinner and its `working`
+// subtitle): matches the Running wait states when present, else falls back to
+// status/working for older runners before 23 Nov.
+export function showsWorking(r: ThreadRow): boolean {
+  const state = waitStateOf(r);
+  if (state !== undefined) return WAIT_SECTION[state] === 'running';
+  return (isBusy(r) || r.working !== undefined) && !r.needsYou && !needsAnswer(r) && !reviewWaiting(r) && !legacyWaitingOnMike(r);
 }
 
 // How much a state wants Mike, lowest first, as the runner's urgencyOf: 0
@@ -195,7 +204,6 @@ export function wakesOf(schedules: ScheduleRow[]): Map<string, number> {
 // so is one put away waiting on its own work (onThreads, landing,
 // appRestart), which goes under Running though it has a snooze.
 export function build<T extends ThreadRow>(rows: T[], now: number, wakes: Map<string, number>, order: InboxOrder) {
-  const coordinators: T[] = [];
   const starred: T[] = [];
   const inbox: T[] = [];
   const running: T[] = [];
@@ -203,10 +211,6 @@ export function build<T extends ThreadRow>(rows: T[], now: number, wakes: Map<st
   for (const r of rows) {
     const state = waitStateOf(r);
     if (r.archivedAt || state === 'archived') continue;
-    if (isCoordinator(r)) {
-      coordinators.push(r);
-      continue;
-    }
     if (r.starredAt) {
       starred.push(r);
       continue;
@@ -218,7 +222,6 @@ export function build<T extends ThreadRow>(rows: T[], now: number, wakes: Map<st
     else if (section === 'scheduled') scheduled.push(r);
   }
   // Oldest star first, so they stay put while Mike goes back and forth.
-  coordinators.sort((a, b) => a.coordinatorProjectId!.localeCompare(b.coordinatorProjectId!) || a.threadId.localeCompare(b.threadId));
   starred.sort((a, b) => a.starredAt!.localeCompare(b.starredAt!) || a.threadId.localeCompare(b.threadId));
   if (order === 'needsYou') inbox.sort((a, b) => urgency(a) - urgency(b) || newestFirst(a, b));
   // A card waiting on Mike (ask_secret, a question, a permission) goes first
@@ -226,7 +229,7 @@ export function build<T extends ThreadRow>(rows: T[], now: number, wakes: Map<st
   else if (order === 'newest') inbox.sort((a, b) => cardFirst(a, b) || newestFirst(a, b));
   else inbox.sort((a, b) => cardFirst(a, b) || newestFirst(b, a));
   running.sort(newestFirst);
-  return { coordinators, starred, inbox, running, scheduled };
+  return { starred, inbox, running, scheduled };
 }
 
 // The Hibernating heading's rows: soonest to wake first, each once (a thread
@@ -235,7 +238,7 @@ export function build<T extends ThreadRow>(rows: T[], now: number, wakes: Map<st
 export function hibernating<T extends ThreadRow>(scheduled: T[], snoozed: T[], wakes: Map<string, number>): T[] {
   const seen = new Set<string>();
   const wakesAt = (r: T) => (r.snoozedUntil ? Date.parse(r.snoozedUntil) : (wakes.get(r.threadId) ?? Infinity));
-  return [...scheduled, ...snoozed].filter((r) => !isCoordinator(r) && !seen.has(r.threadId) && seen.add(r.threadId)).sort((a, b) => (wakesAt(a) === wakesAt(b) ? newestFirst(a, b) : wakesAt(a) - wakesAt(b)));
+  return [...scheduled, ...snoozed].filter((r) => !seen.has(r.threadId) && seen.add(r.threadId)).sort((a, b) => (wakesAt(a) === wakesAt(b) ? newestFirst(a, b) : wakesAt(a) - wakesAt(b)));
 }
 
 // Most recently archived first, as the Mac has it. The backend sends the den

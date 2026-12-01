@@ -185,6 +185,8 @@ fun ThreadScreen(threadId: String, back: () -> Unit, open: (String) -> Unit) {
     if (pickerOpen && pickerContext != null && canChangeModel) {
         ModelPickerSheet(
             context = pickerContext,
+            starredModels = model.starredModels,
+            onToggleStar = { prov, id -> model.toggleStarredModel(prov, id) },
             onDismiss = { pickerOpen = false },
             onPickModel = { row, column, pickedProvider ->
                 pickerContext.changeForPickingModel(row, column, pickedProvider)?.let {
@@ -401,11 +403,23 @@ private fun Transcript(
     // phone:thread's messages.
     val h = history
     val messages = h?.messages ?: threadMessages
-    val items = remember(messages, thread.isBusy) { Turns.fold(messages, thread.isBusy) }
+    val keepTurn = remember(thread.status, thread.needs, thread.cardTurn, thread.review, messages) {
+        when (thread.status) {
+            ThreadStatus.ERROR, ThreadStatus.STOPPED, ThreadStatus.WAITING ->
+                messages.lastOrNull { it.role != Role.NOTE }?.turn
+            else ->
+                if (thread.needs == "you" || thread.review?.findings?.any { it.outcome == "left" } == true) {
+                    thread.cardTurn ?: messages.lastOrNull { it.role != Role.NOTE }?.turn
+                } else {
+                    null
+                }
+        }
+    }
+    val items = remember(messages, thread.isBusy, keepTurn) { Turns.fold(messages, thread.isBusy, keepTurn) }
     val pictures = remember(h) { ThreadPictures(h?.images.orEmpty()) }
     val pins = remember(pictures, items) { pictures.pinned(items) }
     // Another lab's review goes over its turn's reply, as on the Mac (backend API 76).
-    val reviewAt = remember(thread.review, thread.cardTurn, messages) { thread.review?.let { LabReviewText.replySeq(messages, thread.cardTurn) } }
+    val reviewAt = remember(thread.review, thread.cardTurn, messages, items) { thread.review?.let { LabReviewText.replySeq(messages, thread.cardTurn, items) } }
     val paged = h != null
     val canLoadMore = if (h != null) h.hasMore else thread.hasEarlier(threadMessages.firstOrNull()?.seq)
     val loadingMore = if (paged) loadingChunk else loadingBefore != null && loadingBefore == threadMessages.firstOrNull()?.seq

@@ -49,7 +49,17 @@ function entries(root) {
 
 export function snapshotDigest(dest, releasePaths) {
   const { result, walk } = entries(dest);
-  for (const p of releasePaths) { try { fs.lstatSync(path.join(dest, p)); } catch (e) { if (e.code === 'ENOENT') continue; throw e; } walk(p); }
+  for (const p of releasePaths) {
+    try {
+      let parent = dest;
+      for (const part of p.split('/').slice(0, -1)) {
+        parent = path.join(parent, part);
+        if (!fs.lstatSync(parent).isDirectory()) throw new Error(`A snapshot parent is not a real directory: ${p}`);
+      }
+      fs.lstatSync(path.join(dest, p));
+    } catch (e) { if (e.code === 'ENOENT') continue; throw e; }
+    walk(p);
+  }
   return digest(result);
 }
 
@@ -61,46 +71,95 @@ function digest(rows) {
 
 // An object pathname is not evidence of its contents: loose objects and
 // packs can have been supplied with the checkout. Verify every traversed
-// object against its own ID before interpreting it.
-function object(root, type, id) {
-  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(id)) throw new Error('Invalid object ID in the release.');
-  const data = git(root, ['cat-file', type, id], { encoding: 'buffer' });
-  const got = crypto.createHash(id.length === 40 ? 'sha1' : 'sha256').update(`${type} ${data.length}\0`).update(data).digest('hex');
-  if (got !== id) throw new Error(`The release's ${type} object ${id} does not hash to its ID.`);
-  return data;
+// object against its own ID before interpreting it. Objects are read in
+// batches: one git per object (thousands, each also reading the config)
+// timed out a busy Mac's deploy on 1 Dec 2026.
+const ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const BATCH_OBJECTS = 512, BATCH_BYTES = 16 * 1024 * 1024;
+
+function readObjects(root, type, ids) {
+  if (ids.some((id) => !ID.test(id))) throw new Error('Invalid object ID in the release.');
+  const out = new Map();
+  if (!ids.length) return out;
+  const unique = [...new Set(ids)];
+  const sizes = new Map();
+  for (let at = 0; at < unique.length; at += 4096) {
+    const chunk = unique.slice(at, at + 4096);
+    const lines = git(root, ['cat-file', '--batch-check=%(objectname) %(objecttype) %(objectsize)'], { input: chunk.join('\n') + '\n' }).split('\n');
+    if (lines.length !== chunk.length) throw new Error('Malformed release object sizes.');
+    chunk.forEach((id, i) => {
+      const m = /^([0-9a-f]+) ([a-z]+) (\d+)$/.exec(lines[i]);
+      if (!m || m[1] !== id) throw new Error(`The release's ${type} object ${id} is missing.`);
+      if (m[2] !== type) throw new Error(`The release's object ${id} is a ${m[2]}, not a ${type}.`);
+      sizes.set(id, Number(m[3]));
+    });
+  }
+  let batch = [], bytes = 0;
+  const flush = () => {
+    if (!batch.length) return;
+    const raw = git(root, ['cat-file', '--batch'], { input: batch.join('\n') + '\n', encoding: 'buffer', maxOutputBytes: bytes + batch.length * 200 + 1024 });
+    let pos = 0;
+    for (const id of batch) {
+      const nl = raw.indexOf(10, pos);
+      const m = nl < pos ? null : /^([0-9a-f]+) ([a-z]+) (\d+)$/.exec(raw.subarray(pos, nl).toString('ascii'));
+      if (!m || m[1] !== id || m[2] !== type) throw new Error('Malformed release object batch.');
+      const size = Number(m[3]), end = nl + 1 + size;
+      if (!Number.isSafeInteger(size) || end >= raw.length || raw[end] !== 10) throw new Error('Truncated release object batch.');
+      const data = Buffer.from(raw.subarray(nl + 1, end)); pos = end + 1;
+      const got = crypto.createHash(id.length === 40 ? 'sha1' : 'sha256').update(`${type} ${data.length}\0`).update(data).digest('hex');
+      if (got !== id) throw new Error(`The release's ${type} object ${id} does not hash to its ID.`);
+      out.set(id, data);
+    }
+    if (pos !== raw.length) throw new Error('Extra bytes in release object batch.');
+    batch = []; bytes = 0;
+  };
+  for (const id of unique) {
+    const size = sizes.get(id);
+    if (batch.length && (batch.length >= BATCH_OBJECTS || bytes + size > BATCH_BYTES)) flush();
+    batch.push(id); bytes += size;
+  }
+  flush();
+  return out;
 }
 
 function sourceEntries(root, prefix, commit, releasePaths) {
   refuseSubstitutes(root);
-  const data = object(root, 'commit', commit);
+  const data = readObjects(root, 'commit', [commit]).get(commit);
   const tree = /^tree ([0-9a-f]+)\n/.exec(data.toString('utf8'))?.[1];
   if (!tree) throw new Error('The release commit has no tree.');
   const wanted = releasePaths.map((p) => prefix + p);
-  const rows = [];
-  const walk = (id, at) => {
-    const raw = object(root, 'tree', id);
-    let pos = 0;
-    while (pos < raw.length) {
-      const space = raw.indexOf(32, pos), nul = raw.indexOf(0, space + 1);
-      const end = nul + 1 + id.length / 2;
-      if (space < pos || nul < space || end > raw.length) throw new Error('Malformed release tree.');
-      const mode = raw.subarray(pos, space).toString();
-      const name = new TextDecoder('utf-8', { fatal: true }).decode(raw.subarray(space + 1, nul));
-      if (!name || name === '.' || name === '..' || /[\/\\]/.test(name)) throw new Error('Unsafe release path.');
-      const child = raw.subarray(nul + 1, end).toString('hex'); pos = end;
-      const full = at + name;
-      if (!wanted.some((w) => full === w || full.startsWith(w + '/') || w.startsWith(full + '/'))) continue;
-      if (mode === '40000' || mode === '040000') walk(child, full + '/');
-      else {
-        if (!['100644', '100755', '120000'].includes(mode)) throw new Error(`Unsupported release entry: ${full}`);
-        const rel = full.slice(prefix.length);
-        if (!full.startsWith(prefix) || !rel) throw new Error('Unsafe release prefix.');
-        rows.push([rel, mode, object(root, 'blob', child)]);
+  const files = [];
+  let level = [[tree, '']];
+  while (level.length) {
+    const trees = readObjects(root, 'tree', level.map(([id]) => id));
+    const next = [];
+    for (const [id, at] of level) {
+      const raw = trees.get(id);
+      let pos = 0;
+      while (pos < raw.length) {
+        const space = raw.indexOf(32, pos), nul = raw.indexOf(0, space + 1);
+        const end = nul + 1 + id.length / 2;
+        if (space < pos || nul < space || end > raw.length) throw new Error('Malformed release tree.');
+        const mode = raw.subarray(pos, space).toString();
+        const name = new TextDecoder('utf-8', { fatal: true }).decode(raw.subarray(space + 1, nul));
+        if (!name || name === '.' || name === '..' || /[\/\\]/.test(name)) throw new Error('Unsafe release path.');
+        const child = raw.subarray(nul + 1, end).toString('hex'); pos = end;
+        const full = at + name;
+        const directory = mode === '40000' || mode === '040000';
+        if (!wanted.some((w) => full === w || full.startsWith(w + '/') || (directory && w.startsWith(full + '/')))) continue;
+        if (directory) next.push([child, full + '/']);
+        else {
+          if (!['100644', '100755', '120000'].includes(mode)) throw new Error(`Unsupported release entry: ${full}`);
+          const rel = full.slice(prefix.length);
+          if (!full.startsWith(prefix) || !rel) throw new Error('Unsafe release prefix.');
+          files.push([rel, mode, child]);
+        }
       }
     }
-  };
-  walk(tree, '');
-  return rows;
+    level = next;
+  }
+  const blobs = readObjects(root, 'blob', files.map(([, , id]) => id));
+  return files.map(([rel, mode, id]) => [rel, mode, blobs.get(id)]);
 }
 
 // Validate the entire path namespace before writing. Case aliases, device

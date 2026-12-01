@@ -6,87 +6,15 @@
 // was started last and held the whole unit suite up by itself (9 Nov).
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync, spawn } from 'node:child_process';
-import { isMadeTmp, makeHarness, tmpDir, type Harness } from './fakes.ts';
-import { gitLimits, type LandTarget } from '../../src/worktrees.ts';
-import { PATIENCE_MS } from './patience.ts';
-export { holdUntil } from './patience.ts';
+import { spawn } from 'node:child_process';
+import { makeHarness, type Harness } from './fakes.ts';
+import { tmpDir } from './tmp.ts';
+import { gitLimits } from '../../src/worktrees.ts';
 import { PatchTrust } from '../../src/patch-trust.ts';
-import { SHELL } from './platform.ts';
-
-// Commits need a name, and Alex's own git config (signing, hooks) mustn't
-// reach the temp repos. Each test file runs in its own process.
-Object.assign(process.env, {
-  GIT_CONFIG_GLOBAL: '/dev/null',
-  GIT_CONFIG_NOSYSTEM: '1',
-  GIT_AUTHOR_NAME: 'Test',
-  GIT_AUTHOR_EMAIL: 'test@example.com',
-  GIT_COMMITTER_NAME: 'Test',
-  GIT_COMMITTER_EMAIL: 'test@example.com',
-});
+export { addBorrowScript, capture, commit, holdUntil, isLocked, makeBranch, makeRepo, PATCH, sh, until, write } from './worktrees-git.ts';
+import { commit, makeRepo, PATCH, sh, until } from './worktrees-git.ts';
 
 export const TB = path.join(import.meta.dirname, '..', '..', 'bin', 'tb');
-
-export function sh(cwd: string, cmd: string): string {
-  return execFileSync(SHELL[0], [SHELL[1], cmd], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-}
-
-export function write(dir: string, files: Record<string, string>): void {
-  for (const [name, text] of Object.entries(files)) {
-    fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
-    fs.writeFileSync(path.join(dir, name), text);
-  }
-}
-
-export const PATCH = (w: string) => `export default { worktree: ${w} };\n`;
-
-// A repo at <root>/proj on main, with a runner/ folder and the given patch.
-export function makeRepo(patch = PATCH(`{ setup: "echo setting up in $PWD; touch .setup-ran" }`)): { root: string; main: string } {
-  const root = fs.realpathSync(tmpDir('tb-wt-'));
-  const main = path.join(root, 'proj');
-  fs.mkdirSync(main);
-  sh(main, 'git init -q -b main');
-  write(main, {
-    '.gitignore': 'node_modules\n.setup-ran\n.build\n',
-    'README.md': 'one\ntwo\nthree\n',
-    'runner/a.ts': 'export const a = 1;\n',
-    ...(patch ? { '.threadbear/patches/checks.ts': patch } : {}),
-  });
-  sh(main, 'git add -A && git commit -qm init');
-  return { root, main };
-}
-
-// A thread/ worktree of `main` by hand, for the landing tests.
-export function makeBranch(main: string, id8 = 'abcd1234'): LandTarget {
-  const wt = path.join(path.dirname(main), 'proj-threads', id8);
-  sh(main, `git worktree add -q -b thread/${id8} ${wt} main`);
-  return { path: wt, branch: `thread/${id8}`, mainCheckout: main };
-}
-
-// Only ever in a folder this test made: one that works out the folder wrongly
-// (an empty path resolves to the process's own folder) would otherwise commit
-// into the real checkout running the tests, as one did on a fork (14 Nov).
-// Checked against tmpDir()'s own folders rather than the temp dir, which can
-// hold a real checkout too.
-export function commit(dir: string, files: Record<string, string>, message: string): void {
-  if (!isMadeTmp(dir)) throw new Error(`commit() is for this test's temp repos only, not ${dir || '(empty path)'}`);
-  write(dir, files);
-  sh(dir, `git add -A && git commit -qm "${message}"`);
-}
-
-export function capture() {
-  const out: string[] = [];
-  const err: string[] = [];
-  return { out, err, opts: { out: (l: string) => out.push(l), err: (l: string) => err.push(l) } };
-}
-
-export async function until(check: () => boolean, what: string, ms = PATIENCE_MS): Promise<void> {
-  const end = Date.now() + ms;
-  while (!check()) {
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${what}`);
-    await new Promise((r) => setTimeout(r, 10));
-  }
-}
 
 export function harness(): Harness {
   return makeHarness(undefined, {}, { actionShell: ['/bin/sh', '-c'], actionTimeoutMs: 10_000 });
@@ -143,16 +71,6 @@ export function startTb(args: string[], cwd: string, env: Record<string, string 
     });
   });
   return { child: p, done, output: () => out };
-}
-
-// A copy of the repo's borrow-worktree.sh in `main`, with a setup that does
-// nothing, and the runner file it asks which slots threads work in.
-export function addBorrowScript(main: string): void {
-  fs.copyFileSync(path.join(import.meta.dirname, '..', '..', '..', 'borrow-worktree.sh'), path.join(main, 'borrow-worktree.sh'));
-  fs.mkdirSync(path.join(main, 'runner', 'src'), { recursive: true });
-  for (const f of ['lived-in.ts', 'platform.ts']) fs.copyFileSync(path.join(import.meta.dirname, '..', '..', 'src', f), path.join(main, 'runner', 'src', f));
-  write(main, { 'worktree-setup.sh': '#!/bin/sh\n' });
-  sh(main, 'chmod +x borrow-worktree.sh worktree-setup.sh && git add -A && git commit -qm scripts');
 }
 
 // ------------------------------------------------------------- cleaning up
@@ -240,8 +158,6 @@ export function wrapGit(match: string, body: string, limitMs = gitLimits.timeout
 // ---------------------------------------------------------------- spares
 
 export const KEEP = PATCH(`{ setup: "touch .setup-ran", keep: ["app/.build"] }`);
-
-export const isLocked = (main: string, wt: string) => sh(main, 'git worktree list --porcelain').split('\n\n').some((b) => b.includes(`worktree ${wt}\n`) && b.includes('locked threadbear spare'));
 
 // ---- turn.end hooks and an archive's cleanup (7 Nov): the hook was still
 // running in the worktree when archiving removed it, so a passing typecheck

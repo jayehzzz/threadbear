@@ -36,7 +36,7 @@ Feature: Highlights, what a thread has made and shared
     Then Highlights opens with the point "The home page is rebuilt and pushed."
 
   @highlights.pinned
-  Scenario: A pin says why, and files and links say how they turned up
+  Scenario: A pin says why on hover, and files and links say how they turned up
     When I open the thread "Rebuild the three landing pages"
     Then the "Pinned" highlight "home.html" has the note "The new hero with the three plan cards under it. Is the headline too long?"
     And the "Pinned" highlight "home.html" sits in "mockups"

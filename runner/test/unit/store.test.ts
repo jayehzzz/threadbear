@@ -5,7 +5,7 @@ import path from 'node:path';
 import { EventLog, ThreadStore, type ThreadRecord } from '../../src/store.ts';
 import { ensureHome, readToken, paths } from '../../src/config.ts';
 import type { PersistedEvent } from '../../src/protocol.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 // NTFS has no modes: a file in the user's profile is already private to them (chmodSafe in src/platform.ts).
 import { IS_WINDOWS } from '../helpers/platform.ts';
 

@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { GiB, linuxDf, macDf, setup } from '../helpers/check-remote-harness.ts';
 
 test("a df answer that can't be used doesn't stop the check, and is never run or trusted as room", () => {

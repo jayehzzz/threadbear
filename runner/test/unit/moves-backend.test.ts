@@ -122,7 +122,6 @@ test('the main Mac to Mac mini: each step is its own runner’s, and the switch 
   await s.owner.append('T1', 'hello', 1);
   await s.owner.append('T1', 'there', 2);
   await s.ctx.db.insert('threadIndex', { runnerId: LAPTOP, threadId: 'T1', title: 'T', cwd: '/x', accountId: 'a', provider: 'claude', status: 'idle', needsYou: false, unread: false, preview: '', createdAt: 'x', lastActivityAt: 'x' });
-  await s.ctx.db.insert('pocketCards', { key: 'k1', title: 'Code', text: '1234', threadId: 'T1', updatedAt: 'x', runnerId: LAPTOP });
   const img = s.file('img1');
   await s.ctx.db.insert('replyImages', { threadId: 'T1', seq: 2, path: 'a.png', storageId: img, mediaType: 'image/png' });
 
@@ -167,7 +166,6 @@ test('the main Mac to Mac mini: each step is its own runner’s, and the switch 
   assert.equal(row.runnerId, MINI);
   assert.equal(row.share.slug, 'slug1');
   assert.equal(s.rows('threadIndex').find((r) => r.runnerId === LAPTOP && r.threadId === 'T1')!.deleted, true);
-  assert.equal(s.rows('pocketCards').find((c) => c.key === 'k1')!.runnerId, MINI);
   await s.rehome();
   // Its history is Mac mini's now, counted against Mac mini, and so is its picture.
   assert.deepEqual(s.rows('messages').filter((m) => m.threadId === 'T1').map((m) => [m.text, m.runnerId]), [['hello', MINI], ['there', MINI]]);

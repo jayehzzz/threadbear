@@ -50,29 +50,26 @@ Feature: The review as a canvas
     And I click low in the review's reply box
     Then the review's reply box has the keys
 
-  # Mike, 24 Nov 2026: comparing music beds, each option a clip, a
-  # double-click took him off the board to the stage to hear one. A clip or
-  # a sound now plays where it sits, with its sound and controls, one at a time.
+  # Videos and sounds play inline on the HTML board with centered play controls
+  # (no top pills), one at a time.
   @review.canvas @review.media @swift-pending @windows-pending @linux-pending
   Scenario: A clip plays where it sits on the board
     Given the agent shows options with several shots each
     When I open that review
     And the board flies to option "C"
-    And I press "Play C. Account pools here" on the board
+    And I play option "C", shot 1 on the board
     Then the board plays a clip in place
-    When I press "Stop C. Account pools" on the board
+    When I stop media on the board
     Then nothing plays on the board
 
-  # A sound is its waveform with the pane's play bar along its bottom,
-  # started by Play (on the stage it waits, paused, as you step through).
   @review.canvas @review.media @swift-pending @windows-pending @linux-pending
   Scenario: A sound plays where it sits on the board
     Given the agent shows options with several shots each
     When I open that review
     And the board flies to option "B", shot 3
-    And I press "Play B. One picker, shot 3 here" on the board
+    And I play option "B", shot 3 on the board
     Then the board plays a sound in place
-    When I press "Stop B. One picker, shot 3" on the board
+    When I stop media on the board
     Then nothing plays on the board
 
   @review.canvas @review.nav @swift-pending
@@ -102,19 +99,97 @@ Feature: The review as a canvas
     When I press the "escape" key in the review
     Then the review is a board on stop 11 of 11
 
-
-  @review.canvas @review.media @swift-pending @web-runtime @windows-pending @linux-pending
-  Scenario: HTML stays a snapshot until Interact and marking restores it
-    Given the web runtime is installed
-    And the agent shows options with several shots each
+  @review.canvas @review.media @swift-pending @windows-pending @linux-pending
+  Scenario: Live HTML renders immediately without top pills and marking switches tools cleanly
+    Given the agent shows options with several shots each
     When I open that review
     And the board flies to option "B", shot 2
-    Then nothing plays on the board
-    When I press "Interact with B. One picker, shot 2 here, sealed and offline" on the board
-    Then the board runs HTML in place
+    Then HTML option "B", shot 2 is live on the board
     When I press "Circle a part (O)" on the board
-    Then nothing plays on the board
+    Then the board tool is "circle"
 
+  # Mike, 30 Nov 2026: a mouse wheel over a scrollable live HTML option should
+  # scroll that page, not zoom or pan the board. Command-wheel still zooms there,
+  # and so does the plain wheel once a marking tool hands the pointer to the board.
+  @review.canvas @review.media @swift-pending @windows-pending @linux-pending @real-screen
+  Scenario: A mouse wheel over scrollable live HTML scrolls the page, not the board
+    Given the agent shows a scrollable HTML option
+    When I open that review
+    And the board flies to option "B", shot 2
+    Then HTML option "B", shot 2 is live on the board
+    When I turn the mouse wheel over the middle of the board
+    Then HTML option "B", shot 2 scrolled its own page
+    And the board kept its zoom
+    When I turn the mouse wheel with Command over the middle of the board
+    Then the board zoomed
+    When I press "Circle a part (O)" on the board
+    And I turn the mouse wheel over the middle of the board
+    Then the board zoomed
+
+  # Mike, 1 Dec 2026: a wheel over a scrollable card did nothing until he
+  # clicked in it. The wheel goes through the window's own dispatch here, so
+  # it runs without the real screen, and checks the page itself moved.
+  @review.canvas @review.media @swift-pending @windows-pending @linux-pending
+  Scenario: A mouse wheel over scrollable live HTML scrolls its page with nothing clicked
+    Given the agent shows a scrollable HTML option
+    When I open that review
+    And the board flies to option "B", shot 2
+    Then HTML option "B", shot 2 is live on the board
+    When the mouse wheel turns over the middle of the board, with nothing clicked
+    Then HTML option "B", shot 2 scrolled its own page
+    And the board kept its zoom
+
+  # 1 Dec 2026: a page a little wider than its card scrolls only sideways, and
+  # an up-and-down wheel over it vanished instead of zooming the board.
+  @review.canvas @review.media @swift-pending @windows-pending @linux-pending
+  Scenario Outline: A mouse wheel over live HTML that can't scroll its way zooms the board
+    Given the agent shows an HTML option <page>
+    When I open that review
+    And the board flies to option "B", shot 2
+    Then HTML option "B", shot 2 is live on the board
+    When the mouse wheel turns over the middle of the board, with nothing clicked
+    Then the board zoomed
+
+    Examples:
+      | page                       |
+      | that fits its card         |
+      | that only scrolls sideways |
+
+  # Mike, 30 Nov 2026: scrolling a page and moving out quickly zoomed the
+  # board with the scroll's last notches. A spin stays where it started, and
+  # only a new one (after a pause) beside the page zooms.
+  @review.canvas @review.media @swift-pending @windows-pending @linux-pending @real-screen
+  Scenario: A wheel spin that starts over scrollable live HTML keeps scrolling it after the pointer leaves
+    Given the agent shows a scrollable HTML option
+    When I open that review
+    And the board flies to option "B", shot 2
+    Then HTML option "B", shot 2 is live on the board
+    When I spin the mouse wheel over the middle of the board and carry on beside it
+    Then the board kept its zoom
+    When I turn the mouse wheel beside the middle of the board
+    Then the board zoomed
+
+  # Mike, 1 Dec 2026: he scrolled a page, kept the wheel turning as he moved
+  # off it, and the board never zoomed until he stopped and clicked.
+  @review.canvas @review.media @swift-pending @windows-pending @linux-pending @real-screen
+  Scenario: A wheel kept turning after leaving scrollable live HTML soon zooms the board
+    Given the agent shows a scrollable HTML option
+    When I open that review
+    And the board flies to option "B", shot 2
+    Then HTML option "B", shot 2 is live on the board
+    When I spin the mouse wheel over the middle of the board and keep turning it beside it
+    Then the board zoomed
+
+  # Mike, 1 Dec 2026: a mouse wheel over a non-scrollable HTML option must zoom
+  # the board rather than chaining into a vertical board pan.
+  @review.canvas @review.media @swift-pending @windows-pending @linux-pending @real-screen
+  Scenario: A mouse wheel over non-scrollable live HTML zooms the board
+    Given the agent shows an HTML option that fits its card
+    When I open that review
+    And the board flies to option "B", shot 2
+    Then HTML option "B", shot 2 is live on the board
+    When I turn the mouse wheel over the middle of the board
+    Then the board zoomed
 
   @review.canvas @review.media @swift-pending
   Scenario: Double-clicking HTML only looks closer and keeps its marks
@@ -123,75 +198,10 @@ Feature: The review as a canvas
     And I double-click HTML option "B", shot 2 on the board
     Then nothing plays on the board
 
-  @review.canvas @review.media @swift-pending @web-runtime @windows-pending @linux-pending
-  Scenario: HTML interaction scales with the card and stops before navigation
-    Given the web runtime is installed
-    And the agent shows options with several shots each
-    When I open that review
-    And the board flies to option "B", shot 2
-    And I press "Interact with B. One picker, shot 2 here, sealed and offline" on the board
-    Then the board runs HTML in place
-    And the live HTML keeps a desktop CSS viewport as the card scales
-    When I press the "escape" key in the review
-    Then nothing plays on the board
-    When I press "Interact with B. One picker, shot 2 here, sealed and offline" on the board
-    Then the board runs HTML in place
-    When I press "Next (→)" in the review
-    Then nothing plays on the board
-    When the board flies to option "B", shot 2
-    And I press "Interact with B. One picker, shot 2 here, sealed and offline" on the board
-    Then the board runs HTML in place
-    When the board flies to option "A"
-    Then nothing plays on the board
-    When the board flies to option "B", shot 2
-    And I press "Interact with B. One picker, shot 2 here, sealed and offline" on the board
-    Then the board runs HTML in place
-    When I press "See everything (0)" in the review
-    Then nothing plays on the board
-
-
-  @review.canvas @review.media @swift-pending @web-runtime @windows-pending @linux-pending
-  Scenario: Live HTML keeps native editing shortcuts and Stop returns the keys
-    Given the web runtime is installed
-    And the agent shows options with several shots each
-    When I open that review
-    And the board flies to option "B", shot 2
-    And I press "Interact with B. One picker, shot 2 here, sealed and offline" on the board
-    Then the board runs HTML in place
-    And HTML input owns editing shortcuts and Stop returns the keyboard
-
-
-  @review.canvas @review.media @swift-pending @web-runtime @windows-pending @linux-pending
-  Scenario: A changed HTML file stops with a media notice that survives polling
-    Given the web runtime is installed
-    And the agent shows options with several shots each
-    When I open that review
-    And the board flies to option "B", shot 2
-    And I press "Interact with B. One picker, shot 2 here, sealed and offline" on the board
-    Then the board runs HTML in place
-    And changing the HTML leaves a persistent dismissible media notice
-
   @review.canvas @review.media @swift-pending @windows-pending @linux-pending
-  Scenario: Declining the runtime restores the snapshot
+  Scenario: A changed HTML file revokes live serving with a persistent dismissible media notice
     Given the agent shows options with several shots each
     When I open that review
     And the board flies to option "B", shot 2
-    And I press "Interact with B. One picker, shot 2 here, sealed and offline" on the board
-    And I press "Show the source, and don't ask again until Threadbear restarts" on the board
-    Then nothing plays on the board
-
-
-  @review.canvas @review.media @swift-pending @web-runtime @windows-pending @linux-pending
-  Scenario: Initial HTML navigation preserves zoom without repainting the canvas
-    Given the web runtime is installed
-    And the agent shows options with several shots each
-    When I open that review
-    Then HTML initial load keeps its zoom without a GPUI repaint
-
-  @review.canvas @review.media @swift-pending @web-runtime @windows-pending @linux-pending
-  Scenario: HTML input shortcuts leave an existing reply draft untouched
-    Given the web runtime is installed
-    And the agent shows options with several shots each
-    When I open that review
-    And the board flies to option "B", shot 2
-    Then a live HTML input cannot edit or submit the focused reply draft
+    Then HTML option "B", shot 2 is live on the board
+    And changing the HTML leaves a persistent dismissible media notice

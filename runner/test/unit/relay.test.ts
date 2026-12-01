@@ -5,6 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { MAX_CARDS, MAX_HELD, MAX_RELAY_SEQ, PICTURE_WAIT_MS, Relay, SCALE, isRelaySeq, mergeTail, relayEvents, type RelayRow, type RelayThreadRow } from '../../src/relay.ts';
+import { ErrorCode, RpcError } from '../../src/protocol.ts';
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
 import type { RemoteThread, RemoteThreads } from '../../src/thread-index.ts';
@@ -93,7 +94,7 @@ test('a tail past what is held asks for the gap; one that overlaps just merges',
 });
 
 type Call = { kind: string; fn: string; args: Record<string, unknown> };
-type HarnessOpts = { usagePools?: unknown[]; paged?: boolean; online?: boolean; row?: () => RelayThreadRow & { share?: unknown }; apiVersion?: number; queueFails?: boolean; uploadMs?: number; rows?: RelayRow[]; readMessages?: (args: Record<string, unknown>) => unknown; pictures?: (args: Record<string, unknown>) => unknown };
+type HarnessOpts = { usagePools?: unknown[]; paged?: boolean; online?: boolean; row?: () => RelayThreadRow & { share?: unknown }; apiVersion?: number; queueFails?: boolean; uploadMs?: number; rows?: RelayRow[]; readMessages?: (args: Record<string, unknown>) => unknown; pictures?: (args: Record<string, unknown>) => unknown; remoteBody?: (args: Record<string, unknown>) => unknown; ownRunnerId?: string; isLocal?: (threadId: string) => boolean };
 function harness(opts: HarnessOpts = {}) {
   const calls: Call[] = [];
   const subs = new Map<string, { args: Record<string, unknown>; onUpdate: (v: unknown) => void; closed: boolean }[]>();
@@ -123,6 +124,7 @@ function harness(opts: HarnessOpts = {}) {
       post: async (kind, fn, args) => {
         calls.push({ kind, fn, args });
         if (fn === 'relay:picturesAtSeqs') return opts.pictures?.(args) ?? [];
+        if (fn === 'sync:remoteBody') return opts.remoteBody?.(args) ?? null;
         if (fn === 'relay:remoteThread') return opts.row?.() ?? idle;
         if (fn === 'relay:remoteMessages' && opts.readMessages) return opts.readMessages(args);
         if (fn === 'relay:remoteMessages' && opts.paged) {
@@ -163,6 +165,8 @@ function harness(opts: HarnessOpts = {}) {
     readPicture: (file) => (file.startsWith('/inbox/') ? { bytes: Buffer.from(`bytes of ${file}`), mediaType: 'image/png' } : { skip: "it isn't in this runner's inbox" }),
     subscribed: (id) => subscribed.has(id),
     publish: (n) => published.push(n),
+    ...(opts.ownRunnerId ? { ownRunnerId: () => opts.ownRunnerId } : {}),
+    ...(opts.isLocal ? { isLocal: opts.isLocal } : {}),
     clock,
     log: nullLogger,
   });
@@ -774,6 +778,184 @@ test("the sidebar's list keeps an archive made here until the backend's row show
   assert.equal(h.relay.overlay(h.remote).threads[0]!.archivedAt, at(5));
   delete h.remote.threads[0]!.archivedAt;
   assert.equal(h.relay.overlay(h.remote).threads[0]!.archivedAt, undefined);
+});
+
+test('in-flight archive stays overlaid during the remote command, publishes thread.updated, and clears on failure', async () => {
+  const h = harness();
+  (h.remote.threads[0] as { waitState?: string }).waitState = 'done';
+  const updates = () =>
+    (h.published as { method: string; params: { thread?: Record<string, unknown> } }[])
+      .filter((n) => n.method === 'thread.updated')
+      .map((n) => n.params.thread!);
+
+  // Archive starts; BEFORE the remote runner finishes the command, a stale
+  // sidebar snapshot arrives (e.g. another remote thread changed).
+  const archive = h.relay.call(T, 'threads.update', { threadId: T, archived: true });
+  await new Promise((r) => setImmediate(r));
+  const mid = h.relay.overlay(h.remote).threads[0] as { archivedAt?: string; waitState?: string };
+  assert.equal(typeof mid.archivedAt, 'string', 'in-flight archive is overlaid before finishCommand');
+  assert.equal(mid.waitState, undefined, 'stale waitState is dropped while archive is in flight');
+
+  // Command succeeds -> transitions to settling and publishes thread.updated.
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'done' });
+  const { thread } = (await archive) as { thread: { archivedAt?: string } };
+  assert.equal(typeof thread.archivedAt, 'string');
+  assert.equal(typeof updates().at(-1)?.archivedAt, 'string');
+
+  // Unarchive fails -> pending overlay is cleared and authoritative archived row is published.
+  h.remote.threads[0]!.archivedAt = at(10);
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.archivedAt, at(10));
+  const unarchive = h.relay.call(T, 'threads.update', { threadId: T, archived: false });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.archivedAt, undefined, 'in-flight unarchive overlaid');
+  h.subs.get('relay:commandState')![1]!.onUpdate({ state: 'failed', note: 'runner busy' });
+  await assert.rejects(unarchive, /runner busy/);
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.archivedAt, at(10), 'failed unarchive cleared');
+  assert.equal(updates().at(-1)?.archivedAt, at(10), 'failure publishes authoritative row');
+});
+
+test('rapid archive then undo: late archive completion and delayed archive row never flicker back to archived', async () => {
+  const h = harness();
+  const archive = h.relay.call(T, 'threads.update', { threadId: T, archived: true });
+  await new Promise((r) => setImmediate(r));
+  const undo = h.relay.call(T, 'threads.update', { threadId: T, archived: false });
+  await new Promise((r) => setImmediate(r));
+
+  // Archive finishes first while Undo is still in flight: Undo stays in control.
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'done' });
+  await archive;
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.archivedAt, undefined);
+
+  // Undo finishes while Convex still shows the pre-Archive unarchived row.
+  h.subs.get('relay:commandState')![1]!.onUpdate({ state: 'done' });
+  await undo;
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.archivedAt, undefined);
+
+  // Delayed ThreadIndex flush from Archive arrives: Undo settling hides it!
+  h.remote.threads[0]!.archivedAt = at(20);
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.archivedAt, undefined, 'delayed archive flush does not flicker');
+
+  // Final ThreadIndex flush from Undo arrives: settles to idle, so a later phone archive wins.
+  delete h.remote.threads[0]!.archivedAt;
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.archivedAt, undefined);
+  h.remote.threads[0]!.archivedAt = at(30);
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.archivedAt, at(30), 'subsequent phone archive wins once settled');
+});
+
+test('in-flight hibernateWhen stays overlaid until the remote runner answers or fails', async () => {
+  const h = harness();
+  const p = h.relay.call(T, 'threads.hibernateWhen', { threadId: T, said: 'tomorrow morning' });
+  await new Promise((r) => setImmediate(r));
+  assert.ok(h.relay.overlay(h.remote).threads[0]!.snoozedUntil, 'hibernated in overlay while model runs');
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'failed', note: 'No time in that' });
+  await assert.rejects(p, /No time in that/);
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.snoozedUntil, undefined, 'cleared on failure');
+});
+
+test('hibernateWhen keeps PUT_AWAY if a prior snooze expires before the new wake time flushes', async () => {
+  const h = harness();
+  h.remote.threads[0]!.snoozedUntil = at(60);
+  const p = h.relay.call(T, 'threads.hibernateWhen', { threadId: T, said: 'next week' });
+  await new Promise((r) => setImmediate(r));
+  // Prior snooze expires while the remote LLM is running.
+  delete h.remote.threads[0]!.snoozedUntil;
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'done' });
+  for (let i = 0; i < 6; i++) {
+    await new Promise((r) => setImmediate(r));
+    h.clock.advance(500);
+  }
+  const { thread } = (await p) as { thread: { snoozedUntil?: string; snoozedUntilRestart?: boolean } };
+  assert.equal(thread.snoozedUntilRestart, true, 'must stay put away instead of waking');
+  assert.ok(h.relay.overlay(h.remote).threads[0]!.snoozedUntil, 'overlay stays hibernated');
+});
+
+test('multi-field threads.update shields all requested fields upfront and cancels remaining on partial failure', async () => {
+  const h = harness();
+  const p = h.relay.call(T, 'threads.update', { threadId: T, title: 'Renamed', archived: true });
+  await new Promise((r) => setImmediate(r));
+  // While the first command (title) is still in flight, archivedAt is already shielded too.
+  const mid = h.relay.overlay(h.remote).threads[0]!;
+  assert.equal(mid.title, 'Renamed');
+  assert.equal(typeof mid.archivedAt, 'string');
+  // First command fails -> BOTH title and archivedAt are cancelled cleanly.
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'failed', note: 'boom' });
+  await assert.rejects(p, /boom/);
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.title, 'A thread');
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.archivedAt, undefined);
+});
+
+test('same-login model pick on an older remote runner omitting result.model keeps the picked model', async () => {
+  const h = harness({ apiVersion: 77 });
+  const p = h.relay.call(T, 'threads.update', { threadId: T, model: 'opus' });
+  await new Promise((r) => setImmediate(r));
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'done' });
+  const { thread } = (await p) as { thread: { model?: string } };
+  assert.equal(thread.model, 'opus');
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.model, 'opus');
+});
+
+test('hibernateWhen waits past an intermediate UNTIL_RESTART flush for the real LLM wake time', async () => {
+  const h = harness();
+  const p = h.relay.call(T, 'threads.hibernateWhen', { threadId: T, said: 'tomorrow morning' });
+  await new Promise((r) => setImmediate(r));
+  // Remote runner writes intermediate UNTIL_RESTART while LLM thinks.
+  h.remote.threads[0]!.snoozedUntil = '9999-12-31T00:00:00.000Z';
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'done' });
+  await new Promise((r) => setImmediate(r));
+  // One tick later, real LLM wake timestamp flushes to Convex.
+  h.remote.threads[0]!.snoozedUntil = at(7200);
+  h.clock.advance(250);
+  const { thread } = (await p) as { thread: { snoozedUntil?: string; snoozedUntilRestart?: boolean } };
+  assert.equal(thread.snoozedUntil, at(7200), 'waited past intermediate UNTIL_RESTART for real wake time');
+  assert.equal(thread.snoozedUntilRestart, undefined);
+});
+
+test('rapid Archive -> Undo where Undo fails after Archive succeeded keeps Archive shielded on Relay', async () => {
+  const h = harness();
+  const archive = h.relay.call(T, 'threads.update', { threadId: T, archived: true });
+  await new Promise((r) => setImmediate(r));
+  const undo = h.relay.call(T, 'threads.update', { threadId: T, archived: false });
+  await new Promise((r) => setImmediate(r));
+
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'done' });
+  await archive;
+  h.subs.get('relay:commandState')![1]!.onUpdate({ state: 'failed', note: 'runner offline' });
+  await assert.rejects(undo, /runner offline/);
+  assert.equal(typeof h.relay.overlay(h.remote).threads[0]!.archivedAt, 'string', 'Archive settling shield restored');
+});
+
+test('rapid login switch followed by model pick does not let late login reply clobber settled model', async () => {
+  const h = harness({ apiVersion: 112 });
+  const login = h.relay.call(T, 'threads.update', { threadId: T, accountId: 'claude-2' });
+  await new Promise((r) => setImmediate(r));
+  // accountId is armed while in flight.
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.accountId, 'claude-2');
+
+  const pick = h.relay.call(T, 'threads.update', { threadId: T, model: 'opus' });
+  await new Promise((r) => setImmediate(r));
+  // Newer model pick confirms first.
+  h.subs.get('relay:commandState')![1]!.onUpdate({ state: 'done', result: { accountId: 'claude-2', model: 'opus' } });
+  await pick;
+  // Older login switch finishes late returning default sonnet: must NOT overwrite opus!
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'done', result: { accountId: 'claude-2', model: 'sonnet' } });
+  await login;
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.model, 'opus');
+});
+
+test('hibernateWhen on a remote thread already at UNTIL_RESTART does not pin PUT_AWAY and block wakes', async () => {
+  const h = harness();
+  h.remote.threads[0]!.snoozedUntil = '9999-12-31T00:00:00.000Z';
+  const p = h.relay.call(T, 'threads.hibernateWhen', { threadId: T, said: 'when deploy finishes' });
+  await new Promise((r) => setImmediate(r));
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'done' });
+  for (let i = 0; i < 6; i++) {
+    await new Promise((r) => setImmediate(r));
+    h.clock.advance(500);
+  }
+  await p;
+  // Thread wakes 5s later -> wake takes effect immediately (not swallowed by a 60s PUT_AWAY).
+  delete h.remote.threads[0]!.snoozedUntil;
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.snoozedUntil, undefined);
 });
 
 test("a change made here drops the row's wait state until the row shows the change", async () => {
@@ -1633,4 +1815,244 @@ test('a remote coordinator remains a coordinator while its transcript is open', 
   await h.relay.call(T, 'threads.subscribe', { threadId: T, afterSeq: 0 });
   const update = h.published.find((n) => (n as { method: string }).method === 'thread.updated');
   assert.equal((update as { params: { thread: { coordinatorProjectId?: string } } }).params.thread.coordinatorProjectId, 'p_threadbear');
+});
+
+test('forget stops a live relay watch and ignores late Convex callbacks', async () => {
+  const h = harness();
+  h.subscribed.add(T);
+  await h.relay.call(T, 'threads.events', { threadId: T });
+  await h.relay.call(T, 'threads.subscribe', { threadId: T, afterSeq: 119 });
+  assert.equal(h.relay.status().watching, 1);
+  const tailSub = h.subs.get('relay:remoteTail')![0]!;
+  const rowSub = h.subs.get('relay:remoteThread')![0]!;
+
+  h.relay.forget(T);
+  assert.equal(tailSub.closed, true);
+  assert.equal(rowSub.closed, true);
+  assert.equal(h.relay.status().watching, 0);
+
+  // Even if Convex delivers a late callback after forget, nothing is published.
+  const before = h.published.length;
+  rowSub.onUpdate({
+    runnerId: 'ws-convex-m5',
+    status: 'waiting',
+    pendingApproval: {
+      approvalId: 'ap-stale',
+      kind: 'approval',
+      seq: 158,
+      name: 'Bash',
+      title: "long cmd. It can't be shown in full here, so only the Threadbear app on ws-convex-m5 can allow it.",
+      options: ['deny'],
+      inputSummary: 'cd /x && echo ...',
+    },
+  });
+  tailSub.onUpdate({ messages: [{ seq: 20, role: 'assistant', text: 'late', turn: 'cccc3333', at: at(30) }], hasMore: false });
+  assert.equal(h.published.length, before);
+});
+
+test('a live row owned by this runner stops the stale relay watch without echoing its card', async () => {
+  const h = harness({ ownRunnerId: 'ws-convex-m5' });
+  h.subscribed.add(T);
+  await h.relay.call(T, 'threads.events', { threadId: T });
+  await h.relay.call(T, 'threads.subscribe', { threadId: T, afterSeq: 119 });
+  const tailSub = h.subs.get('relay:remoteTail')![0]!;
+  const rowSub = h.subs.get('relay:remoteThread')![0]!;
+  const before = h.published.length;
+
+  rowSub.onUpdate({
+    runnerId: 'ws-convex-m5',
+    status: 'waiting',
+    pendingApproval: {
+      approvalId: 'ap-own',
+      kind: 'approval',
+      seq: 158,
+      name: 'Bash',
+      title: "long cmd. It can't be shown in full here, so only the Threadbear app on ws-convex-m5 can allow it.",
+      options: ['deny'],
+      inputSummary: 'cd /x && echo ...',
+    },
+  });
+
+  assert.equal(tailSub.closed, true);
+  assert.equal(rowSub.closed, true);
+  assert.equal(h.relay.status().watching, 0);
+  assert.equal(h.published.length, before);
+});
+
+test('forget during an in-flight subscribe rejects cleanly without returning stale events or starting a live watch', async () => {
+  let release!: (v: unknown) => void;
+  const h = harness({
+    readMessages: () => new Promise((r) => (release = r)),
+  });
+  h.subscribed.add(T);
+  const sub = h.relay.call(T, 'threads.subscribe', { threadId: T, afterSeq: 0 });
+  await patiently(() => release !== undefined);
+  h.relay.forget(T);
+  release({ messages: rows, hasMore: false });
+  await assert.rejects(sub, (e: unknown) => e instanceof RpcError && e.code === ErrorCode.threadNotFound);
+  assert.equal(h.relay.status().watching, 0);
+  assert.equal(h.subs.get('relay:remoteTail'), undefined);
+  assert.equal(h.subs.get('relay:remoteThread'), undefined);
+  assert.equal(h.published.length, 0);
+});
+
+test('forget during in-flight page(), subscribe, buttons.list, or heldBody rejects instead of returning stale watch state', async () => {
+  // Loaded watch holding a Deny-only card: if forget() runs while a refresh in
+  // threads.events is awaiting Convex, it must reject rather than return stale events.
+  let releaseRefresh!: (v: unknown) => void;
+  let reads = 0;
+  const denyRow: RelayThreadRow = {
+    runnerId: 'mac-mini',
+    status: 'waiting',
+    pendingApproval: { approvalId: 'ap-old', kind: 'approval', seq: 15, name: 'Bash', title: 'Run', options: ['deny'] },
+  };
+  const h = harness({
+    row: () => denyRow,
+    readMessages: () => (++reads === 1 ? { messages: rows, hasMore: false } : new Promise((r) => (releaseRefresh = r))),
+  });
+  const first = (await h.relay.call(T, 'threads.events', { threadId: T })) as { events: { type: string }[] };
+  assert.ok(first.events.some((e) => e.type === 'approval.requested'));
+  h.clock.advance(3_000);
+  const stalePage = h.relay.call(T, 'threads.events', { threadId: T });
+  await patiently(() => releaseRefresh !== undefined);
+  h.relay.forget(T);
+  releaseRefresh({ messages: [], hasMore: false });
+  await assert.rejects(stalePage, (e: unknown) => e instanceof RpcError && e.code === ErrorCode.threadNotFound);
+
+  // If load() discovers the row is now owned by this runner, both page() and subscribe reject.
+  const own = harness({
+    ownRunnerId: 'ws-convex-m5',
+    row: () => ({ ...denyRow, runnerId: 'ws-convex-m5' }),
+  });
+  await assert.rejects(own.relay.call(T, 'threads.events', { threadId: T }), (e: unknown) => e instanceof RpcError && e.code === ErrorCode.threadNotFound);
+  await assert.rejects(own.relay.call(T, 'threads.subscribe', { threadId: T, afterSeq: 0 }), (e: unknown) => e instanceof RpcError && e.code === ErrorCode.threadNotFound);
+  assert.equal(own.relay.status().watching, 0);
+
+  // Forget during readPictures() inside threads.subscribe must also reject instead of returning held events.
+  let releasePic!: (v: unknown) => void;
+  const picSub = harness({
+    apiVersion: PICTURES,
+    rows: pictureRows,
+    row: () => denyRow,
+    pictures: () => new Promise((r) => (releasePic = r)),
+  });
+  const subCall = picSub.relay.call(T, 'threads.subscribe', { threadId: T, afterSeq: 0 });
+  await patiently(() => releasePic !== undefined);
+  picSub.relay.forget(T);
+  releasePic([]);
+  await assert.rejects(subCall, (e: unknown) => e instanceof RpcError && e.code === ErrorCode.threadNotFound);
+  assert.equal(picSub.relay.status().watching, 0);
+
+  // buttons.list and threads.heldBody reject if forgotten mid-await.
+  let releaseBody!: (v: unknown) => void;
+  const bodyH = harness({ remoteBody: () => new Promise((r) => (releaseBody = r)) });
+  await bodyH.relay.call(T, 'threads.events', { threadId: T });
+  const bodyCall = bodyH.relay.call(T, 'threads.heldBody', { threadId: T, seq: 5 });
+  await patiently(() => releaseBody !== undefined);
+  bodyH.relay.forget(T);
+  releaseBody({ state: 'text', text: 'ok', ok: true });
+  await assert.rejects(bodyCall, (e: unknown) => e instanceof RpcError && e.code === ErrorCode.threadNotFound);
+
+  let releaseButtons!: (v: unknown) => void;
+  const btnH = harness({ readMessages: () => new Promise((r) => (releaseButtons = r)) });
+  const btnCall = btnH.relay.call(T, 'buttons.list', { threadId: T });
+  await patiently(() => releaseButtons !== undefined);
+  btnH.relay.forget(T);
+  releaseButtons({ messages: rows, hasMore: false });
+  await assert.rejects(btnCall, (e: unknown) => e instanceof RpcError && e.code === ErrorCode.threadNotFound);
+});
+
+test('forget while readPictures or untilPicture is in flight does not repopulate pictureWait or hang readFile', async () => {
+  // Case 1: forget() runs while readPictures() is awaiting Convex and readFile() is waiting on it.
+  let answer!: (v: unknown) => void;
+  const h = harness({
+    apiVersion: PICTURES,
+    pictures: () => new Promise((r) => (answer = r)),
+  });
+  await h.relay.call(T, 'threads.events', { threadId: T });
+  await h.relay.call(T, 'threads.subscribe', { threadId: T, afterSeq: 119 });
+  const watch = (h.relay as unknown as { watches: Map<string, { pictureWait: Map<number, number> }> }).watches.get(T)!;
+  newMessage(h, [{ seq: 20, role: 'user', text: '[1 picture]', pictures: 1, turn: 'cccc3333', at: ago(0) }]);
+  await patiently(() => answer !== undefined);
+  const reading = h.relay.readFile('mac-mini', place(20, 1).path);
+  await settle();
+  h.relay.forget(T);
+  answer([]);
+  await assert.rejects(reading, /kept there for now/);
+  assert.equal(watch.pictureWait.size, 0, 'forgotten watch must not repopulate pictureWait');
+  assert.equal(h.subs.get('relay:picturesAtSeqs'), undefined);
+
+  // Case 2: forget() runs while readFile() is already blocked inside untilPicture().
+  const h2 = harness({ apiVersion: PICTURES, pictures: () => [] });
+  await h2.relay.call(T, 'threads.events', { threadId: T });
+  await h2.relay.call(T, 'threads.subscribe', { threadId: T, afterSeq: 119 });
+  newMessage(h2, [{ seq: 20, role: 'user', text: '[1 picture]', pictures: 1, turn: 'cccc3333', at: ago(0) }]);
+  await settle();
+  const picSub = h2.subs.get('relay:picturesAtSeqs')![0]!;
+  assert.equal(picSub.closed, false);
+  const callsBefore = pictureCalls(h2).length;
+  const waiting = h2.relay.readFile('mac-mini', place(20, 1).path);
+  await settle();
+  h2.relay.forget(T);
+  await assert.rejects(waiting, /kept there for now/);
+  assert.equal(picSub.closed, true);
+  assert.equal(pictureCalls(h2).length, callsBefore, 'does not make a fallback read after forget');
+});
+
+test('late remote mutation completions after forget or local adoption do not recreate overrides or publish stale summaries', async () => {
+  // Settings mutation: accountId change returns server-picked model via rememberConfirmed().
+  const h = harness({ apiVersion: 112 });
+  const original = { ...h.remote.threads[0]! };
+  const update = h.relay.call(T, 'threads.update', { threadId: T, accountId: 'claude-2' });
+  await settle();
+  assert.equal(h.relay.overlay(h.remote).threads[0]!.accountId, 'claude-2');
+
+  // Thread moves onto this runner and is forgotten while the remote command is still in flight.
+  h.remote.threads.length = 0;
+  h.relay.forget(T);
+  const publishedBefore = h.published.length;
+
+  // Remote command completes late with a server-picked model.
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'done', result: { accountId: 'claude-2', model: 'sonnet' } });
+  await assert.rejects(update, (e: unknown) => e instanceof RpcError && e.code === ErrorCode.threadNotFound);
+  assert.equal(h.published.length, publishedBefore, 'must not publish an empty/default thread.updated over the local thread');
+  // Overrides must stay cleared (not recreated by rememberConfirmed).
+  h.remote.threads.push({ ...original });
+  assert.equal(h.relay.overlay(h.remote), h.remote, 'no stale overrides recreated after forget');
+
+  // Multi-field update (archive) completing late after forget: no override, no thread.updated.
+  const archive = h.relay.call(T, 'threads.update', { threadId: T, archived: true });
+  await settle();
+  h.remote.threads.length = 0;
+  h.relay.forget(T);
+  const pub2 = h.published.length;
+  h.subs.get('relay:commandState')![1]!.onUpdate({ state: 'done' });
+  await assert.rejects(archive, (e: unknown) => e instanceof RpcError && e.code === ErrorCode.threadNotFound);
+  assert.equal(h.published.length, pub2);
+  h.remote.threads.push({ ...original });
+  assert.equal(h.relay.overlay(h.remote), h.remote);
+
+  // Failed mutation after forget: rejects with the command error without publishing a stale summary.
+  const rename = h.relay.call(T, 'threads.update', { threadId: T, title: 'New' });
+  await settle();
+  h.remote.threads.length = 0;
+  h.relay.forget(T);
+  const pub3 = h.published.length;
+  h.subs.get('relay:commandState')![2]!.onUpdate({ state: 'failed', note: 'gone' });
+  await assert.rejects(rename, /gone/);
+  assert.equal(h.published.length, pub3);
+
+  // If the thread becomes local even before forget() is called, late completion skips overrides/publish too.
+  let local = false;
+  const hLocal = harness({ apiVersion: 112, isLocal: (id) => id === T && local });
+  const localOriginal = { ...hLocal.remote.threads[0]! };
+  const modelChange = hLocal.relay.call(T, 'threads.update', { threadId: T, accountId: 'claude-3' });
+  await settle();
+  local = true;
+  const pub4 = hLocal.published.length;
+  hLocal.subs.get('relay:commandState')![0]!.onUpdate({ state: 'done', result: { accountId: 'claude-3', model: 'haiku' } });
+  await assert.rejects(modelChange, (e: unknown) => e instanceof RpcError && e.code === ErrorCode.threadNotFound);
+  assert.equal(hLocal.published.length, pub4);
+  local = false;
+  assert.equal(hLocal.relay.overlay({ ...hLocal.remote, threads: [localOriginal] }).threads[0]!.accountId, localOriginal.accountId);
 });

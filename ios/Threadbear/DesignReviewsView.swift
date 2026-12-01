@@ -22,6 +22,9 @@ struct DesignReviewsView: View {
     @State private var truncated = false
     @State private var imageReload = 0
     @State private var started = false
+    /// A timed-out send still being watched so a late completion dismisses
+    /// the sheet instead of leaving the timeout banner stuck on screen.
+    @State private var lateSend: (reviewId: String, commandId: String)?
 
     var body: some View {
         ZStack {
@@ -33,6 +36,7 @@ struct DesignReviewsView: View {
             started = true
             await load(reviewId.isEmpty ? nil : reviewId)
         }
+        .task(id: lateSend?.commandId) { await followLateSend() }
     }
 
     private func board(_ review: PhoneDesignReview) -> some View {
@@ -119,6 +123,7 @@ struct DesignReviewsView: View {
     }
 
     private func load(_ id: String?, preserveDraft: Bool = false) async {
+        lateSend = nil
         guard let backend = model.backend else { loading = false; problem = "Reconnect to Threadbear to read reviews."; return }
         guard model.hasDesignReviews else {
             loading = false
@@ -169,6 +174,7 @@ struct DesignReviewsView: View {
 
     private func send(_ review: PhoneDesignReview) async {
         guard !sending, draft.canSend(to: review), let backend = model.backend else { return }
+        lateSend = nil
         sending = true
         problem = nil
         defer { sending = false }
@@ -195,6 +201,7 @@ struct DesignReviewsView: View {
             if let note = state.timedOutNote {
                 // Still on its way: it lands when the Mac is back, so nothing's reloaded over it.
                 problem = note
+                lateSend = (review.id, command)
                 return
             }
             switch state {
@@ -209,6 +216,24 @@ struct DesignReviewsView: View {
             problem = "\(error.localizedDescription) Your answer is kept. Reload before sending again."
             // Never retry a write automatically against a newer revision.
             await load(review.id, preserveDraft: true)
+        }
+    }
+
+    private func followLateSend() async {
+        guard let pending = lateSend else { return }
+        let state = await model.commands.outcome(.review(threadId), commandId: pending.commandId, throughTimeOuts: true)
+        guard !Task.isCancelled, lateSend?.commandId == pending.commandId else { return }
+        lateSend = nil
+        switch state {
+        case .done:
+            drafts[pending.reviewId] = nil
+            dismiss()
+        case .failed:
+            problem = "\(state.failure("The answer wasn't accepted.") ?? "The answer wasn't accepted.") Your answer is kept. Reload before sending again."
+            // Detached from .task(id: lateSend?.commandId), which cancels when lateSend clears.
+            Task { await load(pending.reviewId, preserveDraft: true) }
+        case .idle, .sending, .queued, .taken, .timedOut:
+            break
         }
     }
 

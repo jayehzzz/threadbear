@@ -16,10 +16,12 @@ import { takeUpload } from './uploads';
 import { safeDecode, withCard } from './shareCard';
 import { promoteRoute } from './boxImage';
 import { cappedJson } from './httpJson';
+import { validateRowData } from '../runner/src/artifact-tables';
 import {
   ARTIFACT_AUTH_PATH,
   ARTIFACT_PATH,
   ARTIFACT_SLUG,
+  artifactDataSlug,
   artifactPage,
   artifactSlug,
   artifactTicketCookie,
@@ -76,15 +78,138 @@ http.route({
       ? { 'Set-Cookie': clearArtifactTicketCookie(slug, isSecureRequest(request, url)) }
       : undefined;
 
-    if (artifact.visibility === 'private') {
-      const allowed = ticket ? await ctx.runMutation(internal.sync.consumeArtifactView, { ticket, slug }) : false;
-      if (!allowed) return privateArtifactGate(slug, clearHeader);
+    // A private page always needs the owner's ticket. A public page with
+    // tables offers owner access at ?owner=1, which goes through the same gate.
+    const wantsOwner = artifact.visibility === 'private' || (artifact.hasTables === true && url.searchParams.get('owner') === '1');
+    let dataToken: string | undefined;
+    if (wantsOwner) {
+      const checked = ticket
+        ? await ctx.runMutation(internal.sync.consumeArtifactViewWithData, { ticket, slug, mintDataToken: artifact.hasTables === true })
+        : { allowed: false };
+      if (!checked.allowed) {
+        return privateArtifactGate(slug, clearHeader, artifact.visibility === 'public' ? { publicFallbackUrl: ARTIFACT_PATH + slug } : undefined);
+      }
+      dataToken = checked.dataToken;
     }
 
     const body = artifact.storageId
       ? await ctx.storage.get(artifact.storageId)
       : artifact.html ?? null;
-    return artifactPage(body, clearHeader);
+    if (!artifact.hasTables) return artifactPage(body, clearHeader, artifact.title);
+    const tables = await ctx.runQuery(internal.sync.artifactTablesForViewer, { slug });
+    const origin = `${isSecureRequest(request, url) ? 'https' : 'http'}://${url.host}`;
+    const owner = dataToken !== undefined;
+    return artifactPage(body, clearHeader, artifact.title, {
+      endpoint: `${origin}${ARTIFACT_PATH}${slug}/data`,
+      mode: owner ? 'owner' : 'public',
+      tables: owner ? tables : tables.filter((t) => t.access !== 'owner'),
+      ...(owner ? { ownerToken: dataToken } : { ownerSignInUrl: `${ARTIFACT_PATH}${slug}?owner=1` }),
+    });
+  }),
+});
+
+// A hosted page's tables (API 121). The page's top frame is a sandboxed,
+// opaque origin, so this answers CORS for any origin but never reads cookies:
+// owner calls carry the slug-scoped bearer token the GET above minted.
+const ARTIFACT_DATA_CORS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+  'Access-Control-Max-Age': '600',
+  'Cache-Control': 'no-store',
+} as const;
+const ARTIFACT_DATA_MAX_BODY = 32 * 1024;
+
+function artifactDataJson(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { ...ARTIFACT_DATA_CORS, 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' },
+  });
+}
+
+// Row data is checked here as well as in the component: Convex refuses some
+// keys ($-prefixed, non-ASCII, too many) at the function boundary, which
+// would otherwise come back as a 500 rather than the page's mistake.
+const rowDataOk = (value: unknown) => validateRowData(value).ok;
+
+export function parseArtifactDataRequest(body: Record<string, unknown>) {
+  const str = (v: unknown) => (typeof v === 'string' && v.length <= 128 ? v : null);
+  const table = str(body.table);
+  switch (body.op) {
+    case 'tables':
+      return { op: 'tables' as const };
+    case 'list': {
+      if (!table) return null;
+      const limit = body.limit;
+      const order = body.order;
+      if (limit !== undefined && (typeof limit !== 'number' || !Number.isInteger(limit))) return null;
+      if (order !== undefined && order !== 'asc' && order !== 'desc') return null;
+      const cursor = body.cursor;
+      if (cursor !== undefined && cursor !== null && (typeof cursor !== 'string' || cursor.length === 0 || cursor.length > 4096)) return null;
+      return { op: 'list' as const, table, ...(limit !== undefined ? { limit } : {}), ...(order !== undefined ? { order: order as 'asc' | 'desc' } : {}), ...(typeof cursor === 'string' ? { cursor } : {}) };
+    }
+    case 'add': {
+      if (!table || !rowDataOk(body.data)) return null;
+      const id = body.id === undefined ? undefined : str(body.id);
+      if (id === null) return null;
+      return { op: 'add' as const, table, data: body.data, ...(id !== undefined ? { id } : {}) };
+    }
+    case 'update': {
+      const id = str(body.id);
+      if (!table || !id || !rowDataOk(body.patch)) return null;
+      return { op: 'update' as const, table, id, patch: body.patch };
+    }
+    case 'remove': {
+      const id = str(body.id);
+      if (!table || !id) return null;
+      const tableId = body.tableId === undefined ? undefined : str(body.tableId);
+      if (tableId === null) return null;
+      const createdAt = typeof body.createdAt === 'number' && Number.isFinite(body.createdAt) ? body.createdAt : undefined;
+      return { op: 'remove' as const, table, id, ...(tableId !== undefined ? { tableId } : {}), ...(createdAt !== undefined ? { createdAt } : {}) };
+    }
+    default:
+      return null;
+  }
+}
+
+http.route({
+  pathPrefix: ARTIFACT_PATH,
+  method: 'OPTIONS',
+  handler: httpAction(async (_ctx, request) => {
+    const slug = artifactDataSlug(new URL(request.url).pathname);
+    return new Response(null, { status: slug ? 204 : 404, headers: ARTIFACT_DATA_CORS });
+  }),
+});
+
+http.route({
+  pathPrefix: ARTIFACT_PATH,
+  method: 'POST',
+  handler: httpAction(async (ctx, request) => {
+    const slug = artifactDataSlug(new URL(request.url).pathname);
+    if (!slug) return artifactDataJson(404, { ok: false, error: 'Not found.' });
+    const auth = request.headers.get('authorization');
+    let token: string | undefined;
+    if (auth !== null) {
+      const match = /^Bearer\s+(\S+)$/i.exec(auth.trim());
+      if (!match) return artifactDataJson(401, { ok: false, error: 'Owner session expired. Reload the page to sign in again.' });
+      token = match[1];
+    }
+    const body = await cappedJson(request, ARTIFACT_DATA_MAX_BODY);
+    if (body === 'tooBig') return artifactDataJson(413, { ok: false, error: 'Request is too large.' });
+    // The page's own mistake in its row data, said plainly.
+    const rowCheck = body?.op === 'add' ? validateRowData(body.data) : body?.op === 'update' ? validateRowData(body.patch) : null;
+    if (rowCheck && !rowCheck.ok) return artifactDataJson(400, { ok: false, error: rowCheck.error });
+    const req = body ? parseArtifactDataRequest(body) : null;
+    if (!req) return artifactDataJson(400, { ok: false, error: 'Invalid request.' });
+    const args = { slug, req, ...(token !== undefined ? { token } : {}) };
+    try {
+      const res = req.op === 'tables' || req.op === 'list'
+        ? await ctx.runQuery(internal.sync.artifactDataHttpRead, args)
+        : await ctx.runMutation(internal.sync.artifactDataHttp, args);
+      return artifactDataJson(res.status, res.ok ? { ok: true, result: res.result } : { ok: false, error: res.error });
+    } catch {
+      return artifactDataJson(500, { ok: false, error: 'Something went wrong. Try again.' });
+    }
   }),
 });
 
@@ -161,6 +286,7 @@ http.route({
         'Content-Security-Policy': "default-src 'none'; sandbox",
         // The page and link previews load it from other origins.
         'Cross-Origin-Resource-Policy': 'cross-origin',
+        'Access-Control-Allow-Origin': '*',
       },
     });
   }),

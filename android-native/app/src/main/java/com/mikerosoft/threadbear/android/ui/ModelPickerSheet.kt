@@ -68,6 +68,8 @@ import java.time.Instant
 fun ModelPickerSheet(
     context: ModelPickerContext,
     now: Instant = Instant.now(),
+    starredModels: List<String> = emptyList(),
+    onToggleStar: ((provider: String, id: String) -> Unit)? = null,
     onDismiss: () -> Unit,
     onPickModel: (row: PickerModelRow, column: String, provider: String) -> Unit,
     onPickEffort: (level: String) -> Unit,
@@ -85,9 +87,16 @@ fun ModelPickerSheet(
 
     val activeColumn = context.resolvePickerPool(selectedPool)
     val providers = context.pickerProviders(activeColumn)
-    val activeProvider = context.resolvePickerProvider(activeColumn, selectedProvider)
-    val sections = context.sections(activeColumn, activeProvider, query)
+    val activeProvider = context.resolvePickerProvider(activeColumn, selectedProvider, starredModels)
+    val starredRows = context.starredRows(activeColumn, starredModels)
     val isSearching = query.trim().isNotEmpty()
+    val onStarredTab = !isSearching && activeProvider == ModelPicker.STARRED_PROVIDER
+    val sections = if (onStarredTab) {
+        emptyList()
+    } else {
+        val filterProvider = activeProvider?.takeUnless { it == ModelPicker.STARRED_PROVIDER }
+        context.sections(activeColumn, filterProvider, query)
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -108,7 +117,10 @@ fun ModelPickerSheet(
                     onSelect = { tabId ->
                         selectedPool = tabId
                         val nextProviders = context.pickerProviders(tabId)
-                        if (selectedProvider != null && selectedProvider !in nextProviders) {
+                        if (selectedProvider != null &&
+                            selectedProvider != ModelPicker.STARRED_PROVIDER &&
+                            selectedProvider !in nextProviders
+                        ) {
                             selectedProvider = nextProviders.firstOrNull()
                         }
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -121,6 +133,7 @@ fun ModelPickerSheet(
                 ProviderBar(
                     providers = providers,
                     activeProvider = activeProvider,
+                    hasStarred = starredRows.isNotEmpty(),
                     isSearching = isSearching,
                     onSelect = { provider ->
                         selectedProvider = provider
@@ -142,7 +155,43 @@ fun ModelPickerSheet(
                     .weight(1f)
                     .padding(horizontal = 10.dp),
             ) {
-                if (sections.isEmpty()) {
+                if (onStarredTab) {
+                    if (starredRows.isEmpty()) {
+                        item(key = "empty-starred") {
+                            Box(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 28.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "No starred models here yet. Pick a provider above and tap the star on any model.",
+                                    fontSize = 15.sp,
+                                    color = signals.faint,
+                                )
+                            }
+                        }
+                    } else {
+                        items(starredRows, key = { "s:${it.key}" }) { item ->
+                            ModelRow(
+                                row = item.row,
+                                provider = item.provider,
+                                showProviderInSubtitle = true,
+                                isStarred = true,
+                                onToggleStar = onToggleStar?.let { toggle ->
+                                    {
+                                        if (selectedProvider == null) selectedProvider = activeProvider
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        toggle(item.provider, item.row.id)
+                                    }
+                                },
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onPickModel(item.row, activeColumn, item.provider)
+                                    onDismiss()
+                                },
+                            )
+                        }
+                    }
+                } else if (sections.isEmpty()) {
                     item(key = "empty") {
                         Box(
                             modifier = Modifier.fillMaxWidth().padding(vertical = 28.dp),
@@ -165,9 +214,18 @@ fun ModelPickerSheet(
                         val mainRows = section.rows.filter { !it.isOlder }
                         val olderRows = section.rows.filter { it.isOlder }
                         items(mainRows, key = { "m:${section.provider}:${it.id}" }) { row ->
+                            val starred = ModelPicker.isStarred(starredModels, section.provider, row.id)
                             ModelRow(
                                 row = row,
                                 provider = section.provider,
+                                isStarred = starred,
+                                onToggleStar = onToggleStar?.let { toggle ->
+                                    {
+                                        if (selectedProvider == null) selectedProvider = activeProvider
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        toggle(section.provider, row.id)
+                                    }
+                                },
                                 onClick = {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     onPickModel(row, activeColumn, section.provider)
@@ -180,9 +238,18 @@ fun ModelPickerSheet(
                                 SectionHeader("Older")
                             }
                             items(olderRows, key = { "o:${section.provider}:${it.id}" }) { row ->
+                                val starred = ModelPicker.isStarred(starredModels, section.provider, row.id)
                                 ModelRow(
                                     row = row,
                                     provider = section.provider,
+                                    isStarred = starred,
+                                    onToggleStar = onToggleStar?.let { toggle ->
+                                        {
+                                            if (selectedProvider == null) selectedProvider = activeProvider
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            toggle(section.provider, row.id)
+                                        }
+                                    },
                                     onClick = {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         onPickModel(row, activeColumn, section.provider)
@@ -212,7 +279,7 @@ fun ModelPickerSheet(
             LoginFooter(
                 context = context,
                 activeColumn = activeColumn,
-                activeProvider = activeProvider,
+                activeProvider = activeProvider?.takeUnless { it == ModelPicker.STARRED_PROVIDER },
                 now = now,
                 expanded = loginExpanded,
                 onToggle = {
@@ -297,14 +364,19 @@ private fun PoolStrip(
     }
 }
 
+private val StarGold = Color(0xFFDBB354)
+
 @Composable
 private fun ProviderBar(
     providers: List<String>,
     activeProvider: String?,
+    hasStarred: Boolean,
     isSearching: Boolean,
     onSelect: (String) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val starOn = activeProvider == ModelPicker.STARRED_PROVIDER && !isSearching
+    val starLit = starOn || hasStarred
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -313,6 +385,38 @@ private fun ProviderBar(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        Row(
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .padding(vertical = 4.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(if (starOn) StarGold.copy(alpha = 0.16f) else Color.Transparent)
+                .clickable(role = Role.Tab) { onSelect(ModelPicker.STARRED_PROVIDER) }
+                .semantics { selected = starOn }
+                .padding(horizontal = 13.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = if (starLit) Line.StarFilled else Line.Star,
+                contentDescription = null,
+                tint = if (starLit) StarGold else colors.onSurfaceVariant,
+                modifier = Modifier.size(16.dp),
+            )
+            Text(
+                text = "Starred",
+                fontSize = 15.sp,
+                fontWeight = if (starOn) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (starOn) colors.onSurface else colors.onSurfaceVariant,
+                maxLines = 1,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .width(1.dp)
+                .height(20.dp)
+                .background(colors.outlineVariant),
+        )
         for (provider in providers) {
             val isOn = activeProvider == provider && !isSearching
             val fg = if (isOn) colors.onSurface else colors.onSurfaceVariant
@@ -400,9 +504,22 @@ private fun SectionHeader(title: String) {
 }
 
 @Composable
-private fun ModelRow(row: PickerModelRow, provider: String, onClick: () -> Unit) {
+private fun ModelRow(
+    row: PickerModelRow,
+    provider: String,
+    showProviderInSubtitle: Boolean = false,
+    isStarred: Boolean = false,
+    onToggleStar: (() -> Unit)? = null,
+    onClick: () -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
     val signals = LocalSignals.current
+    val providerName = ModelPicker.providerTitle(provider)
+    val subtitle = when {
+        showProviderInSubtitle && !row.subtitle.isNullOrEmpty() -> "$providerName · ${row.subtitle}"
+        showProviderInSubtitle -> providerName
+        else -> row.subtitle?.takeIf { it.isNotEmpty() }
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -412,7 +529,7 @@ private fun ModelRow(row: PickerModelRow, provider: String, onClick: () -> Unit)
             .clickable(role = Role.Button, onClick = onClick)
             .semantics { selected = row.isSelected }
             .heightIn(min = 60.dp)
-            .padding(horizontal = 10.dp, vertical = 9.dp),
+            .padding(start = 10.dp, end = if (onToggleStar == null) 10.dp else 4.dp, top = 9.dp, bottom = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -438,7 +555,7 @@ private fun ModelRow(row: PickerModelRow, provider: String, onClick: () -> Unit)
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            row.subtitle?.takeIf { it.isNotEmpty() }?.let { desc ->
+            subtitle?.let { desc ->
                 Text(
                     text = desc,
                     fontSize = 14.sp,
@@ -449,11 +566,11 @@ private fun ModelRow(row: PickerModelRow, provider: String, onClick: () -> Unit)
             }
         }
         if (row.isDefault) {
-            Icon(
-                imageVector = Line.StarFilled,
-                contentDescription = "Default",
-                tint = signals.faint,
-                modifier = Modifier.size(15.dp),
+            Text(
+                text = "Default",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = signals.faint,
             )
         }
         if (row.isSelected) {
@@ -463,6 +580,22 @@ private fun ModelRow(row: PickerModelRow, provider: String, onClick: () -> Unit)
                 tint = signals.accent,
                 modifier = Modifier.size(20.dp),
             )
+        }
+        if (onToggleStar != null) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(role = Role.Button, onClick = onToggleStar),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = if (isStarred) Line.StarFilled else Line.Star,
+                    contentDescription = if (isStarred) "Remove ${row.title} from Starred" else "Star ${row.title}",
+                    tint = if (isStarred) StarGold else signals.faint,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
         }
     }
 }

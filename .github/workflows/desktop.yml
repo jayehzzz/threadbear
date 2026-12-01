@@ -98,11 +98,15 @@ jobs:
         # minutes after 15 of Rust tests, and Mac's passed the 60 while
         # building the release app, so no run on main finished and the land
         # gate went by an old failure (run 44661350867).
+        # Mac needs three shares since 30 Nov: its first half passed all 419
+        # scenarios in 35 minutes after 24 of setup and tests, leaving only
+        # 49 seconds for the release build before the hour (run 46417613199).
         include:
           - { name: Linux, os: ubuntu-24.04, shard: 1/2 }
           - { name: Linux specs 2 of 2, os: ubuntu-24.04, shard: 2/2, specsOnly: true }
-          - { name: Mac, os: macos-26, shard: 1/2 }
-          - { name: Mac specs 2 of 2, os: macos-26, shard: 2/2, specsOnly: true }
+          - { name: Mac, os: macos-26, shard: 1/3 }
+          - { name: Mac specs 2 of 3, os: macos-26, shard: 2/3, specsOnly: true }
+          - { name: Mac specs 3 of 3, os: macos-26, shard: 3/3, specsOnly: true }
           - { name: Windows, os: windows-latest, shard: 1/2 }
           - { name: Windows specs 2 of 2, os: windows-latest, shard: 2/2, specsOnly: true }
     defaults:

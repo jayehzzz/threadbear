@@ -15,9 +15,9 @@ other, and the app never connects to another Mac.
   provider, model?, status, needsYou, unread, preview, createdAt,
   lastActivityAt, snoozedUntil?, archivedAt?, startedBy?, asked?, keywords?,
   permissionMode?, coordinatorProjectId?`
-  (`coordinatorProjectId` from API 102, an optional nonempty project id for
-  the Coordinators section above Starred; ignored when malformed and archived
-  still wins. It remains on the relay summary when that thread opens.)
+  (`coordinatorProjectId` from API 102, an optional nonempty project id linking
+  the thread to its project home; ignored when malformed. It remains on the
+  relay summary when that thread opens.)
   (`startedBy` from API 23, without its `threadId`; `asked` from API 32; `keywords` from API 74;
   `permissionMode` from API 88, which the backend cuts to 16 bytes for a
   runner key). Another Mac's composer shows a thread's `permissionMode` as
@@ -92,8 +92,10 @@ type RemoteRunner = {
                        // leaves them out. From API 94: `service`, its
                        // virtual runner's id (`services` below), and
                        // `needsToken` and `waitingForRoom` (with `waiting`)
-                       // among the states. `token` says its
-                       // login (`login`, an email) has no cloud token
+                       // among the states. `login` (an email) names the
+                       // Claude login its cloud token is for (even when
+                       // healthy, so the Mac resolves that login's models).
+                       // `token` says that login has no cloud token
                        // ("none") or a refused one ("dead"): the thread
                        // shows the token card until one is set.
                        // A box's runner is never a machine to pick:

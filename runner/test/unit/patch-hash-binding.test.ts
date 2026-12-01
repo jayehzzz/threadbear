@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { IS_WINDOWS, shPath, skipOnWindows } from '../helpers/platform.ts';
 import { applyLive, loadPatchSet, renderListPanel, runCommand } from '../../src/patches.ts';
 import { folderKey, namedPaths, PatchTrust, patchHash, scanModule } from '../../src/patch-trust.ts';

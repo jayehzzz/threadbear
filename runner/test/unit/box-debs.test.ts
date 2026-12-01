@@ -11,7 +11,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { checkInstalled, fetchDebs, readLock, sourcesOf } from '../../box/debs.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 const BOX = path.join(import.meta.dirname, '..', '..', 'box');
 const REPO = path.join(import.meta.dirname, '..', '..', '..');

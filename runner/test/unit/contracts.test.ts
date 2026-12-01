@@ -11,7 +11,7 @@ import { SessionNotFoundError } from '../../src/adapters/types.ts';
 import * as context from '../../src/adapters/context.ts';
 import * as claudeNormalize from '../../src/adapters/claude/normalize.ts';
 import { checkAccount, checkCliStatus, checkEvent, checkSummary } from '../helpers/protocol-check.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 const ts = '2026-10-27T01:00:00.000Z';
 

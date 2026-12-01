@@ -10,18 +10,22 @@ import kotlin.test.assertTrue
 import kotlinx.serialization.json.JsonObject
 
 class InboxTest {
-    @Test fun coordinatorsStayPutAndQuestionsCount() {
-        val asleep = thread("a", 0, snoozed = true).copy(coordinatorProjectId = "p_a", waitState = WaitState.HIBERNATING)
-        val asking = thread("b", 0, needsYou = true).copy(title = "Beta coordinator", coordinatorProjectId = "p_b", waitState = WaitState.CARD, starredAt = NOW)
+    @Test fun quietCoordinatorsSortThroughNormalSections() {
+        val asleep = thread("a", 0).copy(coordinatorProjectId = "p_a", waitState = WaitState.HIBERNATING)
+        val asking = thread("b", 0, needsYou = true).copy(title = "Beta coordinator", coordinatorProjectId = "p_b", waitState = WaitState.CARD)
+        val starred = thread("s", 0).copy(title = "Starred coordinator", coordinatorProjectId = "p_s", waitState = WaitState.HIBERNATING, starredAt = NOW)
         val gone = thread("c", 0).copy(coordinatorProjectId = "p_c", archivedAt = NOW)
-        val sections = InboxSections.build(listOf(asking, gone, asleep), NOW)
-        assertEquals(listOf("a", "b"), sections.coordinators.map { it.threadId })
-        assertTrue(sections.starred.isEmpty() && sections.inbox.isEmpty() && sections.running.isEmpty())
+        val scheduled = thread("d", 0).copy(coordinatorProjectId = "p_d", waitState = WaitState.SCHEDULED)
+        val sections = InboxSections.build(listOf(asking, gone, asleep, starred, scheduled), NOW)
+        assertEquals(listOf("s"), sections.starred.map { it.threadId })
+        assertEquals(listOf("b"), sections.inbox.map { it.threadId })
+        assertEquals(listOf("d"), sections.scheduled.map { it.threadId })
+        assertTrue(sections.running.isEmpty())
         assertEquals(1, sections.needsYouCount)
         assertFalse(sections.isEmpty)
-        assertEquals(listOf("b"), ThreadSearch.of("Beta coordinator", sections, emptyList(), emptyList()).coordinators.map { it.threadId })
-        assertTrue(InboxSections.hibernating(emptyList(), listOf(asleep), emptyMap()).isEmpty())
-        assertEquals(PhoneSection.COORDINATORS, PhoneSection.entries.first())
+        assertEquals(listOf("b"), ThreadSearch.of("Beta coordinator", sections, emptyList(), emptyList()).inbox.map { it.threadId })
+        assertEquals(listOf("a", "d"), InboxSections.hibernating(sections.scheduled, listOf(asleep), emptyMap()).map { it.threadId })
+        assertEquals(PhoneSection.STARRED, PhoneSection.entries.first())
     }
 
     @Test fun ordersByUrgencyThenNewest() {
@@ -258,5 +262,44 @@ class InboxTest {
         val p = Hibernate.presets(NOW, utc)
         assertEquals(listOf("hour", "evening", "tomorrow", "monday"), p.map { it.id })
         assertEquals(java.time.Instant.parse("2026-11-09T09:00:00Z"), p.last().date)
+    }
+
+    @Test fun markSeenGateDoesNotLoopOnPendingReviewsOrStickyNeedsYou() {
+        val gate = MarkSeenGate()
+        // Already-read thread with a pending design review: needsYou stays true until answered.
+        val readReview = thread("r", 1, needsYou = true).copy(unread = false, pendingReviews = 1.0, waitState = WaitState.REVIEW)
+        assertFalse(InboxSections.shouldMarkSeen(readReview))
+        assertFalse(gate.shouldSend(readReview))
+        assertFalse(gate.shouldSend(readReview))
+
+        // Unread thread with a pending review sends markSeen once, then stops once unread clears.
+        val unreadReview = readReview.copy(unread = true)
+        assertTrue(InboxSections.shouldMarkSeen(unreadReview))
+        assertTrue(gate.shouldSend(unreadReview))
+        assertFalse(gate.shouldSend(unreadReview))
+        assertFalse(gate.shouldSend(readReview))
+
+        // A read pending-review thread that woke quietly still sends markSeen once to clear woke, then stops.
+        val wokeReview = readReview.copy(woke = Woke(NOW))
+        assertTrue(InboxSections.shouldMarkSeen(wokeReview))
+        assertTrue(gate.shouldSend(wokeReview))
+        assertFalse(gate.shouldSend(wokeReview))
+        assertFalse(gate.shouldSend(readReview))
+
+        // Even if needsYou stays true on an already-read thread without reviewWaiting, the gate fires once and never flip-flops.
+        val sticky = thread("s", 1, needsYou = true).copy(unread = false)
+        assertTrue(gate.shouldSend(sticky))
+        assertFalse(gate.shouldSend(sticky))
+        assertFalse(gate.shouldSend(sticky))
+
+        // A new unread reply arriving while needsYou stayed true still sends markSeen once, then stops when unread clears.
+        val stickyReply = sticky.copy(unread = true)
+        assertTrue(gate.shouldSend(stickyReply))
+        assertFalse(gate.shouldSend(stickyReply))
+        assertFalse(gate.shouldSend(sticky))
+
+        // Once cleared, a new unread reply triggers markSeen again.
+        assertFalse(gate.shouldSend(sticky.copy(needsYou = false)))
+        assertTrue(gate.shouldSend(sticky.copy(unread = true)))
     }
 }

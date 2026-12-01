@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { makeHarness, tick } from '../helpers/fakes.ts';
 import { onlyOnWindows, skipOnWindows } from '../helpers/platform.ts';
+import { PATIENCE_MS } from '../helpers/patience.ts';
 import { nullLogger } from '../../src/log.ts';
 import { FrozenClis, QUIET_MS, STOP_AFTER_MS, SWEEP_MS, fileCallInSample, parseProcs, realProbe, sampleSandbox, type FrozenProbe, type Proc } from '../../src/frozen-cli.ts';
 
@@ -156,16 +157,27 @@ test('the real probe sees a process blocked in open', { skip: process.platform !
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'frozen-cli-'));
   const fifo = path.join(dir, 'f');
   // Opening a named pipe with no writer blocks just as a privacy prompt does.
-  spawn('/usr/bin/mkfifo', [fifo], { stdio: 'ignore' });
-  await new Promise((r) => setTimeout(r, 100));
+  spawnSync('/usr/bin/mkfifo', [fifo], { stdio: 'ignore' });
   const cat = spawn('/bin/cat', [fifo], { stdio: 'ignore' });
-  const sleeper = spawn('/bin/sleep', ['20'], { stdio: 'ignore' });
+  const sleeper = spawn('/bin/sleep', ['600'], { stdio: 'ignore' });
   try {
-    await new Promise((r) => setTimeout(r, 200));
+    // cat may not have got to its open yet, and on a busy Mac the probe's
+    // sample or ps can give up at 30 s: look again rather than sleep and
+    // hope (Crispaul Obana, 30 Nov 2026).
     const probe = realProbe();
-    assert.match((await probe.stuckIn(cat.pid!)) ?? '', /open/);
+    const end = Date.now() + 2 * PATIENCE_MS;
+    let stuck: string | undefined;
+    while (!(stuck = await probe.stuckIn(cat.pid!)) && Date.now() < end) await new Promise((r) => setTimeout(r, 100));
+    assert.match(stuck ?? '', /open/);
     assert.equal(await probe.stuckIn(sleeper.pid!), undefined);
-    assert.ok((await probe.processes()).some((p) => p.pid === cat.pid));
+    let procs: Proc[] | undefined;
+    while (!procs) {
+      procs = await probe.processes().catch((e: { killed?: boolean }) => {
+        if (!e.killed || Date.now() > end) throw e;
+        return undefined;
+      });
+    }
+    assert.ok(procs.some((p) => p.pid === cat.pid));
   } finally {
     cat.kill('SIGKILL');
     sleeper.kill('SIGKILL');

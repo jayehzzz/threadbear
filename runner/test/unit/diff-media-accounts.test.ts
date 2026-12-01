@@ -9,7 +9,7 @@ import { sniffImage, copyImageInto, readImageInfo } from '../../src/media.ts';
 import { AccountRegistry, discoverAccounts, resolveDefaultModel } from '../../src/accounts.ts';
 import { cliEnv } from '../../src/adapters/claude/adapter.ts';
 import { loadConfig, recordListening, readRunnerJson } from '../../src/config.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { skipOnWindows } from '../helpers/platform.ts';
 import { makePng } from '../helpers/png.ts';
 

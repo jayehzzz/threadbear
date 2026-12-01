@@ -157,6 +157,9 @@ impl Threadbear {
     /// `runner.updates`: replaces the one from hello.
     pub(crate) fn runner_updates_changed(&mut self, params: &Value) {
         self.updates_panel.runner = RunnerUpdates::decode(&params["updates"]);
+        // The first upstream check can start after hello, so refresh this
+        // from runner.updates too (otherwise Updates from Mike goes missing).
+        (self.upstream_on, self.upstream_checkout) = rules::upstream_following(&params["updates"]);
     }
 
     /// The app's own update (app_update.rs).
@@ -655,18 +658,20 @@ impl Threadbear {
                     t.restart_to_update(cx);
                 },
             )),
-            // Not while a newer main builds: the line is about that.
+            // A failed build isn't tried again until main moves, so the
+            // quick way is building it again; the panel says why and has
+            // the log. Not while a newer main builds: the line is about that.
             None if side.failed && !side.building => Some(push_button(
-                "updates-popover-log",
-                "Show the Log",
-                "Open the update build's log, to see why it failed",
+                "updates-popover-retry",
+                "Try Again",
+                "Build the app from main again now",
                 false,
                 false,
                 cx,
                 |t, _, cx| {
                     t.updates_panel.popover = false;
+                    t.retry_update(cx);
                     cx.notify();
-                    crate::open_gate::open_own(&crate::app_update::log_path(), cx);
                 },
             )),
             None => None,
@@ -721,7 +726,8 @@ impl Threadbear {
     }
 
     /// The app's own update, as the Swift panel's App section: what's on its
-    /// way, with Restart to Update once it's ready, or the log once it failed.
+    /// way, with Restart to Update once it's ready, or Try Again and the log once
+    /// it failed.
     fn render_app_update(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let side = self.app_side();
         let mut out =
@@ -745,8 +751,20 @@ impl Threadbear {
         if side.staged.is_some() {
             out.push(h_flex().child(push_button("updates-restart", "Restart to Update", "Quit and reopen on the new version. Running threads carry on in the runner.", false, false, cx, |t, _, cx| t.restart_to_update(cx))).into_any_element());
         } else if side.failed {
+            // Try Again turns as it's pressed and until that build ends (or
+            // a newer main's, which the line is then about).
             out.push(
                 h_flex()
+                    .gap(px(6.))
+                    .child(push_button(
+                        "updates-retry",
+                        "Try Again",
+                        "Build the app from main again now",
+                        false,
+                        side.building,
+                        cx,
+                        |t, _, cx| t.retry_update(cx),
+                    ))
                     .child(push_button(
                         "updates-log",
                         "Show the Log",
@@ -1096,7 +1114,11 @@ impl Threadbear {
                 let picture = match got {
                     Ok(image) => Picture::Ready(Arc::new(image)),
                     Err(e) => {
-                        eprintln!("threadbear: couldn't load a changelog picture {url}: {e}");
+                        use std::io::Write as _;
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "threadbear: couldn't load a changelog picture {url}: {e}"
+                        );
                         Picture::Failed
                     }
                 };

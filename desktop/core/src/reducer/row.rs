@@ -385,7 +385,20 @@ impl ToolItem {
     }
 
     pub fn failed(&self) -> bool {
-        self.result.as_ref().map(|r| !r.ok).unwrap_or(false)
+        self.result.as_ref().map(|r| !r.ok).unwrap_or(false) && !self.sent_back()
+    }
+
+    /// An end_turn the runner sent back with one of its once-a-turn notes
+    /// ("Not ended: read this card as the user will."). The runner returns an
+    /// error so the agent knows the turn didn't end, not because end_turn broke.
+    pub fn sent_back(&self) -> bool {
+        let Some(result) = self.result.as_ref().filter(|r| !r.ok) else {
+            return false;
+        };
+        let name = self.name();
+        name.starts_with("mcp__threadbear")
+            && name.ends_with("__end_turn")
+            && result.text.trim_start().starts_with("Not ended")
     }
 
     /// The diffs to show: the runner's `edit.diff`s if it sent any,
@@ -702,6 +715,13 @@ impl RowContent {
         matches!(self, RowContent::Note(text) if STARTS.iter().any(|s| text.starts_with(s)))
     }
 
+    /// The note a replacement cloud box leaves when its last machine stopped
+    /// before saving (`boxLost`, runner/src/runner/new-threads.ts): never folds
+    /// into a turn's work, so the warning stays visible in the transcript.
+    pub fn is_box_lost_note(&self) -> bool {
+        matches!(self, RowContent::Note(text) if text.starts_with("This thread's earlier messages are gone"))
+    }
+
     /// A note that never folds into a turn's work: Mike came to the thread
     /// to read it.
     pub fn is_standalone_note(&self) -> bool {
@@ -709,6 +729,27 @@ impl RowContent {
             || self.is_login_note()
             || self.is_saved_message_note()
             || self.is_place_note()
+            || self.is_box_lost_note()
+    }
+
+    /// The "Hibernating until \"Review: ...\"" note left while waiting on
+    /// another lab's review (hibernation.ts `waitOnReview`, lab-review.ts).
+    /// Stays visible while still hibernating, then folds into `Worked for …`
+    /// once the review wakes the thread.
+    pub fn is_review_hibernate_note(&self) -> bool {
+        matches!(self, RowContent::Note(text) if text.starts_with("Hibernating until \"Review: "))
+    }
+
+    /// The "Woke up...: <who> reviewed the change." / "the review panel
+    /// reviewed the change." note emitted when a code review comes back
+    /// (hibernation.ts `deliverReview`, `deliverPanel`). Folds into
+    /// `Worked for …` when the review round it woke folds too.
+    pub fn is_review_wake_note(&self) -> bool {
+        matches!(
+            self,
+            RowContent::Note(text)
+                if text.starts_with("Woke up") && text.ends_with(" reviewed the change.")
+        )
     }
 
     /// What hovering a note explains, when it names something Mike may not
@@ -730,13 +771,13 @@ impl RowContent {
     }
 }
 
-/// What the quiet inbox is (runner/src/experiments/quietInboxMine.md), for
-/// hovering the line it leaves in a thread it archived or that came back.
-/// Broken into lines by hand: the tooltip doesn't wrap, and one line ran
-/// off the window (Gemini's review, 25 Nov 2026).
-pub const QUIET_INBOX_TIP: &str = "Quiet inbox is an experiment: when one of your own threads\n\
-finishes with nothing for you, Opus guesses whether you needed\n\
-to read the reply, and if not, the thread goes straight to Archived.\n\
+/// What Quiet inbox is (Settings > General > Quiet inbox, `quietInbox` in
+/// runner.json), for hovering the line it leaves in a thread it archived or
+/// that came back. Broken into lines by hand: the tooltip doesn't wrap, and
+/// one line ran off the window (Gemini's review, 25 Nov 2026).
+pub const QUIET_INBOX_TIP: &str = "When one of your own threads finishes with nothing for you,\n\
+Quiet inbox asks a model whether you needed to read the reply,\n\
+and if not, archives the thread straight away (Settings > General > Quiet inbox).\n\
 If it hid one you wanted, right-click the thread and pick\n\
 Should Have Shown Me.";
 

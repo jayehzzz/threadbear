@@ -202,6 +202,9 @@ RUNNER_APP="${RUNNER_APP%/}"
 # macOS asks about, is the app).
 LAUNCHER="$RUNNER_APP/Contents/MacOS/Threadbear Runner"
 BUILD_LAUNCHER="$RUNNER_DIR/launcher/build-launcher.sh"
+APP_SIBLING="$(dirname "$RUNNER_APP")/.$(basename "$RUNNER_APP")"
+STAGED_APP="$APP_SIBLING.staged"
+LEGACY_OLD_APP="$APP_SIBLING.old"
 PLIST="$AGENTS_DIR/$LABEL.plist"
 DOMAIN="gui/$(id -u)"
 UNIT="$LABEL.service"
@@ -261,6 +264,21 @@ fi
 if [ "$HOME_GIVEN" = 0 ] && [ -n "${THREADBEAR_HOME:-}" ] && ! same_dir "$THREADBEAR_HOME" "$DEFAULT_HOME"; then
   echo "THREADBEAR_HOME is $THREADBEAR_HOME, but install-runner.sh only goes by --home (default $DEFAULT_HOME). Pass --home." >&2
   exit 1
+fi
+
+# A LaunchAgent from the older two-rename swap can't run launch.mjs at all
+# if its app path is empty. Repair just that path before checking the
+# checkout or the running job. The installed plist and supervisor stay put.
+if [ "$MODE" = "install" ] && [ "$LINUX" = 0 ] && [ -x "$NODE" ] && [ ! -e "$RUNNER_APP" ]; then
+  for candidate in "$LEGACY_OLD_APP" "$STAGED_APP"; do
+    if [ -x "$candidate/Contents/MacOS/Threadbear Runner" ] && /usr/bin/codesign --verify "$candidate"; then
+      # A concurrent repair can populate the path, so use rename rather
+      # than mv, which would nest the candidate inside the installed app.
+      "$NODE" -e 'require("node:fs").renameSync(process.argv[1], process.argv[2])' "$candidate" "$RUNNER_APP"
+      echo "Restored the missing $RUNNER_APP from $candidate."
+      break
+    fi
+  done
 fi
 
 # Loads a launch.mjs the way the LaunchAgent would, short of starting a
@@ -508,17 +526,18 @@ BUSY_EXIT=75
 LOADED=0
 svc_loaded && LOADED=1
 
-# Everything that can be refused is refused before anything changes.
+# Validate the checkout before replacing the LaunchAgent.
 # launch.mjs first: it is the LaunchAgent's program, nothing tests it once
 # it's in, and deploy-runner.sh can't run without it.
 if [ "$FROM_SOURCE" = 0 ] && [ "$LAUNCH_OK" = 0 ]; then
-  echo "$RUNNER_DIR/launch.mjs doesn't load, so nothing was changed." >&2
+  echo "$RUNNER_DIR/launch.mjs doesn't load, so the LaunchAgent wasn't reinstalled." >&2
   exit 1
 fi
 if [ "$FROM_SOURCE" = 0 ] && [ "$ALLOW_BRANCH" = 0 ] && ! deploy --check-branch; then
   echo "The LaunchAgent should run main. Install from main's tip, or pass --allow-branch." >&2
   exit 1
 fi
+
 # Replacing a running copy stops its CLIs, and every turn and background
 # job with them, so only when nothing is busy.
 # Staging something that isn't installed would leave a plist launchd never
@@ -555,8 +574,7 @@ rm -f "$PREV" "$PREV_LAUNCH"
 # changed since (its signature is what privacy grants are tied to, so the
 # fewer rebuilds the better; a rebuild signs it the same way regardless).
 # The new one is built beside it (STAGED_APP below), and a full install
-# keeps the old one as .Threadbear Runner.app.old until it's done, so a
-# failed install can put it back.
+# keeps the old one until it's done, so a failed install can put it back.
 # Staging writes the plist first, to a temp file beside it, so a
 # LaunchAgents folder it can't write to fails before the app or launch.mjs
 # change: one of those going in alone would make the runner's check see main
@@ -588,7 +606,6 @@ if [ "$STAGE" = 1 ]; then
     exit 1
   fi
 fi
-OLD_APP="$(dirname "$RUNNER_APP")/.$(basename "$RUNNER_APP").old"
 # A new app is built here, beside the one the job runs, never over it:
 # macOS checks the job's program against its bundle on disk for every
 # privacy grant anything under it asks for, so a bundle replaced under a
@@ -596,48 +613,102 @@ OLD_APP="$(dirname "$RUNNER_APP")/.$(basename "$RUNNER_APP").old"
 # 15 Nov 2026) until the job restarts. A full install moves it in once the
 # job is about to be reloaded (take_staged_app); a staged one is moved in
 # by launch.mjs when launchd next starts the job (takeStagedApp there).
-STAGED_APP="$(dirname "$RUNNER_APP")/.$(basename "$RUNNER_APP").staged"
 APP_STAGED=0
-APP_BUILT=0
-# $OLD_APP isn't cleared here: a launcher started before it was moved aside
-# may still run from it (take_staged_app clears it once the job stops).
+APP_SWAP_DIR="$STAGED_APP.install"
+APP_SWAP_TOOL=""
+# Reconciles any staged or pending swap under .staged.lock when keeping the
+# installed launcher. Copies each candidate helper out before running it so a
+# concurrent apply moving the bundle cannot cause exit 127, tries every
+# candidate if an older helper lacks `cancel` (exit 64), and falls back to
+# flock-serialized cleanup rather than unlocked rm -rf.
+cancel_staged_app() {
+  local cancel_dir="" candidate rc cancelled=0
+  cancel_dir="$(mktemp -d "${TMPDIR:-/tmp}/threadbear-cancel.XXXXXX")"
+  chmod 700 "$cancel_dir"
+  for candidate in "$RUNNER_APP" "$STAGED_APP.swap" "$STAGED_APP"; do
+    rm -f "$cancel_dir/replace-app"
+    if [ -x "$candidate/Contents/Helpers/replace-app" ] \
+      && /usr/bin/codesign --verify "$candidate" 2>/dev/null \
+      && cp -p "$candidate/Contents/Helpers/replace-app" "$cancel_dir/replace-app" 2>/dev/null \
+      && /usr/bin/codesign --verify "$cancel_dir/replace-app" 2>/dev/null; then
+      rc=0
+      "$cancel_dir/replace-app" cancel "$RUNNER_APP" "$STAGED_APP" >/dev/null 2>&1 || rc=$?
+      if [ "$rc" = 0 ]; then
+        cancelled=1
+        break
+      elif [ "$rc" = 64 ]; then
+        continue
+      else
+        rm -rf "$cancel_dir"
+        echo "Couldn't clear the staged $RUNNER_APP (exit $rc)." >&2
+        exit "$rc"
+      fi
+    fi
+  done
+  rm -rf "$cancel_dir"
+  if [ "$cancelled" = 0 ]; then
+    /usr/bin/perl -MFcntl=:DEFAULT,:flock -e '
+      my $lock = shift @ARGV;
+      sysopen(my $fh, $lock, O_CREAT | O_RDWR | O_NOFOLLOW, 0600) or die "open $lock: $!\n";
+      flock($fh, LOCK_EX) or die "flock $lock: $!\n";
+      my $rc = system("/bin/rm", "-rf", "--", @ARGV);
+      exit($rc == 0 ? 0 : 1);
+    ' "$STAGED_APP.lock" "$STAGED_APP" "$STAGED_APP.swap" "$STAGED_APP.swap.incoming"
+  fi
+}
+
 if [ "$LINUX" = 1 ]; then
   # No app on Linux: nothing there asks for privacy grants.
   :
-elif why="$(bash "$BUILD_LAUNCHER" --check "$RUNNER_APP")"; then
-  echo "Keeping $RUNNER_APP, built from launcher/ as it is."
-  # One staged before launcher/ went back to what's running is out of date.
-  rm -rf "$STAGED_APP"
-elif bash "$BUILD_LAUNCHER" --check "$STAGED_APP" >/dev/null; then
-  echo "$why A new one is already staged beside it."
-  APP_STAGED=1
 else
-  echo "$why"
-  if ! bash "$BUILD_LAUNCHER" "$STAGED_APP"; then
-    rm -rf "$STAGED_APP"
-    echo "Threadbear Runner.app didn't build, so nothing was changed." >&2
-    exit 1
+  KEEP_APP=0
+  if why="$(bash "$BUILD_LAUNCHER" --check "$RUNNER_APP")"; then
+    # One staged (or already claimed in .staged.swap) before launcher/ went back
+    # to what's running is out of date. Reconcile under the swap lock, then
+    # recheck $RUNNER_APP in case a concurrent apply won the lock and swapped an
+    # obsolete bundle into place.
+    cancel_staged_app
+    if why="$(bash "$BUILD_LAUNCHER" --check "$RUNNER_APP")"; then
+      echo "Keeping $RUNNER_APP, built from launcher/ as it is."
+      KEEP_APP=1
+    fi
   fi
-  # build-launcher.sh keeps what was at a path it builds over; a staged
-  # app it replaced isn't worth keeping.
-  rm -rf "$(dirname "$STAGED_APP")/.$(basename "$STAGED_APP").old"
-  APP_STAGED=1
+  if [ "$KEEP_APP" = 0 ]; then
+    if bash "$BUILD_LAUNCHER" --check "$STAGED_APP" >/dev/null; then
+      echo "$why A new one is already staged beside it."
+      APP_STAGED=1
+    else
+      echo "$why"
+      if ! bash "$BUILD_LAUNCHER" "$STAGED_APP"; then
+        rm -rf "$STAGED_APP"
+        echo "Threadbear Runner.app didn't build, so nothing was changed." >&2
+        exit 1
+      fi
+      # build-launcher.sh keeps what was at a path it builds over; a staged
+      # app it replaced isn't worth keeping.
+      rm -rf "$(dirname "$STAGED_APP")/.$(basename "$STAGED_APP").old"
+      APP_STAGED=1
+    fi
+  fi
 fi
 
-# Moves the staged app in, the old one aside as $OLD_APP for fail_back,
-# only once nothing runs from the old one any more (or is about to stop).
+# Atomically exchanges the staged app with the installed one. The old one
+# stays at the private backup path until the install succeeds.
 take_staged_app() {
   [ "$APP_STAGED" = 1 ] || return 0
   APP_STAGED=0
   # Gone already when the job restarted while this was building a release:
   # launch.mjs took it in then, so the app in place is the new one.
   [ -d "$STAGED_APP" ] || return 0
-  rm -rf "$OLD_APP"
-  # APP_BUILT as soon as the old one is aside, so fail_back puts it back
-  # even if the second rename fails.
-  if [ -e "$RUNNER_APP" ]; then mv "$RUNNER_APP" "$OLD_APP"; APP_BUILT=1; fi
-  mv "$STAGED_APP" "$RUNNER_APP"
-  APP_BUILT=1
+  /usr/bin/codesign --verify "$STAGED_APP"
+  # Keep the tool that performed the swap outside either bundle so it
+  # still works if the new launcher fails to start.
+  rm -rf "$APP_SWAP_DIR"
+  mkdir -m 700 "$APP_SWAP_DIR"
+  cp -p "$STAGED_APP/Contents/Helpers/replace-app" "$APP_SWAP_DIR/replace-app"
+  /usr/bin/codesign --verify "$APP_SWAP_DIR/replace-app"
+  APP_SWAP_TOOL="$APP_SWAP_DIR/replace-app"
+  "$APP_SWAP_TOOL" install "$RUNNER_APP" "$STAGED_APP" >/dev/null
 }
 
 if [ "$FROM_SOURCE" = 1 ]; then
@@ -685,10 +756,14 @@ fail_back() {
   set +e
   echo "$1" >&2
   [ -z "$TMP" ] || rm -f "$TMP"
-  if [ "$APP_BUILT" = 1 ] && [ -d "$OLD_APP" ]; then
-    rm -rf "$RUNNER_APP"
-    mv "$OLD_APP" "$RUNNER_APP"
-    echo "$RUNNER_APP is the one from before again." >&2
+  if [ -n "$APP_SWAP_TOOL" ]; then
+    local restored
+    if restored="$("$APP_SWAP_TOOL" restore "$RUNNER_APP" "$STAGED_APP")"; then
+      [ "$restored" != changed ] || echo "$RUNNER_APP is the one from before again." >&2
+      rm -rf "$APP_SWAP_DIR"
+    else
+      echo "Couldn't restore the previous $RUNNER_APP." >&2
+    fi
   fi
   if [ -f "$PREV" ]; then
     echo "Putting back the LaunchAgent as it was." >&2
@@ -817,7 +892,7 @@ if [ "$SANDBOX" = 0 ]; then
   [ "$FROM_SOURCE" = 0 ] || TB_ARGS+=(--from-source)
   bash "$RUNNER_DIR/scripts/link-tb.sh" "${TB_ARGS[@]}" || true
 fi
-[ "$LINUX" = 1 ] || rm -rf "$OLD_APP"
+[ -z "$APP_SWAP_TOOL" ] || rm -rf "$APP_SWAP_DIR"
 if [ "$LINUX" = 1 ]; then
   echo "Restart it with: systemctl --user restart $UNIT"
   # A user service stops when its user's last session ends unless lingering

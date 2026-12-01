@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { SHELL, shPath } from '../helpers/platform.ts';
 
 // Security review finding 3 (a), 9 Nov 2026, and Codex's review of it: the

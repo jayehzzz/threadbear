@@ -86,7 +86,10 @@ echo $$ >"$LOCK/pid"
 PHASE="$CACHE/phase"
 rm -f "$PHASE"
 KEEP_PHASE=""
-set_phase() { printf '%s\n' "$*" >"$PHASE.tmp" && mv -f "$PHASE.tmp" "$PHASE"; }
+# Each writer has a temp file of its own: the watcher below writes the phase
+# too, and one's mv must never pick up the other's half-written file.
+PHASE_TMP="$PHASE.tmp"
+set_phase() { printf '%s\n' "$*" >"$PHASE_TMP" && mv -f "$PHASE_TMP" "$PHASE"; }
 trap '[[ -n "$KEEP_PHASE" ]] || rm -f "$PHASE"; rm -rf "$LOCK"' EXIT
 
 # git that runs nothing the checkout's config names: no fsmonitor or hooks,
@@ -179,8 +182,12 @@ if [[ -n "$HOSTS" ]]; then
   # run says. A queued run (try 0) is queued until the host starts it, with
   # how many runs the host's lock says are ahead; a try is building at once,
   # as it either has the host or gives up.
+  # It stops between writes, never in the middle of one: killed outright, its
+  # mv went on as an orphan and could land a stale phase over the script's
+  # own. The sleep is waited on so a stop needn't sit out the 5 seconds.
   watch_phase() {
-    local started="" ahead line
+    local started="" ahead line nap="" PHASE_TMP="$PHASE.tmp.watch"
+    trap '[[ -z "$nap" ]] || kill "$nap" 2>/dev/null || true; exit 0' TERM
     while :; do
       if [[ -z "$started" ]] && { [[ "$2" == 1 ]] || grep -q '^BUILD_STARTED' "$out" 2>/dev/null; }; then
         started=1
@@ -191,7 +198,10 @@ if [[ -n "$HOSTS" ]]; then
         [[ -f "$PHASE" ]] && read -r _ _ since _ <"$PHASE" 2>/dev/null || since="$(date +%s)"
         set_phase queued "$1" "${since:-$(date +%s)}" "${ahead:-0}"
       fi
-      sleep 5
+      sleep 5 &
+      nap=$!
+      wait "$nap" || true
+      nap=""
     done
   }
   # build_on <host> <try>: 1 tries the leases and gives up (75) if busy, 0
@@ -220,7 +230,9 @@ if [[ -n "$HOSTS" ]]; then
   }
   REMOTE_PID=""
   WATCH_PID=""
-  trap '[[ -z "$WATCH_PID" ]] || kill "$WATCH_PID" 2>/dev/null; [[ -z "$REMOTE_PID" ]] || { kill -TERM "$REMOTE_PID" 2>/dev/null; wait "$REMOTE_PID" 2>/dev/null; }; exit 143' TERM
+  # Every step tolerates failing: under set -e a watcher killed before its own
+  # trap is set waits nonzero, and that mustn't skip stopping the build.
+  trap '[[ -z "$WATCH_PID" ]] || { kill "$WATCH_PID" 2>/dev/null || true; wait "$WATCH_PID" 2>/dev/null || true; }; [[ -z "$REMOTE_PID" ]] || { kill -TERM "$REMOTE_PID" 2>/dev/null || true; wait "$REMOTE_PID" 2>/dev/null || true; }; exit 143' TERM
   while IFS= read -r HOST; do
     # A Mac that answers within a few seconds, with no prompt to wait on.
     [[ "$(ssh -o BatchMode=yes -o ConnectTimeout=8 "$HOST" uname -s </dev/null 2>/dev/null || true)" == Darwin ]] || continue

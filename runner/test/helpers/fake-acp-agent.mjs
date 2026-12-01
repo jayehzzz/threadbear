@@ -324,6 +324,125 @@ async function prompt(id, p) {
     }
   }
   else if (word === 'exec') await runTool(p.sessionId, s.cwd, 'execute', { command: rest.join(' ') }, [], () => log({ ran: rest.join(' ') }));
+  // Calls Threadbear's own end_turn over the HTTP MCP server it was given.
+  else if (word === 'endturn') {
+    const server = (s.mcpServers ?? []).find((m) => m.type === 'http' && m.name === 'threadbear');
+    if (server) {
+      const mcpRes = await callHttpMcp(server, 'end_turn', {});
+      log({ endTurn: mcpRes.result });
+    }
+  }
+  // Cursor's call to an MCP tool, frame by frame as cursor-agent acp sends
+  // one (27 Nov 2026): named in the update's rawInput, and in the
+  // permission request only by its title. Runs only once allowed.
+  else if (word === 'cursormcp' || word === 'cursormcp_tool') {
+    const server = (s.mcpServers ?? []).find((m) => m.type === 'http' && m.name === 'threadbear');
+    if (server) {
+      const toolCallId = `0_tool_${Math.random().toString(36).slice(2)}`;
+      const serverName = rest[0] ?? 'threadbear';
+      const toolName = word === 'cursormcp_tool' ? (rest[1] ?? 'pin') : 'end_turn';
+      const toolArgs = word === 'cursormcp_tool' ? { path: 'a.txt' } : { headline: 'probe' };
+      update(p.sessionId, { sessionUpdate: 'tool_call', toolCallId, title: 'MCP: tool', kind: 'other', status: 'pending', rawInput: {} });
+      update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId, title: `${serverName}: ${toolName}`, rawInput: { providerIdentifier: serverName, toolName, args: toolArgs } });
+      const r = await ask('session/request_permission', {
+        sessionId: p.sessionId,
+        toolCall: { toolCallId, title: `${serverName}-${toolName}: ${toolName}`, kind: 'other', status: 'pending', content: [{ type: 'content', content: { type: 'text', text: JSON.stringify(toolArgs) } }] },
+        options: [
+          { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+        ],
+      });
+      log({ answered: r });
+      if (r.outcome?.outcome === 'selected' && r.outcome.optionId !== 'reject-once') {
+        update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId, status: 'in_progress' });
+        const mcpRes = await callHttpMcp(server, toolName, toolArgs);
+        log({ endTurn: mcpRes.result });
+        // As Cursor does: the arguments back as the content, and no answer.
+        update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId, status: 'completed', content: [{ type: 'content', content: { type: 'text', text: `\`\`\`json\n${JSON.stringify(toolArgs)}\n\`\`\`` } }], rawOutput: { success: true } });
+      }
+    }
+  }
+  // Cursor: first MCP call fails (handler throws, ACP reports status: failed),
+  // then a second call to the same tool with identical arguments succeeds.
+  else if (word === 'cursormcp_fail_then_ok') {
+    const server = (s.mcpServers ?? []).find((m) => m.type === 'http' && m.name === 'threadbear');
+    if (server) {
+      for (const [idx, status] of [
+        [1, 'failed'],
+        [2, 'completed'],
+      ]) {
+        const toolCallId = `0_tool_fto_${idx}`;
+        const toolArgs = { path: 'a.txt' };
+        update(p.sessionId, { sessionUpdate: 'tool_call', toolCallId, title: 'MCP: tool', kind: 'other', status: 'pending', rawInput: {} });
+        update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId, title: 'threadbear: pin', rawInput: { providerIdentifier: 'threadbear', toolName: 'pin', args: toolArgs } });
+        update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId, status: 'in_progress' });
+        await callHttpMcp(server, 'pin', toolArgs);
+        update(p.sessionId, {
+          sessionUpdate: 'tool_call_update',
+          toolCallId,
+          status,
+          content: [{ type: 'content', content: { type: 'text', text: `\`\`\`json\n${JSON.stringify(toolArgs)}\n\`\`\`` } }],
+          rawOutput: { success: status === 'completed' },
+        });
+      }
+    }
+  }
+  // Cursor: two concurrent MCP calls to the same tool whose HTTP calls run in
+  // order A then B, while ACP completion frames arrive out of order (B then A).
+  else if (word === 'cursormcp_out_of_order') {
+    const server = (s.mcpServers ?? []).find((m) => m.type === 'http' && m.name === 'threadbear');
+    if (server) {
+      const a = { id: '0_tool_ooo_a', args: { path: 'first.txt' } };
+      const b = { id: '0_tool_ooo_b', args: { path: 'second.txt' } };
+      for (const item of [a, b]) {
+        update(p.sessionId, { sessionUpdate: 'tool_call', toolCallId: item.id, title: 'MCP: tool', kind: 'other', status: 'pending', rawInput: {} });
+        update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId: item.id, title: 'threadbear: pin', rawInput: { providerIdentifier: 'threadbear', toolName: 'pin', args: item.args } });
+        update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId: item.id, status: 'in_progress' });
+      }
+      await callHttpMcp(server, 'pin', a.args);
+      await callHttpMcp(server, 'pin', b.args);
+      // Complete B first, then A.
+      for (const item of [b, a]) {
+        update(p.sessionId, {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: item.id,
+          status: 'completed',
+          content: [{ type: 'content', content: { type: 'text', text: `\`\`\`json\n${JSON.stringify(item.args)}\n\`\`\`` } }],
+          rawOutput: { success: true },
+        });
+      }
+    }
+  }
+  // Cursor: two concurrent MCP calls with identical arguments where call A
+  // fails over HTTP and call B succeeds, while ACP completes B before A.
+  else if (word === 'cursormcp_same_args_fail_ooo') {
+    const server = (s.mcpServers ?? []).find((m) => m.type === 'http' && m.name === 'threadbear');
+    if (server) {
+      const args = { path: 'a.txt' };
+      for (const id of ['0_tool_sfo_a', '0_tool_sfo_b']) {
+        update(p.sessionId, { sessionUpdate: 'tool_call', toolCallId: id, title: 'MCP: tool', kind: 'other', status: 'pending', rawInput: {} });
+        update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId: id, title: 'threadbear: pin', rawInput: { providerIdentifier: 'threadbear', toolName: 'pin', args } });
+        update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId: id, status: 'in_progress' });
+      }
+      await callHttpMcp(server, 'pin', args); // A fails
+      await callHttpMcp(server, 'pin', args); // B succeeds
+      // Complete B (completed) before A (failed).
+      update(p.sessionId, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: '0_tool_sfo_b',
+        status: 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: `\`\`\`json\n${JSON.stringify(args)}\n\`\`\`` } }],
+        rawOutput: { success: true },
+      });
+      update(p.sessionId, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: '0_tool_sfo_a',
+        status: 'failed',
+        content: [{ type: 'content', content: { type: 'text', text: `\`\`\`json\n${JSON.stringify(args)}\n\`\`\`` } }],
+        rawOutput: { success: false },
+      });
+    }
+  }
   else if (word === 'bg_shell') {
     const spec = JSON.parse(rest.join(' '));
     const toolCallId = `call-${Math.random().toString(36).slice(2)}`;
@@ -384,6 +503,64 @@ async function prompt(id, p) {
     }
     return send({ id, result: { stopReason: 'end_turn' } });
   }
+  else if (word === 'bg_subagent') {
+    const spec = JSON.parse(rest.join(' '));
+    const toolCallId = spec.toolCallId ?? `call-${Math.random().toString(36).slice(2)}`;
+    const childId = spec.sessionID ?? 'ses_child1';
+    const description = spec.description ?? 'Audit task';
+    const agent = spec.agent ?? 'explore';
+    const promptText = spec.prompt ?? 'Inspect files';
+    const rawInput = {
+      agent,
+      description,
+      prompt: promptText,
+      ...(spec.resumeSessionID ? { sessionID: spec.resumeSessionID } : {}),
+      ...(spec.model ? { model: spec.model } : {}),
+    };
+    if (spec.askPermission) {
+      update(p.sessionId, { sessionUpdate: 'tool_call', toolCallId, name: 'subagent', title: 'subagent', kind: 'think', status: 'pending', rawInput });
+      const ans = await ask('session/request_permission', {
+        sessionId: p.sessionId,
+        toolCall: { toolCallId, name: 'subagent', title: 'subagent', kind: 'think', status: 'pending', rawInput },
+        options: [
+          { optionId: 'once', kind: 'allow_once', name: 'Allow once' },
+          { optionId: 'no', kind: 'reject_once', name: 'Reject' },
+        ],
+      });
+      if (ans?.outcome?.outcome !== 'selected' || ans.outcome.optionId !== 'once') {
+        update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId, status: 'failed' });
+        return send({ id, result: { stopReason: 'end_turn' } });
+      }
+    } else {
+      update(p.sessionId, { sessionUpdate: 'tool_call', toolCallId, name: 'subagent', title: 'subagent', kind: 'think', status: 'in_progress', rawInput });
+    }
+    const meta = { sessionID: childId, status: spec.status ?? 'running', truncated: false };
+    update(p.sessionId, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId,
+      status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: `The subagent is working in the background (sessionID: ${childId}).` } }],
+      rawOutput: { metadata: meta },
+    });
+    if (spec.childTool) {
+      const ct = spec.childTool;
+      const childMeta = { 'opencode/child-session': { id: childId, parentID: p.sessionId, depth: 1, title: description } };
+      update(p.sessionId, {
+        sessionUpdate: 'tool_call',
+        toolCallId: `${childId}:${ct.id ?? 'c1'}`,
+        name: ct.name ?? 'shell',
+        title: `${description}: ${ct.title ?? ct.command ?? 'shell'}`,
+        kind: ct.kind ?? 'execute',
+        status: 'in_progress',
+        rawInput: ct.rawInput ?? { command: ct.command ?? 'echo hi' },
+        _meta: childMeta,
+      });
+    }
+    if (spec.reply !== false) {
+      update(p.sessionId, { sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: spec.reply ?? 'Subagent launched in the background.' } });
+    }
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
   else if (word === 'codemode_end_turn' || word === 'codemode_end_turn_retry' || word === 'direct_end_turn') {
     const server = (s.mcpServers ?? []).find((m) => m.name === 'threadbear' && m.type === 'http');
     const calls = word === 'codemode_end_turn_retry' ? rest.join(' ').split(' || ').map((x) => JSON.parse(x)) : [JSON.parse(rest.join(' '))];
@@ -404,6 +581,27 @@ async function prompt(id, p) {
         update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId, status: 'completed', kind: 'other', content: [{ type: 'content', content: { type: 'text', text: outText } }] });
       }
     }
+  }
+  // Cursor answering a finished turn's prompt with an error (Wayne Sutton's
+  // fork, 28 Nov 2026): end_turn taken, maybe the reply and a new tool call
+  // after it, then the prompt's error in place of its stopReason.
+  else if (word === 'end_turn_then_rpc_error') {
+    const server = (s.mcpServers ?? []).find((m) => m.name === 'threadbear' && m.type === 'http');
+    const spec = JSON.parse(rest.join(' '));
+    const toolCallId = `call-${Math.random().toString(36).slice(2)}`;
+    update(p.sessionId, { sessionUpdate: 'tool_call', toolCallId, title: 'threadbear_end_turn', kind: 'other', status: 'in_progress', rawInput: spec.endTurn });
+    const mcpRes = await callHttpMcp(server, 'end_turn', spec.endTurn);
+    update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId, status: 'completed', kind: 'other', content: [{ type: 'content', content: { type: 'text', text: mcpRes.result?.content?.[0]?.text ?? '' } }] });
+    if (spec.reply) update(p.sessionId, { sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: spec.reply } });
+    const afterId = `after-${Math.random().toString(36).slice(2)}`;
+    if (spec.toolAfter) update(p.sessionId, { sessionUpdate: 'tool_call', toolCallId: afterId, title: 'bash', kind: 'execute', status: 'in_progress', rawInput: { command: 'echo hi' } });
+    // A new call announced with nothing filled in yet (OpenCode's "write" with rawInput {}).
+    if (spec.pendingAfter) update(p.sessionId, { sessionUpdate: 'tool_call', toolCallId: afterId, title: 'write', kind: 'edit', status: 'pending', rawInput: {} });
+    if (spec.toolAfter === 'done') update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId: afterId, status: 'completed', kind: 'execute', content: [{ type: 'content', content: { type: 'text', text: 'hi' } }] });
+    // Asks first, with no tool_call frame before it.
+    if (spec.askAfter) await ask('session/request_permission', { sessionId: p.sessionId, toolCall: { toolCallId: `ask-${Math.random().toString(36).slice(2)}`, title: 'bash', kind: 'execute', rawInput: { command: 'echo hi' } }, options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'reject', kind: 'reject_once' }] });
+    if (spec.textAfter) update(p.sessionId, { sessionUpdate: 'agent_message_chunk', messageId: 'm2', content: { type: 'text', text: spec.textAfter } });
+    return send({ id, error: spec.error });
   }
   // OpenCode 2's question tool, as a form (when the client offered forms).
   else if (word === 'form') {
@@ -544,6 +742,35 @@ async function agyPrompt(id, p, s, word, rest) {
       rawOutput: 'const reason = "agent executor error";',
     });
     update(p.sessionId, { sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: 'Discussing Error 429: RESOURCE_EXHAUSTED with the user.' } });
+    send({ id, result: { stopReason: 'end_turn' } });
+    return;
+  }
+  else if (word === 'usage_limit_reply') {
+    update(p.sessionId, { sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: 'Usage Limit Reached\n\n' } });
+    update(p.sessionId, { sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: 'You have reached your current quota for this period. Your limit will reset in 2 days, 17 hours.' } });
+    send({ id, result: { stopReason: 'end_turn' } });
+    return;
+  }
+  else if (word === 'usage_limit_prose') {
+    update(p.sessionId, { sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: 'When Antigravity runs out of quota it says:\n\nUsage Limit Reached\n\nYou have reached your current quota for this period.' } });
+    send({ id, result: { stopReason: 'end_turn' } });
+    return;
+  }
+  else if (word === 'usage_limit_trailing_prose') {
+    update(p.sessionId, { sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: 'Usage Limit Reached\n\nYou have reached your quota for this period. This is placeholder copy for the quota dialog, not your account\'s actual status.' } });
+    send({ id, result: { stopReason: 'end_turn' } });
+    return;
+  }
+  else if (word === 'usage_limit_quota_heading') {
+    update(p.sessionId, { sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: 'Quota limit reached\nYour limit will reset in 2 days, 17 hours.' } });
+    send({ id, result: { stopReason: 'end_turn' } });
+    return;
+  }
+  else if (word === 'usage_limit_after_tool') {
+    const toolCallId = `call-${Math.random().toString(36).slice(2)}`;
+    update(p.sessionId, { sessionUpdate: 'tool_call', toolCallId, title: 'read', kind: 'read', status: 'in_progress', rawInput: { path: 'x.txt' } });
+    update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId, status: 'completed', content: [{ type: 'text', text: 'ok' }] });
+    update(p.sessionId, { sessionUpdate: 'agent_message_chunk', messageId: 'm1', content: { type: 'text', text: 'Usage Limit Reached\n\nYou have reached your current quota for this period. Your limit will reset in 2 days, 17 hours.' } });
     send({ id, result: { stopReason: 'end_turn' } });
     return;
   }
@@ -792,6 +1019,59 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     }
     return;
   }
+  if (m.method === '_test/childUpdate') {
+    const p = m.params ?? {};
+    const sid = p.sessionId;
+    const childMeta = { 'opencode/child-session': { id: p.childId, parentID: p.parentId ?? sid, depth: p.depth ?? 1, title: p.childTitle ?? 'Sub-agent' } };
+    update(sid, {
+      sessionUpdate: p.sessionUpdate ?? 'tool_call',
+      toolCallId: `${p.childId}:${p.callId ?? 'c1'}`,
+      name: p.name ?? 'grep',
+      title: p.title ?? `${p.childTitle ?? 'Sub-agent'}: ${p.name ?? 'grep'}`,
+      kind: p.kind ?? 'search',
+      status: p.status ?? 'in_progress',
+      rawInput: p.rawInput ?? { pattern: 'foo' },
+      ...(p.content !== undefined ? { content: p.content } : {}),
+      ...(p.rawOutput !== undefined ? { rawOutput: p.rawOutput } : {}),
+      ...(p.omitMeta ? {} : { _meta: childMeta }),
+    });
+    return;
+  }
+  if (m.method === '_test/childPermission') {
+    const p = m.params ?? {};
+    const sid = p.sessionId;
+    const childMeta = { 'opencode/child-session': { id: p.childId, parentID: p.parentId ?? sid, depth: p.depth ?? 1, title: p.childTitle ?? 'Sub-agent' } };
+    void (async () => {
+      const toolCall = p.minimal
+        ? {
+            toolCallId: `${p.childId}:${p.callId ?? 'p1'}`,
+            title: p.title ?? 'bash',
+            ...(p.metaOnParams ? {} : { _meta: childMeta }),
+          }
+        : {
+            toolCallId: `${p.childId}:${p.callId ?? 'p1'}`,
+            name: p.name ?? 'shell',
+            title: p.title ?? p.command ?? 'shell',
+            kind: p.kind ?? 'execute',
+            status: 'pending',
+            ...(p.locations ? { locations: p.locations } : {}),
+            ...(p.content ? { content: p.content } : {}),
+            rawInput: p.rawInput ?? { command: p.command ?? 'echo child' },
+            ...(p.metaOnParams ? {} : { _meta: childMeta }),
+          };
+      const ans = await ask('session/request_permission', {
+        sessionId: sid,
+        toolCall,
+        ...(p.metaOnParams ? { _meta: childMeta } : {}),
+        options: [
+          { optionId: 'once', kind: 'allow_once', name: 'Allow once' },
+          { optionId: 'no', kind: 'reject_once', name: 'Reject' },
+        ],
+      });
+      log({ childPermissionAnswer: ans, callId: toolCall.toolCallId });
+    })();
+    return;
+  }
   if (m.method === '_test/wake') {
     const p = m.params ?? {};
     const sid = p.sessionId;
@@ -850,6 +1130,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   if (!h) return send({ id: m.id, error: { code: -32601, message: `no ${m.method}` } });
   try {
     const result = h(m.params);
+    if (m.method === 'initialize' && env.FAKE_ACP_SLOW_INITIALIZE) return void setTimeout(() => send({ id: m.id, result }), Number(env.FAKE_ACP_SLOW_INITIALIZE));
     if (m.method === 'session/set_config_option' && env.FAKE_ACP_SLOW_SET) return void setTimeout(() => send({ id: m.id, result }), Number(env.FAKE_ACP_SLOW_SET));
     send({ id: m.id, result });
   } catch (e) {

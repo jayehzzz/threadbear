@@ -135,6 +135,8 @@ export type UntrustedGitOptions = {
   timeoutMs?: number;
   bytes?: boolean;
   input?: string | Buffer;
+  // A caller may tighten the final command's output cap.
+  maxOutputBytes?: number;
 };
 
 export const TRUSTED_SCOPES: ReadonlySet<string> = new Set(['system', 'global', 'unknown']); // 'unknown': Apple's own git config
@@ -217,8 +219,10 @@ const LOCAL_KEYS = [
 // 187/188, 28 Nov 2026). So a setting in a section whose settings run nothing
 // in the commands untrustedGit runs goes through too, unless its name says
 // it names a program or moves a transfer. Any other section still fails
-// closed (pager.*, sendemail.*, web.*, a tool's own section).
-const PASSIVE_SECTIONS = /^(advice|am|apply|blame|branch|checkout|color|column|commit|core|diff|feature|fetch|format|gc|gui|help|i18n|index|init|interactive|lfs|log|maintenance|merge|notes|pack|pretty|pull|push|rebase|remote|repack|rerere|status|submodule|tag|transfer|user|worktree)\./;
+// closed (pager.*, sendemail.*, web.*, a tool's own section). GitButler's
+// section is the exception: git itself never reads gitbutler.*, and GitButler
+// keeps its project's target metadata there in every repo it manages.
+const PASSIVE_SECTIONS = /^(advice|am|apply|blame|branch|checkout|color|column|commit|core|diff|feature|fetch|format|gc|gitbutler|gui|help|i18n|index|init|interactive|lfs|log|maintenance|merge|notes|pack|pretty|pull|push|rebase|remote|repack|rerere|status|submodule|tag|transfer|user|worktree)\./;
 const NAMES_A_PROGRAM = /(command|cmd|program|helper|hook|proxy|exec|vcs|bundleuri|filter)$/;
 function localKeyOk(key: string): boolean {
   // A merge driver's recursive one picks another way to merge (binary,
@@ -715,9 +719,9 @@ function* checkTransfer(dir: string, sub: string, rest: readonly string[], entri
   return repos.length === 0 ? undefined : local ? 'local' : 'network';
 }
 
-function execGit(dir: string, args: readonly string[], env: NodeJS.ProcessEnv, timeoutMs: number, bytes = false, input?: string | Buffer): Promise<UntrustedGitResult> {
+function execGit(dir: string, args: readonly string[], env: NodeJS.ProcessEnv, timeoutMs: number, bytes = false, input?: string | Buffer, maxOutputBytes = 64 * 1024 * 1024): Promise<UntrustedGitResult> {
   return new Promise((resolve) => {
-    const child = execFile(gitProgram(), args as string[], { cwd: dir, env, maxBuffer: 64 * 1024 * 1024, timeout: timeoutMs, killSignal: 'SIGKILL', encoding: 'buffer' }, (err, stdout, stderr) => {
+    const child = execFile(gitProgram(), args as string[], { cwd: dir, env, maxBuffer: Math.min(64 * 1024 * 1024, Math.max(1, maxOutputBytes)), timeout: timeoutMs, killSignal: 'SIGKILL', encoding: 'buffer' }, (err, stdout, stderr) => {
       const e = err as { code?: unknown; signal?: unknown } | null;
       const code = !e ? 0 : typeof e.code === 'number' ? e.code : e.signal ? -1 : 1;
       const out = Buffer.isBuffer(stdout) ? stdout : Buffer.from(String(stdout));
@@ -727,9 +731,9 @@ function execGit(dir: string, args: readonly string[], env: NodeJS.ProcessEnv, t
   });
 }
 
-function execGitSync(dir: string, args: readonly string[], env: NodeJS.ProcessEnv, timeoutMs: number, bytes = false, input?: string | Buffer): UntrustedGitResult {
+function execGitSync(dir: string, args: readonly string[], env: NodeJS.ProcessEnv, timeoutMs: number, bytes = false, input?: string | Buffer, maxOutputBytes = 64 * 1024 * 1024): UntrustedGitResult {
   try {
-    const out = execFileSync(gitProgram(), args as string[], { cwd: dir, env, maxBuffer: 64 * 1024 * 1024, timeout: timeoutMs, killSignal: 'SIGKILL', input, stdio: ['pipe', 'pipe', 'pipe'] });
+    const out = execFileSync(gitProgram(), args as string[], { cwd: dir, env, maxBuffer: Math.min(64 * 1024 * 1024, Math.max(1, maxOutputBytes)), timeout: timeoutMs, killSignal: 'SIGKILL', input, stdio: ['pipe', 'pipe', 'pipe'] });
     return { ok: true, code: 0, stdout: out.toString('utf8'), stderr: '', ...(bytes ? { bytes: out } : {}) };
   } catch (error) {
     const e = error as { status?: number; stdout?: Buffer; stderr?: Buffer; message?: string };
@@ -878,7 +882,7 @@ export async function untrustedGit(dir: string, args: readonly string[], opts: U
   }
   if ('result' in step.value) return step.value.result;
   const s = step.value.run;
-  return execGit(s.cwd, s.args, s.env, s.timeoutMs, s.bytes, s.input);
+  return execGit(s.cwd, s.args, s.env, s.timeoutMs, s.bytes, s.input, opts.maxOutputBytes);
 }
 
 export function untrustedGitRunSync(dir: string, args: readonly string[], opts: UntrustedGitOptions = {}): UntrustedGitResult {
@@ -890,13 +894,13 @@ export function untrustedGitRunSync(dir: string, args: readonly string[], opts: 
   }
   if ('result' in step.value) return step.value.result;
   const s = step.value.run;
-  return execGitSync(s.cwd, s.args, s.env, s.timeoutMs, s.bytes, s.input);
+  return execGitSync(s.cwd, s.args, s.env, s.timeoutMs, s.bytes, s.input, opts.maxOutputBytes);
 }
 
 // What untrustedGit runs. `git submodule` isn't one: it runs git in each
 // submodule with that submodule's own config. check-ignore reads ignore
 // rules only (the build cache cleanup asks it what a worktree ignores).
-const SUBCOMMANDS = new Set(['add', 'checkout', 'checkout-index', 'check-ignore', 'cherry', 'cherry-pick', 'clean', 'commit', 'config', 'diff-tree', 'hash-object', 'log', 'ls-tree', 'merge', 'merge-tree', 'push', 'rebase', 'reflog', 'show', 'var', 'update-index', 'branch', 'bundle', 'cat-file', 'clone', 'commit-tree', 'diff', 'diff-files', 'diff-index', 'fetch', 'for-each-ref', 'fsck', 'ls-files', 'ls-remote', 'merge-base', 'read-tree', 'remote', 'reset', 'rev-list', 'rev-parse', 'status', 'symbolic-ref', 'update-ref', 'worktree', 'write-tree']);
+const SUBCOMMANDS = new Set(['add', 'checkout', 'checkout-index', 'check-ignore', 'cherry', 'cherry-pick', 'clean', 'commit', 'config', 'diff-tree', 'hash-object', 'init', 'log', 'ls-tree', 'merge', 'merge-tree', 'push', 'rebase', 'reflog', 'show', 'var', 'update-index', 'branch', 'bundle', 'cat-file', 'clone', 'commit-tree', 'diff', 'diff-files', 'diff-index', 'fetch', 'for-each-ref', 'fsck', 'ls-files', 'ls-remote', 'merge-base', 'read-tree', 'remote', 'reset', 'rev-list', 'rev-parse', 'status', 'symbolic-ref', 'update-ref', 'worktree', 'write-tree']);
 
 // A submodule is a repo of its own, with its own config (.git/modules/<name>/
 // config, or a .git inside it), and the settings above only switch off what

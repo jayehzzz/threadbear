@@ -24,7 +24,6 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.mikerosoft.threadbear.android.ui.InboxScreen
 import com.mikerosoft.threadbear.android.ui.NewThreadScreen
-import com.mikerosoft.threadbear.android.ui.PocketScreen
 import com.mikerosoft.threadbear.android.ui.RunnerOrderScreen
 import com.mikerosoft.threadbear.android.ui.SettingsScreen
 import com.mikerosoft.threadbear.android.ui.LocalPageForward
@@ -48,7 +47,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) handle(intent)
         setContent {
-            ThreadbearTheme {
+            ThreadbearTheme(accent = model.accentChoice) {
                 val snackbar = remember { SnackbarHostState() }
                 CompositionLocalProvider(LocalModel provides model, LocalSnackbar provides snackbar) {
                     Root(model, openThread)
@@ -120,7 +119,6 @@ private fun Root(model: AppModel, openThread: MutableStateFlow<String?>) {
                     open = { nav.openThread(it) },
                     newThread = { nav.navigate("new") { launchSingleTop = true } },
                     settings = { nav.navigate("settings") { launchSingleTop = true } },
-                    pocket = { nav.navigate("pocket") { launchSingleTop = true } },
                 )
             }
             composable("new") {
@@ -129,18 +127,6 @@ private fun Root(model: AppModel, openThread: MutableStateFlow<String?>) {
             }
             composable("settings") { SettingsScreen(back = { nav.popBackStack() }, runnerOrder = { nav.navigate("settings/runners") }) }
             composable("settings/runners") { RunnerOrderScreen(back = { nav.popBackStack() }) }
-            composable("pocket") {
-                // Only once the Pocket's gone, as the iPhone's cover: the thread
-                // or New thread goes on the inbox, not over the Pocket.
-                PocketScreen(
-                    close = { nav.popBackStack() },
-                    openThread = { id -> nav.openThread(id) { popUpTo("inbox") } },
-                    add = {
-                        model.shell.composeText.value = "Add to my pocket: "
-                        nav.navigate("new") { popUpTo("inbox") }
-                    },
-                )
-            }
             composable("thread/{id}") { entry ->
                 val context = androidx.compose.ui.platform.LocalContext.current
                 LaunchedEffect(entry.arguments?.getString("id")) { entry.arguments?.getString("id")?.let { Push.clear(context, it) } }
@@ -220,7 +206,7 @@ private fun AskForNotifications(model: AppModel) {
 
 /**
  * Every way into a thread goes through here: an id that isn't a thread id
- * (a "/" from odd backend data, a Pocket card, a link) would make a route
+ * (a "/" from odd backend data or a link) would make a route
  * that matches nothing, and navigate() throws on that.
  */
 private fun androidx.navigation.NavController.openThread(id: String, options: androidx.navigation.NavOptionsBuilder.() -> Unit = {}) {

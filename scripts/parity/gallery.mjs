@@ -55,7 +55,8 @@ for (const [i, t] of seed.threads.entries()) {
 }
 const lookErrors = [...new Set(results.map((r) => r.lookError).filter(Boolean))];
 if (!seed.threads.length) failures.push('no scenarios were seeded');
-fs.writeFileSync(path.join(out, 'results.json'), JSON.stringify({ at: new Date().toISOString(), failures, differences, ...(lookErrors.length ? { lookErrors } : {}), looked: !!looks, results }, null, 2));
+const compared = looks?.some((look) => look?.compared === true) ?? false;
+fs.writeFileSync(path.join(out, 'results.json'), JSON.stringify({ at: new Date().toISOString(), failures, differences, ...(lookErrors.length ? { lookErrors } : {}), looked: !!looks, compared, results }, null, 2));
 const cell = (s) =>
   s.file
     ? `<figure><img src="${esc(s.file)}" loading="lazy"><figcaption>${s.missing?.length ? `<b>Missing:</b> ${s.missing.map(esc).join(', ')}` : s.missing ? 'Shows every word' : '<b>Words not checked</b>'}${(s.differs ?? []).map((d) => `<br><b>Looks different:</b> ${esc(d)}`).join('')}</figcaption></figure>`

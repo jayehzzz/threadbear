@@ -7,20 +7,28 @@
 type Node = { type: string; value?: string; url?: string; children?: Node[] };
 
 const SCHEME = 'picture:';
+const VIDEO_SCHEME = 'video:';
 
-// One message's pasted pictures: which ones it has, by number, out of everything
-// the page loaded, and those its words don't place, which go under it.
+// One message's pasted pictures (and videos): which pictures it has, by number,
+// out of everything the page loaded, and those its words don't place (plus any
+// synced videos), which go under it.
 export function pastedOf<T extends { seq: number; src?: string; url: string }>(pictures: T[], seq: number, text: string): { byNumber: Map<number, string>; unplaced: T[] } {
   const mine = pictures.filter((p) => p.seq === seq && p.src && pictureNumber(p.src) !== undefined);
+  const videos = pictures.filter((p) => p.seq === seq && p.src && videoNumber(p.src) !== undefined);
   const placed = new Set([...text.matchAll(/\[Picture ([1-9]\d{0,2})\]/g)].map((m) => Number(m[1])));
   return {
     byNumber: new Map(mine.map((p) => [pictureNumber(p.src!)!, p.url])),
-    unplaced: mine.filter((p) => !placed.has(pictureNumber(p.src!)!)),
+    unplaced: [...mine.filter((p) => !placed.has(pictureNumber(p.src!)!)), ...videos],
   };
 }
 
 export function pictureNumber(url: string): number | undefined {
   const m = url.startsWith(SCHEME) ? url.slice(SCHEME.length) : '';
+  return /^\d{1,3}$/.test(m) ? Number(m) : undefined;
+}
+
+export function videoNumber(url: string): number | undefined {
+  const m = url.startsWith(VIDEO_SCHEME) ? url.slice(VIDEO_SCHEME.length) : '';
   return /^\d{1,3}$/.test(m) ? Number(m) : undefined;
 }
 

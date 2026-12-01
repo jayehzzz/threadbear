@@ -11,6 +11,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { deploymentVouches } from '../../../relay/convex/verify.ts';
+import { relayResponse } from '../../../convex/relayResponse.ts';
 
 const SITE = 'https://evil-otter-123.convex.site';
 const VERIFY = `${SITE}/relay/verify`;
@@ -108,4 +109,31 @@ test('a yes that came from anywhere but the deployment asked is a no', async () 
 test('a long answer is a no, read no further than a small cap', async () => {
   const long = JSON.stringify({ ok: true, pad: 'x'.repeat(5_000) });
   assert.equal(await deploymentVouches(SITE, 'n1', (async () => answered(long, VERIFY, false)) as typeof fetch), false);
+});
+
+test('relay send, clear and registration bound both stalled headers and stalled bodies', async () => {
+  for (const path of ['send', 'clear', 'register']) {
+    const url = `${SITE}/${path}`;
+    const headers = await relayResponse(url, {}, (() => new Promise(() => undefined)) as typeof fetch, 10);
+    assert.equal(headers.status, 0);
+    let canceled = false;
+    const body = new ReadableStream<Uint8Array>({ cancel() { canceled = true; } });
+    const response = new Response(body);
+    Object.defineProperty(response, 'url', { value: url });
+    const result = await relayResponse(url, {}, (async () => response) as typeof fetch, 10);
+    assert.equal(result.valid, false);
+    assert.equal(canceled, true);
+    assert.equal((await relayResponse(url, {}, (async () => answered('{"ok":true,"gone":"yes"}', url, false)) as typeof fetch)).valid, false);
+    assert.equal((await relayResponse(url, {}, (async () => answered('{"ok":true}', url, false)) as typeof fetch)).body.ok, true);
+  }
+});
+
+
+test('relay response byte caps cancel oversized streams and preserve HTTP refusal status', async () => {
+  const url = `${SITE}/send`;
+  let canceled = false;
+  const stream = new ReadableStream<Uint8Array>({ start(c) { c.enqueue(new Uint8Array(8193)); }, cancel() { canceled = true; } });
+  const res = new Response(stream, { status: 429 }); Object.defineProperty(res, 'url', { value: url });
+  const result = await relayResponse(url, {}, (async () => res) as typeof fetch);
+  assert.equal(result.valid, false); assert.equal(result.status, 429); assert.equal(canceled, true);
 });

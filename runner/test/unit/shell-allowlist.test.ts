@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { noHooksPath } from '../../src/platform.ts';
 import { runCommand } from '../../src/patches.ts';
 import { liveCommandProblem, namedPaths, PatchTrust, scanModule } from '../../src/patch-trust.ts';

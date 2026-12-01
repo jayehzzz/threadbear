@@ -170,6 +170,28 @@ export function isSafeSlice(text: string, start: number, end: number): boolean {
   return safeEnd(text, end) === end && safeStart(text, start) === start;
 }
 
+// Applies a display transform (such as stripping inline chip markers) only when
+// it cannot expose any part of a secret: for text up to RUN_MAX, scrubbing the
+// transformed string must match transforming the scrubbed string. When it
+// doesn't (or the text is too long to scrub whole), returns `text` unchanged.
+export function safeTransform(text: string, fn: (s: string) => string): string {
+  if (text.length > RUN_MAX) return text;
+  const candidate = fn(text);
+  if (candidate === text) return text;
+  let masked: string;
+  try {
+    masked = scrub(text);
+  } catch {
+    return text;
+  }
+  if (masked === text) return candidate;
+  try {
+    return scrub(candidate) === fn(masked) ? candidate : text;
+  } catch {
+    return text;
+  }
+}
+
 // The first line with anything on it, trimmed and cut to `max`. A line's end
 // is a cut too: a value that goes on to the next line (a key in two lines, a
 // multi-line secret the runner knows) isn't cut at it, and a line that starts

@@ -473,10 +473,6 @@ describe('convex mirror e2e', { skip: LOCAL ? false : 'no local Convex deploymen
     const row = rows.find((r) => r.threadId === threadId)!;
     assert.equal(row.title, 'title [REDACTED]');
     assert.equal(row.preview, 'preview [REDACTED]');
-    assert.equal(await api('mutation', 'sync:savePocketCard', { key, card: { title: `card ${secret}`, text: `text ${secret}` } }), 'added');
-    const cards = (await api('query', 'sync:pocketCards', { key })) as { title: string; text: string }[];
-    assert.ok(!JSON.stringify(cards).includes(secret));
-    assert.equal(await api('mutation', 'sync:removePocketCard', { key, title: `card ${secret}` }), true);
 
     // A row stored before the rules: straight in, past the mutations.
     const old = path.join(home, 'old-rows.jsonl');

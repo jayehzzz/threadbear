@@ -76,7 +76,7 @@ struct SlashPaletteList: View {
 
     private func row(_ command: SlashCommand) -> some View {
         Button {
-            model.recentSlashCommands = SlashPalette.used(command.name, recent: model.recentSlashCommands)
+            model.recordSlashCommand(command.name)
             onPick(command)
         } label: {
             VStack(alignment: .leading, spacing: 2) {

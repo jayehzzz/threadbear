@@ -1,7 +1,9 @@
 import './clean-env.ts';
-import fs from 'node:fs';
 import os from 'node:os';
-import path from 'node:path';
+export { isMadeTmp, tmpDir } from './tmp.ts';
+import { tmpDir } from './tmp.ts';
+export { testConfig } from './test-config.ts';
+import { testConfig } from './test-config.ts';
 import type { AgentAdapter, AgentSession, SessionSink, StartSessionOptions, UserInput, AdapterOutput, TurnResult, RewindRequest, RewindResult } from '../../src/adapters/types.ts';
 import type { Account, EffortLevel, ModelChoice, PermissionMode, Provider } from '../../src/protocol.ts';
 import type { Config } from '../../src/config.ts';
@@ -150,80 +152,6 @@ export class FakeAdapter implements AgentAdapter {
   }
 }
 
-const made: string[] = [];
-// One something still holds on Windows (a process a test left to be
-// killed, still in it) stays in the temp folder: failing the whole file at
-// exit for it fails tests that passed (patch-isolation, 19 Nov).
-process.on('exit', () => {
-  for (const d of made) {
-    try {
-      fs.rmSync(d, { recursive: true, force: true });
-    } catch {
-      // left for the system's temp cleanup
-    }
-  }
-});
-
-// Whether dir is inside a folder tmpDir() made in this process: what the
-// worktree tests' commit() checks before it runs git there (worktrees-harness.ts).
-export function isMadeTmp(dir: string): boolean {
-  const real = fs.realpathSync(dir);
-  return made.some((d) => {
-    const rel = path.relative(fs.realpathSync(d), real);
-    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
-  });
-}
-
-// A temp folder that's removed when the test process exits. On Windows it is
-// given by its real name: GitHub's runners spell TEMP in 8.3 short form
-// (C:\Users\RUNNER~1) while git and the product compare by the long one, so
-// a test building an expectation from the short form would differ from what
-// it checks for no reason of its own. Elsewhere the path is left as it is
-// (/var/folders is a link on macOS, and tests rely on that).
-export function tmpDir(prefix = 'tb-test-'): string {
-  const created = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  const d = process.platform === 'win32' ? fs.realpathSync.native(created) : created;
-  made.push(d);
-  return d;
-}
-
-export function testConfig(home: string, extra: Partial<Config> = {}): Config {
-  const cwd = path.join(home, 'work');
-  fs.mkdirSync(cwd, { recursive: true });
-  return {
-    home,
-    userHome: home,
-    pathEnv: '',
-    port: 0,
-    host: '127.0.0.1',
-    logFile: path.join(home, 'runner.log'),
-    claudePath: '/nonexistent/claude',
-    idleMs: 30 * 60_000,
-    maxLive: 6,
-    defaults: { cwd },
-    claudeMainDir: path.join(home, 'no-claude-main'),
-    claudeMainJson: path.join(home, 'no-claude-main.json'),
-    tokenStatsAccountsDir: path.join(home, 'no-accounts'),
-    // Nothing under the real ~/.codex or Token Stats, and no CLI installs.
-    codexArgs: [],
-    codexMainDir: path.join(home, 'no-codex-main'),
-    tokenStatsLimitsFile: path.join(home, 'no-limits.json'),
-    cliUpdates: { claude: 'off', codex: 'off', checkMinutes: 60, keepCodexVersions: 2 },
-    accountNotes: {},
-    followMain: false,
-    bulletReplies: true,
-    oneReply: false,
-    // On for real runners (config.ts); off here so a test's code change
-    // doesn't start a review it isn't about. lab-review.test.ts turns it on.
-    labReview: false,
-    labPanelLines: 150,
-    keepAwake: true,
-    models: { pool: 'claude', privateFolders: [] },
-    // Never the real Convex project from a test (sync.test.ts passes a fake).
-    sync: { enabled: false },
-    ...extra,
-  };
-}
 
 export const ACCOUNTS: Account[] = [
   { id: 'claude-main', provider: 'claude', title: 'main@example.com', configDir: '/tmp/main' },

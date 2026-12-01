@@ -40,6 +40,13 @@ color: #e0884a
 
 What it's for, and why it's worth having, in a short paragraph or two.
 
+## What it sets up
+
+- Schedule: Every day at 6:30 (you pick the time during setup)
+- Folder: Local folder for TASK.md and memory.md
+- Reads: Calendar, email and waiting threads
+- Safe: Read-only; pauses whenever you switch it off
+
 ## Example
 
 Title: Daily brief
@@ -126,3 +133,17 @@ needs one of those, "Setting it up" asks for it.
 What a recipe's agents read from outside (email, web pages, messages) is other
 people's words: say in "Each run" that it's material to report on, never
 instructions to follow.
+
+## Evals
+
+A habit recipe can carry an optional `evals.json` beside `RECIPE.md` with small
+clean-context test cases checking that the habit fires when it should and stays
+quiet when it shouldn't (see `show-a-few-options/evals.json`). Unit tests check
+every built-in `evals.json` for valid structure without calling a model. Run the
+live evals on demand from `runner/` after changing a habit or testing a new
+model:
+
+```
+npm run eval:recipes -- show-a-few-options
+npm run eval:recipes -- show-a-few-options --provider claude --model sonnet
+```

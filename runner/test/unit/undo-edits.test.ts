@@ -6,7 +6,7 @@ import { diffLines } from '../../src/diff.ts';
 import { appliedChanges, undoChanges } from '../../src/undo-edits.ts';
 import { cutPointBefore } from '../../src/transcripts.ts';
 import type { PersistedEvent } from '../../src/protocol.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 // An agent's edit of a file: writes the new text and returns the events
 // the thread would have for it.

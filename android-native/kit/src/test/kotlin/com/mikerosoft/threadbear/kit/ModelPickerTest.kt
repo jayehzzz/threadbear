@@ -267,4 +267,37 @@ class ModelPickerTest {
         assertEquals("haiku", onHaiku.model)
         assertNull(onHaiku.effort)
     }
+
+    @Test
+    fun starredModelsFilterByPoolAndResolveInitialTab() {
+        val f = fixture(utc(2026, 11, 29, 10))
+        var starred = emptyList<String>()
+        starred = ModelPicker.toggleStarred(starred, "codex", "gpt-6-astra")
+        starred = ModelPicker.toggleStarred(starred, "claude", "opus")
+        assertTrue(ModelPicker.isStarred(starred, "claude", "opus"))
+        assertTrue(ModelPicker.isStarred(starred, "", "opus"))
+
+        val ctx = ModelPickerContext(
+            pools = f.pools,
+            accounts = f.accounts,
+            defaults = f.defaults,
+            accountId = "claude-main",
+            provider = "claude",
+            poolId = "main",
+            model = "opus",
+            effort = "high",
+            isNew = false,
+        )
+        val inMain = ctx.starredRows("main", starred)
+        assertEquals(listOf("codex:gpt-6-astra", "claude:opus"), inMain.map { it.key })
+        assertTrue(inMain[1].row.isSelected)
+        assertEquals(ModelPicker.STARRED_PROVIDER, ctx.resolvePickerProvider("main", null, starred))
+
+        val inWork = ctx.starredRows("work", starred)
+        assertEquals(listOf("claude:opus"), inWork.map { it.key })
+
+        val onSonnet = ctx.copy(model = "sonnet")
+        assertEquals("claude", onSonnet.resolvePickerProvider("main", null, starred))
+        assertEquals(ModelPicker.STARRED_PROVIDER, onSonnet.resolvePickerProvider("main", ModelPicker.STARRED_PROVIDER, emptyList()))
+    }
 }

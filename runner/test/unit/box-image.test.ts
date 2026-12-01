@@ -232,3 +232,75 @@ test('a big body is refused after 1 KB, before the token is looked at, and a sit
   const r = await route(await sign(goodClaims()), { image: IMAGE }, { CONVEX_SITE_URL: `${SITE}/` });
   assert.equal(r.status, 200, JSON.stringify(r.body));
 });
+
+test('anonymous key misses share one durable refresh while cached known keys remain available', async () => {
+  const b = memoryBackend(); const ctx = actionCtx(b);
+  const a = await ctx.runMutation('internal.boxImage.verificationKeys', { kid: 'gh1' });
+  assert.ok(a.refreshToken);
+  const concurrent = await ctx.runMutation('internal.boxImage.verificationKeys', { kid: 'unknown' });
+  assert.equal(concurrent.refreshToken, '');
+  assert.equal(await ctx.runMutation('internal.boxImage.saveVerificationKeys', { refreshToken: 'wrong', keys: JSON.stringify(JWKS.keys), kid: 'gh1' }), false);
+  assert.equal(await ctx.runMutation('internal.boxImage.saveVerificationKeys', { refreshToken: a.refreshToken, keys: JSON.stringify(JWKS.keys), kid: 'gh1' }), true);
+  for (let i = 0; i < 40; i++) {
+    const miss = await ctx.runMutation('internal.boxImage.verificationKeys', { kid: `unknown-${i}` });
+    assert.equal(miss.refreshToken, '');
+    const known = await ctx.runMutation('internal.boxImage.verificationKeys', { kid: 'gh1' });
+    assert.equal(known.keys, JSON.stringify(JWKS.keys), 'forged misses cannot spend cached known-key availability');
+    assert.equal(known.refreshToken, '');
+  }
+});
+
+test('GitHub key downloads have a deadline and stop at the byte cap', async () => {
+  let pulled = 0;
+  let cancelled = false;
+  const fetchKeys = async (_url: string, init: RequestInit) => {
+    assert.equal(init.redirect, 'error');
+    assert.ok(init.signal instanceof AbortSignal);
+    return new Response(new ReadableStream({ pull(controller) { pulled++; controller.enqueue(new Uint8Array(32 * 1024)); }, cancel() { cancelled = true; } }));
+  };
+  await assert.rejects(boxImage.fetchPromotionKeys(fetchKeys), /tooBig/);
+  assert.ok(pulled <= 4, `pulled ${pulled}`);
+  assert.equal(cancelled, true);
+});
+
+
+test('malformed tokens cannot claim the key-refresh lease or delay a valid token', async () => {
+  const b = memoryBackend(); const ctx = actionCtx(b);
+  const was = { ...process.env };
+  Object.assign(process.env, { BOX_IMAGE_REPO: REPO, FLY_APP: 'tb-boxes', CONVEX_SITE_URL: SITE });
+  const request = (token: string) => new Request(`${SITE}/box-image/promote`, { method: 'POST', headers: { authorization: `Bearer ${token}` }, body: JSON.stringify({ image: IMAGE }) });
+  try {
+    const bad = await boxImage.promoteRoute(ctx, request('.'));
+    assert.equal(bad.status, 401);
+    assert.equal(b.rows('boxImageVerification').length, 0);
+    const good = await boxImage.promoteRoute(ctx, request(await sign(goodClaims())));
+    assert.equal(good.status, 200);
+    assert.equal(asked.length, 1);
+    for (let i = 0; i < 3; i++) {
+      const forged = await boxImage.promoteRoute(ctx, request(await sign(goodClaims(), { kid: `unknown-${i}` })));
+      assert.equal(forged.status, 503);
+    }
+    assert.equal(asked.length, 1);
+  } finally { process.env = was; }
+});
+
+test('rotated key IDs refresh once and negative key caching bounds forged IDs', async () => {
+  const b = memoryBackend(); const ctx = actionCtx(b);
+  const was = { ...process.env }; const clock = Date.now;
+  let advance = 0; Date.now = () => clock() + advance;
+  Object.assign(process.env, { BOX_IMAGE_REPO: REPO, FLY_APP: 'tb-boxes', CONVEX_SITE_URL: SITE });
+  const attempt = async (kid: string) => boxImage.promoteRoute(ctx, new Request(`${SITE}/box-image/promote`, { method: 'POST', headers: { authorization: `Bearer ${await sign(goodClaims(), { kid })}` }, body: JSON.stringify({ image: IMAGE }) }));
+  try {
+    assert.equal((await attempt('gh1')).status, 200);
+    advance += 61_000;
+    JWKS.keys.push({ ...JWKS.keys[0]!, kid: 'rotated' });
+    assert.equal((await attempt('rotated')).status, 200);
+    assert.equal(asked.length, 2);
+    advance += 61_000;
+    assert.equal((await attempt('forged')).status, 401);
+    assert.equal(asked.length, 3);
+    advance += 61_000;
+    assert.equal((await attempt('forged')).status, 401);
+    assert.equal(asked.length, 3, 'the same forged ID does not refresh again during its TTL');
+  } finally { JWKS.keys.splice(1); Date.now = clock; process.env = was; }
+});

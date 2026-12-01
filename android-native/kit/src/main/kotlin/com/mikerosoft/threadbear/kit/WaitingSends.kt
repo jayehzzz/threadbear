@@ -23,9 +23,13 @@ object WaitingSends {
 
     /** The send's words as the transcript will have them. */
     fun mirrored(send: WaitingSend): String {
-        val count = InlinePictures.unplaced(send.text, send.photos)
-        if (count <= 0) return send.text
-        val note = if (count == 1) "[1 picture]" else "[$count pictures]"
+        val notes = mutableListOf<String>()
+        val photoCount = InlinePictures.unplaced(send.text, send.photos)
+        if (photoCount > 0) notes += if (photoCount == 1) "[1 picture]" else "[$photoCount pictures]"
+        val videoCount = InlinePictures.unplacedVideos(send.text, send.videos ?: 0)
+        if (videoCount > 0) notes += if (videoCount == 1) "[1 video]" else "[$videoCount videos]"
+        if (notes.isEmpty()) return send.text
+        val note = notes.joinToString(" ")
         return if (send.text.isEmpty()) note else "${send.text}\n\n$note"
     }
 

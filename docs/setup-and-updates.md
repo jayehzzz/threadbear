@@ -128,6 +128,10 @@ changing someone's Threadbear uses the lowest layer that does the job:
 **Releases, not Mike's main.** Mike's `main` moves dozens of times a day. Once a day,
 Mike's own runner tags the newest commit it has been running as its last good release
 for at least six hours, as `release/YYYY-MM-DD`, if anything changed since the last tag.
+When main's newest commit or the runner running it is under an hour old (main lands
+all day and the runner restarts onto most landings), the newest older commit goes out
+instead whose runner build ran on Mike's Mac, marked good, for an hour, and that is an
+hour old and green on GitHub by the rule below, so releases don't wait for a quiet night.
 It also waits until GitHub's checks (the Xcode 26 builds) have passed on that exact
 commit, as the runner staying up says nothing about the apps building. Nothing else
 pushes main, so the runner pushes a settled main to GitHub first if it isn't there yet. A release held
@@ -141,9 +145,31 @@ every commit since the last tag. The app's Updates panel shows the notes, and th
 commit subjects only for a release from before there were notes. If the model call
 fails, the release goes out without notes. On GitHub, each `release/YYYY-MM-DD` tag also
 builds and attaches `threadbear-android.apk` (`.github/workflows/android.yml`) and an
-Apple Silicon `threadbear-mac-arm64.zip` bundle (`.github/workflows/mac-release.yml`,
-ad-hoc signed with `build.json` `checkout` and `origin` cleared so downloaded copies stay
-off Mike's Sentry).
+Apple Silicon `threadbear-mac-arm64.zip` bundle. The runner dispatches the Mac workflow
+on `main`; it verifies the exact signed tag against current main's release keys and
+revocations, proves ancestry, and builds the verified commit with the digest-pinned
+Rust toolchain. Downloaded copies have `build.json` `checkout` and `origin` cleared.
+
+### Verify a downloaded Mac app
+
+Before opening a downloaded Mac bundle, install [GitHub CLI](https://cli.github.com/)
+and download the ZIP together with `threadbear-mac-arm64.provenance.json` and
+`threadbear-mac-arm64.sigstore.jsonl` from the same release. From a trusted Threadbear
+source checkout, run:
+
+```sh
+scripts/verify-mac-archive.sh ~/Downloads/threadbear-mac-arm64.zip <verified-release-commit>
+```
+
+Use the commit your runner verified for that signed release. The script checks both
+the archive and its source manifest against GitHub's Sigstore trust root, requiring
+`mikecann/threadbear/.github/workflows/mac-release.yml` on `refs/heads/main` and a
+GitHub-hosted runner. It then checks the exact archive digest and source commit. A
+replaced ZIP and checksum, a signature from a tag or fork, or a replay of another
+release fails. Stop if verification fails or the release has no attestation; build
+from the verified source instead. The bundle is ad-hoc signed, so macOS may still ask
+you to confirm opening it after this independent publisher check. Developer ID and
+notarization require a separate Apple signing setup.
 
 **Signed, because it's code that runs as you.** Setup pins Mike's public key
 (`scripts/release-signers`) into the data folder. The runner ignores any release tag that

@@ -3393,6 +3393,112 @@ mod tests {
         assert_eq!(distance(6.) - distance(0.), px(6.));
     }
 
+    #[test]
+    fn wide_table_breaks_out_symmetrically_while_prose_and_short_table_stay_in_reading_width() {
+        use crate::text::inline::test_fonts::WideMonoTextSystem;
+        use gpui::TestApp;
+        let md = concat!(
+            "Intro paragraph inside the reading column.\n\n",
+            "| Surface | Instructions | Coordinators | Memory | Background | Approvals | Panels | Offline |\n",
+            "|---|---|---|---|---|---|---|---|\n",
+            "| Mac Desktop | Global and project | Full desk helpers | Project notes | Schedules | Inline card | Patches | Local cache |\n\n",
+            "| A | B |\n|---|---|\n| x | y |",
+        );
+        let mut app = TestApp::with_text_system(Arc::new(WideMonoTextSystem));
+        app.update(crate::init);
+        let mut table_style = StyleRefinement::default();
+        table_style.overflow.x = Some(gpui::Overflow::Scroll);
+        let mut window = app.open_window(|_, cx| SizedMarkdownRoot {
+            text: cx.new(|cx| TextViewState::markdown(md, cx)),
+            width: px(1160.),
+            style: TextViewStyle::default()
+                .with_reading_width(px(780.))
+                .with_table_natural_width(true)
+                .with_table_column_min_width(px(120.))
+                .with_table(table_style),
+        });
+        window.draw();
+        app.run_until_parked();
+        window.draw();
+        window.read(|root, cx| {
+            let bounds = root.text.read(cx).selection_adapter.text_bounds();
+            assert!(!bounds.is_empty(), "markdown text bounds painted");
+            let prose = bounds[0];
+            let reading_left = (1160. - 780.) / 2.;
+            let reading_right = reading_left + 780.;
+            assert!(
+                (f32::from(prose.left()) - reading_left).abs() <= 2.,
+                "prose left edge aligns to centred 780pt reading column: {:?}",
+                prose
+            );
+            assert!(
+                f32::from(prose.right()) <= reading_right + 2.,
+                "prose stays within reading column: {:?}",
+                prose
+            );
+            // Wide table breaks out symmetrically past the reading column's
+            // left and right edges.
+            let min_left = bounds.iter().map(|b| f32::from(b.left())).fold(f32::INFINITY, f32::min);
+            let max_right = bounds.iter().map(|b| f32::from(b.right())).fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                min_left < reading_left - 20.,
+                "wide table breaks past left edge of reading column: min_left={min_left}, reading_left={reading_left}"
+            );
+            assert!(
+                max_right > reading_right + 20.,
+                "wide table breaks past right edge of reading column: max_right={max_right}, reading_right={reading_right}"
+            );
+            // Short trailing table stays aligned to the reading column's left edge.
+            let short_top = bounds.iter().map(|b| f32::from(b.top())).fold(f32::NEG_INFINITY, f32::max);
+            let short_left = bounds
+                .iter()
+                .filter(|b| (f32::from(b.top()) - short_top).abs() <= 2.)
+                .map(|b| f32::from(b.left()))
+                .fold(f32::INFINITY, f32::min);
+            assert!(
+                (short_left - reading_left).abs() <= 24.,
+                "short table stays aligned with reading column: short_left={short_left}, reading_left={reading_left}"
+            );
+        });
+    }
+
+    #[test]
+    fn wide_table_keeps_column_floors_and_scrolls_when_narrower() {
+        use crate::text::inline::test_fonts::WideMonoTextSystem;
+        use gpui::TestApp;
+        let md = concat!(
+            "| Surface | Instructions | Coordinators | Memory | Background | Approvals |\n",
+            "|---|---|---|---|---|---|\n",
+            "| Mac Desktop | Global and project | Full desk helpers | Project notes | Schedules | Inline card |",
+        );
+        let mut app = TestApp::with_text_system(Arc::new(WideMonoTextSystem));
+        app.update(crate::init);
+        let mut table_style = StyleRefinement::default();
+        table_style.overflow.x = Some(gpui::Overflow::Scroll);
+        let mut window = app.open_window(|_, cx| SizedMarkdownRoot {
+            text: cx.new(|cx| TextViewState::markdown(md, cx)),
+            width: px(420.),
+            style: TextViewStyle::default()
+                .with_reading_width(px(780.))
+                .with_table_natural_width(true)
+                .with_table_column_min_width(px(120.))
+                .with_table(table_style),
+        });
+        window.draw();
+        app.run_until_parked();
+        window.draw();
+        window.read(|root, cx| {
+            let bounds = root.text.read(cx).selection_adapter.text_bounds();
+            // Columns stay wide enough to overflow the 420px viewport horizontally
+            // rather than crushing every column to ~60px.
+            let max_right = bounds.iter().map(|b| f32::from(b.right())).fold(0.0_f32, f32::max);
+            assert!(
+                max_right > 500.,
+                "scrollable track keeps column floors wider than 420px viewport: max_right={max_right}"
+            );
+        });
+    }
+
     #[gpui::test]
     fn markdown_link_opens_url_without_handler(cx: &mut TestAppContext) {
         cx.update(crate::init);

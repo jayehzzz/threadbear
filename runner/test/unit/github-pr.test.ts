@@ -160,6 +160,7 @@ test('prAct runs the matching gh command, body through a flag, never a shell', a
   await prAct(ref, { action: 'comment', body: '--admin; rm -rf /' }, gh);
   await prAct(ref, { action: 'approve' }, gh);
   await prAct(ref, { action: 'requestChanges', body: 'Please rebase' }, gh);
+  await prAct(ref, { action: 'ready' }, gh);
   assert.deepEqual(calls, [
     ['pr', 'merge', '72', '-R', 'acme/app', '--rebase'],
     ['pr', 'merge', '72', '-R', 'acme/app', '--squash'],
@@ -168,6 +169,7 @@ test('prAct runs the matching gh command, body through a flag, never a shell', a
     ['pr', 'comment', '72', '-R', 'acme/app', '--body=--admin; rm -rf /'],
     ['pr', 'review', '72', '-R', 'acme/app', '--approve'],
     ['pr', 'review', '72', '-R', 'acme/app', '--request-changes', '--body=Please rebase'],
+    ['pr', 'ready', '72', '-R', 'acme/app'],
   ]);
 });
 

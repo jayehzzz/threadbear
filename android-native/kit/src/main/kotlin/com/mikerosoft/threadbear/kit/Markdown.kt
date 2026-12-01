@@ -65,6 +65,7 @@ sealed class MarkdownBlock {
     companion object {
         /** Past this a fence stays code (Pele refuses more itself). */
         const val MAX_RICH_SOURCE = 50_000
+        const val MAX_RICH_BLOCKS = 4
 
         /**
          * Quotes nest this deep at most; a `>` past it is words. Each level
@@ -94,7 +95,15 @@ sealed class MarkdownBlock {
         const val MAX_PICTURES = 10
 
         fun parse(text: String): List<MarkdownBlock> =
-            capPictures(parse(text, 0, Cells(MAX_TABLE_CELLS)), Cells(MAX_PICTURES))
+            capRich(capPictures(parse(text, 0, Cells(MAX_TABLE_CELLS)), Cells(MAX_PICTURES)), Cells(MAX_RICH_BLOCKS))
+
+        internal fun capRich(blocks: List<MarkdownBlock>, left: Cells): List<MarkdownBlock> = blocks.map { block ->
+            when (block) {
+                is Rich -> if (left.left > 0) block.also { left.left-- } else Code(block.source, block.kind.wire)
+                is Quote -> Quote(capRich(block.blocks, left))
+                else -> block
+            }
+        }
 
         /** The first `left` pictures in reading order, quotes included, stay pictures; the rest become words. */
         internal fun capPictures(blocks: List<MarkdownBlock>, left: Cells): List<MarkdownBlock> = blocks.map { block ->

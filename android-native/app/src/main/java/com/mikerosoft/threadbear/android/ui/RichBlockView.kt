@@ -3,6 +3,15 @@ package com.mikerosoft.threadbear.android.ui
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Color as AndroidColor
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Matrix
+import android.graphics.ImageDecoder
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.TextView
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -41,6 +50,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -52,7 +64,13 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.mikerosoft.threadbear.kit.MarkdownBlock
+import com.mikerosoft.threadbear.kit.RichRenderQueue
+import com.mikerosoft.threadbear.kit.RichImages
+import com.mikerosoft.threadbear.kit.RichImageStore
+import com.mikerosoft.threadbear.kit.AnimationFrames
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 import kotlinx.serialization.json.JsonPrimitive
 
 /**
@@ -72,11 +90,16 @@ fun RichBlockView(kind: MarkdownBlock.RichKind, source: String) {
     val colors = MaterialTheme.colorScheme
     var showSource by remember { mutableStateOf(false) }
     var expanded by remember { mutableStateOf(false) }
+    var visible by remember { mutableStateOf(false) }
+    val root = LocalView.current.rootView
     // A page measures itself from small up, as a web view never reports its
     // content shorter than the view it's in; a diagram starts at a guess.
-    var height by remember { mutableFloatStateOf(if (kind == MarkdownBlock.RichKind.MERMAID) 160f else 24f) }
+    var height by remember { mutableFloatStateOf(160f) }
     val shape = RoundedCornerShape(8.dp)
-    Column(Modifier.fillMaxWidth().clip(shape).background(colors.surfaceContainerHigh).border(1.dp, colors.onSurface.copy(alpha = 0.12f), shape)) {
+    Column(Modifier.fillMaxWidth().onGloballyPositioned { at ->
+        val box = at.boundsInWindow()
+        visible = box.bottom > 0 && box.top < root.height && box.right > 0 && box.left < root.width
+    }.clip(shape).background(colors.surfaceContainerHigh).border(1.dp, colors.onSurface.copy(alpha = 0.12f), shape)) {
         Row(Modifier.fillMaxWidth().padding(start = 10.dp, end = 2.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(kind.wire, style = MaterialTheme.typography.labelSmall.copy(fontFamily = Mono), color = colors.onSurfaceVariant)
             Spacer(Modifier.weight(1f))
@@ -97,7 +120,7 @@ fun RichBlockView(kind: MarkdownBlock.RichKind, source: String) {
             // Made only once the row is composed: the transcript is a lazy
             // list, so a long thread doesn't make one web view per block.
             Box(Modifier.fillMaxWidth().height(minOf(height, MAX_INLINE_HEIGHT).dp)) {
-                RichWebView(kind, source, fullScreen = false) { height = it }
+                if (visible) RichWebView(kind, source, fullScreen = false, failed = { showSource = true }) { height = maxOf(120f, it) }
                 // Over the web view, so a drag scrolls the transcript and never the
                 // page, and a tap opens it full screen, where it can be zoomed.
                 Box(Modifier.matchParentSize().pointerInput(Unit) { detectTapGestures { expanded = true } })
@@ -155,7 +178,7 @@ private fun RichBlockSheet(kind: MarkdownBlock.RichKind, source: String, close: 
                     }
                 }
             } else {
-                Box(Modifier.fillMaxSize()) { RichWebView(kind, source, fullScreen = true) {} }
+                Box(Modifier.fillMaxSize()) { RichWebView(kind, source, fullScreen = true, failed = { showSource = true }) {} }
             }
         }
     }
@@ -168,7 +191,7 @@ private fun RichBlockSheet(kind: MarkdownBlock.RichKind, source: String, close: 
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun RichWebView(kind: MarkdownBlock.RichKind, source: String, fullScreen: Boolean, height: (Float) -> Unit) {
+private fun RichWebView(kind: MarkdownBlock.RichKind, source: String, fullScreen: Boolean, failed: () -> Unit = {}, height: (Float) -> Unit) {
     val dark = androidx.compose.foundation.isSystemInDarkTheme()
     // A new view for a new kind, never one reused across kinds: a diagram's
     // view has scripts on and the diagram client, and a page must have
@@ -176,40 +199,215 @@ private fun RichWebView(kind: MarkdownBlock.RichKind, source: String, fullScreen
     // kept them).
     key(kind) {
     AndroidView(
-        // Scripts are set when it's made, and checked again on every update.
-        factory = { context -> RichSandbox.webView(context, kind, fullScreen, height) },
-        update = { view ->
-            view.settings.javaScriptEnabled = kind == MarkdownBlock.RichKind.MERMAID
-            // The same block with new source (a message edited): drawn again.
-            val key = "$dark\u0000$source"
-            if (view.tag != key) {
-                view.tag = key
-                RichSandbox.load(view, kind, source, fullScreen, dark)
-            }
-        },
-        onRelease = { view ->
-            view.stopLoading()
-            view.destroy()
-        },
+        factory = { context -> RichSnapshotFrame(context, kind, fullScreen, height, failed) },
+        update = { view -> view.load(source, dark) },
+        onRelease = { view -> view.release() },
         modifier = Modifier.fillMaxSize(),
     )
     }
 }
 
+/** Browser work is globally bounded and ends after capture or three seconds. */
+private class RichSnapshotFrame(
+    context: Context,
+    private val kind: MarkdownBlock.RichKind,
+    private val fullScreen: Boolean,
+    private val height: (Float) -> Unit,
+    private val failed: () -> Unit,
+) : FrameLayout(context) {
+    private var renderer: WebView? = null
+    private var bitmap: Bitmap? = null
+    private var key: String? = null
+    private enum class Phase { IDLE, QUEUED, PREPARING, RENDERING }
+    private var phase = Phase.IDLE
+    private fun transition(next: Phase) {
+        check(next == Phase.IDLE || when (phase) {
+            Phase.IDLE -> next == Phase.QUEUED
+            Phase.QUEUED -> next == Phase.PREPARING
+            Phase.PREPARING -> next == Phase.RENDERING
+            Phase.RENDERING -> false
+        }) { "Invalid rich preview transition" }
+        phase = next
+    }
+    private var failureKey = ""
+    private var preparing: java.util.concurrent.Future<*>? = null
+    private val deadline = Runnable { fail() }
+    private val capture = Runnable { snapshot() }
+
+    fun load(source: String, dark: Boolean) {
+        val next = "$dark\u0000$source"
+        if (key == next) return
+        release()
+        key = next
+        failureKey = java.security.MessageDigest.getInstance("SHA-256").digest("${kind.wire}\n$source".toByteArray()).joinToString("") { "%02x".format(it) }
+        transition(Phase.QUEUED)
+        if (!queue.request(this, failureKey) { begin(source, dark) }) { transition(Phase.IDLE); fallback() }
+    }
+
+    private fun begin(source: String, dark: Boolean) {
+        if (phase != Phase.QUEUED) return
+        transition(Phase.PREPARING)
+        val view = RichSandbox.webView(context, kind, fullScreen, height) { finishedView, success ->
+            if (renderer === finishedView && phase == Phase.RENDERING) {
+                if (success) { removeCallbacks(capture); postDelayed(capture, 250) }
+                else fail()
+            }
+        }
+        renderer = view
+        addView(view, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        postDelayed(deadline, 3_000)
+        if (kind == MarkdownBlock.RichKind.HTML) {
+            preparing = RichSandbox.prepare(source) { resources ->
+                view.post { if (renderer === view && phase == Phase.PREPARING) {
+                    transition(Phase.RENDERING)
+                    RichSandbox.load(view, kind, source, fullScreen, dark, resources)
+                } }
+            }
+            if (preparing == null) fail()
+        } else {
+            transition(Phase.RENDERING)
+            RichSandbox.load(view, kind, source, fullScreen, dark, RichImages.Resources(source, emptyMap()))
+        }
+    }
+
+    private fun fail() {
+        queue.failed(failureKey)
+        failed()
+        fallback()
+        stop()
+    }
+
+    private fun fallback() {
+        removeAllViews()
+        addView(TextView(context).apply {
+            text = key?.substringAfter('\u0000') ?: "Preview unavailable"
+            maxLines = 12
+            typeface = android.graphics.Typeface.MONOSPACE
+            textSize = 12f
+        }, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+    }
+
+    private fun snapshot() {
+        val view = renderer ?: return
+        try {
+            if (view.width < 1 || view.height < 1) { fail(); return }
+            val width = minOf(view.width, 1024)
+            val scale = width.toFloat() / view.width
+            val high = minOf(maxOf(view.height, (view.contentHeight * resources.displayMetrics.density).toInt()), 2048)
+            val image = Bitmap.createBitmap(width, maxOf(1, (high * scale).toInt()), Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(image)
+            canvas.scale(scale, scale)
+            view.draw(canvas)
+            bitmap = image
+            removeAllViews()
+            val picture = if (fullScreen) ZoomedSnapshot(context) else ImageView(context).apply { scaleType = ImageView.ScaleType.FIT_START; adjustViewBounds = true }
+            picture.setImageBitmap(image)
+            addView(picture, LayoutParams(LayoutParams.MATCH_PARENT, if (fullScreen) LayoutParams.MATCH_PARENT else LayoutParams.WRAP_CONTENT))
+        } catch (_: RuntimeException) { fail() }
+        finally { stop() }
+    }
+
+    private fun stop() {
+        removeCallbacks(deadline)
+        removeCallbacks(capture)
+        preparing?.cancel(true)
+        preparing = null
+        renderer?.let { view ->
+            removeView(view)
+            view.stopLoading()
+            view.onPause()
+            view.destroy()
+        }
+        renderer = null
+        if (phase != Phase.IDLE) { transition(Phase.IDLE); queue.release(this) }
+    }
+
+    fun release() {
+        stop()
+        removeAllViews()
+        bitmap?.recycle()
+        bitmap = null
+    }
+
+    companion object { private val queue = RichRenderQueue() }
+}
+
+/** Full-screen previews keep pinch and pan after their browser has gone. */
+@SuppressLint("ClickableViewAccessibility")
+private class ZoomedSnapshot(context: Context) : ImageView(context) {
+    private val transform = Matrix()
+    private var lastX = 0f
+    private var lastY = 0f
+    private var zoom = 1f
+    private val pinch = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScale(detector: ScaleGestureDetector): Boolean {
+            val next = (zoom * detector.scaleFactor).coerceIn(1f, 5f)
+            transform.postScale(next / zoom, next / zoom, detector.focusX, detector.focusY)
+            zoom = next
+            imageMatrix = transform
+            return true
+        }
+    })
+    init { scaleType = ScaleType.MATRIX }
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        val source = drawable ?: return
+        transform.setScale(w.toFloat() / maxOf(1, source.intrinsicWidth), w.toFloat() / maxOf(1, source.intrinsicWidth))
+        zoom = 1f
+        imageMatrix = transform
+    }
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        pinch.onTouchEvent(event)
+        if (event.actionMasked == MotionEvent.ACTION_MOVE && !pinch.isInProgress) {
+            transform.postTranslate(event.x - lastX, event.y - lastY)
+            imageMatrix = transform
+        }
+        lastX = event.x; lastY = event.y
+        return true
+    }
+}
+
 /**
  * How rich blocks' web views are locked down, as the iPhone's are
- * (RichWebSandbox): every load but the page itself and data: pictures in it
+ * (RichWebSandbox): every load but the page and validated private pictures
  * answered with nothing (Android's web view has no per-view proxy, so the
  * request interception and blockNetworkLoads stand in for the iPhone's
  * dead-end proxy and rule list), no navigation, no new windows, no files,
- * no storage, and a CSP of inline styles and data: pictures only.
+ * no storage, and a CSP admitting only inline styles and private pictures.
  */
 object RichSandbox {
     /** The source handed to the draw function, kept per view, never put in markup. */
     private val sources = java.util.WeakHashMap<WebView, String>()
+    private val images = java.util.Collections.synchronizedMap(java.util.WeakHashMap<WebView, RichImageStore>())
+
+    private val preparation = java.util.concurrent.ThreadPoolExecutor(2, 2, 0L, java.util.concurrent.TimeUnit.SECONDS, java.util.concurrent.ArrayBlockingQueue<Runnable>(8), java.util.concurrent.ThreadFactory { work ->
+        Thread({ android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND); work.run() }, "rich-picture").apply { isDaemon = true }
+    })
+    fun prepare(source: String, done: (RichImages.Resources) -> Unit): java.util.concurrent.Future<*>? = runCatching {
+        preparation.submit {
+            val resources = RichImages.prepare(source, ::checkedPNG)
+            if (!Thread.currentThread().isInterrupted) done(resources)
+        }
+    }.getOrNull()
+
+    private fun checkedPNG(bytes: ByteArray): ByteArray? = runCatching {
+        val bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createSource(ByteBuffer.wrap(bytes))) { decoder, info, _ ->
+            val pixels = info.size.width.toLong() * info.size.height
+            require(info.size.width > 0 && info.size.height > 0 && pixels <= 4_000_000)
+            if (info.isAnimated) {
+                val frames = AnimationFrames.scan(bytes, 60) ?: error("Unknown animation")
+                require(frames.count <= 60 && pixels * frames.count <= 16_000_000)
+            }
+            val scale = minOf(1f, 1024f / maxOf(info.size.width, info.size.height))
+            decoder.setTargetSize(maxOf(1, (info.size.width * scale).toInt()), maxOf(1, (info.size.height * scale).toInt()))
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+        }
+        try { ByteArrayOutputStream().also { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray() }
+        finally { bitmap.recycle() }
+    }.getOrNull()
 
     @SuppressLint("SetJavaScriptEnabled")
-    fun webView(context: Context, kind: MarkdownBlock.RichKind, fullScreen: Boolean, height: (Float) -> Unit): WebView {
+    fun webView(context: Context, kind: MarkdownBlock.RichKind, fullScreen: Boolean, height: (Float) -> Unit, finished: (WebView, Boolean) -> Unit): WebView {
         val view = WebView(context)
         view.setBackgroundColor(AndroidColor.TRANSPARENT)
         view.isVerticalScrollBarEnabled = fullScreen
@@ -237,11 +435,21 @@ object RichSandbox {
             /** Only the page itself, once: no link, form or reload goes anywhere. */
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
 
-            /** Nothing loads but the page and data: pictures in it. */
+            /** Raw data URLs cannot bypass native image budgets. */
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                 val scheme = request.url.scheme?.lowercase()
-                if (scheme == "data" || scheme == "about") return null
+                if (scheme == "tbrich") {
+                    val png = images[view]?.take(request.url.toString())
+                    return if (png != null) WebResourceResponse("image/png", null, ByteArrayInputStream(png))
+                    else WebResourceResponse("text/plain", "utf-8", 404, "Missing", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                }
+                if (scheme == "about") return null
                 return WebResourceResponse("text/plain", "utf-8", 403, "Blocked", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+            }
+
+            override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+                finished(view, false)
+                return true
             }
 
             override fun onPageFinished(view: WebView, url: String?) {
@@ -250,7 +458,7 @@ object RichSandbox {
                     // Pele, then the draw function, then the source as a JSON string argument.
                     view.evaluateJavascript(pele(view.context)) {
                         view.evaluateJavascript(DRAW_SCRIPT) {
-                            view.evaluateJavascript("threadbearDraw(${JsonPrimitive(src)})") { measure(view, height) }
+                            view.evaluateJavascript("threadbearDraw(${JsonPrimitive(src)})") { measure(view, height); finished(view, true) }
                         }
                     }
                 } else {
@@ -259,7 +467,8 @@ object RichSandbox {
                     val report = { if (view.contentHeight > 0) height(view.contentHeight.toFloat()) }
                     view.post(report)
                     // Pictures in a page (data: only) can land after it has finished.
-                    view.postDelayed(report, 300)
+                    view.postDelayed(report, 150)
+                    finished(view, true)
                 }
             }
         }
@@ -267,9 +476,10 @@ object RichSandbox {
         return view
     }
 
-    fun load(view: WebView, kind: MarkdownBlock.RichKind, source: String, fullScreen: Boolean, dark: Boolean) {
+    fun load(view: WebView, kind: MarkdownBlock.RichKind, source: String, fullScreen: Boolean, dark: Boolean, resources: RichImages.Resources) {
         sources[view] = source
-        val page = if (kind == MarkdownBlock.RichKind.MERMAID) diagramPage(fullScreen, dark) else htmlPage(source, fullScreen)
+        images[view] = RichImageStore(resources.files)
+        val page = if (kind == MarkdownBlock.RichKind.MERMAID) diagramPage(fullScreen, dark) else htmlPage(resources.source, fullScreen)
         view.loadDataWithBaseURL(null, page, "text/html", "utf-8", null)
     }
 
@@ -288,8 +498,8 @@ object RichSandbox {
     private fun pele(context: Context): String =
         peleSource ?: context.assets.open("pele.js").bufferedReader().use { it.readText() }.also { peleSource = it }
 
-    /** Nothing but inline styles and data: pictures, whatever the markup asks for. */
-    private const val POLICY = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'none'; base-uri 'none'"
+    /** No raw media decoding; private PNGs have passed native budgets. */
+    private const val POLICY = "default-src 'none'; style-src 'unsafe-inline'; img-src tbrich:; font-src 'none'; form-action 'none'; base-uri 'none'"
 
     private fun head(fullScreen: Boolean): String {
         val zoom = if (fullScreen) "maximum-scale=5, user-scalable=yes" else "maximum-scale=1, user-scalable=no"

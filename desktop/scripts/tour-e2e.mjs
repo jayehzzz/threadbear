@@ -179,7 +179,7 @@ async function main() {
   // Pages explain themselves the first time they open, not in the tour
   // (Mike, 2 Nov). A scripted app has them off; this turns them on.
   run({ cmd: 'tour', intros: true });
-  for (const [mode, title] of [['projects', 'Projects'], ['librarian', 'The librarian'], ['scheduled', 'Scheduled']]) {
+  for (const [mode, title] of [['projects', 'Projects'], ['librarian', 'The librarian'], ['scheduled', 'Scheduled'], ['recipes', 'Recipes']]) {
     run({ cmd: 'mode', mode });
     const intro = await until(`${title} explains itself on first open`, () => {
       const s = parseTour(tour());

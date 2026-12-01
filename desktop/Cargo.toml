@@ -12,6 +12,8 @@ exclude = ["vendor"]
 [workspace.lints.clippy]
 # Denied outright:
 dbg_macro = "deny" # Debug printing left in; the log is the place for it.
+print_stderr = "deny" # eprintln!/eprint! panics on closed stderr (EPIPE) in GUI apps; use let _ = writeln!(std::io::stderr(), ...).
+print_stdout = "deny" # println!/print! panics on closed stdout (EPIPE) in GUI apps; tests and build scripts may.
 todo = "deny" # Unfinished code that panics when reached.
 unimplemented = "deny" # The same, under another name.
 await_holding_lock = "deny" # A std lock held across an .await can stall the runtime or deadlock.
@@ -67,6 +69,17 @@ large_enum_variant = "allow" # Boxing to even out variants costs an allocation f
 # went on to a dock panel's menu, which opened with the input's own and took
 # its focus, so nothing picked from the Mac's menu reached the box (Wayne,
 # 25 Nov; mikecann/threadbear#94).
+# And TextViewStyle's `reading_width` / `table_column_min_width` plus
+# `MarkdownNode::wide` (30 Nov): wide tables and wide Mermaid diagrams break
+# out symmetrically past the 780 pt reading column on wide windows while prose
+# and short tables stay centred in it, falling back to horizontal scrolling
+# with a horizontal scrollbar when the pane is narrower.
+# And an `ArrowsReachEnds` global (input/base/movement.rs), off unless an app
+# sets it: Up on a multi-line box's first row goes to the start of the text
+# and Down on its last row to the end, as Mac text views do, where the kit
+# leaves the caret. The app sets it on a Mac (gpui/src/main.rs; David Clark,
+# 18 Nov: "why doesn't the up arrow bring you to the start of text box ...
+# but it does in other apps?").
 [patch.crates-io]
 gpui-component = { path = "vendor/gpui-component" }
 gpui-base = { path = "vendor/gpui-base" }
@@ -87,7 +100,9 @@ gpui-base = { path = "vendor/gpui-base" }
 # long gap, and shows a 0 ms frame for 100 ms, as browsers do
 # (gpui/tests/gif_frames.rs).
 # And ScrollSource::Wheel, for a mouse wheel that reports pixels as a trackpad
-# does (the review canvas zooms on a wheel and pans on a trackpad).
+# does (the review canvas zooms on a wheel and pans on a trackpad), and
+# ScrollSource::Momentum { ended }, for macOS coasting momentum after fingers
+# lift so swipe recognizers don't misread momentum as finger movement.
 # And a tooltip checks the pointer against where its element is now, not where
 # it was when the pointer arrived (elements/div.rs, `tooltip_source_bounds`):
 # a click that opened a row moved its heading as the transcript followed its
@@ -118,8 +133,14 @@ gpui-pre = { path = "vendor/gpui-pre" }
 # Control isn't GPUI's key equivalent: it goes to that view. Otherwise
 # Backspace and the arrows went to a GPUI text box out of sight (Mike, 19 Nov,
 # the YouTube panel). See another_view_has_the_keyboard in its window.rs.
-# And a scroll with no gesture phase or momentum is ScrollSource::Wheel
-# (events.rs): Mike's Razer wheel reports pixels, so it looked like a trackpad.
+# And scroll events preserve NSEventPhase::Cancelled as TouchPhase::Cancelled,
+# report coasting momentumPhase as ScrollSource::Momentum { ended }, and mark a
+# scroll with neither phase nor momentum as ScrollSource::Wheel (events.rs):
+# Mike's Razer wheel reports pixels, so it looked like a trackpad.
+# And unknown macOS appearances (e.g. Increase Contrast high-contrast Aqua)
+# write with non-panicking writeln!(stderr) instead of println!
+# (window_appearance.rs): println! panics on a broken stdout pipe on the main
+# thread inside an AppKit callback.
 gpui-pre-macos = { path = "vendor/gpui-pre-macos" }
 # gpui-pre-windows 0.3.11 as published (its first commit under vendor/), except
 # that the pointer leaving the window (or a file drag leaving it) sends

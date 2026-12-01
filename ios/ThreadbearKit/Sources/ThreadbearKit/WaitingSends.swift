@@ -11,14 +11,17 @@ public struct WaitingSend: Codable, Sendable, Hashable, Identifiable {
     public var state: CommandState
     public var text: String
     public var photos: Int
+    /// Videos queued with this send (backend API 114), absent when none.
+    public var videos: Int?
     /// Milliseconds since 1970, as Convex has it.
     public var createdAt: Double
 
-    public init(commandId: String, state: CommandState, text: String, photos: Int = 0, createdAt: Double) {
+    public init(commandId: String, state: CommandState, text: String, photos: Int = 0, videos: Int? = nil, createdAt: Double) {
         self.commandId = commandId
         self.state = state
         self.text = text
         self.photos = photos
+        self.videos = videos
         self.createdAt = createdAt
     }
 
@@ -49,11 +52,16 @@ public enum WaitingSends {
     }
 
     /// The send's words as the transcript will have them: photos its
-    /// [Picture N] markers don't place become a line (sync.ts toMessageDoc).
+    /// [Picture N] markers don't place (and videos its [Video N] markers don't
+    /// place) become a line (sync.ts toMessageDoc).
     public static func mirrored(_ send: WaitingSend) -> String {
-        let count = InlinePictures.unplaced(send.text, count: send.photos)
-        guard count > 0 else { return send.text }
-        let note = count == 1 ? "[1 picture]" : "[\(count) pictures]"
+        var notes: [String] = []
+        let photoCount = InlinePictures.unplaced(send.text, count: send.photos)
+        if photoCount > 0 { notes.append(photoCount == 1 ? "[1 picture]" : "[\(photoCount) pictures]") }
+        let videoCount = InlinePictures.unplacedVideos(send.text, count: send.videos ?? 0)
+        if videoCount > 0 { notes.append(videoCount == 1 ? "[1 video]" : "[\(videoCount) videos]") }
+        guard !notes.isEmpty else { return send.text }
+        let note = notes.joined(separator: " ")
         return send.text.isEmpty ? note : "\(send.text)\n\n\(note)"
     }
 

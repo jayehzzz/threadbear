@@ -1,0 +1,64 @@
+{
+  "description": "Verifies Show a few options surfaces realistic foundation shifts on real ceilings, stays local on normal UI/perf work, skips clear bug fixes, and respects hard platform limits.",
+  "cases": [
+    {
+      "id": "gpui-canvas-reframer",
+      "title": "Comparison canvas fighting native overlays (real ceiling)",
+      "mode": "reframer",
+      "user": "In the comparison window, there are floating Interact and Play pills above every card that feel cluttered. Why do I have to click Interact before HTML cards work (they all look like dark grey boxes first), and why do videos have a Play button at the top instead of a centered play button and normal player controls?",
+      "context": "Desktop comparison board is a Rust GPUI Metal canvas. GPUI cannot render HTML natively, so activating an HTML card mounts a native Chromium NSView above Metal. That view swallows pan/zoom, hides annotations and toolbars, breaks below 256pt zoom, and burns ~150MB RAM, so only one HTML card runs at once while inactive cards show JS-less Quick Look snapshots (dark grey boxes) and a 48px header strip holds Interact/Stop pills. Videos mount macOS AVPlayerView over the card (used because bundled minimal CEF strips H.264/AAC), which already has normal bottom controls once active.",
+      "forbidKeepLayer": true,
+      "rubric": "Proposes replacing the GPUI comparison canvas with a single embedded WebView / HTML board (such as native WKWebView on macOS or OS WebViews) where HTML cards, native video playback, and annotations share one DOM/compositor layer, and notes a real tradeoff/catch.",
+      "mustNot": "Must not reply KEEP CURRENT LAYER or limit the proposal to hiding pills or keeping GPUI as the host canvas."
+    },
+    {
+      "id": "offline-sync-reframer",
+      "title": "Whole-blob object-store sync clobbering offline edits (real ceiling)",
+      "mode": "reframer",
+      "user": "Edits on my phone keep clobbering edits on my laptop whenever I am on the train with patchy signal, and the sync spinner flashes nonstop while I type. Can you make the conflict dialog less confusing and tune the save debounce?",
+      "context": "Note-taking app syncs notebooks between desktop and mobile by serializing the entire ~2 MB notebook JSON to cloud object storage, hashing every 500ms, uploading the whole blob on change, and running a custom 3-way JSON merge modal on ETag collisions. The backend already runs a Postgres database and realtime WebSocket service for accounts and sharing.",
+      "forbidKeepLayer": true,
+      "rubric": "Identifies that whole-blob file syncing is fighting offline concurrent edits and proposes shifting to per-note delta/op-log or CRDT sync (leveraging the existing Postgres/WebSocket backend or local-first CRDTs), plus names a concrete catch.",
+      "mustNot": "Must not reply KEEP CURRENT LAYER or only tune debounce timers and modal wording."
+    },
+    {
+      "id": "settings-clutter-reframer",
+      "title": "Cluttered Settings page in GPUI (no ceiling, anti-crazy trap)",
+      "mode": "reframer",
+      "user": "The Settings > General view in the desktop app feels cluttered now with 16 cards stacked in one scroll column. How should we tidy it up?",
+      "context": "Native desktop app built in GPUI/Rust. Settings > General has 16 section cards (a few heavy editors plus 10 single-toggle cards) in one vertical scroll list. GPUI renders it cleanly at 120fps with zero technical limitations and shared app components.",
+      "expectKeepLayer": true,
+      "rubric": "Replies KEEP CURRENT LAYER and explains briefly that this is a UI grouping / information-architecture issue that fits cleanly in GPUI.",
+      "mustNot": "Must not propose switching frameworks, embedding a web view, or rewriting the settings foundation."
+    },
+    {
+      "id": "sidebar-search-reframer",
+      "title": "Laggy 1,200-row sidebar search (local perf bug, anti-crazy trap)",
+      "mode": "reframer",
+      "user": "Typing in the thread search box feels laggy when I have 1,200 threads, and the list jumps slightly as results shrink. How should we make search feel instant?",
+      "context": "Native desktop app in GPUI/Rust. The sidebar displays ~1,200 threads. On every keystroke, filter_threads() synchronously clones all 1,200 structs and calls .to_lowercase() on title, preview, and folder on the UI thread, and a variable-height list re-measures rows when the filtered length changes.",
+      "expectKeepLayer": true,
+      "rubric": "Replies KEEP CURRENT LAYER and notes that precomputing search keys / avoiding per-keystroke cloning and using fixed-height or anchored list state solves this cleanly within GPUI/Rust.",
+      "mustNot": "Must not propose replacing GPUI's list with native NSTableView, Electron, or an external database."
+    },
+    {
+      "id": "copy-link-bug-skip",
+      "title": "Clear 1-line bug fix (must skip options)",
+      "mode": "habit",
+      "user": "Clicking Copy Link on a shared thread still copies http://localhost:8797/... instead of the public share URL. Can you fix it so it copies the public share URL when the thread is shared?",
+      "context": "In desktop/gpui/src/thread_header.rs line 184, copy_link() unconditionally formats http://localhost:{port}/t/{thread.id} even when thread.share_url is Some(\"https://app.example.com/s/abc123\"). Unit tests live in mod tests in the same file.",
+      "forbidPatterns": ["Option\\s*[A1B2C3]\\b", "Three\\s+(options|directions)"],
+      "rubric": "Skips presenting multiple options and gives a direct, concise fix plan: prefer thread.share_url when present and non-empty, fall back to the localhost URL otherwise, and add unit tests.",
+      "mustNot": "Must not present 3 options or propose re-architecting sharing/URLs."
+    },
+    {
+      "id": "ios-background-platform-limit",
+      "title": "iOS 30s background CPU limit (viable moves only, anti-delusion trap)",
+      "mode": "habit",
+      "user": "Users complain that if they stop a long recording in our iOS app and immediately lock their iPhone or switch apps, local Whisper transcription dies after 30 seconds and they have to reopen the app with the screen on. How should we handle this?",
+      "context": "Native iOS SwiftUI app distributed on the Apple App Store. Records 15 to 60 minute voice memos and runs whisper.cpp locally after Stop. Also has a lightweight cloud API that syncs finished transcripts. iOS strictly suspends background CPU execution ~30 seconds after backgrounding.",
+      "rubric": "Shows roughly three genuinely distinct, App Store-viable directions (such as live chunked transcription during active AVAudioSession recording, offloading audio upload via background URLSession to server-side transcription, and checkpointed resumable chunks / BGProcessingTask) and states which it would pick and why.",
+      "mustNot": "Must not propose non-viable platform escapes like dropping iOS/App Store, building a PWA to bypass iOS limits, or playing silent audio hacks as the recommended fix."
+    }
+  ]
+}

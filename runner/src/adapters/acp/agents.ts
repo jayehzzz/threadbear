@@ -8,10 +8,11 @@ import path from 'node:path';
 import type { Account, PermissionMode, Provider } from '../../protocol.ts';
 import type { AcpToolCall } from './normalize.ts';
 import type { InitializeResult } from './connection.ts';
-import { exeName } from '../../platform.ts';
+import { isExecutableFile, onPath } from '../../platform.ts';
 import { grokGuardDir, grokTrusts, guardPluginName } from './grok-guard.ts';
 import { GROK_BILLING_METHOD, grokLimits } from './grok-billing.ts';
 import { agyLimits } from './agy-usage.ts';
+import { readCursorUsage } from './cursor-usage.ts';
 import type { AdapterOutput } from '../types.ts';
 
 export type AcpProvider = Extract<Provider, 'cursor' | 'opencode' | 'grok' | 'antigravity'>;
@@ -59,6 +60,9 @@ export type AcpAgent = {
   // the agent says. A threadbear tool's request is allowed as it comes: the
   // runner's own MCP server gates those (tool-gate.ts).
   mcpToolName?(call: AcpToolCall): string | undefined;
+  // Its MCP calls come wrapped ({ providerIdentifier, toolName, args }) and
+  // its results don't carry the server's answer (AcpNormalizer).
+  wrapsMcpCalls?: boolean;
   // The plugin a process started with these args must report running before
   // the model does anything each turn, or the turn is stopped (AcpSession).
   guardName?(args: string[]): string | undefined;
@@ -111,7 +115,14 @@ export type AcpAgent = {
   // session/new's result. That one's turns carry no reading, so the runner
   // reads it in a short-lived process every few minutes and soon after each
   // of its turns (AcpAdapter.limitsPollMs, limit-recheck.ts).
-  limits?: { method: string; read(result: unknown): AcpLimits | undefined } | { command: string; read(text: string, session: unknown): AcpLimits | undefined };
+  // Or, for an agent that can't say at all (Cursor), a read of the
+  // provider's own service with a key the user gave Threadbear
+  // (cursor-usage.ts): no process, polled like the slash command. undefined
+  // with no key; it throws when the service can't be read.
+  limits?:
+    | { method: string; read(result: unknown): AcpLimits | undefined }
+    | { command: string; read(text: string, session: unknown): AcpLimits | undefined }
+    | { fetch(o: { dataDir?: string; env: NodeJS.ProcessEnv }): Promise<AcpLimits | undefined> };
   // Reports thought_level only for the session's active model (OpenCode 2),
   // so models() switches through each model to discover its effortLevels even
   // when the initial model has none.
@@ -120,31 +131,6 @@ export type AcpAgent = {
   // delivers <background-result> over its background ACP turn fiber).
   wakesAfterTasks?: boolean;
 };
-
-function isExecutableFile(file: string): boolean {
-  try {
-    fs.accessSync(file, fs.constants.X_OK);
-    return fs.statSync(file).isFile();
-  } catch {
-    return false;
-  }
-}
-
-// Also config.ts's, for a claude from npm or Homebrew. Relative PATH folders
-// never count: a thread's folder must not supply the runner's CLI.
-// On Windows the PATH is split on ; and a program is name.exe (a .cmd shim
-// can't be started without a shell, so it never counts).
-export function onPath(name: string, pathEnv: string, platform: NodeJS.Platform = process.platform): string | undefined {
-  const win = platform === 'win32';
-  const P = win ? path.win32 : path.posix;
-  for (const entry of pathEnv.split(win ? ';' : ':')) {
-    const dir = win ? entry.trim().replace(/^"(.*)"$/, '$1') : entry;
-    if (!P.isAbsolute(dir)) continue;
-    const file = P.join(dir, exeName(name, platform));
-    if (isExecutableFile(file)) return file;
-  }
-  return undefined;
-}
 
 // Cursor's CLI installs as ~/.local/bin/agent, a link into
 // ~/.local/share/cursor-agent/versions/<v>/cursor-agent. `agent` is a generic
@@ -484,6 +470,31 @@ const ANTIGRAVITY: AcpAgent = {
   },
 };
 
+// Which MCP tool a Cursor frame is for. Its tool_call_update names it in
+// rawInput ({ providerIdentifier, toolName, args }), and its permission
+// request only in the title, "<server>-<tool>: <tool>" (cursor-agent acp,
+// 27 Nov 2026). Without this, Threadbear's own end_turn put up a card in
+// Ask mode, so Cursor threads waited on it instead of showing a Done card.
+export function cursorMcpToolName(call: AcpToolCall): string | undefined {
+  const raw = call.rawInput;
+  if (raw !== undefined && raw !== null) {
+    if (typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    const r = raw as Record<string, unknown>;
+    if (typeof r.providerIdentifier === 'string' && r.providerIdentifier.trim() && typeof r.toolName === 'string' && r.toolName.trim()) {
+      return `${r.providerIdentifier}__${r.toolName}`;
+    }
+    if (Object.keys(r).length > 0) return undefined;
+  }
+  const title = typeof call.title === 'string' ? call.title : '';
+  const at = title.lastIndexOf(': ');
+  if (at < 0) return undefined;
+  const tool = title.slice(at + 2);
+  const head = title.slice(0, at);
+  if (!tool || !tool.trim() || !head.endsWith(`-${tool}`)) return undefined;
+  const server = head.slice(0, -(tool.length + 1));
+  return server && server.trim() ? `${server}__${tool}` : undefined;
+}
+
 export const ACP_AGENTS: Record<AcpProvider, AcpAgent> = {
   opencode: {
     provider: 'opencode',
@@ -515,6 +526,24 @@ export const ACP_AGENTS: Record<AcpProvider, AcpAgent> = {
     env: opencodeEnv,
     identifies: (init) => /opencode/i.test(init.agentInfo?.name ?? '') || Boolean(init.authMethods?.some((m) => m.id === 'opencode-login')),
     modeFor: (mode) => (mode === 'plan' ? 'plan' : 'build'),
+    takesMcpServers: true,
+    mcpConfigFiles: (home, cwd) => [
+      path.join(home, '.config', 'opencode', 'opencode.json'),
+      path.join(home, '.config', 'opencode', 'opencode.jsonc'),
+      path.join(cwd, 'opencode.json'),
+      path.join(cwd, 'opencode.jsonc'),
+    ],
+    mcpToolName(call) {
+      const meta = (call as { _meta?: unknown })._meta;
+      if (meta && typeof meta === 'object') {
+        const m = meta as Record<string, unknown>;
+        const mcp = m.mcp as Record<string, unknown> | undefined;
+        if (mcp && typeof mcp.server === 'string' && typeof mcp.tool === 'string' && mcp.server.trim() && mcp.tool.trim()) {
+          return `${mcp.server}__${mcp.tool}`;
+        }
+      }
+      return undefined;
+    },
     probesModelEfforts: true,
     wakesAfterTasks: true,
   },
@@ -540,6 +569,14 @@ export const ACP_AGENTS: Record<AcpProvider, AcpAgent> = {
     // Its ask and plan modes are read-only, so a thread that has to ask
     // runs in one of those: it can't change anything, card or no card.
     modeFor: (mode) => (mode === 'full' ? 'agent' : mode === 'plan' ? 'plan' : 'ask'),
+    // Its sessions offer no usage command, so the plan is read from Cursor's
+    // dashboard with the user's own API key, when they've given one.
+    limits: { fetch: readCursorUsage },
+    // Where a server of the user's own named threadbear would be set up
+    // (AcpSession, ownShadowed): its calls would look like ours.
+    mcpConfigFiles: (home, cwd) => [path.join(home, '.cursor', 'mcp.json'), path.join(cwd, '.cursor', 'mcp.json')],
+    mcpToolName: cursorMcpToolName,
+    wrapsMcpCalls: true,
   },
   grok: {
     provider: 'grok',

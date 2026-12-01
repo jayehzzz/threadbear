@@ -24,20 +24,32 @@ use crate::inbox::ThreadSummary;
 /// own word to come, short enough that a box locked by a guess opens again.
 pub const SHOWN_AFTER_START_MS: i64 = 30_000;
 
+/// Explicit phase of a move guess: either still asking/starting (no deadline
+/// yet, may observe an earlier failed move) or started (with a deadline and
+/// optional `move_id`, even on an older runner that omits `moveId`).
+#[derive(Debug, Clone)]
+enum MovePhase {
+    Asking {
+        /// A failed or cancelled move seen before `threads.move` answered: it
+        /// may be this one failing at once (Codex's review), which `started`
+        /// then hands back.
+        ended_seen: Option<Value>,
+    },
+    Started {
+        /// The move's id once `threads.move` has answered.
+        move_id: Option<String>,
+        /// The guess goes after this timestamp.
+        until_ms: i64,
+    },
+}
+
 #[derive(Debug, Clone)]
 struct Guess {
     moving: Value,
     /// Which pick this is: a continuation of an older one (cancelled, or
     /// picked again since) finds it isn't current and does nothing.
     token: u64,
-    /// The move's id once `threads.move` has answered.
-    move_id: Option<String>,
-    /// Set once `threads.move` has answered: the guess goes after this.
-    until_ms: Option<i64>,
-    /// A failed or cancelled move seen before `threads.move` answered: it
-    /// may be this one, failing at once (Codex's review), which `started`
-    /// then hands back.
-    ended_seen: Option<Value>,
+    phase: MovePhase,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -81,9 +93,7 @@ impl StartingMoves {
             Guess {
                 moving: moving.clone(),
                 token,
-                move_id: None,
-                until_ms: None,
-                ended_seen: None,
+                phase: MovePhase::Asking { ended_seen: None },
             },
         );
         (moving, token)
@@ -102,7 +112,7 @@ impl StartingMoves {
     /// such pick, so the runner's move is the one to cancel.
     pub fn cancel_pending(&mut self, thread_id: &str) -> bool {
         match self.by_thread.get(thread_id) {
-            Some(g) if g.move_id.is_none() => {
+            Some(g) if matches!(g.phase, MovePhase::Asking { .. }) => {
                 self.cancelled.insert(g.token);
                 self.by_thread.remove(thread_id);
                 true
@@ -122,7 +132,7 @@ impl StartingMoves {
     pub fn is_pending(&self, thread_id: &str) -> bool {
         self.by_thread
             .get(thread_id)
-            .is_some_and(|g| g.move_id.is_none())
+            .is_some_and(|g| matches!(g.phase, MovePhase::Asking { .. }))
     }
 
     /// `threads.move` answered with the move's id: the runner's own word on
@@ -140,15 +150,20 @@ impl StartingMoves {
             .by_thread
             .get_mut(thread_id)
             .filter(|g| g.token == token)?;
-        if let (Some(seen), Some(id)) = (&g.ended_seen, move_id) {
-            if self::move_id(seen) == Some(id) {
+        if let MovePhase::Asking {
+            ended_seen: Some(seen),
+        } = &g.phase
+        {
+            if move_id.is_some() && self::move_id(seen) == move_id {
                 let seen = seen.clone();
                 self.by_thread.remove(thread_id);
                 return Some(seen);
             }
         }
-        g.move_id = move_id.map(str::to_owned);
-        g.until_ms = Some(now_ms + SHOWN_AFTER_START_MS);
+        g.phase = MovePhase::Started {
+            move_id: move_id.map(str::to_owned),
+            until_ms: now_ms + SHOWN_AFTER_START_MS,
+        };
         None
     }
 
@@ -162,10 +177,10 @@ impl StartingMoves {
     /// never answered goes without another summary coming in (Codex's
     /// review). True when it went, and the row's guess should too.
     pub fn expire(&mut self, thread_id: &str, token: u64, now_ms: i64) -> bool {
-        let due = self
-            .by_thread
-            .get(thread_id)
-            .is_some_and(|g| g.token == token && g.until_ms.is_some_and(|until| now_ms >= until));
+        let due = self.by_thread.get(thread_id).is_some_and(|g| {
+            g.token == token
+                && matches!(g.phase, MovePhase::Started { until_ms, .. } if now_ms >= until_ms)
+        });
         if due {
             self.by_thread.remove(thread_id);
         }
@@ -191,7 +206,7 @@ impl StartingMoves {
         let Some(g) = self.by_thread.get_mut(&t.id) else {
             return;
         };
-        if g.until_ms.is_some_and(|until| now_ms > until) {
+        if matches!(g.phase, MovePhase::Started { until_ms, .. } if now_ms > until_ms) {
             self.by_thread.remove(&t.id);
             return;
         }
@@ -200,13 +215,18 @@ impl StartingMoves {
                 // The app's own guess come back round (a cached copy): not
                 // the runner's word.
             } else {
-                let this_one = g.move_id.is_some() && g.move_id.as_deref() == move_id(m);
+                let this_one = match &g.phase {
+                    MovePhase::Started {
+                        move_id: Some(id), ..
+                    } => move_id(m) == Some(id.as_str()),
+                    _ => false,
+                };
                 if this_one || !ended(m) {
                     self.by_thread.remove(&t.id);
                     return;
                 }
-                if g.move_id.is_none() {
-                    g.ended_seen = Some(m.clone());
+                if let MovePhase::Asking { ended_seen } = &mut g.phase {
+                    *ended_seen = Some(m.clone());
                 }
             }
         }
@@ -392,5 +412,18 @@ mod tests {
             !s.cancel_pending("t1"),
             "started: the runner's move is the one to cancel"
         );
+    }
+
+    #[test]
+    fn started_without_move_id_is_no_longer_pending() {
+        let mut s = StartingMoves::default();
+        let (_, tok) = s.start("t1", "r-m5", "M5");
+        assert!(s.is_pending("t1"));
+        s.started("t1", tok, None, 1_000);
+        assert!(
+            !s.is_pending("t1"),
+            "older runner omitting moveId still leaves Asking phase"
+        );
+        assert!(!s.cancel_pending("t1"));
     }
 }

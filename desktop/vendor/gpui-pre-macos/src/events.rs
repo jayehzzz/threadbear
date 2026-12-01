@@ -260,22 +260,15 @@ pub(crate) unsafe fn platform_input_from_native(
                 })
             }),
             NSEventType::ScrollWheel => window_height.map(|window_height| {
-                let phase = match native_event.phase() {
-                    NSEventPhase::MayBegin | NSEventPhase::Began => TouchPhase::Started,
-                    NSEventPhase::Ended => TouchPhase::Ended,
-                    _ => TouchPhase::Moved,
-                };
+                let (phase, source) = scroll_phase_and_source(
+                    native_event.phase(),
+                    native_event.momentumPhase(),
+                );
 
                 let raw_data = point(
                     native_event.scrollingDeltaX() as f32,
                     native_event.scrollingDeltaY() as f32,
                 );
-
-                // A trackpad's or Magic Mouse's scroll always has a phase
-                // or a momentum phase; a wheel's has neither, even one that
-                // reports pixels.
-                let wheel = native_event.phase() == NSEventPhase::None
-                    && native_event.momentumPhase() == NSEventPhase::None;
 
                 let delta = if native_event.hasPreciseScrollingDeltas() {
                     ScrollDelta::Pixels(raw_data.map(px))
@@ -291,11 +284,7 @@ pub(crate) unsafe fn platform_input_from_native(
                     delta,
                     touch_phase: phase,
                     modifiers: read_modifiers(native_event),
-                    source: if wheel {
-                        ScrollSource::Wheel
-                    } else {
-                        ScrollSource::Pointer
-                    },
+                    source,
                 })
             }),
             NSEventType::LeftMouseDragged
@@ -579,4 +568,108 @@ fn chars_for_modified_key(code: CGKeyCode, modifiers: u32) -> String {
         let _: () = msg_send![keyboard, release];
     }
     String::from_utf16(&buffer[..buffer_size]).unwrap_or_default()
+}
+
+/// Maps macOS scroll gesture and momentum phases to GPUI's `TouchPhase` and
+/// `ScrollSource`.
+///
+/// A trackpad or Magic Mouse scroll has either a finger `phase` or a
+/// `momentumPhase`; a wheel has neither, even one that reports pixels.
+/// Momentum packets keep `TouchPhase::Moved` so scroll bounce and overscroll
+/// physics never confuse them with finger-down or finger-up, while
+/// `ScrollSource::Momentum` lets swipe recognizers tell them apart from active
+/// finger movement.
+fn scroll_phase_and_source(
+    raw_phase: NSEventPhase,
+    momentum_phase: NSEventPhase,
+) -> (TouchPhase, ScrollSource) {
+    let momentum = momentum_phase != NSEventPhase::None;
+    let wheel = raw_phase == NSEventPhase::None && !momentum;
+
+    let phase = if momentum {
+        TouchPhase::Moved
+    } else if raw_phase.contains(NSEventPhase::MayBegin) || raw_phase.contains(NSEventPhase::Began)
+    {
+        TouchPhase::Started
+    } else if raw_phase.contains(NSEventPhase::Ended) {
+        TouchPhase::Ended
+    } else if raw_phase.contains(NSEventPhase::Cancelled) {
+        TouchPhase::Cancelled
+    } else {
+        TouchPhase::Moved
+    };
+
+    let source = if wheel {
+        ScrollSource::Wheel
+    } else if momentum {
+        ScrollSource::Momentum {
+            ended: momentum_phase.contains(NSEventPhase::Ended)
+                || momentum_phase.contains(NSEventPhase::Cancelled),
+        }
+    } else {
+        ScrollSource::Pointer
+    };
+
+    (phase, source)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_trackpad_phases_including_cancelled() {
+        assert_eq!(
+            scroll_phase_and_source(NSEventPhase::MayBegin, NSEventPhase::None),
+            (TouchPhase::Started, ScrollSource::Pointer)
+        );
+        assert_eq!(
+            scroll_phase_and_source(NSEventPhase::Began, NSEventPhase::None),
+            (TouchPhase::Started, ScrollSource::Pointer)
+        );
+        assert_eq!(
+            scroll_phase_and_source(NSEventPhase::Changed, NSEventPhase::None),
+            (TouchPhase::Moved, ScrollSource::Pointer)
+        );
+        assert_eq!(
+            scroll_phase_and_source(NSEventPhase::Stationary, NSEventPhase::None),
+            (TouchPhase::Moved, ScrollSource::Pointer)
+        );
+        assert_eq!(
+            scroll_phase_and_source(NSEventPhase::Ended, NSEventPhase::None),
+            (TouchPhase::Ended, ScrollSource::Pointer)
+        );
+        assert_eq!(
+            scroll_phase_and_source(NSEventPhase::Cancelled, NSEventPhase::None),
+            (TouchPhase::Cancelled, ScrollSource::Pointer)
+        );
+    }
+
+    #[test]
+    fn maps_momentum_and_wheel_distinctly_from_finger_moves() {
+        assert_eq!(
+            scroll_phase_and_source(NSEventPhase::None, NSEventPhase::Began),
+            (TouchPhase::Moved, ScrollSource::Momentum { ended: false })
+        );
+        assert_eq!(
+            scroll_phase_and_source(NSEventPhase::None, NSEventPhase::Changed),
+            (TouchPhase::Moved, ScrollSource::Momentum { ended: false })
+        );
+        assert_eq!(
+            scroll_phase_and_source(NSEventPhase::None, NSEventPhase::Stationary),
+            (TouchPhase::Moved, ScrollSource::Momentum { ended: false })
+        );
+        assert_eq!(
+            scroll_phase_and_source(NSEventPhase::None, NSEventPhase::Ended),
+            (TouchPhase::Moved, ScrollSource::Momentum { ended: true })
+        );
+        assert_eq!(
+            scroll_phase_and_source(NSEventPhase::None, NSEventPhase::Cancelled),
+            (TouchPhase::Moved, ScrollSource::Momentum { ended: true })
+        );
+        assert_eq!(
+            scroll_phase_and_source(NSEventPhase::None, NSEventPhase::None),
+            (TouchPhase::Moved, ScrollSource::Wheel)
+        );
+    }
 }

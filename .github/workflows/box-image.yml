@@ -39,10 +39,18 @@
 # moves the lock on to a newer snapshot of Debian's archive (Daybreak, 24 Nov).
 #
 # Free, as runner.yml's must be (Mike, 9 Nov): standard hosted runners, no
-# schedule, a newer push cancelling the run before it, and only when the
-# image's files changed (the paths below: what the Dockerfile copies, the
-# image's own files, and this file). Actions pinned as workflow-pins.test.ts
-# wants (checkout, and setup-node for the tests); plain docker for the rest.
+# schedule, main's runs finishing one at a time (a newer push replaces one
+# still waiting), and only when the image's files changed (the paths below:
+# what the Dockerfile copies, the image's own files, and this file). Actions
+# pinned as workflow-pins.test.ts wants (checkout, and setup-node for the
+# tests); plain docker for the rest.
+#
+# When its last run on main failed (or a job ran into its timeout), tb
+# red-watch starts a thread to fix it and tb land says so (runner/src/
+# red-watch.ts, docs/thread-worktrees.md "Red on GitHub"), and main's runs
+# aren't cancelled by newer pushes, so each one finishes, promotes when green,
+# and gives a real verdict.
+# tb land: hold while red
 name: Box image
 
 on:
@@ -68,9 +76,11 @@ on:
 permissions:
   contents: read
 
+# Watched on main: runs finish one at a time, never cancelled by a newer push
+# (GitHub keeps at most one waiting and replaces it with the newest push).
 concurrency:
   group: box-image-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   image:
@@ -205,6 +215,19 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           (cd runner && npm ci --no-audit --no-fund)
+
+      - name: Secure local PATH tools (Linux)
+        if: runner.environment == 'github-hosted'
+        # The hosted image makes both /usr/local/bin and the global npm tree
+        # world-writable. Tools such as Yarn link from the former into the latter.
+        run: |
+          sudo chmod -R go-w /usr/local/bin
+          if [ -d /usr/local/lib/node_modules ]; then
+            sudo chmod -R go-w /usr/local/lib/node_modules
+          fi
+          if [ -d /usr/local/.ghcup/bin ]; then
+            sudo chmod go-w /usr/local/.ghcup/bin
+          fi
 
       - name: Runner typecheck and unit tests
         run: THREADBEAR_NODE="$(command -v node)" ./check.sh --runner --local

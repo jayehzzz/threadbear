@@ -51,6 +51,7 @@ import path from 'node:path';
 import { registerHooks } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { cutQueryAndHash } from './linear-text.ts';
+import { isLauncherSpecifier, isLoaderSpecifier } from './module-scan.ts';
 import { repoTopOf, unhashedPackageFile } from './tracked-packages.ts';
 
 // A module's graph-scoped URL to the bytes to serve for it.
@@ -196,9 +197,17 @@ function install(): void {
       const parent = context.parentURL;
       if (!parent || !served(parent)) return nextResolve(specifier, context);
       if (!isLocalSpecifier(specifier)) {
+        // Defense in depth (Daybreak 205): verified project patches cannot
+        // directly load process launchers or dynamic code loaders.
+        if (isLauncherSpecifier(specifier) || isLoaderSpecifier(specifier)) {
+          throw new Error(`${fileURLToPath(plain(parent))} imports ${specifier}, a process launcher or code loader that trusted project patches may not load: not loaded.`);
+        }
         const own = ownPackage(fileURLToPath(plain(parent)));
         if (own !== undefined && own === packageName(specifier)) throw new Error(`${fileURLToPath(plain(parent))} imports ${specifier}, its own package by name, which resolves through package.json to a file patch trust didn't hash: not loaded.`);
         const out = nextResolve(specifier, context);
+        if (out.url.startsWith('node:') && (isLauncherSpecifier(out.url) || isLoaderSpecifier(out.url))) {
+          throw new Error(`${fileURLToPath(plain(parent))} imports ${specifier}, which resolves to ${out.url}, a process launcher or code loader: not loaded.`);
+        }
         if (!isPackageUrl(out.url, specifier)) throw new Error(`${fileURLToPath(plain(parent))} imports ${specifier}, which resolves to ${describe(out.url)}, not a package in node_modules, and patch trust didn't hash it: not loaded.`);
         // One the repo commits loads only from hashed bytes (patchHash
         // hashes them all once a patch has a bare import), and from this

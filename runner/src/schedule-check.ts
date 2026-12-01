@@ -20,12 +20,15 @@
 // 54f11e8a in a handover).
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { atomicWriteFileSync } from './fsutil.ts';
+import { realpath, repoTop } from './module-scan.ts';
 import { IS_WINDOWS } from './platform.ts';
 import { killGroup } from './proc.ts';
 import { safeStart, safeStartOfPartial } from './safe-cut.ts';
+import { DIRECT_SHELL_BUILTINS, executableAliasProblem, resolveProgramOnPath, sanitizeExecutionEnv } from './script-trust.ts';
 import { plainShell } from './system-tools.ts';
 
 // How long a check may run unless its schedule says (checkTimeoutSecs),
@@ -195,13 +198,135 @@ export function checksRunningElsewhere(home: string, now: number): { checks: { c
   return out;
 }
 
-export function runCheck(p: { command: string; cwd: string; home: string; scheduleId: string; timeoutMs?: number }): Promise<CheckResult> {
+// Splits a single plain shell command (no operators, redirects, variables,
+// globs, or assignments) into argv words so `prepareCheckSpawn` can execute a
+// pre-resolved absolute executable directly without a shell PATH search.
+function plainSimpleWords(command: string): string[] | undefined {
+  const words: string[] = [];
+  let cur = '';
+  let inWord = false;
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i]!;
+    if (c === ' ' || c === '\t') {
+      if (inWord) {
+        words.push(cur);
+        cur = '';
+        inWord = false;
+      }
+      continue;
+    }
+    if (c === "'") {
+      const end = command.indexOf("'", i + 1);
+      if (end < 0) return undefined;
+      cur += command.slice(i + 1, end);
+      inWord = true;
+      i = end;
+      continue;
+    }
+    if (c === '"') {
+      i++;
+      let closed = false;
+      while (i < command.length) {
+        const d = command[i]!;
+        if (d === '"') {
+          closed = true;
+          break;
+        }
+        if (d === '$' || d === '`' || d === '!' || d === '\\') return undefined;
+        cur += d;
+        i++;
+      }
+      if (!closed) return undefined;
+      inWord = true;
+      continue;
+    }
+    if (';&|<>\n\r`$(){}*?[]!~#^\\'.includes(c)) return undefined;
+    cur += c;
+    inWord = true;
+  }
+  if (inWord) words.push(cur);
+  if (!words.length) return undefined;
+  // Leading assignment (`VAR=1 cmd`) or empty program name needs the shell.
+  if (!words[0] || /^[A-Za-z_]\w*=/.test(words[0])) return undefined;
+  return words;
+}
+
+export type PreparedCheckSpawn =
+  | { bin: string; args: string[]; cwd: string | undefined; env: NodeJS.ProcessEnv; resolved?: string }
+  | { refused: string };
+
+// Builds the exact process invocation for a schedule check (Daybreak 209):
+// strips shell startup vars, sanitizes PATH (removing empty, relative, repo,
+// temporary and writable entries), and pre-resolves a simple bare command to
+// its exact analyzed absolute executable immediately before execution.
+export function prepareCheckSpawn(p: {
+  command: string;
+  cwd: string;
+  home: string;
+  scheduleId: string;
+  env?: NodeJS.ProcessEnv;
+}): PreparedCheckSpawn {
+  const state = checkStateFile(p.home, p.scheduleId);
+  const cwd = fs.existsSync(p.cwd) ? p.cwd : undefined;
+  const top = cwd ? repoTop(realpath(cwd)) : realpath(p.home);
+  const home = os.homedir();
+  const baseEnv = p.env ?? process.env;
+  const sanitized = sanitizeExecutionEnv(baseEnv, { home, top });
+  const env: NodeJS.ProcessEnv = {
+    ...(sanitized as NodeJS.ProcessEnv),
+    THREADBEAR_SCHEDULE_ID: p.scheduleId,
+    THREADBEAR_CHECK_STATE: state,
+  };
+  if (!IS_WINDOWS) {
+    const entries = (env.PATH ?? '').split(path.delimiter).filter(Boolean);
+    const words = plainSimpleWords(p.command);
+    if (words && words[0]!.includes('/')) {
+      const target = path.isAbsolute(words[0]!) ? words[0]! : cwd ? path.resolve(cwd, words[0]!) : undefined;
+      if (target && fs.existsSync(target)) {
+        const real = realpath(target);
+        const aliasWhy = executableAliasProblem(path.basename(target), target, real);
+        if (aliasWhy) return { refused: `its command "${words[0]}" ${aliasWhy}` };
+      }
+    } else if (words && !DIRECT_SHELL_BUILTINS.has(words[0]!)) {
+      const res = resolveProgramOnPath(words[0]!, entries, { home, top, strict: true, cwd });
+      if (!res.ok) return { refused: `its command "${words[0]}" could not be safely resolved on PATH (${res.reason})` };
+      if (res.resolved) {
+        return { bin: res.resolved.real, args: words.slice(1), cwd, env, resolved: res.resolved.real };
+      }
+    } else if (!words) {
+      // Compound shell commands: also check leading command tokens of simple
+      // segments against executable aliases / untrusted targets on the
+      // sanitized PATH (Gemini R3 #3).
+      for (const seg of p.command.split(/(?:&&|\|\||[;\n|])/)) {
+        const head = seg.trim().split(/\s+/).find((w) => w && !/^[A-Za-z_]\w*=/.test(w));
+        if (!head || /['"`$()<>\\]/.test(head) || DIRECT_SHELL_BUILTINS.has(head)) continue;
+        if (head.includes('/')) {
+          const target = path.isAbsolute(head) ? head : cwd ? path.resolve(cwd, head) : undefined;
+          if (target && fs.existsSync(target)) {
+            const aliasWhy = executableAliasProblem(path.basename(target), target, realpath(target));
+            if (aliasWhy) return { refused: `its command "${head}" ${aliasWhy}` };
+          }
+        } else {
+          const res = resolveProgramOnPath(head, entries, { home, top, strict: true, cwd });
+          if (!res.ok && res.fatalExecutable) return { refused: `its command "${head}" could not be safely resolved on PATH (${res.reason})` };
+        }
+      }
+    }
+  }
+  // sh -c, or Git Bash on Windows (never a login shell).
+  const [shell, ...shellArgs] = plainShell();
+  return { bin: shell, args: [...shellArgs, p.command], cwd, env };
+}
+
+export function runCheck(p: { command: string; cwd: string; home: string; scheduleId: string; timeoutMs?: number; env?: NodeJS.ProcessEnv }): Promise<CheckResult> {
   const state = checkStateFile(p.home, p.scheduleId);
   try {
     fs.mkdirSync(path.dirname(state), { recursive: true });
   } catch {
     // The check can still run; it just has nowhere to keep state.
   }
+  const prepared = prepareCheckSpawn(p);
+  if ('refused' in prepared) return Promise.resolve({ ok: false, output: '', why: prepared.refused });
   return new Promise((resolve) => {
     let out = '';
     let done = false;
@@ -211,11 +336,9 @@ export function runCheck(p: { command: string; cwd: string; home: string; schedu
       clearTimeout(timer);
       resolve(r);
     };
-    // sh -c, or Git Bash on Windows.
-    const [shell, ...shellArgs] = plainShell();
-    const child = spawn(shell, [...shellArgs, p.command], {
-      cwd: fs.existsSync(p.cwd) ? p.cwd : undefined,
-      env: { ...process.env, THREADBEAR_SCHEDULE_ID: p.scheduleId, THREADBEAR_CHECK_STATE: state },
+    const child = spawn(prepared.bin, prepared.args, {
+      cwd: prepared.cwd,
+      env: prepared.env,
       stdio: ['ignore', 'pipe', 'pipe'],
       // Its own process group, so a timeout stops whatever it started too
       // (Windows stops the whole tree with taskkill instead).

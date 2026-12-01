@@ -14,7 +14,8 @@ import { compareVersions, defaultExec, type Exec } from '../../src/updates/exec.
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
 import type { CliStatus, Provider } from '../../src/protocol.ts';
-import { testConfig, tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
+import { testConfig } from '../helpers/test-config.ts';
 
 const NATIVE = ['node_modules', '@openai', 'codex-darwin-arm64', 'vendor', 'aarch64-apple-darwin', 'bin', 'codex'];
 const REQUIRED = ['turn/start', 'turn/steer'];
@@ -100,7 +101,7 @@ const checkSurface = (dir: string) => {
 
 type Hooks = CliUpdatesHooks & { released: [Provider, string][]; pending: boolean; binaries: string[] };
 
-function setup(o: { latest?: Partial<Record<Provider, string>>; env?: NodeJS.ProcessEnv; exec?: Exec; cfg?: Partial<ReturnType<typeof testConfig>> } = {}) {
+function setup(o: { productionPins?: boolean; latest?: Partial<Record<Provider, string>>; env?: NodeJS.ProcessEnv; exec?: Exec; cfg?: Partial<ReturnType<typeof testConfig>> } = {}) {
   const root = tmpDir('tb-updates-');
   const home = path.join(root, 'home');
   fs.mkdirSync(path.join(home, 'run'), { recursive: true });
@@ -131,8 +132,11 @@ function setup(o: { latest?: Partial<Record<Provider, string>>; env?: NodeJS.Pro
   // to do with these temp folders, and at background priority ps can outlast
   // cleanupCodex's 10 s limit, which skips the cleanup a test then checks (2 Nov).
   const exec: Exec = o.exec ?? ((cmd, args, opts) => (cmd === '/bin/ps' ? Promise.resolve({ code: 0, stdout: '', stderr: '' }) : defaultExec(cmd, args, opts)));
-  const make = () =>
-    new CliUpdates({ cfg, log: nullLogger, clock, hooks, env, execPath: npm.execPath, fetchText, exec, random: () => 0, notice: (_l, m) => void notices.push(m), codex: { resolve, checkSurface, testedVersion: '0.164.0' } });
+  const make = (extra: Partial<typeof cfg> = {}) =>
+    new CliUpdates({ cfg: { ...cfg, ...extra }, log: nullLogger, clock, hooks, env, execPath: npm.execPath, fetchText, exec, random: () => 0, notice: (_l, m) => void notices.push(m), codex: { resolve, checkSurface, testedVersion: '0.164.0', installArtifacts: o.productionPins ? undefined : async (folder, version) => {
+      const result = await exec(path.join(root, 'node', 'bin', 'npm'), ['install', '--prefix', folder, '--ignore-scripts', '--registry', 'https://registry.npmjs.org/', `@openai/codex@${version}`], { cwd: root, env: { PATH: '/usr/bin:/bin' } });
+      if (result.code !== 0) throw new Error(`npm install failed: ${result.stdout}${result.stderr}`);
+    } } });
   const u = make();
   const changes: CliStatus[][] = [];
   u.onChange((c) => changes.push(c));
@@ -212,7 +216,9 @@ test('nothing installs while a runner restart is pending; it runs once the resta
 
 test('codex: the first start installs the latest into its own copy and activates it', async () => {
   const t = setup();
-  assert.equal(t.u.codexBinary(), path.join(path.dirname(t.npm.execPath), 'codex'), 'the fallback until a copy exists');
+  // No unverified npm codex beside the runner's Node meanwhile (finding 196):
+  // a placeholder that resolveCodexBinary refuses to start.
+  assert.equal(t.u.codexBinary(), path.join(t.tools, '.awaiting-authenticated-install'), 'nothing runs until a verified copy exists');
   t.u.start();
   t.clock.advance(60_000);
   await t.u.settled();
@@ -230,16 +236,17 @@ test('codex: the first start installs the latest into its own copy and activates
   assert.equal(resolve(t.u.codexBinary()).native, true);
 });
 
-test('codex: npm installs from public npm whatever ~/.npmrc says (a stale company token gave E401)', async () => {
-  const npmArgs: string[][] = [];
-  const t = setup({ exec: (cmd, args, opts) => { if (cmd.endsWith('/npm')) npmArgs.push(args); return cmd === '/bin/ps' ? Promise.resolve({ code: 0, stdout: '', stderr: '' }) : defaultExec(cmd, args, opts); } });
-  t.u.start();
-  t.clock.advance(60_000);
+test('codex: managed checks select an approved pin and reject an explicit unpinned update', async () => {
+  const t = setup({ productionPins: true, latest: { codex: '9.9.9' }, cfg: { cliUpdates: { claude: 'notify', codex: 'notify', checkMinutes: 60, keepCodexVersions: 2 } } });
+  t.u.check('codex');
   await t.u.settled();
-  t.u.stop();
-  assert.equal(npmArgs.length, 1);
-  const i = npmArgs[0].indexOf('--registry');
-  assert.ok(i >= 0 && npmArgs[0][i + 1] === 'https://registry.npmjs.org/', npmArgs[0].join(' '));
+  assert.equal(of(t.u.list(), 'codex').latestVersion, '0.172.0');
+  assert.deepEqual(t.npm.installs(), []);
+  t.u.update('codex', { version: '9.9.9' });
+  await t.u.settled();
+  assert.equal(of(t.u.list(), 'codex').update?.state, 'failed');
+  assert.match(of(t.u.list(), 'codex').update?.message ?? '', /not pinned/);
+  assert.deepEqual(t.npm.installs(), []);
 });
 
 test('codex: a version whose schema lacks a method we use is held; the first start falls back to the tested one; force installs it anyway', async () => {
@@ -491,7 +498,7 @@ test('codex: a failed install leaves no .partial folder and changes nothing', as
   assert.equal(c.installedVersion, '0.164.0');
   assert.deepEqual(fs.readdirSync(t.tools).filter((n) => !n.startsWith('.')).sort(), ['0.164.0', 'current', 'state.json']);
   const failed = new UpdateHistory(t.home).entries().find((e) => e.action === 'install' && !e.ok);
-  assert.match(String(failed?.output), /404 Not Found/);
+  assert.match(String(failed?.message ?? failed?.output), /404 Not Found/);
   // One left by a runner that died mid-install goes at the next start.
   fs.mkdirSync(path.join(t.tools, '0.170.0.partial', 'node_modules'), { recursive: true });
   t.u.start();
@@ -626,6 +633,55 @@ test('two failed starts on a version send one warning', () => {
   assert.equal(t.notices[1], 'Antigravity 1.4.5 failed to start twice.');
 });
 
+// Antigravity's --version prints only its build date, so it never had one,
+// and its failed starts never warned.
+test('a CLI whose version is unknown still warns, by name, after two failed starts', () => {
+  const t = setup();
+  t.u.sessionStarted('antigravity', undefined, false);
+  // One that got going and said its version there resets the count.
+  t.u.sessionStarted('antigravity', '1.4.5', true);
+  t.u.sessionStarted('antigravity', undefined, false);
+  assert.deepEqual(t.notices, []);
+  t.u.sessionStarted('antigravity', undefined, false);
+  t.u.sessionStarted('antigravity', undefined, false);
+  assert.deepEqual(t.notices, ['Antigravity failed to start twice.']);
+});
+
+test('the Claude hint never names the broken version to go back to', async () => {
+  const t = setup();
+  t.u.setPolicy('claude', 'notify');
+  t.u.check('claude');
+  await t.u.settled();
+  // 2.1.310 was there when the runner started: nothing known to go back to.
+  t.u.sessionStarted('claude', '2.1.310', false);
+  t.u.sessionStarted('claude', '2.1.310', false);
+  assert.equal(t.notices.length, 1);
+  assert.doesNotMatch(t.notices[0], /claude install 2\.1\.310/);
+  // Updated from 2.1.310, it's 2.1.310 to go back to.
+  t.u.update('claude');
+  await t.u.settled();
+  t.u.sessionStarted('claude', '2.1.311', false);
+  t.u.sessionStarted('claude', '2.1.311', false);
+  assert.equal(t.notices[1], 'Claude Code 2.1.311 failed to start twice. To go back: claude install 2.1.310');
+});
+
+test("the Codex hint offers going back only when Threadbear's own copy is the one running", async () => {
+  const t = setup();
+  t.u.update('codex', { version: '0.164.0' });
+  await t.u.settled();
+  t.u.update('codex', { version: '0.165.0' });
+  await t.u.settled();
+  const external = path.join(t.root, 'external-codex');
+  script(path.join(external, 'bin', 'codex'), 'exit 1');
+  fs.writeFileSync(path.join(external, 'package.json'), '{"name":"@openai/codex","version":"0.165.0"}');
+  const own = t.make({ codexPath: path.join(external, 'bin', 'codex') });
+  own.sessionStarted('codex', '0.165.0', false);
+  own.sessionStarted('codex', '0.165.0', false);
+  t.u.sessionStarted('codex', '0.165.0', false);
+  t.u.sessionStarted('codex', '0.165.0', false);
+  assert.deepEqual(t.notices, ['Codex 0.165.0 failed to start twice.', 'Codex 0.165.0 failed to start twice. Go back to 0.164.0 in Usage.']);
+});
+
 test('updates.ndjson keeps the last 500 lines and 10 KB of output each', () => {
   const home = tmpDir('tb-updates-hist-');
   const h = new UpdateHistory(home);
@@ -652,13 +708,13 @@ test('compareVersions orders releases and pre-releases', () => {
   assert.deepEqual([...vs].sort(compareVersions), ['0.99.1', '0.164.0', '0.165.0-alpha.2', '0.165.0-alpha.10', '0.165.0', '1.0.0']);
 });
 
-function acpSetup(o: { missing?: boolean; env?: NodeJS.ProcessEnv; version?: () => string; fail?: boolean } = {}) {
+function acpSetup(o: { missing?: boolean; env?: NodeJS.ProcessEnv; version?: () => string; fail?: boolean; failOutput?: string } = {}) {
   const calls: string[][] = [];
   const exec: Exec = async (cmd, args) => {
     if (cmd === '/bin/opencode') {
       calls.push(args);
       if (args[0] === '--version') return { code: 0, stdout: `${(o.version ?? (() => '1.0.0'))()}\n`, stderr: '' };
-      return o.fail ? { code: 1, stdout: '', stderr: 'no network\n' } : { code: 0, stdout: '', stderr: '' };
+      return o.fail ? { code: 1, stdout: '', stderr: o.failOutput ?? 'no network\n' } : { code: 0, stdout: '', stderr: '' };
     }
     return { code: 1, stdout: '', stderr: '' };
   };
@@ -729,6 +785,22 @@ test('a failed update says why', async () => {
   const row = c.u.list().find((r) => r.provider === 'opencode')!;
   assert.equal(row.update?.state, 'failed');
   assert.match(String(row.update?.message), /no network/);
+});
+
+test('a failed update that prints in colour says why without the escapes', async () => {
+  const c = acpSetup({ fail: true, failOutput: '\u001b[90m┌\u001b[39m  Upgrade\n\u001b[90m│\u001b[39m\n\u001b[31m■\u001b[39m  npm exited with EACCES\r\n\u001b[90m—\u001b[39m Failed\n' });
+  c.u.update('opencode');
+  await c.u.settled();
+  const message = String(c.u.list().find((r) => r.provider === 'opencode')!.update?.message);
+  assert.equal(message, 'npm exited with EACCES');
+});
+
+test('a failed update with letter box markers says why', async () => {
+  const c = acpSetup({ fail: true, failOutput: '\u001b[90mT\u001b[39m  Upgrade\n\u001b[90m|\u001b[39m\n\u001b[31mx\u001b[39m  Could not detect the installation method.\n\u001b[90m|\u001b[39m\n\u001b[90m—\u001b[39m  Failed\n\n' });
+  c.u.update('opencode');
+  await c.u.settled();
+  const message = String(c.u.list().find((r) => r.provider === 'opencode')!.update?.message);
+  assert.equal(message, 'Could not detect the installation method.');
 });
 
 test('THREADBEAR_CLI_UPDATES=off covers them too', async () => {

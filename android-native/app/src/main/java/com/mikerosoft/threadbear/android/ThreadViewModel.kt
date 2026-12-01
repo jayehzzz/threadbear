@@ -15,7 +15,7 @@ import com.mikerosoft.threadbear.kit.SecretAnswer
 import com.mikerosoft.threadbear.kit.SecretSeal
 import com.mikerosoft.threadbear.kit.CommandKey
 import com.mikerosoft.threadbear.kit.CommandState
-import com.mikerosoft.threadbear.kit.InboxSections
+import com.mikerosoft.threadbear.kit.MarkSeenGate
 import com.mikerosoft.threadbear.kit.MessageHistory
 import com.mikerosoft.threadbear.kit.MessageImage
 import com.mikerosoft.threadbear.kit.MessagePage
@@ -60,7 +60,7 @@ data class LocalSend(val key: Long, val text: String, val commandId: String? = n
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class ThreadViewModel(private val model: AppModel, val threadId: String) : ViewModel() {
-    private var markedSeen = false
+    private val markSeenGate = MarkSeenGate()
 
     val loaded: StateFlow<Loaded> = model.backend.flatMapLatest { b ->
         if (b == null) flowOf(Loaded.Gone) else flow {
@@ -204,13 +204,9 @@ class ThreadViewModel(private val model: AppModel, val threadId: String) : ViewM
     private var nextKey = 0L
 
     private fun markSeen(d: ThreadDetail) {
-        val t = d.thread
-        if ((t.unread || t.needsYou) && !InboxSections.needsAnswer(t) && !markedSeen) {
+        if (markSeenGate.shouldSend(d.thread)) {
             // Opening it reads it, as on the Mac. Once per visit.
-            markedSeen = true
             viewModelScope.launch { runCatching { model.backend.value?.update(threadId, ThreadChange.MarkSeen) } }
-        } else if (!t.unread) {
-            markedSeen = false
         }
     }
 
@@ -225,30 +221,40 @@ class ThreadViewModel(private val model: AppModel, val threadId: String) : ViewM
         onSent: () -> Unit = {},
         onFailed: (String) -> Unit,
     ) {
-        val b = model.backend.value ?: return
+        val pairingEpoch = model.currentPairingEpoch
+        if (model.liveBackend(pairingEpoch) == null) return
         val words = text.trim()
         if (words.isEmpty() && photos.isEmpty()) return
         val key = nextKey++
-        // With photos, as the transcript will have it: "[1 picture]" for the ones no marker places.
+        // With photos/videos, as the transcript will have it: "[1 picture]" / "[1 video]" for unplaced ones.
+        val photoCount = photos.count { !it.isVideo }
+        val videoCount = photos.count { it.isVideo }
         val shown = if (photos.isEmpty()) words
-            else WaitingSends.mirrored(WaitingSend("", CommandState.PENDING, words, photos.size, 0.0))
+            else WaitingSends.mirrored(WaitingSend("", CommandState.PENDING, words, photoCount, 0.0, videoCount.takeIf { it > 0 }))
         locals.update { it + LocalSend(key, shown) }
         viewModelScope.launch {
             try {
                 // Up already, as Send waits for them; one that failed gets a fresh try.
-                val images = model.upload(photos)
-                val id = b.send(threadId, words, answers, images)
+                val uploaded = model.upload(photos, pairingEpoch)
+                val live = model.liveBackend(pairingEpoch) ?: throw TransportError.Server("Not connected.")
+                val id = live.send(threadId, words, answers, uploaded.images, uploaded.videos)
+                if (model.currentPairingEpoch != pairingEpoch) {
+                    locals.update { list -> list.filterNot { it.key == key } }
+                    return@launch
+                }
                 sent(photos)
                 onSent()
                 locals.update { list -> list.map { if (it.key == key) it.copy(commandId = id) else it } }
-                watch(key, id)
+                watch(key, id, pairingEpoch)
             } catch (e: CancellationException) {
                 // Left the thread mid-send: not a failure to report.
                 throw e
             } catch (e: Exception) {
                 locals.update { list -> list.filterNot { it.key == key } }
-                model.report(e)
-                onFailed(words)
+                if (model.currentPairingEpoch == pairingEpoch) {
+                    model.report(e)
+                    onFailed(words)
+                }
             }
         }
     }
@@ -314,10 +320,12 @@ class ThreadViewModel(private val model: AppModel, val threadId: String) : ViewM
     }
 
     /** Until the runner has it: a refusal says why and gives the words back. */
-    private suspend fun watch(key: Long, commandId: String) {
-        val b = model.backend.value ?: return
+    private suspend fun watch(key: Long, commandId: String, pairingEpoch: Int) {
         val status = try {
-            b.command(commandId).first { it == null || it.state != CommandState.PENDING }
+            model.backend.flatMapLatest { b ->
+                if (b == null || model.currentPairingEpoch != pairingEpoch) flowOf(null)
+                else b.command(commandId).retryWhen { cause, _ -> cause !is TransportError.Unauthorized && run { delay(2000); true } }
+            }.first { it == null || it.state != CommandState.PENDING }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {

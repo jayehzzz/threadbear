@@ -1,0 +1,530 @@
+// Each project's tasks and open questions (docs/protocol/projects.md,
+// "Tasks"; the projectTasks experiment). Kept in Convex from API 122, so the
+// phone and the web read the same list; this runner follows its rows there
+// and keeps a copy in tasks.json, which is the store itself with sync off or
+// an older backend. A change made here is written to the copy at once and
+// sent to Convex in the background (`pending`), so the app and agents never
+// wait on the network.
+import crypto from 'node:crypto';
+import path from 'node:path';
+import type { Clock } from './clock.ts';
+import type { Logger } from './log.ts';
+import type { Notification } from './runner.ts';
+import type { Post, Subscribe } from './sync.ts';
+import { ErrorCode, RpcError } from './protocol.ts';
+import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
+import { badProjectTask, MAX_TASKS_PER_CALL, TASK_OPTIONS_MAX, TASK_TEXT_MAX, TASK_THREADS_MAX, TASK_TITLE_MAX } from './project-task-limits.ts';
+
+export { TASK_TITLE_MAX };
+export const TASK_TYPES = ['task', 'question'] as const;
+export const TASK_STATES = ['todo', 'doing', 'waiting', 'done', 'dropped'] as const;
+export type TaskType = (typeof TASK_TYPES)[number];
+export type TaskState = (typeof TASK_STATES)[number];
+export type TaskOwner = { kind: 'you' } | { kind: 'agent' } | { kind: 'person'; name: string };
+export type TaskOption = { label: string; does?: string };
+export type TaskBy = 'you' | 'agent' | 'librarian';
+
+export type ProjectTask = {
+  id: string;
+  number: number;
+  projectId: string;
+  type: TaskType;
+  title: string;
+  state: TaskState;
+  owner?: TaskOwner;
+  parentId?: string;
+  details?: string;
+  answer?: string;
+  options?: TaskOption[];
+  due?: string;
+  threadIds: string[];
+  order: number;
+  by: TaskBy;
+  rev: number;
+  createdAt: string;
+  updatedAt: string;
+  closedAt?: string;
+};
+
+export type TasksSource = { post: Post; subscribe: Subscribe; key: string; runnerId: string };
+
+export type NewTask = {
+  projectId: string;
+  title: string;
+  type?: TaskType;
+  state?: TaskState;
+  owner?: TaskOwner | null;
+  parentId?: string | null;
+  details?: string | null;
+  options?: TaskOption[] | null;
+  due?: string | null;
+  threadId?: string;
+  by: TaskBy;
+};
+
+// null clears a field; undefined leaves it.
+export type TaskEdit = {
+  rev?: number;
+  title?: string;
+  type?: TaskType;
+  state?: TaskState;
+  owner?: TaskOwner | null;
+  parentId?: string | null;
+  details?: string | null;
+  answer?: string | null;
+  options?: TaskOption[] | null;
+  due?: string | null;
+  addThread?: string;
+  beforeId?: string | null;
+};
+
+// Done and dropped tasks stay listed this long after they close.
+export const CLOSED_SHOWN_MS = 30 * 24 * 3600_000;
+const RETRY_MS = 30_000;
+
+const isClosed = (t: Pick<ProjectTask, 'state'>): boolean => t.state === 'done' || t.state === 'dropped';
+const bad = (message: string): RpcError => new RpcError(ErrorCode.badParams, message);
+
+export type ProjectTaskDeps = {
+  home: string;
+  clock: Clock;
+  log: Logger;
+  on: () => boolean;
+  publish: (n: Notification) => void;
+  // The link to Convex, when the backend keeps tasks (Sync.tasksSource).
+  source: () => TasksSource | undefined;
+  projectExists: (projectId: string) => boolean;
+};
+
+export class ProjectTaskStore {
+  private file: string;
+  private items = new Map<string, ProjectTask>();
+  // Changed here and not yet in Convex: the rev Convex had when the change
+  // began (undefined for a task Convex hasn't seen).
+  private pending = new Map<string, number | undefined>();
+  private adopted = false;
+  private unsubscribe?: () => void;
+  private timer?: NodeJS.Timeout;
+  private flushing?: Promise<void>;
+  private frozen = false;
+  private deps: ProjectTaskDeps;
+
+  constructor(deps: ProjectTaskDeps) {
+    this.deps = deps;
+    this.file = path.join(deps.home, 'tasks.json');
+    const saved = readJsonSync<{ tasks?: ProjectTask[]; pending?: [string, number | null][]; adopted?: boolean }>(this.file);
+    for (const t of saved?.tasks ?? []) if (t && typeof t.id === 'string') this.items.set(t.id, { ...t, threadIds: t.threadIds ?? [] });
+    for (const [id, base] of saved?.pending ?? []) if (this.items.has(id)) this.pending.set(id, base ?? undefined);
+    this.adopted = saved?.adopted === true;
+  }
+
+  // Follows Convex once it can, and checks again every 30 seconds (sync can
+  // come on, the backend can be updated, the experiment can be turned on).
+  start(): void {
+    const tick = () => {
+      this.connect();
+      void this.flush();
+    };
+    tick();
+    this.timer = setInterval(tick, RETRY_MS);
+    this.timer.unref?.();
+  }
+
+  stop(): void {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = undefined;
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
+  }
+
+  // A draining runner (handover): the new one owns the tasks now.
+  freeze(): void {
+    this.frozen = true;
+    this.stop();
+  }
+
+  on(): boolean {
+    return this.deps.on();
+  }
+
+  // ---------------------------------------------------------------- reads
+
+  list(opts: { projectId?: string; all?: boolean } = {}): ProjectTask[] {
+    const now = this.deps.clock.now();
+    return [...this.items.values()]
+      .filter((t) => !opts.projectId || t.projectId === opts.projectId)
+      .filter((t) => opts.all || !isClosed(t) || !t.closedAt || now - Date.parse(t.closedAt) < CLOSED_SHOWN_MS)
+      .sort((a, b) => a.order - b.order || a.number - b.number);
+  }
+
+  get(id: string): ProjectTask | undefined {
+    return this.items.get(id);
+  }
+
+  // A task by id, or by #number in a project.
+  find(ref: string, projectId?: string): ProjectTask | undefined {
+    const byId = this.items.get(ref);
+    if (byId) return byId;
+    const n = /^#?(\d+)$/.exec(ref.trim());
+    if (!n || !projectId) return undefined;
+    return [...this.items.values()].find((t) => t.projectId === projectId && t.number === Number(n[1]));
+  }
+
+  // ---------------------------------------------------------------- writes
+
+  create(p: NewTask): ProjectTask {
+    this.writable();
+    if (!this.deps.projectExists(p.projectId)) throw bad(`No project ${p.projectId}.`);
+    const now = this.iso();
+    const siblings = [...this.items.values()].filter((t) => t.projectId === p.projectId && (t.parentId ?? null) === (p.parentId ?? null));
+    const task: ProjectTask = {
+      id: newTaskId(),
+      number: Math.max(0, ...[...this.items.values()].filter((t) => t.projectId === p.projectId).map((t) => t.number)) + 1,
+      projectId: p.projectId,
+      type: p.type ?? 'task',
+      title: cleanTitle(p.title),
+      state: p.state ?? 'todo',
+      threadIds: p.threadId ? [p.threadId] : [],
+      order: Math.max(0, ...siblings.map((t) => t.order)) + 1,
+      by: p.by,
+      rev: 1,
+      createdAt: now,
+      updatedAt: now,
+    };
+    applyOptional(task, p);
+    if (isClosed(task)) task.closedAt = now;
+    this.checkParent(task, p.parentId ?? undefined);
+    this.check(task);
+    this.items.set(task.id, task);
+    this.pending.set(task.id, undefined);
+    this.changed([task.projectId]);
+    return task;
+  }
+
+  update(id: string, e: TaskEdit): ProjectTask {
+    this.writable();
+    const old = this.items.get(id);
+    if (!old) throw bad(`No task ${id}.`);
+    if (e.rev !== undefined && e.rev !== old.rev) throw new RpcError(ErrorCode.other, `Task #${old.number} changed meanwhile. Load it again.`);
+    const task: ProjectTask = structuredClone(old);
+    if (e.title !== undefined) task.title = cleanTitle(e.title);
+    if (e.type) task.type = e.type;
+    applyOptional(task, e);
+    if (e.answer !== undefined) setOrClear(task, 'answer', e.answer === null ? undefined : clip(e.answer));
+    if (e.parentId !== undefined) this.checkParent(task, e.parentId ?? undefined);
+    if (e.addThread && !task.threadIds.includes(e.addThread)) task.threadIds = [...task.threadIds, e.addThread].slice(-TASK_THREADS_MAX);
+    if (e.beforeId !== undefined) task.order = this.orderBefore(task, e.beforeId ?? undefined);
+    const now = this.iso();
+    const changes: ProjectTask[] = [task];
+    if (e.state && e.state !== old.state) {
+      task.state = e.state;
+      if (isClosed(task)) task.closedAt = now;
+      else delete task.closedAt;
+      // Dropping a task drops what's under it that's still open.
+      if (e.state === 'dropped') {
+        for (const child of this.descendants(task.id)) {
+          if (isClosed(child)) continue;
+          changes.push({ ...child, state: 'dropped', closedAt: now, updatedAt: now, rev: child.rev + 1 });
+        }
+      }
+    }
+    this.check(task);
+    if (JSON.stringify({ ...task, rev: 0, updatedAt: '' }) === JSON.stringify({ ...old, rev: 0, updatedAt: '' })) return old;
+    task.updatedAt = now;
+    task.rev = old.rev + 1;
+    for (const t of changes) {
+      const before = this.items.get(t.id)!;
+      if (!this.pending.has(t.id)) this.pending.set(t.id, before.rev);
+      this.items.set(t.id, t);
+    }
+    this.changed([task.projectId, old.projectId]);
+    return task;
+  }
+
+  // ------------------------------------------------------------- Convex
+
+  private connect(): void {
+    if (this.frozen || this.unsubscribe || !this.deps.on()) return;
+    const src = this.deps.source();
+    if (!src) return;
+    void this.adopt(src).then(() => {
+      if (this.unsubscribe || this.frozen) return;
+      this.unsubscribe = src.subscribe(
+        'sync:projectTasks',
+        { key: src.key, runnerId: src.runnerId },
+        (rows) => this.heard(Array.isArray(rows) ? (rows as ProjectTask[]) : []),
+        (err) => {
+          this.deps.log.warn('project tasks: following Convex failed', { error: String(err) });
+          this.unsubscribe?.();
+          this.unsubscribe = undefined;
+        },
+      );
+    }).catch(() => undefined); // said in adopt; the next tick tries again
+  }
+
+  // The first time this runner reaches a backend that keeps tasks, what it
+  // has in tasks.json goes up, without overwriting anything already there.
+  private async adopt(src: TasksSource): Promise<void> {
+    if (this.adopted) return;
+    const all = [...this.items.values()];
+    try {
+      for (let i = 0; i < all.length; i += MAX_TASKS_PER_CALL) {
+        const chunk = all.slice(i, i + MAX_TASKS_PER_CALL);
+        await src.post('mutation', 'sync:putProjectTasks', { key: src.key, runnerId: src.runnerId, adopt: true, tasks: chunk.map((task) => ({ task })) });
+      }
+      for (const t of all) this.pending.delete(t.id);
+      this.adopted = true;
+      this.save();
+    } catch (e) {
+      this.deps.log.warn('project tasks: first upload failed, trying again later', { error: String(e) });
+      throw e;
+    }
+  }
+
+  // Convex's rows, as they change: they replace this copy, except tasks
+  // changed here that are still on their way.
+  heard(rows: ProjectTask[]): void {
+    const projects = new Set<string>();
+    const next = new Map<string, ProjectTask>();
+    for (const row of rows) {
+      if (!row || typeof row.id !== 'string') continue;
+      const local = this.items.get(row.id);
+      if (this.pending.has(row.id) && local) next.set(row.id, local);
+      else next.set(row.id, { ...row, threadIds: row.threadIds ?? [] });
+    }
+    for (const [id, local] of this.items) {
+      // Made here and not up yet.
+      if (!next.has(id) && this.pending.has(id)) next.set(id, local);
+    }
+    for (const [id, t] of next) if (JSON.stringify(this.items.get(id)) !== JSON.stringify(t)) projects.add(t.projectId);
+    for (const [id, t] of this.items) if (!next.has(id)) projects.add(t.projectId);
+    this.items = next;
+    if (projects.size) this.changed([...projects], false);
+  }
+
+  async flush(): Promise<void> {
+    if (this.flushing) return this.flushing;
+    const src = this.adopted && !this.frozen && this.deps.on() ? this.deps.source() : undefined;
+    if (!src || !this.pending.size) return;
+    this.flushing = (async () => {
+      let sentSome = false;
+      try {
+        const ids = [...this.pending.keys()].slice(0, MAX_TASKS_PER_CALL);
+        const sent = ids.map((id) => ({ task: this.items.get(id)!, baseRev: this.pending.get(id) }));
+        const res = (await src.post('mutation', 'sync:putProjectTasks', { key: src.key, runnerId: src.runnerId, tasks: sent.map((s) => (s.baseRev === undefined ? { task: s.task } : s)) })) as { id: string; rev?: number; conflict?: ProjectTask }[];
+        const projects = new Set<string>();
+        for (const r of res ?? []) {
+          const now = this.items.get(r.id);
+          const was = sent.find((s) => s.task.id === r.id)?.task;
+          // Changed again while this was on its way: send that next time.
+          if (now !== was) continue;
+          this.pending.delete(r.id);
+          if (r.conflict) {
+            this.deps.log.warn('project tasks: changed elsewhere meanwhile; kept that change', { id: r.id });
+            this.items.set(r.id, r.conflict);
+            projects.add(r.conflict.projectId);
+          } else if (r.rev !== undefined && now) {
+            this.items.set(r.id, { ...now, rev: r.rev });
+            projects.add(now.projectId);
+          }
+        }
+        this.save();
+        if (projects.size) this.publish([...projects]);
+        sentSome = true;
+      } catch (e) {
+        this.deps.log.warn('project tasks: sending to Convex failed, trying again later', { error: String(e) });
+      } finally {
+        this.flushing = undefined;
+      }
+      // More than one call's worth, or changed again on the way: on with
+      // the rest. After a failure the 30-second tick tries again.
+      if (sentSome && this.pending.size) void this.flush();
+    })();
+    return this.flushing;
+  }
+
+  // --------------------------------------------------------------- helpers
+
+  private writable(): void {
+    if (!this.deps.on()) throw new RpcError(ErrorCode.other, 'Project tasks are an experiment that is off (projectTasks).');
+    if (this.frozen) throw new RpcError(ErrorCode.other, 'This runner is handing over; tasks are changed on the new one.');
+  }
+
+  private check(t: ProjectTask): void {
+    const problem = badProjectTask(t);
+    if (problem) throw bad(problem.charAt(0).toUpperCase() + problem.slice(1) + '.');
+    if (t.due !== undefined && Number.isNaN(Date.parse(t.due))) throw bad('due must be an ISO date or time.');
+    if (t.owner?.kind === 'person' && !t.owner.name.trim()) throw bad("A person owner needs a name.");
+  }
+
+  private checkParent(task: ProjectTask, parentId: string | undefined): void {
+    if (!parentId) {
+      delete task.parentId;
+      return;
+    }
+    const parent = this.items.get(parentId) ?? this.find(parentId, task.projectId);
+    if (!parent) throw bad(`No task ${parentId}.`);
+    if (parent.projectId !== task.projectId) throw bad('A task can only go under a task of the same project.');
+    for (let at: ProjectTask | undefined = parent; at; at = at.parentId ? this.items.get(at.parentId) : undefined) {
+      if (at.id === task.id) throw bad('That would put the task under itself.');
+    }
+    task.parentId = parent.id;
+  }
+
+  private descendants(id: string): ProjectTask[] {
+    const out: ProjectTask[] = [];
+    const walk = (pid: string) => {
+      for (const t of this.items.values()) if (t.parentId === pid) {
+        out.push(t);
+        walk(t.id);
+      }
+    };
+    walk(id);
+    return out;
+  }
+
+  private orderBefore(task: ProjectTask, beforeId: string | undefined): number {
+    const siblings = [...this.items.values()]
+      .filter((t) => t.id !== task.id && t.projectId === task.projectId && (t.parentId ?? null) === (task.parentId ?? null))
+      .sort((a, b) => a.order - b.order);
+    if (!beforeId) return (siblings.at(-1)?.order ?? 0) + 1;
+    const i = siblings.findIndex((t) => t.id === beforeId);
+    if (i < 0) throw bad(`No task ${beforeId} beside this one.`);
+    const prev = i > 0 ? siblings[i - 1].order : siblings[i].order - 1;
+    return (prev + siblings[i].order) / 2;
+  }
+
+  private changed(projectIds: string[], local = true): void {
+    if (local) void Promise.resolve().then(() => this.flush());
+    this.save();
+    this.publish(projectIds);
+  }
+
+  private publish(projectIds: string[]): void {
+    for (const projectId of new Set(projectIds)) {
+      this.deps.publish({ method: 'tasks.updated', params: { projectId, tasks: this.list({ projectId }) } });
+    }
+  }
+
+  private save(): void {
+    try {
+      atomicWriteFileSync(this.file, JSON.stringify({ adopted: this.adopted, pending: [...this.pending].map(([id, base]) => [id, base ?? null]), tasks: [...this.items.values()] }, null, 2));
+    } catch (e) {
+      this.deps.log.error('tasks.json not saved', { error: String(e) });
+    }
+  }
+
+  private iso(): string {
+    return new Date(this.deps.clock.now()).toISOString();
+  }
+}
+
+export function newTaskId(): string {
+  return `t_${crypto.randomBytes(8).toString('hex').slice(0, 10)}`;
+}
+
+// Titles stay short and plain: one line, no trailing full stop.
+export function cleanTitle(title: string): string {
+  const t = title.replace(/\s+/g, ' ').trim().replace(/\.$/, '');
+  if (!t) throw bad('A task needs a title.');
+  if (t.length > TASK_TITLE_MAX) throw bad(`Keep the title to ${TASK_TITLE_MAX} characters or fewer (it has ${t.length}), like a Linear issue's: put the rest in details.`);
+  return t;
+}
+
+function clip(text: string): string {
+  if (text.length > TASK_TEXT_MAX) throw bad(`At most ${TASK_TEXT_MAX} characters.`);
+  return text;
+}
+
+function setOrClear<K extends 'owner' | 'details' | 'answer' | 'options' | 'due'>(task: ProjectTask, key: K, value: ProjectTask[K] | undefined): void {
+  if (value === undefined) delete task[key];
+  else task[key] = value;
+}
+
+function applyOptional(task: ProjectTask, p: Pick<TaskEdit, 'owner' | 'details' | 'options' | 'due'>): void {
+  if (p.owner !== undefined) setOrClear(task, 'owner', p.owner === null ? undefined : p.owner.kind === 'person' ? { kind: 'person', name: p.owner.name.trim() } : { kind: p.owner.kind });
+  if (p.details !== undefined) setOrClear(task, 'details', p.details === null || !p.details.trim() ? undefined : clip(p.details));
+  if (p.options !== undefined) {
+    if ((p.options?.length ?? 0) > TASK_OPTIONS_MAX) throw bad(`At most ${TASK_OPTIONS_MAX} options.`);
+    setOrClear(task, 'options', p.options === null || !p.options.length ? undefined : p.options.map((o) => ({ label: o.label.trim(), ...(o.does?.trim() ? { does: o.does.trim() } : {}) })));
+  }
+  if (p.due !== undefined) setOrClear(task, 'due', p.due === null ? undefined : p.due);
+}
+
+// ------------------------------------------------------------- the methods
+
+const OWNER_KINDS = new Set(['you', 'agent', 'person']);
+
+function owner(v: unknown): TaskOwner | null | undefined {
+  if (v === undefined || v === null) return v;
+  const o = v as { kind?: unknown; name?: unknown };
+  if (typeof o !== 'object' || !OWNER_KINDS.has(String(o.kind))) throw bad('owner must be { kind: "you" | "agent" | "person", name? }.');
+  if (o.kind === 'person') {
+    if (typeof o.name !== 'string' || !o.name.trim()) throw bad('A person owner needs a name.');
+    return { kind: 'person', name: o.name };
+  }
+  return { kind: o.kind as 'you' | 'agent' };
+}
+
+function oneOf<T extends string>(v: unknown, list: readonly T[], name: string): T | undefined {
+  if (v === undefined) return undefined;
+  if (typeof v !== 'string' || !(list as readonly string[]).includes(v)) throw bad(`${name} must be one of ${list.join(', ')}.`);
+  return v as T;
+}
+
+function str(v: unknown, name: string): string | undefined {
+  if (v === undefined) return undefined;
+  if (typeof v !== 'string') throw bad(`${name} must be a string.`);
+  return v;
+}
+
+function strOrNull(v: unknown, name: string): string | null | undefined {
+  return v === null ? null : str(v, name);
+}
+
+function options(v: unknown): TaskOption[] | null | undefined {
+  if (v === undefined || v === null) return v;
+  if (!Array.isArray(v) || v.some((o) => typeof o?.label !== 'string' || (o.does !== undefined && typeof o.does !== 'string'))) throw bad('options must be a list of { label, does? }.');
+  return v as TaskOption[];
+}
+
+export function taskEdit(p: Record<string, unknown>): TaskEdit {
+  if (p.rev !== undefined && typeof p.rev !== 'number') throw bad('rev must be a number.');
+  return {
+    ...(typeof p.rev === 'number' ? { rev: p.rev } : {}),
+    title: str(p.title, 'title'),
+    type: oneOf(p.type, TASK_TYPES, 'type'),
+    state: oneOf(p.state, TASK_STATES, 'state'),
+    owner: owner(p.owner),
+    parentId: strOrNull(p.parentId, 'parentId'),
+    details: strOrNull(p.details, 'details'),
+    answer: strOrNull(p.answer, 'answer'),
+    options: options(p.options),
+    due: strOrNull(p.due, 'due'),
+    addThread: str(p.addThread, 'addThread'),
+    beforeId: strOrNull(p.beforeId, 'beforeId'),
+  };
+}
+
+export function taskMethods(store: ProjectTaskStore): Record<string, (p: Record<string, unknown>) => unknown> {
+  return {
+    'tasks.list': (p) => {
+      const projectId = str(p.projectId, 'projectId');
+      return store.on() ? { on: true, tasks: store.list({ projectId, all: p.all === true }) } : { on: false, tasks: [] };
+    },
+    'tasks.create': (p) => {
+      const projectId = str(p.projectId, 'projectId');
+      const title = str(p.title, 'title');
+      if (!projectId || title === undefined) throw bad('projectId and title are needed.');
+      const e = taskEdit(p);
+      return {
+        task: store.create({ projectId, title, type: e.type, state: e.state, owner: e.owner, parentId: e.parentId, details: e.details, options: e.options, due: e.due, threadId: str(p.threadId, 'threadId'), by: 'you' }),
+      };
+    },
+    'tasks.update': (p) => {
+      const taskId = str(p.taskId, 'taskId');
+      if (!taskId) throw bad('taskId is needed.');
+      return { task: store.update(taskId, taskEdit(p)) };
+    },
+  };
+}

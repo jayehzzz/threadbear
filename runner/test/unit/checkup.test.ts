@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { key } from '../helpers/upstream-harness.ts';
 import { signersPath } from '../../src/upstream.ts';
 import { buildCheckup, BURST_GAP_MS, checkupOff, countErrors, landingChecks, failingPatches, formatCheckup, parseLogLine, postDraft, readState, releasesOnMain, safeErrorCause, saveDraft, scrubForPosting, skipped, topStackSourceFile, type Checkup } from '../../src/checkup.ts';

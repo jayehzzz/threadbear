@@ -4,8 +4,8 @@
 # https://github.com/mikecann/threadbear/releases/latest/download/threadbear-mac-arm64.zip
 # always points to the newest downloadable Mac build.
 #
-# Ad-hoc signed with a designated requirement pinned to the bundle id (not
-# notarized): right-click Open once on a fresh Mac, or strip quarantine. The
+# Ad-hoc signed; verify the publisher attestation before opening the bundle
+# (scripts/verify-mac-archive.sh, docs/setup-and-updates.md). The
 # bundle's build.json leaves checkout and origin empty so downloaded copies
 # never try to update from CI's build folder and never report crashes to Mike's
 # Sentry.
@@ -17,65 +17,69 @@
 name: Mac release
 
 on:
-  push:
-    tags: ['release/*']
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to package (e.g. release/2026-11-27; empty = newest release/* tag)'
-        required: false
+        description: "Signed release/YYYY-MM-DD tag to package"
+        required: true
         type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: mac-release-${{ github.ref }}
+  group: mac-release-${{ inputs.tag || github.ref }}
   cancel-in-progress: false
 
 jobs:
+  target:
+    if: github.repository == 'mikecann/threadbear' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.verified.outputs.tag }}
+      commit: ${{ steps.verified.outputs.commit }}
+      tagOid: ${{ steps.verified.outputs.tagOid }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: "24"
+      - name: Verify the exact release tag against current main
+        id: verified
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: node runner/src/release-workflow.ts
+
   mac:
-    if: github.repository == 'mikecann/threadbear' && (startsWith(github.ref, 'refs/tags/release/') || github.event_name == 'workflow_dispatch')
+    needs: target
+    if: github.ref == 'refs/heads/main' && needs.target.outputs.commit
     runs-on: macos-26
     timeout-minutes: 45
     permissions:
       contents: read
     outputs:
-      tag: ${{ steps.target.outputs.tag }}
+      tag: ${{ needs.target.outputs.tag }}
       todo: ${{ steps.todo.outputs.yes }}
       sha256: ${{ steps.built.outputs.sha256 }}
       binary_sha256: ${{ steps.built.outputs.binary_sha256 }}
     steps:
-      - name: Pick the release tag
-        id: target
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          if [[ "$GITHUB_REF" == refs/tags/release/* ]]; then
-            tag="$GITHUB_REF_NAME"
-          elif [ -n "$INPUT_TAG" ]; then
-            tag="$INPUT_TAG"
-          else
-            tag="$(gh api "repos/$GH_REPO/git/matching-refs/tags/release/" --jq '.[].ref' | sed 's#refs/tags/##' | sort | tail -1)"
-          fi
-          [[ "$tag" =~ ^release/[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || {
-            echo "Not a release/YYYY-MM-DD tag: $tag" >&2
-            exit 1
-          }
-          gh api "repos/$GH_REPO/git/ref/tags/$tag" >/dev/null
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-
       - name: Skip a release that has its Mac archive already
         id: todo
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ steps.target.outputs.tag }}
+          TAG: ${{ needs.target.outputs.tag }}
         run: |
-          if gh release view "$TAG" --json assets --jq '.assets[].name' 2>/dev/null | grep -qx threadbear-mac-arm64.zip; then
-            echo "$TAG already has threadbear-mac-arm64.zip."
+          assets="$(gh release view "$TAG" --json assets --jq '.assets[].name' 2>/dev/null || true)"
+          if printf '%s\n' "$assets" | grep -qx threadbear-mac-arm64.zip \
+            && printf '%s\n' "$assets" | grep -qx threadbear-mac-arm64.sha256 \
+            && printf '%s\n' "$assets" | grep -qx threadbear-mac-arm64.provenance.json \
+            && printf '%s\n' "$assets" | grep -qx threadbear-mac-arm64.sigstore.jsonl; then
+            echo "$TAG already has threadbear-mac-arm64.zip and threadbear-mac-arm64.sha256."
           else
             echo "yes=1" >> "$GITHUB_OUTPUT"
           fi
@@ -83,29 +87,36 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: steps.todo.outputs.yes
         with:
-          ref: refs/tags/${{ steps.target.outputs.tag }}
+          ref: ${{ needs.target.outputs.commit }}
           persist-credentials: false
 
-      - name: Rust toolchain
-        if: steps.todo.outputs.yes
-        run: rustup toolchain install && rustc --version
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         if: steps.todo.outputs.yes
         with:
-          workspaces: desktop
-          key: mac-release
+          ref: ${{ github.sha }}
+          path: release-tools
+          persist-credentials: false
+
+      # Plain file caching does not execute PATH rustc/cargo while inspecting
+      # the cache (rust-cache would, before pinned-cargo runs).
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.todo.outputs.yes
+        with:
+          path: desktop/target
+          key: mac-release-${{ runner.arch }}-${{ hashFiles('release-tools/rust-toolchain.toml', 'release-tools/desktop/scripts/rust-toolchain.pins') }}-${{ hashFiles('desktop/Cargo.lock') }}-${{ needs.target.outputs.commit }}
 
       - name: Build and bundle Threadbear GPUI.app
         id: built
         if: steps.todo.outputs.yes
         env:
-          TAG: ${{ steps.target.outputs.tag }}
+          TAG: ${{ needs.target.outputs.tag }}
+          SOURCE_COMMIT: ${{ needs.target.outputs.commit }}
+          TAG_OID: ${{ needs.target.outputs.tagOid }}
         run: |
           day="${TAG#release/}"
           version="${day//-/.}"
           build="${day//-/}"
-          cargo build --locked --release --manifest-path desktop/Cargo.toml -p threadbear-gpui
+          release-tools/desktop/scripts/pinned-cargo.sh build --locked --release --manifest-path desktop/Cargo.toml -p threadbear-gpui
           bundle="$RUNNER_TEMP/Threadbear GPUI.app"
           THREADBEAR_BUILT_ON="github-macos" \
           THREADBEAR_PUBLIC_RELEASE=1 \
@@ -155,14 +166,58 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
+  attest:
+    needs: [target, mac]
+    if: github.ref == 'refs/heads/main' && needs.mac.outputs.todo && needs.mac.outputs.sha256
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Fetch and verify the archive before attesting it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.target.outputs.tag }}
+          SOURCE_COMMIT: ${{ needs.target.outputs.commit }}
+          TAG_OID: ${{ needs.target.outputs.tagOid }}
+          WANT: ${{ needs.mac.outputs.sha256 }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name mac-release-archive --dir "$RUNNER_TEMP/out"
+          got="$(sha256sum "$RUNNER_TEMP/out/threadbear-mac-arm64.zip" | cut -d' ' -f1)"
+          [ "$got" = "$WANT" ] || exit 1
+          # Source claims come from the trusted verifier, never the transferred manifest.
+          jq -cn --arg tag "$TAG" --arg tagOid "$TAG_OID" --arg commit "$SOURCE_COMMIT" --arg sha256 "$got" \
+            '{tag:$tag,tagOid:$tagOid,commit:$commit,sha256:$sha256}' > "$RUNNER_TEMP/out/threadbear-mac-arm64.provenance.json"
+      # GitHub's OIDC certificate binds the signer to this workflow on main.
+      # The publisher can replace release files but cannot forge that identity.
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
+        id: provenance
+        with:
+          subject-path: |
+            ${{ runner.temp }}/out/threadbear-mac-arm64.zip
+            ${{ runner.temp }}/out/threadbear-mac-arm64.provenance.json
+      - name: Name the signed bundle
+        env:
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: cp "$BUNDLE" "$RUNNER_TEMP/out/threadbear-mac-arm64.sigstore.jsonl"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mac-release-attestation
+          path: |
+            ${{ runner.temp }}/out/threadbear-mac-arm64.sigstore.jsonl
+            ${{ runner.temp }}/out/threadbear-mac-arm64.provenance.json
+          retention-days: 1
+          if-no-files-found: error
+
   publish:
-    needs: mac
-    if: github.repository == 'mikecann/threadbear' && needs.mac.outputs.todo && needs.mac.outputs.sha256 && needs.mac.outputs.tag
+    needs: [target, mac, attest]
+    if: github.repository == 'mikecann/threadbear' && github.ref == 'refs/heads/main' && needs.mac.outputs.todo && needs.mac.outputs.sha256 && needs.mac.outputs.tag
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    concurrency:
-      group: mac-release-publish
-      cancel-in-progress: false
     permissions:
       contents: write
       actions: read
@@ -176,27 +231,44 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           WANT: ${{ needs.mac.outputs.sha256 }}
+          EXPECTED_COMMIT: ${{ needs.target.outputs.commit }}
+          EXPECTED_TAG_OID: ${{ needs.target.outputs.tagOid }}
         run: |
           gh run download "$GITHUB_RUN_ID" --name mac-release-archive --dir "$RUNNER_TEMP/out"
           got="$(sha256sum "$RUNNER_TEMP/out/threadbear-mac-arm64.zip" | cut -d' ' -f1)"
           [ "$got" = "$WANT" ] || { echo "The Mac archive's digest is $got, not the build's $WANT." >&2; exit 1; }
           grep -qx "${WANT}  threadbear-mac-arm64.zip" "$RUNNER_TEMP/out/threadbear-mac-arm64.sha256"
+          gh run download "$GITHUB_RUN_ID" --name mac-release-attestation --dir "$RUNNER_TEMP/out"
+          for subject in threadbear-mac-arm64.zip threadbear-mac-arm64.provenance.json; do
+            gh attestation verify "$RUNNER_TEMP/out/$subject" \
+              --bundle "$RUNNER_TEMP/out/threadbear-mac-arm64.sigstore.jsonl" \
+              --repo "$GH_REPO" --signer-workflow "$GH_REPO/.github/workflows/mac-release.yml" \
+              --source-ref refs/heads/main --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          done
+          jq -e --arg tag "$TAG" --arg tagOid "$EXPECTED_TAG_OID" --arg commit "$EXPECTED_COMMIT" --arg sha256 "$WANT" \
+            '.tag == $tag and .tagOid == $tagOid and .commit == $commit and .sha256 == $sha256' \
+            "$RUNNER_TEMP/out/threadbear-mac-arm64.provenance.json" >/dev/null
 
       - name: Attach it to the tag's release
         env:
           GH_TOKEN: ${{ github.token }}
+          EXPECTED_TAG_OID: ${{ needs.target.outputs.tagOid }}
         run: |
           [[ "$TAG" =~ ^release/[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || {
             echo "Not a release/YYYY-MM-DD tag: $TAG" >&2
             exit 1
           }
-          notes="Prebuilt apps for this release: threadbear-mac-arm64.zip (Apple Silicon Mac, ad-hoc signed) and threadbear-android.apk (Android)."
+          current_tag=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha)
+          [ "$current_tag" = "$EXPECTED_TAG_OID" ] || { echo "The release tag moved after verification." >&2; exit 1; }
+          notes="Prebuilt apps for this release. Before opening the Mac bundle, verify its publisher attestation: https://github.com/mikecann/threadbear/blob/main/docs/setup-and-updates.md#verify-a-downloaded-mac-app"
           newest="$(gh api "repos/$GH_REPO/git/matching-refs/tags/release/" --jq '.[].ref' | sed 's#refs/tags/##' | sort | tail -1)"
           latest=false; [ "$newest" = "$TAG" ] && latest=true
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --verify-tag --title "$TAG" --notes "$notes" --latest="$latest" \
               || gh release view "$TAG" >/dev/null
           fi
-          gh release upload "$TAG" \
+          gh release upload "$TAG" --clobber \
             "$RUNNER_TEMP/out/threadbear-mac-arm64.zip" \
-            "$RUNNER_TEMP/out/threadbear-mac-arm64.sha256"
+            "$RUNNER_TEMP/out/threadbear-mac-arm64.sha256" \
+            "$RUNNER_TEMP/out/threadbear-mac-arm64.provenance.json" \
+            "$RUNNER_TEMP/out/threadbear-mac-arm64.sigstore.jsonl"

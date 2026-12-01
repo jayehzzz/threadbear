@@ -1,5 +1,6 @@
 use gpui::{
-    App, IntoElement, ListState, ParentElement as _, SharedString, Styled as _, Window, div,
+    AnyElement, App, IntoElement, ListState, ParentElement as _, Pixels, SharedString,
+    Styled as _, Window, div,
 };
 
 use std::{
@@ -7,9 +8,12 @@ use std::{
     sync::Arc,
 };
 
-use crate::text::{
-    SelectionFormat,
-    node::{BlockNode, NodeContext, SelectionStyles, SourceRangeSelection},
+use crate::{
+    h_flex,
+    text::{
+        SelectionFormat,
+        node::{BlockNode, NodeContext, SelectionStyles, SourceRangeSelection},
+    },
 };
 
 /// The parsed document AST.
@@ -244,24 +248,28 @@ impl ParsedDocument {
         window: &mut Window,
         cx: &mut App,
     ) -> impl IntoElement {
+        let reading_width = node_cx.style.reading_width();
         let Some(list_state) = list_state else {
             let blocks_len = self.blocks.len();
-            return div().children(self.blocks.iter().enumerate().map(move |(ix, node)| {
-                let is_last = ix + 1 == blocks_len;
-                let (is_first, prev) = flow_position(&self.blocks, ix);
-                node.render_block(
-                    NodeRenderOptions {
-                        ix,
-                        is_last,
-                        is_first,
-                        prev,
-                        ..Default::default()
-                    },
-                    node_cx,
-                    window,
-                    cx,
-                )
-            }));
+            return div()
+                .w_full()
+                .children(self.blocks.iter().enumerate().map(move |(ix, node)| {
+                    let is_last = ix + 1 == blocks_len;
+                    let (is_first, prev) = flow_position(&self.blocks, ix);
+                    let rendered = node.render_block(
+                        NodeRenderOptions {
+                            ix,
+                            is_last,
+                            is_first,
+                            prev,
+                            ..Default::default()
+                        },
+                        node_cx,
+                        window,
+                        cx,
+                    );
+                    constrain_reading_width(node, rendered, reading_width)
+                }));
         };
 
         let options = NodeRenderOptions {
@@ -281,24 +289,47 @@ impl ParsedDocument {
                 move |ix, window, cx| {
                     let is_last = ix + 1 == blocks.len();
                     let (is_first, prev) = flow_position(&blocks, ix);
-                    blocks[ix]
-                        .render_block(
-                            NodeRenderOptions {
-                                ix,
-                                is_last,
-                                is_first,
-                                prev,
-                                ..options
-                            },
-                            &node_cx,
-                            window,
-                            cx,
-                        )
-                        .into_any_element()
+                    let rendered = blocks[ix].render_block(
+                        NodeRenderOptions {
+                            ix,
+                            is_last,
+                            is_first,
+                            prev,
+                            ..options
+                        },
+                        &node_cx,
+                        window,
+                        cx,
+                    );
+                    constrain_reading_width(&blocks[ix], rendered, node_cx.style.reading_width())
                 }
             })
             .size_full(),
         )
+    }
+}
+
+fn constrain_reading_width(
+    node: &BlockNode,
+    element: AnyElement,
+    reading_width: Option<Pixels>,
+) -> AnyElement {
+    let Some(width) = reading_width else {
+        return element;
+    };
+    match node {
+        // Tables wrap themselves in `render_table` once their columns are
+        // measured, so short tables align to `reading_width` and wide tables
+        // break out symmetrically into the wider container.
+        BlockNode::Table(_) => element,
+        // Opt-in wide custom blocks (such as Mermaid diagrams) manage their
+        // own width between `reading_width` and the breakout container.
+        BlockNode::Custom { node, .. } if node.is_wide() => element,
+        _ => h_flex()
+            .w_full()
+            .justify_center()
+            .child(div().w_full().min_w_0().max_w(width).child(element))
+            .into_any_element(),
     }
 }
 

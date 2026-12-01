@@ -19,12 +19,14 @@ import {
   loginOk,
   isBackup,
   nextLogin,
+  parseResetIn,
   pickInPool,
   poolForFolder,
   poolLine,
   poolProviders,
   readPools,
   roomWait,
+  standInFor,
   validatePools,
 } from '../../src/pools.ts';
 
@@ -192,6 +194,26 @@ test('backAt and blockedUntil: when a login has room again', () => {
   assert.equal(backAt(acct('a', { five: 50, week: 3 }), NOW), undefined);
   assert.equal(blockedUntil(acct('a', { five: 0, resets: 30 }), NOW), NOW + 30 * 60_000);
   assert.equal(blockedUntil(acct('a'), NOW), NOW + UNKNOWN_WAIT_MS);
+  // Relative reset times in usage-limit error messages (e.g. Antigravity's
+  // "Your limit will reset in 2 days, 17 hours."), safely capped at 7 days.
+  assert.equal(parseResetIn('Your limit will reset in 2 days, 17 hours.'), (2 * 24 + 17) * 3600_000);
+  assert.equal(parseResetIn('Resets in 1h32m53s.'), (3600 + 32 * 60 + 53) * 1000);
+  assert.equal(parseResetIn('Your limit will reset in 5 minutes and 30 seconds.'), (5 * 60 + 30) * 1000);
+  assert.equal(parseResetIn('Your limit will reset in 999 days.'), 7 * 24 * 3600_000);
+  assert.equal(parseResetIn('Your limit will reset in 2 months.'), undefined);
+  assert.equal(parseResetIn('Your limit will reset in a few minutes or so.'), undefined);
+  assert.equal(
+    blockedUntil(acct('a'), NOW, 'antigravity-main is out of Gemini usage (Usage Limit Reached: Your limit will reset in 2 days, 17 hours).'),
+    NOW + (2 * 24 + 17) * 3600_000,
+  );
+  // Exhausted main window's exact reset beats message text; stale non-zero windows defer to message text.
+  assert.equal(blockedUntil(acct('a', { five: 0, resets: 30 }), NOW, 'Your limit will reset in 2 days, 17 hours.'), NOW + 30 * 60_000);
+  assert.equal(blockedUntil(acct('a', { five: 50, resets: 30 }), NOW, 'Your limit will reset in 2 days, 17 hours.'), NOW + (2 * 24 + 17) * 3600_000);
+  // standInFor works for signed-out Codex logins as well as Claude.
+  const codexOut = { ...acct('codex-main', { provider: 'codex', week: 80 }), signedOut: true };
+  const codexOk = acct('codex-2', { provider: 'codex', week: 40 });
+  const codexPool: Pool = { id: 'codex', title: 'Codex', accountIds: ['codex-main', 'codex-2'] };
+  assert.deepEqual(standInFor([codexPool], [codexOut, codexOk], 'codex-main', '/tmp'), { poolId: 'codex', accountId: 'codex-2' });
 });
 
 test('limitWhy and poolLine: the words in move notes and list_accounts', () => {

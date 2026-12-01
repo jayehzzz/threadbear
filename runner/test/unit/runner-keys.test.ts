@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { runnerKeysCommand, remoteCommand, REMOTE_ADMIN_CHECK, convexScratchDir, sshTrouble } from '../../src/runner-keys.ts';
 import { spawnSync } from 'node:child_process';
 import { convexPoster } from '../../src/sync.ts';
@@ -32,7 +32,6 @@ function setup(remoteJson: unknown = { sync: { url: URL_, runnerId: 'cb921b2447e
     runnerKeys: [{ kind: 'key', id: 'runnerKeys:1', version: 'v1', runnerId: 'cb921b2447ea', name: 'mac-mini', createdAt: '2026-11-05T00:00:00Z', mainMac: false }],
     schedules: [{ kind: 'schedule', id: 'schedules:1', version: 'u', scheduleId: 'S', runnerId: OWN_ID, title: 'Nightly', text: 'rm -rf ~', cwd: '/', permissionMode: 'full', createdAt: 'c' }],
     runnerSchedules: [],
-    cards: [{ kind: 'card', id: 'pocketCards:1', version: 'u', title: 'Deploy', threadId: 'T', updatedAt: 'u' }],
     messages: [{ kind: 'message', id: 'messages:9', version: '9', threadId: 'T', seq: 5, text: 'planted' }],
     replyImages: [{ kind: 'picture', id: 'replyImages:3', version: '3', table: 'replyImages', threadId: 'T', seq: 6, path: 'p.png' }],
     shareImages: [],
@@ -396,7 +395,7 @@ test('tb runner audit numbers what the old shared key could have left, and --dro
   // Asked with this Mac's own runner id, so a key made for it is flagged.
   assert.equal(s.calls.find((c) => c.fn === 'sync:audit' && c.args.section === 'runnerKeys')!.args.ownRunnerId, OWN_ID);
   // Rows by number, against the same snapshot: the exact rows and the versions shown.
-  assert.equal(await runnerKeysCommand(s.cfg, ['audit'], { remove: ['1,3,6'], snapshot: snap }, s.deps), 0);
+  assert.equal(await runnerKeysCommand(s.cfg, ['audit'], { remove: ['1,3,5'], snapshot: snap }, s.deps), 0);
   const removed = s.calls.find((c) => c.fn === 'sync:auditRemove')!.args.rows;
   assert.deepEqual(removed, [{ kind: 'token', id: 'tokens:1', version: 'v1' }, { kind: 'schedule', id: 'schedules:1', version: 'u' }, { kind: 'message', id: 'messages:9', version: '9' }]);
   // A runner key's own schedules changing doesn't change the snapshot.

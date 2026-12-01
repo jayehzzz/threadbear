@@ -11,40 +11,47 @@
 //   a thread wherever it is.
 import type { StartRequest } from './cross-runner.ts';
 import type { SecretAnswer, SecretRequest } from './runner/approvals.ts';
-import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
-import net from 'node:net';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import { RUNNER_VERSION, paths } from './config.ts';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
 import type { Logger } from './log.ts';
 import { RunnerClient, RpcClientError } from './client.ts';
 import { openCardEvents } from './open-cards.ts';
-import { ErrorCode, RpcError } from './protocol.ts';
+import { ErrorCode, RpcError, isPermissionMode } from './protocol.ts';
 import type { PermissionMode, PersistedEvent, ThreadSummary } from './protocol.ts';
 import type { Notification, Runner } from './runner.ts';
 import { DRAIN_MAX_OLD_MS } from './runner.ts';
-import { CEILING_REFUSED, ceilingMode } from './runner/ceiling.ts';
+import { CEILING_REFUSED, ceilingMode, lowerMode } from './runner/ceiling.ts';
 import type { UsageReading } from './usage.ts';
 import type { AgentApprovalRequest, ProjectControl, RemoteControl, ScheduleControl, ThreadControl } from './threadbear-mcp.ts';
 import type { RemoteThreads } from './thread-index.ts';
 import type { ToolApprovalAnswer } from './adapters/types.ts';
 import type { Scheduler } from './schedules.ts';
+import { copyVideoInto, placeVideoPaths } from './media.ts';
 import type { CommandHost } from './sync.ts';
 import type { DrainProjectOp, MembershipChange, Projects } from './projects.ts';
-import { processInfo } from './proc.ts';
+import { processInfo, type Entry } from './proc.ts';
 import { IS_WINDOWS } from './platform.ts';
 
 // `auth: 'challenge'`: this runner answers the RPC's auth challenge
-// (docs/protocol/connection.md, "Auth"). A drain file without it is from an older
-// runner, which only knows the bearer header.
+// Older primary runners read this marker to choose the challenge.
 export type DrainInfo = { pid: number; port: number; version: string; release?: string; since: string; threads: string[]; auth?: 'challenge' };
 export type Bucket = 'inbox' | 'snoozed' | 'archived';
 export const ALL_BUCKETS: Bucket[] = ['inbox', 'snoozed', 'archived'];
 
 export function drainFile(home: string, pid: number): string {
   return path.join(paths.run(home), `drain-${pid}.json`);
+}
+
+// Separate from bearer authentication, binding process and authority snapshots.
+export function processRegistryProof(key: string, nonce: string, entries: Entry[], authority: Record<string, PermissionMode> = {}): string {
+  return crypto.createHmac('sha256', key).update('threadbear-process-registry-v1\n').update(nonce).update('\n').update(JSON.stringify(entries)).update('\n').update(JSON.stringify(authority)).digest('hex');
+}
+
+export function validProcessRegistryProof(key: string, nonce: string, entries: Entry[], proof: unknown, authority: Record<string, PermissionMode> = {}): boolean {
+  return typeof proof === 'string' && /^[0-9a-f]{64}$/.test(proof) && crypto.timingSafeEqual(Buffer.from(proof, 'hex'), Buffer.from(processRegistryProof(key, nonce, entries, authority), 'hex'));
 }
 
 // The process-group list a draining runner keeps (ProcessRegistry.moveTo).
@@ -219,7 +226,7 @@ export type PeerClient = Pick<RunnerClient, 'call' | 'onNotification' | 'waitClo
 
 type ProjectWaitReport = { thread: ThreadSummary; turnId: string; timer: ReturnType<typeof setTimeout> };
 // abandoned: a startup attempt that failed, whose word counts for nothing.
-type Peer = { info: DrainInfo; client: PeerClient; threads: Map<string, ThreadSummary>; projectWaits: Map<string, ProjectWaitReport>; gone: boolean; abandoned?: boolean };
+type Peer = { info: DrainInfo; client: PeerClient; threads: Map<string, ThreadSummary>; projectWaits: Map<string, ProjectWaitReport>; gone: boolean; abandoned?: boolean; processes?: Entry[]; authority?: Record<string, PermissionMode>; registryUnavailable?: boolean; registryRefresh?: Promise<void>; registryAt?: number; registryVerifiedAt?: number };
 
 export type PeersDeps = {
   home: string;
@@ -230,13 +237,14 @@ export type PeersDeps = {
   runner: Pick<Runner, 'adopt' | 'publish' | 'waitedOnDeleted'>;
   // Usage readings from the draining runners' turns (drain.usage).
   usage?: (accountId: string, reading: UsageReading) => void;
+  registryKey?: string;
   projectWaitReport?: (thread: ThreadSummary, turnId: string) => void;
   // Whenever what status() says changes (runner.updates, main.ts).
   onChange?: () => void;
   // Stops the process groups a dead draining runner left.
   sweep: (pid: number) => Promise<void>;
   // Tests replace these.
-  connect?: (port: number, token: string, legacyHeader: boolean, pid: number) => Promise<PeerClient>;
+  connect?: (port: number, token: string) => Promise<PeerClient>;
   alive?: (pid: number) => boolean;
   now?: () => number;
   // How long a draining runner that has closed its connection gets to
@@ -250,6 +258,11 @@ export type PeersDeps = {
   identified?: (pid: number) => boolean;
   // How long one startup attempt may take (ATTEMPT_MS).
   attemptMs?: number;
+  // Tests replace process.kill and its wait bounds (takeIn).
+  kill?: (pid: number, signal: NodeJS.Signals) => void;
+  killWaitMs?: number;
+  sigkillWaitMs?: number;
+  retryWaitMs?: number;
 };
 
 // The primary's side: one connection per draining runner.
@@ -283,9 +296,11 @@ const PROJECT_WAIT_REPORT_MS = 5_000;
 export class Peers {
   private deps: PeersDeps;
   private peers = new Map<number, Peer>();
+  private registryTimer?: NodeJS.Timeout;
   // Threads of a draining runner that went, between it going and them being
   // taken in here (lost): not on any runner for those few seconds.
   private arriving = new Set<string>();
+  private retryTimers = new Set<ReturnType<typeof setTimeout>>();
   private closing = false;
   private settlingProjectWaits = true;
   // From connectAll until startAdopting: adoptions waiting for Runner.start,
@@ -295,6 +310,10 @@ export class Peers {
 
   constructor(deps: PeersDeps) {
     this.deps = deps;
+  }
+
+  private registryNow(): number {
+    return this.deps.now?.() ?? performance.now();
   }
 
   private alive(pid: number): boolean {
@@ -398,18 +417,13 @@ export class Peers {
   }
 
   private async connect(info: DrainInfo, hardUntil: number): Promise<{ peer: Peer } | Failure> {
-    const connect = this.deps.connect ?? ((port: number, token: string, legacy: boolean, pid: number) => connectDrain(port, token, legacy, pid));
+    const connect = this.deps.connect ?? connectDrain;
     // Long enough for the auth wait, short enough that a stuck call leaves
     // time to try again.
     const attemptUntil = Math.min(Date.now() + (this.deps.attemptMs ?? ATTEMPT_MS), hardUntil);
     const left = () => Math.max(1, attemptUntil - Date.now());
     let client: PeerClient;
-    // The one place a new client may still send the token (docs/
-    // protocol/connection.md, "Before the challenge"): a draining runner from before
-    // the challenge can't answer one, and it's the drain file, in this
-    // runner's own data dir, that says so, never the server. Remove with
-    // the old auth paths.
-    const connecting = connect(info.port, this.deps.token, info.auth !== 'challenge', info.pid);
+    const connecting = connect(info.port, this.deps.token);
     try {
       client = await withTimeout(connecting, left());
     } catch (e) {
@@ -439,7 +453,14 @@ export class Peers {
       client.close();
       return { msg: 'could not take over from a draining runner', extra: { pid: info.pid, error: String(e) } };
     }
+    await this.refreshProcessEntries(peer);
     this.peers.set(info.pid, peer);
+    if (!this.registryTimer && this.deps.registryKey) {
+      this.registryTimer = setInterval(() => {
+        for (const p of this.peers.values()) if (!p.gone && !p.abandoned) void this.refreshProcessEntries(p).catch(() => undefined);
+      }, 1000);
+      this.registryTimer.unref();
+    }
     this.deps.onChange?.();
     this.deps.log.info('connected to a draining runner', { pid: info.pid, version: peer.info.version, threads: [...peer.threads.keys()] });
     void client.waitClosed().then(() => this.lost(peer));
@@ -558,22 +579,79 @@ export class Peers {
     await this.takeIn(peer, left);
   }
 
+  private async waitGone(pid: number, ms: number): Promise<boolean> {
+    const until = Date.now() + ms;
+    while (this.alive(pid) && Date.now() < until) {
+      if (this.closing) return false;
+      await new Promise((r) => setTimeout(r, Math.min(200, Math.max(10, until - Date.now()))));
+    }
+    return !this.alive(pid);
+  }
+
   private async takeIn(peer: Peer, left: string[]): Promise<void> {
     // A runner that closed its socket is on its way out; give it a moment
     // to finish exiting before stopping what it left.
-    const until = Date.now() + (this.deps.goneWaitMs ?? 10_000);
-    while (this.alive(peer.info.pid) && Date.now() < until) await new Promise((r) => setTimeout(r, 200));
+    await this.waitGone(peer.info.pid, this.deps.goneWaitMs ?? 10_000);
     // This runner is handing over itself now: the next one takes the draining
     // runner on, and stopping it here would stop work that one has.
     if (this.closing) return;
+    const sendSignal = this.deps.kill ?? ((pid: number, sig: NodeJS.Signals) => process.kill(pid, sig));
     if (this.alive(peer.info.pid)) {
       this.deps.log.error('a draining runner stopped answering; stopping it', { pid: peer.info.pid });
       try {
-        process.kill(peer.info.pid, 'SIGTERM');
+        sendSignal(peer.info.pid, 'SIGTERM');
       } catch {
         // gone
       }
+      await this.waitGone(peer.info.pid, this.deps.killWaitMs ?? 5_000);
+      if (this.closing) return;
     }
+    if (this.alive(peer.info.pid)) {
+      this.deps.log.error('a draining runner did not exit on SIGTERM; killing it', { pid: peer.info.pid });
+      try {
+        sendSignal(peer.info.pid, 'SIGKILL');
+      } catch {
+        // gone
+      }
+      await this.waitGone(peer.info.pid, this.deps.sigkillWaitMs ?? 10_000);
+      if (this.closing) return;
+    }
+    if (this.alive(peer.info.pid)) {
+      // Never remove its drain file or adopt its threads while the process
+      // still lives: a zombie draining runner could overwrite thread.json later.
+      // Keep retrying until it actually exits so threads aren't stranded.
+      this.deps.log.error('a draining runner could not be stopped; waiting for it to exit before taking its threads', { pid: peer.info.pid, threads: left });
+      this.scheduleTakeInRetry(peer, left);
+      return;
+    }
+    await this.finishTakeIn(peer, left);
+  }
+
+  private scheduleTakeInRetry(peer: Peer, left: string[]): void {
+    if (this.closing) return;
+    const ms = this.deps.retryWaitMs ?? 5_000;
+    const timer = setTimeout(() => {
+      this.retryTimers.delete(timer);
+      if (this.closing) return;
+      if (!this.alive(peer.info.pid)) {
+        void this.finishTakeIn(peer, left);
+        return;
+      }
+      const sendSignal = this.deps.kill ?? ((pid: number, sig: NodeJS.Signals) => process.kill(pid, sig));
+      try {
+        sendSignal(peer.info.pid, 'SIGKILL');
+      } catch {
+        // gone
+      }
+      if (!this.alive(peer.info.pid)) void this.finishTakeIn(peer, left);
+      else this.scheduleTakeInRetry(peer, left);
+    }, ms);
+    timer.unref?.();
+    this.retryTimers.add(timer);
+  }
+
+  private async finishTakeIn(peer: Peer, left: string[]): Promise<void> {
+    if (this.closing) return;
     this.deps.log.warn('a draining runner went away with threads on it; taking them as after a crash', { pid: peer.info.pid, threads: left });
     await this.cleanUp(peer.info.pid);
     // One that can't be taken in stays arriving, so its row isn't taken for stale.
@@ -605,6 +683,65 @@ export class Peers {
   private ownerOf(threadId: string): Peer | undefined {
     for (const p of this.peers.values()) if (p.threads.has(threadId)) return p;
     return undefined;
+  }
+
+  private async refreshProcessEntries(peer: Peer): Promise<void> {
+    if (!this.deps.registryKey || peer.registryUnavailable) return;
+    if (peer.registryRefresh) return peer.registryRefresh;
+    const refresh = async () => {
+      const nonce = crypto.randomBytes(32).toString('hex');
+      try {
+        const answer = await withTimeout(peer.client.call<{ entries: Entry[]; proof: string; authority?: Record<string, PermissionMode> }>('drain.processes', { nonce }), ATTEMPT_MS);
+        if (!Array.isArray(answer.entries) || !validProcessRegistryProof(this.deps.registryKey!, nonce, answer.entries, answer.proof, answer.authority ?? {})) throw new Error('Unproved draining process registry');
+        if (!peer.gone && !peer.abandoned) {
+          peer.processes = answer.entries.filter((e) => peer.threads.has(e.threadId ?? ''));
+          peer.authority = answer.authority ?? {};
+          peer.registryVerifiedAt = this.registryNow();
+        }
+      } catch (e) {
+        if ((e instanceof RpcClientError || e instanceof RpcError) && e.code === ErrorCode.methodNotFound) peer.registryUnavailable = true;
+        else this.deps.log.warn('could not authenticate draining process entries', { pid: peer.info.pid, error: String(e) });
+      } finally {
+        peer.registryAt = this.registryNow();
+      }
+    };
+    peer.registryRefresh = refresh().finally(() => { peer.registryRefresh = undefined; });
+    return peer.registryRefresh;
+  }
+
+  private registryLookupAt = -Infinity;
+
+  async processEntries(fresh = false): Promise<Entry[]> {
+    // An ancestry walk can miss many ordinary PIDs. At most one bounded
+    // refresh per second may wait on that path, shared by all connections.
+    if (fresh && this.registryNow() - this.registryLookupAt >= 1000) {
+      this.registryLookupAt = this.registryNow();
+      await withTimeout(Promise.all([...this.peers.values()].filter((p) => !p.gone && !p.abandoned).map((p) => this.refreshProcessEntries(p))), 300).catch(() => undefined);
+    }
+    const entries: Entry[] = [];
+    for (const peer of this.peers.values()) {
+      if (peer.gone || peer.abandoned) continue;
+      // Refresh off the caller's lookup path. Entries remain independently
+      // signed and every PID/start or kernel Job membership is checked live.
+      if (this.registryNow() - (peer.registryAt ?? 0) >= 1000) void this.refreshProcessEntries(peer).catch(() => undefined);
+      // Entries count only within the same 5 s lease as authorityMode.
+      if (peer.registryVerifiedAt !== undefined && this.registryNow() - peer.registryVerifiedAt <= 5000) entries.push(...peer.processes ?? []);
+    }
+    return entries;
+  }
+
+  legacyThread(threadId: string): boolean {
+    return this.ownerOf(threadId)?.registryUnavailable === true;
+  }
+
+  authorityMode(threadId: string): PermissionMode {
+    const peer = this.ownerOf(threadId);
+    const mode = peer?.registryVerifiedAt !== undefined && this.registryNow() - peer.registryVerifiedAt <= 5000 ? peer.authority?.[threadId] : undefined;
+    const raw = peer?.threads.get(threadId)?.permissionMode;
+    const claimed = isPermissionMode(raw) ? raw : 'ask';
+    // An old drain can display a transcript, but its bearer-only metadata
+    // cannot grant Full authority. A fresh signed snapshot restores it.
+    return mode === 'full' || mode === 'auto' || mode === 'ask' || mode === 'plan' ? lowerMode(mode, claimed) : lowerMode('ask', claimed);
   }
 
   owns(threadId: string): boolean {
@@ -755,6 +892,8 @@ export class Peers {
   close(): void {
     this.finishProjectWaits();
     this.closing = true;
+    for (const timer of this.retryTimers) clearTimeout(timer);
+    this.retryTimers.clear();
     this.deferring = undefined;
     this.cameAcross.clear();
     for (const p of this.peers.values()) p.client.close();
@@ -762,59 +901,14 @@ export class Peers {
   }
 }
 
-// A draining runner's own server: by the challenge, bound to its kind of
-// server so nothing on the main port can pass a challenge on to it; or,
-// for one from before the challenge, with the bearer header, but only over
-// a socket whose other end is that runner's (socketOwnedBy). Its port can
-// be taken by someone else while its pid lives on: shutdown closes the
-// server before the drain file goes.
-export async function connectDrain(port: number, token: string, legacyHeader: boolean, pid: number, owned: Parameters<typeof socketOwnedBy>[2] = {}): Promise<RunnerClient> {
-  const url = `ws://127.0.0.1:${port}/rpc`;
-  if (!legacyHeader) return RunnerClient.connect(url, token, { server: 'drain' });
-  return RunnerClient.connect(url, token, { legacyHeader: true, socket: await socketOwnedBy(port, pid, owned) });
+// Authenticate as a drain peer, with proof bound to the server kind and port.
+export function connectDrain(port: number, token: string): Promise<RunnerClient> {
+  return RunnerClient.connect(`ws://127.0.0.1:${port}/rpc`, token, { server: 'drain' });
 }
 
-const execFileP = promisify(execFile);
-
-// Where lsof is: /usr/sbin on a Mac, /usr/bin on Linux. A fixed path, not a search
-// of PATH, as what it says decides who gets the bearer token. With /usr/sbin alone
-// every check failed on Linux, and with it the tests a release has to pass, which
-// held the cloud runner on an old release for hours (5 Nov).
+// Use the system lsof for local RPC peer attribution.
 export function lsofPath(exists: (file: string) => boolean = fs.existsSync): string {
   return ['/usr/sbin/lsof', '/usr/bin/lsof'].find(exists) ?? '/usr/sbin/lsof';
-}
-
-// A connected socket to 127.0.0.1:<port> whose other end is an open file of
-// `pid`, a process of this user, as lsof sees it; otherwise it throws and
-// nothing has been sent. The check is on this very connection (its own
-// local port), so whoever has the port can't change between the check and
-// what goes over it. Tests pass lsof and ps stand-ins.
-export async function socketOwnedBy(
-  port: number,
-  pid: number,
-  opts: { attempts?: number; lsof?: (args: string[]) => Promise<string>; uidOf?: (pid: number) => Promise<number | undefined> } = {},
-): Promise<net.Socket> {
-  const lsof = opts.lsof ?? (async (args) => (await execFileP(lsofPath(), args, { encoding: 'utf8' })).stdout);
-  const uidOf = opts.uidOf ?? (async (p) => {
-    const out = (await execFileP('/bin/ps', ['-o', 'uid=', '-p', String(p)], { encoding: 'utf8' }).catch(() => ({ stdout: '' }))).stdout.trim();
-    return /^\d+$/.test(out) ? Number(out) : undefined;
-  });
-  if ((await uidOf(pid)) !== process.getuid?.()) throw new Error(`process ${pid} isn't this user's`);
-  const socket = net.connect({ host: '127.0.0.1', port });
-  await new Promise<void>((resolve, reject) => {
-    socket.once('connect', () => resolve());
-    socket.once('error', reject);
-  });
-  const want = `n127.0.0.1:${port}->127.0.0.1:${socket.localPort}`;
-  // The runner may not have accepted the connection yet; it does within
-  // a moment.
-  for (let i = 0; i < (opts.attempts ?? 10); i++) {
-    const out = await lsof(['-nP', '-a', '-p', String(pid), `-iTCP@127.0.0.1:${port}`, '-F', 'n']).catch(() => '');
-    if (out.split('\n').includes(want)) return socket;
-    await new Promise((r) => setTimeout(r, 100));
-  }
-  socket.destroy();
-  throw new Error(`the listener on port ${port} isn't process ${pid}`);
 }
 
 // ------------------------------------------------------------ PrimaryLink
@@ -840,7 +934,7 @@ export class PrimaryLink {
       // big first call can't be cut off. Refuse the link if hello fails:
       // its mutation capability must be acknowledged before forwarding.
       const c = RunnerClient.connect(this.url, this.token).then(async (cl) => {
-        try { await cl.call('hello', { client: 'threadbear-drain', version: RUNNER_VERSION, pid: process.pid, threadMutationGuard: 1 }); }
+        try { await cl.call('hello', { client: 'threadbear-drain', version: RUNNER_VERSION, pid: process.pid, threadMutationGuard: 1, scheduleMutationGuard: 1 }); }
         catch (e) { cl.close(); throw e; }
         return cl;
       });
@@ -1136,7 +1230,21 @@ export function phoneCommands(runner: Runner, remote?: Pick<Peers, 'owns' | 'cal
     });
   };
   return {
-    send: (id, text, images, o) => at(id, 'threads.send', { text, ...(images.length ? { images } : {}), origin: o.origin, ...(o.answers ? { answers: o.answers } : {}) }, () => runner.send(id, text, images, o)) as { turnId: string },
+    send: (id, text, images, o) => {
+      if (runner.has(id) || !remote?.owns(id)) return runner.send(id, text, images, o);
+      // Draining peer on this same Mac: copy any phone videos into the shared
+      // thread media folder and inline their paths before forwarding threads.send,
+      // so even an older draining runner handles them with no extra RPC surface.
+      let body = text;
+      let fallbackOpts = o;
+      if (o.videos?.length) {
+        const mediaDir = path.join(paths.threads(runner.cfg.home), id, 'media');
+        const saved = o.videos.map((v) => copyVideoInto(mediaDir, v.path, v.name));
+        body = placeVideoPaths(text, saved);
+        fallbackOpts = { ...o, videos: undefined };
+      }
+      return at(id, 'threads.send', { text: body, ...(images.length ? { images } : {}), origin: o.origin, ...(o.answers ? { answers: o.answers } : {}), ...(o.askViews ? { askViews: o.askViews } : {}) }, () => runner.send(id, body, images, fallbackOpts)) as { turnId: string };
+    },
     confirmRequestStart: (id, approvalId, claim, release) =>
       at(id, 'drain.confirmRequestStart', { approvalId, claim, release }, () => runner.confirmRequestStart(id, approvalId, claim, release)),
     respondApproval: (p) => at(p.threadId, 'approvals.respond', { ...p }, () => runner.respondApproval(p)),
@@ -1152,7 +1260,6 @@ export function phoneCommands(runner: Runner, remote?: Pick<Peers, 'owns' | 'cal
     create: (p) => runner.createAfterModelProbe(p),
     share: (id, p) => at(id, 'threads.share', { ...p }, () => runner.share(id, p)),
     interrupt: (id, opts) => at(id, 'threads.interrupt', opts?.byMike === false ? { byAgent: true } : {}, () => runner.interrupt(id, { byMike: opts?.byMike !== false })),
-    quickAsk: (p) => runner.quickAsk(p),
     pressButton: (id, buttonId) => at(id, 'buttons.press', { buttonId }, () => runner.pressButton(id, buttonId)),
     listReviews: (id) => at(id, 'reviews.list', {}, () => runner.listReviews(id)),
     getReview: (id, reviewId) => at(id, 'reviews.get', { reviewId }, () => runner.getReview(id, reviewId)),
@@ -1185,9 +1292,9 @@ export function scheduleRouter(local: Scheduler, link: () => PrimaryLink | undef
       const l = link();
       return l ? (await l.call('schedules.update', { ...p })).schedule : local.update(p);
     },
-    delete: async (scheduleId) => {
+    delete: async (scheduleId, expectedAuthority) => {
       const l = link();
-      return l ? l.call('schedules.delete', { scheduleId }) : local.delete(scheduleId);
+      return l ? l.call('schedules.delete', { scheduleId, expectedAuthority }) : local.delete(scheduleId, expectedAuthority);
     },
   };
 }

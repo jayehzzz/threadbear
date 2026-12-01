@@ -14,7 +14,7 @@ export class RpcClientError extends Error {
 }
 
 // How long the runner has to send its challenge and prove itself.
-const AUTH_TIMEOUT_MS = 5000;
+export const AUTH_TIMEOUT_MS = 5000;
 // auth.prove's id, apart from call()'s numbers.
 const AUTH_ID = 'auth';
 
@@ -60,21 +60,30 @@ export class RunnerClient {
       ...(socket ? { createConnection: () => socket } : {}),
     });
     this.opened = new Promise((resolve, reject) => {
-      this.ws.once('error', reject);
-      this.ws.once('close', (code) => reject(new Error(code === 4401 ? "the runner didn't accept the token" : `connection closed (${code})`)));
       if (!token || legacy) {
+        this.ws.once('error', reject);
+        this.ws.once('close', (code) => reject(new Error(code === 4401 ? "the runner didn't accept the token" : `connection closed (${code})`)));
         this.ws.once('open', () => resolve());
         return;
       }
-      const fail = (e: Error) => {
+      let settled = false;
+      const finish = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
         this.proving = undefined;
         timer.clear();
-        reject(e);
-        this.ws.close();
+        fn();
       };
+      const fail = (e: Error) =>
+        finish(() => {
+          reject(e);
+          this.ws.close();
+        });
       // Counts only time this process was awake: a starved tb (or test)
       // would otherwise give up with the proof already in the socket.
-      const timer = awakeTimeout(opts.authTimeoutMs ?? AUTH_TIMEOUT_MS, () => fail(new RunnerNotProvedError("The runner didn't prove itself in time.")));
+      const timer = awakeTimeout(opts.authTimeoutMs ?? AUTH_TIMEOUT_MS, () => fail(new RunnerNotProvedError("The runner didn't prove itself in time.", { timedOut: true })));
+      this.ws.once('error', (e) => finish(() => reject(e)));
+      this.ws.once('close', (code) => finish(() => reject(new Error(code === 4401 ? "the runner didn't accept the token" : `connection closed (${code})`))));
       let check: ((result: unknown) => boolean) | undefined;
       this.proving = (msg) => {
         if (!check) {
@@ -91,9 +100,7 @@ export class RunnerClient {
         if (msg?.id !== AUTH_ID) return fail(new RunnerNotProvedError('The runner sent something else before proving itself.'));
         if (msg.error) return fail(new RpcClientError(msg.error.code, msg.error.message));
         if (!check(msg.result)) return fail(new RunnerNotProvedError("The runner's proof was wrong, so it isn't the runner."));
-        this.proving = undefined;
-        timer.clear();
-        resolve();
+        finish(() => resolve());
       };
     });
     // Nobody may be awaiting it (a client closed early).

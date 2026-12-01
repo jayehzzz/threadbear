@@ -69,10 +69,14 @@ pub(crate) fn start() {
                     .map_or("(no build info)", |b| b.short.as_str())
             ),
         ),
-        Err(e) => eprintln!(
-            "threadbear: couldn't open the app log at {}: {e}",
-            path.display()
-        ),
+        Err(e) => {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "threadbear: couldn't open the app log at {}: {e}",
+                path.display()
+            );
+        }
     }
     // With no console, Rust's own panic message would go nowhere, so it goes
     // in the log too, before whatever hook was there (crash_reporting.rs).

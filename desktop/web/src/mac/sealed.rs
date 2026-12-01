@@ -85,7 +85,11 @@ fn set_pref(context: &mut RequestContext, name: &str, value: Option<Value>) -> b
     {
         // The page's policy and the request handler still stand; this is the
         // third layer, so it's said and not fatal for a page with no scripts.
-        eprintln!("threadbear-web: couldn't set {name} on the sealed context: {error}");
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "threadbear-web: couldn't set {name} on the sealed context: {error}"
+        );
         return false;
     }
     true

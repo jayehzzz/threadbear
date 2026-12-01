@@ -1,0 +1,14 @@
+{
+  "release": "2026-11-29",
+  "highlights": [],
+  "added": [],
+  "changed": [
+    "Auto mode no longer asks for approval for ordinary work inside your thread's folder.",
+    "Switching a thread to Full Access takes effect straight away in OpenCode and Antigravity.",
+    "Automatic updates check the files they run against verified releases and restore edited launcher files.",
+    "Handovers between runners stay quiet instead of repeating wait notices."
+  ],
+  "fixed": [
+    "Security: local Git repositories can no longer run their own programs during fetches, merges, or deployments."
+  ]
+}

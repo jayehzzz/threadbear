@@ -131,11 +131,9 @@ gone from your fork, not just quiet.
 | Feature | Lives in | Switch | Taking it out |
 |---|---|---|---|
 | Secret scrubbing | `runner/src/scrub.ts`, `redaction.ts`, `secret-values.ts`, `withhold.ts`, `convex/redaction.ts`; on-device check `secret-check.ts`, `secret-check/`; `runner/scripts/scrub-stored.mjs` | `secretCheck.enabled` in `runner.json` for the check, off by default; none for the scrubbing | Keep the scrubbing if you keep the mirror: it's the only thing between a thread's words and your deployment. The check can go alone: `main.ts`, `formatSecrets` in `tb-dev.ts`. |
-| Phone, browser and Convex mirror | `runner/src/sync.ts`, `devices.ts`; `convex/`, `web/`, `ios/`, `relay/`; app `DevicesModel.swift`, `Views/DevicesSettings.swift` | `THREADBEAR_SYNC=off`, or no `sync` in runner.json | Woven in: Pocket, sharing, Quick Ask, remote runners, push and Convex schedules all ride on it. Leave it in and switch it off. |
+| Phone, browser and Convex mirror | `runner/src/sync.ts`, `devices.ts`; `convex/`, `web/`, `ios/`, `relay/`; app `DevicesModel.swift`, `Views/DevicesSettings.swift` | `THREADBEAR_SYNC=off`, or no `sync` in runner.json | Woven in: sharing, remote runners, push and Convex schedules all ride on it. Leave it in and switch it off. |
 | Virtual runners (a box per thread on a provider, docs/virtual-runners.md) | `convex/boxes.ts`, `boxService.ts`, `boxHooks.ts`, `boxMachine.ts`, `boxStates.ts`, `boxProviders/` (Fly); the `runnerServices`, `boxes` and `cloudTokens` tables, `runners.box` and the `save` command kind in `convex/schema.ts`; the three box crons in `convex/crons.ts`; the hooks in `convex/machines.ts` (`queued`), `sync.ts` (`upsertThreads`, `removeThreads`, `otherRunners`), `phone.ts` (`mainRunner`, `knownRunner`), `relay.ts` (`queueCommand`), `moves.ts` (`startMove`) and `lib.ts`; `boxReachable` in `runner/src/thread-index.ts`; the runner's box mode, which runs only in a box (`THREADBEAR_BOX_BOOT` set): `runner/src/box-mode.ts`, `box-save.ts`, the `box` checks in `main.ts`, `Runner.boxThread` (`runner/new-threads.ts`), `quiesceForSave` and `setUpRestored` in `runner/moves.ts`, `box-procs.ts`, `spawn-gate.ts`, `patch-child.ts` and `isolatePatchCode` in `patches.ts` (box mode only), and the `box` option and `save` command in `runner/src/sync.ts`; the box image (`runner/box/Dockerfile`, `entrypoint.sh`, `smoke.sh`, `runner/.dockerignore`) and its workflow (`.github/workflows/box-image.yml`); the spike in `runner/box/spike/` | Nothing runs until a deployment has a `runnerServices` row: the crons find none and call no provider | Its settings are environment variables on your own deployment, none of them Mike's: `BOX_SEAL_KEY` (32 random bytes, seals cloud tokens and thread keys), `FLY_API_TOKEN`, `FLY_APP` and `FLY_ORG` (default `personal`). To turn it off, archive the threads on it, delete the `runnerServices` rows, then unset those. To take it out, delete the files and tables named, the crons and the hooks (each is a few lines that say what they're for), and the box rows in `runnerAccess.ts` (`ACCESS`, `BOX_CALLS`, box keys in `callerFrom`). |
 | Runners panel | app `Views/RunnersPanel.swift`; Core `RunnersText.swift`, `RunnerStats.swift`; the extra `runners.list` fields in `runner/src/schedules.ts`; the figures through `runners.stats` (`runnerStats()` in `runner/src/sync.ts`, `sync:watchRunnersFromMac` and `sync:runnerStatsList` in `convex/sync.ts`) | Shows only with more than one runner | Self-contained: delete the app files and the panel's lines in `WindowDock.swift`, `ActivityBar.swift` and `Automation.swift`; `runners.stats` and its two backend functions can stay. |
-| Pocket (cards on the phone) | `runner/src/pocket-icons.ts`; the `pocket` tool in `threadbear-mcp.ts`; the librarian's Pocket part; `pocketCards` in `runner/src/sync.ts`, `convex/sync.ts`, `convex/phone.ts`, `convex/schema.ts`; `ios/Threadbear/PocketView.swift`, ThreadbearKit `Pocket.swift`, `PocketIcon.swift`; the inbox button | Off with sync | Self-contained. Section 3 walks through it. |
-| Quick Ask (Ask on the phone) | `ios/Threadbear/QuickAsk/`, `ios/Threadbear/QuickAskCore/` (ThreadbearKit's `QuickAskCore` target); `quickAsk` in `convex/phone.ts`, `runner/src/sync.ts` and `runner.ts` | The Ask shortcut and Settings › Ask always show, in plain words with a link to `docs/ask-server.md`; nothing is sent until a server is set on the phone | Self-contained on the phone. The server isn't in this repo (`docs/ask-server.md`). |
 | Sharing (public links) | `convex/share.ts`, the `/s/` route in `convex/http.ts`, `runner/src/share-images.ts`, `web/src/share.tsx`, app `Views/ShareButton.swift`; `threads.share` in `rpc.ts` | Off with sync | Medium. Keep `web/`: it's also the signed-in browser view. |
 | Reply buttons | `runner/src/runner/buttons.ts`; `add_button` (`buttonTools`) in `threadbear-mcp.ts`; `buttons.*` in `rpc.ts`; the `button.updated` event; app `ThreadbearCore/Protocol/ReplyButton.swift` and the pills in `MarkdownRenderer.swift`; the phone's `ReplyButtons.swift` and `ReplyButtonPill.swift`; the website's `reply-button.tsx`; the `press` command and message `buttons` in `convex/` | Always on | Self-contained: delete `buttons.ts` and `buttonTools`; the apps draw an unknown `button:` link as plain text. Leave the Convex field if rows have it. |
 | Remote runners (a second Mac) | app `RemoteRunners.swift`, `RemoteFiles.swift`; `runner/src/relay.ts`, `thread-index.ts`, `convex/relay.ts`; `remoteThreads` in `sync.ts`; the GPUI app's `desktop/core/src/remote.rs` | Needs sync on both Macs; the first Mac's runner opens the other's threads through Convex (`runner/src/relay.ts`, `convex/relay.ts`) | Medium. Not the same as `handover.ts` (one Mac, release to release), which stays. |
@@ -170,6 +168,7 @@ gone from your fork, not just quiet.
 | Moving a thread to another machine (Move to) | `runner/src/moves.ts` (the steps on each runner), `move-pack.ts` and `move-git.ts` (the bundle and the git work), `sealBytes` in `secrets.ts`; `convex/moves.ts` and the `threadMoves` table; the Mac app's `ThreadMoveMenu` in `Views/SidebarView.swift`, `Views/MoveSheet.swift`, `AppModel+Moves.swift`; the GPUI app's `move_sheet.rs`; `runners` and `move` in `RemoteControl` (`threadbear-mcp.ts`), `moveToRunner` in `cli.ts` | Inert without the Convex backend and a second runner | Delete `moves.ts`, `move-pack.ts`, `move-git.ts` and their lines in `main.ts` and `sync.ts`, the Move to menu and sheet in both apps, and the `runner` argument of `move_thread` (keep taking it: resumed sessions still send it). `convex/moves.ts` can stay: nothing starts a move without the runner. |
 | Providers: what each is called and can do | `runner/src/providers.ts` (`PROVIDER_INFO`), sent to the apps in `hello.providers` | Always on | Don't remove it: the runner's checks read it. Adding a provider starts with a row here. |
 | Review by another lab | `runner/src/runner/lab-review.ts`; `waitOnReview` and `deliverReview` in `runner/src/runner/hibernation.ts`; the call in `completeTurn` (`runner.ts`) | `labReview` in `runner.json` (Settings > General > Code review), on by default | Self-contained: delete the file, those three hooks, and `labReview` from `config.ts`, `settings.ts` and the app's `RunnerSettings.swift` and `SettingsView.swift` |
+| Quiet inbox for your threads | `quietArchive` and `noteRevive` in `runner/src/runner/inbox-guess.ts`; `quietlyArchived` on the record (`store.ts`, cleared in `parkRecord`) and summary (`runner.ts`, `protocol.ts`); `shouldHaveShown` unarchive verdict (`runner.ts`, `rpc.ts`, `tb unarchive --wrong-hide`); `desktop/gpui/src/quiet_inbox.rs`, `MenuAction::ShouldHaveShown` (`sidebar.rs`) and Settings > General > Quiet inbox (`settings_window.rs`) | `quietInbox` in `runner.json` (Settings > General > Quiet inbox), off by default | Self-contained: drop `quietArchive`, `noteRevive`, `quietlyArchived`, `shouldHaveShown`, `quietInbox` in `config.ts`/`settings.ts`, and `quiet_inbox.rs` / `MenuAction::ShouldHaveShown`. |
 | ACP agents (OpenCode, Cursor, Grok, Antigravity) | `runner/src/adapters/acp/` (`runner/src/adapters/tool-gate.ts` stays, as Codex uses it; Grok's hook is `grok-guard.ts` there); `ACP_PROVIDERS` rows in `runner/src/providers.ts`; `acpAccounts` in `runner/src/accounts.ts`; the adapters built in `runner/src/main.ts` | None of the CLIs installed and logged in | Self-contained: delete `adapters/acp/`, remove `cursor`, `opencode`, `grok` and `antigravity` from `Provider` and `PROVIDER_INFO`, the `acpAdapters` lines in `main.ts`, the `acpAccounts` call, and `cursorPath`/`opencodePath`/`grokPath`/`antigravityPath` in `config.ts`. Adding an agent is a row in `adapters/acp/agents.ts` and `providers.ts`. One agent alone goes by taking out its row in each. |
 | Standing instructions (Settings > General > Instructions, given to every session) | `runner/src/instructions.ts`, built in `main.ts`; `instructionsNews`, `sendWithInstructionsNews`, `briefFor` and `standingText` in `runner.ts`, its line in `runner/editing.ts`, `instructionsTold` in `store.ts`; app `Views/InstructionsSettings.swift`, `InstructionsModel.swift`, Core `Protocol/Instructions.swift`, the `standingInstructions` case in `RPCClient.swift` and `AppModel+Connection.swift`, `InstructionsSection()` in `SettingsView.swift` | Nothing is given while the box is empty | Self-contained: delete those files and lines. `instructions.md` and `instructions.sig` in the data dir are then ignored, and can go. |
 | Codex | `runner/src/adapters/codex/`, `runner/src/updates/codex.ts` | No Codex login, and `cliUpdates: { codex: "off" }` | Woven in, but keep `'codex'` decodable as a provider. |
@@ -207,82 +206,3 @@ runner, app and phone; it's usually better to hide its entry point.
 | Folder browser in the side pane | `Views/FolderBrowser.swift`, `ThreadbearCore/Threads/FolderListing.swift`; `files.list` in `runner/src/files.ts` |
 | Setup cards on first launch | `desktop/core/src/hello.rs` (cards, words), `desktop/gpui/src/hello.rs` (drawing, sign-in, pairing), `desktop/gpui/icons/bear/`, `desktop/scripts/hello-e2e.mjs`. Take them out by having `tour_start_if_new` in `desktop/gpui/src/tour.rs` start the tour again. The App Store link (`APP_STORE`) is Mike's iPhone app. |
 | First-run tour and sample threads | app `Views/Tour.swift`; the GPUI app's `desktop/core/src/tour.rs`, `desktop/gpui/src/{tour,setup_panel}.rs`; `runner/src/samples.ts`, `app/Tools/tour-e2e.mjs`, `desktop/scripts/tour-e2e.mjs`. Since the setup cards it only runs from Help > Take the Tour. |
-
-## 3. Worked example: taking Pocket out
-
-Pocket touches every layer (runner, Convex, phone, docs) without being
-woven into threads, so it's the one to try first.
-
-Tried on a throwaway branch on 4 Nov 2026, following this section: 26 files,
-about 1,300 lines gone, and `./check.sh --quick`, the ThreadbearKit tests,
-the Convex and web typechecks and an iPhone build all passed afterwards.
-
-**Runner**
-
-1. Delete `runner/src/pocket-icons.ts`, `runner/test/unit/pocket.test.ts`
-   and `pocket-librarian.test.ts`.
-2. `runner/src/threadbear-mcp.ts`: the `POCKET_ICONS` import, the
-   `PocketControl` type and the `ConvexSync` import it needed, the `pocket`
-   option of `buildThreadbearTools`, the `pocketTools` block and
-   `...pocketTools`, the Pocket sentence at the end of `SHOWING_THE_USER`,
-   and the `pocket` parameter of `threadbearMcpServer`. That parameter is
-   positional, so its callers shift: `main.ts` and
-   `test/unit/threadbear-tools.test.ts` (`mcpClient`).
-3. `runner/src/main.ts`: `pocketControl`, and where it's passed
-   (`mcpServersFor`, `toolsFor`, `new Librarian`).
-4. `runner/src/librarian.ts`, the most woven-in part: the imports,
-   `LibrarianPocket`, `POCKET_ADDS_PER_DAY` and its keep time, `HEADING_OUT`,
-   `PocketAdded` and the saved `pocketAdded`, `Answer.pocket`, the `pocket`
-   dependency, the `cards` read and `applyPocket` in `look()`, the `cards`
-   parameter of `quiet()` and `prompt()` (and their Pocket lines),
-   `pocketCards()`, `applyPocket()`, `pocketChanges()`, and in `SYSTEM` the
-   `"pocket"` answer field and the Pocket paragraph.
-5. `runner/src/sync.ts`: the `PocketCard*` types and `savePocketCard`,
-   `removePocketCard`, `pocketCards`.
-6. `runner/test/unit/projects.test.ts`: the Pocket imports, `setup()`'s
-   `pocket` option, and `fakePocket` with the three tests after it.
-
-**Convex**
-
-7. `convex/sync.ts` (the pocket section), `convex/phone.ts` (`pocket`,
-   `removePocketCard`), `convex/schema.ts` (`pocketCards`). A deployment
-   with cards in the table needs them deleted before the schema will push.
-8. `convex/version.ts`: keep `API_VERSION`, and add a note that the Pocket
-   functions are gone. A phone build that still has the Pocket gets an
-   error opening it, so ship the phone change with it.
-
-**iPhone**
-
-9. Delete `ios/Threadbear/PocketView.swift`, ThreadbearKit's `Pocket.swift`
-   and `PocketIcon.swift`, and `PocketTests.swift`. The groups are synced
-   folders, so the project file needs no file entries changed.
-10. `ios/Threadbear/InboxView.swift`: `PocketBadge`, the `pocketOpen` and
-    `afterPocket` state, `pocketValue`, the wallet toolbar button, and the
-    `.fullScreenCover` with the `opensPocketAtLaunch` `.onAppear`.
-11. `ios/Threadbear/AppModel.swift`: `pocket`, `showsPocket`,
-    `pocketSeenUpTo`, `pocketHasNew`, `opensPocketAtLaunch` and the
-    `-ThreadbearPocket` argument in `init`, `markPocketSeen`,
-    `removePocketCard`, the Pocket lines in `leaveDemo` and `unpair`, the
-    `PocketStore` load in `connect`, and the `backend.pocket()` follow.
-12. ThreadbearKit: the two Pocket members of `Backend` and their
-    implementations, `FakeBackend`'s `pocketCards`, its two methods and
-    `samplePocket`, and `BackendCompatibility.pocketAPIVersion`.
-13. `ios/Threadbear.xcodeproj/project.pbxproj`: the two
-    `INFOPLIST_KEY_NSLocationWhenInUseUsageDescription` lines (only the
-    Pocket asks for location), and the location paragraph of the review
-    notes in `ios/appstore/metadata.json`.
-14. Check: `swift test` in `ios/ThreadbearKit`, then build the app for the
-    simulator. Off the Mac you work on if it's busy; `ARCHS=arm64` keeps
-    xcodebuild from trying an x86_64 link the Convex package can't do.
-
-**Docs**
-
-15. `docs/guide.md`: the Pocket paragraph under the phone, and the sentence
-    saying the librarian looks after cards. `docs/convex-backend.md`: "The
-    Pocket (API 19)" and its mention in the usage notes.
-    `docs/on-your-mac.md` and `docs/protocol/` have nothing on it.
-
-What a first list of the cuts missed and the trial found: the `-ThreadbearPocket`
-launch argument, the positional parameter shifting the tools test, and the
-App Store review notes. Expect a few like that in any feature: after the
-listed cuts, `git grep -i <feature>` across the repo finds the rest.

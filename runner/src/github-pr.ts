@@ -248,7 +248,8 @@ export type PrAction =
   | { action: 'reopen' }
   | { action: 'comment'; body: string }
   | { action: 'approve'; body?: string }
-  | { action: 'requestChanges'; body?: string };
+  | { action: 'requestChanges'; body?: string }
+  | { action: 'ready' };
 
 /** Does what was clicked, and throws gh's own words when GitHub says no. */
 export async function prAct(ref: PrRef, a: PrAction, gh: Gh = realGh): Promise<void> {
@@ -265,6 +266,10 @@ export async function prAct(ref: PrRef, a: PrAction, gh: Gh = realGh): Promise<v
       break;
     case 'reopen':
       args = ['pr', 'reopen', ...base];
+      break;
+    // A draft marked ready for review, as it can't be merged until it is.
+    case 'ready':
+      args = ['pr', 'ready', ...base];
       break;
     case 'comment':
       if (!body) throw new Error('the comment is empty');

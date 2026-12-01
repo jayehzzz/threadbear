@@ -30,9 +30,6 @@
     }
   },
   "convex/boxes.ts": {
-    "@convex-dev/explicit-table-ids": {
-      "count": 20
-    },
     "@convex-dev/no-collect-in-query": {
       "count": 2
     },
@@ -92,10 +89,10 @@
   },
   "convex/moves.ts": {
     "@convex-dev/explicit-table-ids": {
-      "count": 12
+      "count": 11
     },
     "@convex-dev/no-collect-in-query": {
-      "count": 6
+      "count": 5
     },
     "@convex-dev/no-process-env": {
       "count": 1
@@ -109,10 +106,10 @@
   },
   "convex/phone.ts": {
     "@convex-dev/explicit-table-ids": {
-      "count": 13
+      "count": 12
     },
     "@convex-dev/no-collect-in-query": {
-      "count": 5
+      "count": 4
     },
     "@convex-dev/no-process-env": {
       "count": 2
@@ -192,10 +189,10 @@
   },
   "convex/sync.ts": {
     "@convex-dev/explicit-table-ids": {
-      "count": 113
+      "count": 110
     },
     "@convex-dev/no-collect-in-query": {
-      "count": 17
+      "count": 15
     },
     "@convex-dev/no-filter-in-query": {
       "count": 3
@@ -243,11 +240,6 @@
   "relay/convex/relay.ts": {
     "@convex-dev/explicit-table-ids": {
       "count": 12
-    }
-  },
-  "runner/src/adapters/acp/mcp-http.ts": {
-    "@eslint-community/eslint-comments/require-description": {
-      "count": 1
     }
   },
   "runner/src/adapters/claude/normalize.ts": {
@@ -460,14 +452,6 @@
       "count": 1
     }
   },
-  "runner/test/unit/awake-timer.test.ts": {
-    "@typescript-eslint/no-explicit-any": {
-      "count": 1
-    },
-    "mikecann-lint/no-sleep-in-tests": {
-      "count": 3
-    }
-  },
   "runner/test/unit/backend-limits.test.ts": {
     "@typescript-eslint/no-explicit-any": {
       "count": 28
@@ -526,11 +510,6 @@
       "count": 5
     }
   },
-  "runner/test/unit/frozen-cli.test.ts": {
-    "mikecann-lint/no-sleep-in-tests": {
-      "count": 2
-    }
-  },
   "runner/test/unit/github-pr.test.ts": {
     "@typescript-eslint/no-explicit-any": {
       "count": 2
@@ -582,11 +561,6 @@
   "runner/test/unit/models.test.ts": {
     "@typescript-eslint/no-explicit-any": {
       "count": 21
-    }
-  },
-  "runner/test/unit/move-approval.test.ts": {
-    "@typescript-eslint/no-explicit-any": {
-      "count": 2
     }
   },
   "runner/test/unit/move-credentials.test.ts": {
@@ -686,11 +660,6 @@
       "count": 21
     }
   },
-  "runner/test/unit/provider-switch.test.ts": {
-    "@typescript-eslint/no-explicit-any": {
-      "count": 1
-    }
-  },
   "runner/test/unit/push-hold.test.ts": {
     "@typescript-eslint/no-explicit-any": {
       "count": 22
@@ -763,6 +732,11 @@
   "runner/test/unit/runner-message-queue.test.ts": {
     "@typescript-eslint/no-explicit-any": {
       "count": 1
+    }
+  },
+  "runner/test/unit/runner-misc.test.ts": {
+    "mikecann-lint/no-sleep-in-tests": {
+      "count": 3
     }
   },
   "runner/test/unit/runner-network.test.ts": {
@@ -892,9 +866,6 @@
     }
   },
   "runner/test/unit/worktrees-landing.test.ts": {
-    "@typescript-eslint/no-explicit-any": {
-      "count": 1
-    },
     "mikecann-lint/no-sleep-in-tests": {
       "count": 1
     }
@@ -919,7 +890,7 @@
   },
   "web/src/App.tsx": {
     "react-hooks/exhaustive-deps": {
-      "count": 4
+      "count": 3
     },
     "react-hooks/set-state-in-effect": {
       "count": 1

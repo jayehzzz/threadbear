@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { FRESH_MS, type Gh } from '../../src/land-gate.ts';
 import { readWatch, sendParams, watchDir, watchRed, type FixThreads, type FixThreadState } from '../../src/red-watch.ts';
 

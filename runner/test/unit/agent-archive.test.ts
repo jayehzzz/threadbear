@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { AgentArchive, BACKUP_STALE_MS, LOW_DISK_BYTES, SERVER_SERVICE, serverProblems, archiveMcpServer, archiveMethods, buildLockOf, formatArchive, readSyncState, runtimeOf, sessionsFor, SESSIONS_FILE, STALE_MS, type SessionsFile } from '../../src/agent-archive.ts';
 import { mcpServerConfig } from '../../src/adapters/codex/adapter.ts';
 import type { ThreadRecord } from '../../src/store.ts';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 
 const T0 = new Date('2026-11-20T00:00:00.000Z');
 const T1 = new Date('2026-11-20T01:00:00.000Z');

@@ -151,6 +151,13 @@ pub fn page_state(url: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// setup-token's short sign-in link, `https://claude.ai/oauth/authorize?<id>`,
+/// which carries no state.
+fn short_page(url: &str) -> bool {
+    url.strip_prefix("https://claude.ai/oauth/authorize?")
+        .is_some_and(|id| (16..=256).contains(&id.len()) && code_chars(id))
+}
+
 fn code_chars(s: &str) -> bool {
     !s.is_empty()
         && s.chars()
@@ -164,9 +171,23 @@ pub fn code_for(clipboard: Option<&str>, url: &str) -> Result<String, &'static s
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .ok_or(NO_CODE)?;
-    let state = page_state(url).ok_or(BAD_CODE)?;
+    // setup-token's short link (Claude Code 2.1.333 on) has no state to
+    // match; setup-token checks the code itself.
+    let state = page_state(url);
+    if state.is_none() && !short_page(url) {
+        return Err(BAD_CODE);
+    }
     let (code, theirs) = text.split_once('#').ok_or(BAD_CODE)?;
-    if code_chars(code) && code_chars(theirs) && theirs == state && text.len() <= 1024 {
+    // The runner's own limits (year-token-maker.ts, CODE), so a code it
+    // would refuse stays a notice here and the page stays open.
+    let sized = |s: &str| (8..=512).contains(&s.len());
+    if code_chars(code)
+        && code_chars(theirs)
+        && sized(code)
+        && sized(theirs)
+        && state.is_none_or(|s| theirs == s)
+        && text.len() <= 1024
+    {
         Ok(text.to_owned())
     } else {
         Err(BAD_CODE)
@@ -278,6 +299,35 @@ mod tests {
             Err(BAD_CODE),
             "a page with no state takes no code"
         );
+    }
+
+    #[test]
+    fn a_short_link_takes_any_well_formed_code() {
+        let short =
+            "https://claude.ai/oauth/authorize?IZi8ymi8wq3Qjif6cmdF3-P4FvgiV49F07dvKiAJZ0x8";
+        assert_eq!(
+            code_for(Some(" abcdefgh#ijklmnop "), short),
+            Ok("abcdefgh#ijklmnop".to_owned())
+        );
+        assert_eq!(code_for(Some("no hash"), short), Err(BAD_CODE));
+        assert_eq!(code_for(Some("abc#ijklmnop"), short), Err(BAD_CODE));
+        assert_eq!(code_for(Some("abc#d\u{1b}[2~"), short), Err(BAD_CODE));
+        // Anything else without a state still refuses every code.
+        assert_eq!(
+            code_for(
+                Some("abcdefgh#ijklmnop"),
+                "https://claude.ai/oauth/authorize?x=1"
+            ),
+            Err(BAD_CODE)
+        );
+        assert_eq!(
+            code_for(
+                Some("abcdefgh#ijklmnop"),
+                "https://claude.com/oauth/authorize?IZi8ymi8wq3Qjif6cmdF3"
+            ),
+            Err(BAD_CODE)
+        );
+        assert_eq!(sign_in_page(short), Some(short.to_owned()));
     }
 
     #[test]

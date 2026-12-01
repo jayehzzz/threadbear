@@ -1,3 +1,4 @@
+import { scheduleAuthority } from '../../src/schedule-authority.ts';
 // The list of projects from small rows, and two reads that no longer take in
 // what the caller doesn't need (convex/projectHeads.ts, phone.ts, sync.ts), run
 // against the in-memory backend. Nothing here can measure bytes: what these
@@ -193,7 +194,7 @@ test('schedulesSince: a claim stamps nothing, a run and a requested run do', asy
   const ran = stamp();
   assert.ok(ran > before);
   await new Promise((r) => setTimeout(r, 3));
-  await call(s.ctx, sync.requestScheduleRun, { key: OWNER, scheduleId: 'a', at: 'now' });
+  await call(s.ctx, sync.requestScheduleRun, { key: OWNER, scheduleId: 'a', at: 'now', authority: scheduleAuthority(s.rows('schedules').find((r) => r.id === 'a')!), by: 'full' });
   assert.ok(stamp() > ran);
 });
 

@@ -26,15 +26,70 @@ public struct WorkedTurn: Hashable, Sendable {
 /// "Needs you", "The summary"): Mike's message, one line of work, then the
 /// reply. The phone has a small screen, so this matters more here.
 public enum Turns {
+    /// Whether a runner's message is a code-review delivery (structured,
+    /// unstructured, or a review/panel put away before finishing), matching
+    /// desktop/core's ReviewNote::is_review_message.
+    static func isReviewMessage(_ m: PhoneMessage) -> Bool {
+        guard m.role == .user, m.origin == "runner" else { return false }
+        let text = m.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("A review panel checked the change you just made")
+            || text.hasPrefix("The review of your change (thread ")
+            || text.hasPrefix("The review panel's threads (") {
+            return true
+        }
+        let marker = " reviewed the change you just made"
+        guard let range = text.range(of: marker) else { return false }
+        let who = text[..<range.lowerBound]
+        guard !who.isEmpty, who.count <= 60, !who.contains("\n") else { return false }
+        var rest = text[range.upperBound...]
+        if rest.hasPrefix(" (review round "), let close = rest.firstIndex(of: ")") {
+            rest = rest[rest.index(after: close)...]
+        }
+        return rest.hasPrefix(" (thread ")
+    }
+
+    static func isReviewHibernateNote(_ m: PhoneMessage) -> Bool {
+        m.role == .note && m.text.hasPrefix("Hibernating until \"Review: ")
+    }
+
+    /// Review-hibernation notes followed by a review delivery in the same
+    /// finished stretch fold into `Worked for …` instead of staying at top
+    /// level (while one still waiting stays visible).
+    static func foldedReviewNoteSeqs(_ messages: [PhoneMessage], busy: Bool) -> Set<Int> {
+        var stretches: [[PhoneMessage]] = [[]]
+        for m in messages {
+            if m.role == .user, m.origin != "runner", !(stretches.last?.isEmpty ?? true) { stretches.append([]) }
+            stretches[stretches.count - 1].append(m)
+        }
+        var out: Set<Int> = []
+        for (idx, stretch) in stretches.enumerated() {
+            if busy && idx == stretches.count - 1 { continue }
+            for j in stretch.indices where isReviewHibernateNote(stretch[j]) {
+                for k in (j + 1)..<stretch.count {
+                    if isReviewMessage(stretch[k]) {
+                        out.insert(stretch[j].seq)
+                        break
+                    }
+                    if stretch[k].role == .note { break }
+                }
+            }
+        }
+        return out
+    }
+
     /// A thread's items, with each login's note (role `note`) where it
     /// happened: after what was on show before it and before the first
     /// reply after it. The notes are taken out first, so a turn folds and
     /// picks its reply as if they weren't there, as the Mac keeps them out
     /// of its line of work. `web/src/turns.ts` does the same.
-    public static func fold(_ messages: [PhoneMessage], busy: Bool) -> [ThreadItem] {
-        let notes = messages.filter { $0.role == .note }
-        guard !notes.isEmpty else { return foldTurns(messages, busy: busy) }
-        var out = foldTurns(messages.filter { $0.role != .note }, busy: busy)
+    /// `keepTurn`: a review turn that needs Mike or failed, whose reply stays
+    /// visible rather than folding into `Worked for …`.
+    public static func fold(_ messages: [PhoneMessage], busy: Bool, keepTurn: String? = nil) -> [ThreadItem] {
+        let foldedNotes = foldedReviewNoteSeqs(messages, busy: busy)
+        let notes = messages.filter { $0.role == .note && !foldedNotes.contains($0.seq) }
+        let body = messages.filter { $0.role != .note || foldedNotes.contains($0.seq) }
+        guard !notes.isEmpty else { return foldTurns(body, busy: busy, keepTurn: keepTurn) }
+        var out = foldTurns(body, busy: busy, keepTurn: keepTurn)
         for note in notes {
             let at = out.firstIndex { ($0.placedSeq ?? .min) > note.seq } ?? out.count
             out.insert(.note(note), at: at)
@@ -42,7 +97,7 @@ public enum Turns {
         return out
     }
 
-    static func foldTurns(_ messages: [PhoneMessage], busy: Bool) -> [ThreadItem] {
+    static func foldTurns(_ messages: [PhoneMessage], busy: Bool, keepTurn: String? = nil) -> [ThreadItem] {
         // A turn starts at a message from Mike, the phone, a schedule or
         // another agent; one the runner sent (a restart, a resume) joins the
         // turns before it, as on the Mac.
@@ -63,8 +118,15 @@ public enum Turns {
             }
             // A plan stays out of the fold wherever it is in the turn: it's
             // what Go ahead approves, and a sent-back one is what he asked
-            // to change.
-            let replyOnly = replies(body)
+            // to change. If the next stretch starts with Mike's answers to an
+            // asks card, keep the last turn of this stretch visible too.
+            let nextAnswered = (i + 1 < turns.count) && !(turns[i + 1].first?.answers?.isEmpty ?? true)
+            var keepTurns: Set<String> = keepTurn.map { [$0] } ?? []
+            if nextAnswered, let lastTurn = body.last(where: { $0.turn != nil })?.turn {
+                keepTurns.insert(lastTurn)
+            }
+            let picked = pickReplies(body, keepTurns: keepTurns)
+            let replyOnly = picked.shown
             let reply = replyOnly.isEmpty ? [] : Array(Set(replyOnly).union(body.indices.filter { body[$0].plan }))
             if reply.isEmpty {
                 out += shownWhole(body)
@@ -72,8 +134,8 @@ public enum Turns {
             }
             let folded = body.enumerated().filter { !reply.contains($0.offset) }.map(\.element)
             // Nothing to fold (a quick answer, no tools): just the reply.
-            if !folded.isEmpty, folded.contains(where: { $0.role == .tool }) || folded.contains(where: { $0.role == .assistant }) {
-                let end = body[reply.max()!].at
+            if !folded.isEmpty, folded.contains(where: { $0.role == .tool || $0.role == .assistant || isReviewMessage($0) }) {
+                let end = body[(reply + picked.foldedReviewEnds).max()!].at
                 let start = starter?.at
                 out.append(.worked(WorkedTurn(items: ThreadItem.group(folded), duration: start.map { end.timeIntervalSince($0) })))
             } else {
@@ -158,12 +220,18 @@ public enum Turns {
     }
 
     /// Which of a finished stretch's messages are its replies, as the Mac
-    /// picks them (TranscriptReducer, replies(in:)): each turn has its own, so
+    /// picks them (TranscriptReducer, stretch_folds): each turn has its own, so
     /// one the runner or the CLI started doesn't fold away the answer before
     /// it, unless a summary covers them. A summary from a turn the runner's
     /// message started does, as its end_turn is told to. One from a wake-up
     /// doesn't: nobody told it to, and it's usually "nothing's changed".
-    static func replies(_ body: [PhoneMessage]) -> [Int] {
+    /// Quiet code-review rounds fold into `Worked for …` behind the reply
+    /// they reviewed (Mike, 30 Nov 2026).
+    static func replies(_ body: [PhoneMessage], keepTurn: String? = nil) -> [Int] {
+        pickReplies(body, keepTurns: keepTurn.map { [$0] } ?? []).shown
+    }
+
+    static func pickReplies(_ body: [PhoneMessage], keepTurns: Set<String> = []) -> (shown: [Int], foldedReviewEnds: [Int]) {
         var turns: [Range<Int>] = []
         var start = 0
         for i in body.indices.dropFirst() {
@@ -174,13 +242,34 @@ public enum Turns {
             }
         }
         if !body.isEmpty { turns.append(start..<body.count) }
-        let covers = turns.lastIndex { turn in
-            let wakeUp = turn.lowerBound > 0 && body[turn.lowerBound].role != .user
-            return !wakeUp && body[turn].contains { $0.role == .assistant && $0.summary }
+        func isFoldedReview(_ turn: Range<Int>) -> Bool {
+            guard isReviewMessage(body[turn.lowerBound]) else { return false }
+            let slice = body[turn]
+            if slice.contains(where: \.plan) { return false }
+            if !keepTurns.isEmpty, slice.contains(where: { $0.turn.map(keepTurns.contains) ?? false }) { return false }
+            return true
         }
-        return turns[(covers ?? 0)...].flatMap { turn in
-            replyIndexes(Array(body[turn])).map { $0 + turn.lowerBound }
+        func run(_ subset: [Range<Int>]) -> [Int] {
+            let covers = subset.lastIndex { turn in
+                let wakeUp = turn.lowerBound > 0 && body[turn.lowerBound].role != .user
+                return !wakeUp && body[turn].contains { $0.role == .assistant && $0.summary }
+            }
+            return subset[(covers ?? 0)...].flatMap { turn in
+                replyIndexes(Array(body[turn])).map { $0 + turn.lowerBound }
+            }
         }
+        let kept = turns.filter { !isFoldedReview($0) }
+        let folded = turns.filter(isFoldedReview)
+        if !folded.isEmpty {
+            let shown = run(kept)
+            if !shown.isEmpty {
+                let ends = folded.flatMap { turn in
+                    replyIndexes(Array(body[turn])).map { $0 + turn.lowerBound }
+                }
+                return (shown, ends)
+            }
+        }
+        return (run(turns), [])
     }
 
     /// Which of a finished turn's messages are its reply, as the Mac picks

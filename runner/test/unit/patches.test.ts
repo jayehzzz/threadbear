@@ -2,10 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { makePng } from '../helpers/png.ts';
 import { checkPanel } from '../helpers/protocol-check.ts';
-import { CONVEX_DASHBOARD, CONVEX_LOCAL_DASHBOARD, convexDashboardUrl, parseEnvValue, projectPanels, renderPanel } from '../../src/patches.ts';
+import { CONVEX_DASHBOARD, CONVEX_LOCAL_DASHBOARD, convexDashboardUrl, convexSelfHostedDashboard, parseEnvValue, projectPanels, renderPanel } from '../../src/patches.ts';
 
 function project(home: string, rel: string, files: Record<string, string | null> = {}): string {
   const dir = path.join(home, rel);
@@ -86,6 +86,20 @@ test('dashboard URLs: no deployment, anonymous local, quoted .env values, .env.l
   const home = tmpDir();
   const dir = project(home, 'p', { convex: null, 'package.json': '{}', '.env': 'CONVEX_DEPLOYMENT=prod:from-env\n', '.env.local': 'CONVEX_DEPLOYMENT=dev:from-local\n' });
   assert.equal(projectPanels(dir, home)[0]?.note, 'from-local (dev)');
+});
+
+test("a self-hosted backend's panel opens its own dashboard, not dashboard.convex.dev", () => {
+  assert.deepEqual(convexSelfHostedDashboard('https://box.example.ts.net:3210'), { url: 'https://box.example.ts.net:6791', note: 'self-hosted, box.example.ts.net' });
+  assert.equal(convexSelfHostedDashboard('http://127.0.0.1:13210')?.url, 'http://127.0.0.1:16791');
+  assert.equal(convexSelfHostedDashboard('https://convex.example.com'), undefined);
+  assert.equal(convexSelfHostedDashboard('not a url'), undefined);
+  assert.equal(convexSelfHostedDashboard(undefined), undefined);
+  const home = tmpDir();
+  const dir = project(home, 'p', { convex: null, 'package.json': '{}', '.env.local': 'CONVEX_SELF_HOSTED_URL=https://box.example.ts.net:3210\n' });
+  const [panel] = projectPanels(dir, home);
+  assert.equal(panel?.url, 'https://box.example.ts.net:6791');
+  assert.equal(panel?.note, 'self-hosted, box.example.ts.net');
+  assert.equal(panel?.convex, undefined);
 });
 
 test('an Xcode project gets the Simulator panel; both patches can apply', () => {

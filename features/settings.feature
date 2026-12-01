@@ -13,6 +13,14 @@ Feature: Settings
     When I open Settings on "models"
     Then Settings shows "models"
 
+  # Windows and Linux have no menu bar, so About Threadbear sits at the foot
+  # of Settings' sections there. macOS keeps it in the app menu (menus.feature).
+  @settings.window @mac-pending @swift-pending
+  Scenario: Settings opens About Threadbear where there's no menu bar
+    When I open Settings
+    And I press "About Threadbear" in Settings
+    Then the About window opens
+
   # A scripted Swift app's arrow keys go only to a text box (`arrow`), so the
   # list's arrows are checked on the GPUI app.
   @settings.window @swift-pending
@@ -42,6 +50,13 @@ Feature: Settings
     Then Settings says full sync is off
     When I press "Send tool output and diffs to your Convex deployment" in Settings
     Then Settings says full sync is on
+
+  @settings.general @swift-pending
+  Scenario: Turning on Quiet inbox changes the runner's setting
+    When I open Settings
+    Then Settings says Quiet inbox is off
+    When I press "Archive finished threads of yours when a model judges you didn't need to see the reply" in Settings
+    Then Settings says Quiet inbox is on
 
   @settings.models @swift-pending
   Scenario: A private folder can be taken off

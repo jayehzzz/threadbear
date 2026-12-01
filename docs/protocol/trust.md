@@ -133,8 +133,7 @@ whole or for one of those names, `globalThis.process` as a value,
 plain harmless name or `Reflect` handed on, `getOwnPropertyDescriptors`,
 `process.binding`, `node:test`, `{ __proto__: f }`, `WebAssembly`, or
 `process`, `globalThis` and the like used as values, as in
-`Object.entries(process)`), in the patch file or a helper, one the runner
-can't parse, or one that reaches more than 100 local files. Loads are read
+`Object.entries(process)`), starts programs directly (`child_process`, `execa`, `shelljs`, `Bun`, `Deno`, `process.execve`), or computes `actions`/`hooks`/`worktree` commands at runtime or via getters (each command is statically bound by text and SHA-256), in the patch or a helper, can't parse, or reaches >100 local files. Loads are read
 from the parsed syntax (oxc), so comments and strings don't count either way. `patches.trust` can't trust it; changing it to plain
 imports can. An agent's Edit or Write to a helper carries on the trusted
 patches that import it, as it does for the patch file (only with the

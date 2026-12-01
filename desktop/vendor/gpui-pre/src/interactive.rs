@@ -557,6 +557,14 @@ pub enum ScrollSource {
     /// with no gesture phase and no momentum: Mike's Razer, 23 Nov.
     /// (Threadbear's addition; macOS only.)
     Wheel,
+    /// Trackpad or Magic Mouse coasting momentum after the fingers lift
+    /// (`NSEvent.momentumPhase != .none`). `ended` is true on the final
+    /// `Ended` or `Cancelled` momentum packet.
+    /// (Threadbear's addition; macOS only.)
+    Momentum {
+        /// Whether this packet ends or cancels the momentum phase.
+        ended: bool,
+    },
 }
 
 impl Sealed for ScrollEvent {}

@@ -1,0 +1,95 @@
+{
+  "release": "2026-11-28",
+  "highlights": [
+    {
+      "kind": "added",
+      "title": "Drag pools into order",
+      "text": "Drag a pool onto another in Settings > Pools to change their order. Usage lists its pool cards in that same order.",
+      "credit": "Michael Tran",
+      "media": {
+        "type": "clip",
+        "src": "pool-order.mp4",
+        "poster": "pool-order.webp",
+        "width": 1240,
+        "height": 480,
+        "alt": "In Settings > Pools, dragging the Weekends pool onto Claude reorders the list with Weekends at the top, followed by Claude, Work, Codex, and Personal."
+      }
+    },
+    {
+      "kind": "added",
+      "title": "OpenCode API spend on its row",
+      "text": "The OpenCode row in Usage shows today's spend badge and weekly total, and opens to a seven-day chart breaking down cost by provider and model.",
+      "media": {
+        "type": "image",
+        "src": "opencode-spend.webp",
+        "width": 580,
+        "height": 490,
+        "alt": "The OpenCode row in Usage expanded to show a rounded $37 spend badge, today and weekly totals, a seven-day daily spend bar chart, and a breakdown across Google and OpenCode models."
+      }
+    }
+  ],
+  "added": [
+    {
+      "text": "Highlights tracks your thread's GitHub Actions workflow runs, and agents can wait for runs to finish before continuing.",
+      "credit": "Ville Lahdenvuo-Malta"
+    },
+    {
+      "text": "Highlights groups a thread's pull requests with live check and review status, with a wand to watch the pull request and fix problems automatically.",
+      "credit": "Ville Lahdenvuo-Malta"
+    },
+    "File previews, folder browsers and pull requests open as normal dock panels tabbed beside Highlights or in side-by-side splits.",
+    "Highlights shows each project as an inline brief with live state, open tasks, other threads, and compact links.",
+    {
+      "text": "On iPhone and Android, question cards have an Add details box so you can add extra instructions to your answer.",
+      "credit": "Ville Lahdenvuo-Malta"
+    },
+    "Design reviews open as an interactive comparison board on iPhone, Android and the website."
+  ],
+  "changed": [
+    {
+      "text": "Approval cards explain why they are asking, on phones and the Mac.",
+      "credit": "Ville Lahdenvuo-Malta"
+    },
+    "The honey pot follows average usage across providers in each pool, and pools support backup logins that are only used when main logins run out.",
+    "Threads stay under Running while background jobs and shell commands are active, even if an earlier reply has not been read yet.",
+    {
+      "text": "Pinned panels in the dock show Show all and Show fewer when you have many pinned items.",
+      "credit": "Ville Lahdenvuo-Malta"
+    },
+    {
+      "text": "Done cards show a Still running indicator while background tasks are still in progress.",
+      "credit": "Ville Lahdenvuo-Malta"
+    },
+    "Threads under projects in the sidebar start collapsed by default.",
+    "A notch on a mouse wheel glides the transcript smoothly instead of jumping."
+  ],
+  "fixed": [
+    {
+      "text": "The transcript scrolls on the first trackpad touch after a pause instead of sticking.",
+      "credit": "Cristian Sotomayor"
+    },
+    {
+      "text": "On the website, tall question cards show one question at a time and advance after you answer.",
+      "credit": "Cristian Sotomayor"
+    },
+    {
+      "text": "Rows in Highlights light up on hover reliably every time.",
+      "credit": "David Winer"
+    },
+    {
+      "text": "On Windows, tb land takes its landing lock and runs checks reliably.",
+      "credit": "eeharumt"
+    },
+    {
+      "text": "Pressing ⌘J brings the Terminal back reliably, and the message box right-click menu works while hidden.",
+      "credit": "Wayne Sutton and Michał Frączek"
+    },
+    "Spelling suggestions on multi-byte characters no longer crash the composer layout.",
+    "Clicking a review link opens the review even when its card has paged out of view.",
+    {
+      "text": "The phone app no longer sends push notifications for the thread you currently have open.",
+      "credit": "Ville Lahdenvuo-Malta"
+    },
+    "Security: deploy and admin credentials are recognised by name even without numbers, and tool image ingestion is bounded."
+  ]
+}

@@ -29,6 +29,7 @@ test('a start button starts its thread once, however many times it is pressed', 
   assert.equal(h.runner.list(['inbox']).length, before + 1, 'one new thread, not two');
   const started = h.runner.get(first.pressed!.threadId);
   assert.equal(started.cwd, folder);
+  assert.equal(started.detached, true, 'user pressed the button, so it stays as its own thread');
   assert.equal(started.startedBy?.label, 'Button');
   assert.equal(started.startedBy?.threadId, thread.id);
   const msg = h.runner.events(started.id).events.find((e) => e.type === 'user.message');

@@ -92,13 +92,14 @@ Then("the coordinator's {string} tab is open", async function (this: ThreadbearW
   await this.until(`the ${tab} coordinator tab`, (d) => Boolean(coordinator(d)?.thread) && coordinator(d)?.tab === tab);
 });
 
-Then('the coordinator is listed once in its own sidebar section', async function (this: ThreadbearWorld) {
+Then('the coordinator is listed once under Hibernating when idle', async function (this: ThreadbearWorld) {
   const d = await this.app.dump();
   const id = coordinator(d)?.thread;
   assert.ok(id, 'the project coordinator is open');
+  assert.equal(d.sidebar.sections.some((s) => s.name === 'Coordinators'), false);
   const sections = d.sidebar.sections.filter((s) => s.threads.some((t) => t.id === id));
   assert.equal(sections.length, 1);
-  assert.equal(sections[0].name, 'Coordinators');
+  assert.equal(sections[0].name, 'Hibernating');
 });
 
 Then("the coordinator's document contains {string}", async function (this: ThreadbearWorld, text: string) {

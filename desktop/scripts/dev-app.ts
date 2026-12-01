@@ -575,6 +575,10 @@ export const APP_PROCESS_NAME = 'Threadbear Headless Tester';
  * clone on APFS, so no space or time), with the web helper it looks for
  * beside itself. The build itself if copying fails. */
 export function namedCopy(binary: string, dir: string): string {
+  // A build inside an app bundle (TB_GPUI_BIN=<x>.app/Contents/MacOS/...)
+  // runs where it is: a bundle can hold the web runtime, which Chromium's
+  // sandbox reaches only there (desktop/core/src/web_runtime.rs, InApp).
+  if (/\.app\/Contents\/MacOS\/[^/]+$/.test(binary)) return binary;
   try {
     const bin = path.join(dir, 'bin');
     fs.mkdirSync(bin, { recursive: true });

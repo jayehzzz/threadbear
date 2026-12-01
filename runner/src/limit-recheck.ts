@@ -192,6 +192,8 @@ export class LimitRecheck {
             windows: l.windows,
             ...(l.blocked !== undefined ? { blocked: l.blocked } : {}),
             ...(l.plan ? { plan: l.plan } : {}),
+            // The account's own email (Cursor's GetMe), which names its row.
+            ...(l.email ? { email: l.email } : {}),
             ...(l.resets ? { resets: l.resets } : {}),
             ...(l.aside ? { aside: l.aside } : {}),
           });

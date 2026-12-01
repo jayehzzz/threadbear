@@ -7,8 +7,12 @@ import type { ImageRef, PlanEntry, ToolKind } from '../../protocol.ts';
 import { diffLines } from '../../diff.ts';
 import { displayPath, truncateInput } from '../../tools.ts';
 import { firstLineSafely } from '../../safe-cut.ts';
+import { isCodeModeVisualCall } from '../../visual-tool.ts';
+import { isPlainObject } from './plain-object.ts';
 import { truncateResultText, type NormalizerContext } from '../context.ts';
 import type { AdapterOutput } from '../types.ts';
+
+export { isPlainObject };
 
 // The reason to show for a denied call. Keep the provider's result intact
 // in the adapter, which also reads it for executor and quota failures.
@@ -22,7 +26,41 @@ export type AcpBackgroundShell = {
   description?: string;
 };
 
-export type AcpOutput = AdapterOutput & { toolRefusal?: string; backgroundShell?: AcpBackgroundShell };
+// A background sub-agent reported by an ACP subagent tool result (OpenCode 2
+// returns metadata { sessionID, status: "running" } immediately and wakes the
+// parent session with <background-result kind="subagent"> when it goes idle).
+export type AcpSubagent = {
+  id: string;
+  itemId: string;
+  parentId?: string;
+  status: 'running' | 'completed' | 'failed' | 'stopped';
+  description?: string;
+  agentType?: string;
+  model?: string;
+  resumed?: boolean;
+  startedAt?: number;
+};
+
+export type OpencodeChildSession = {
+  id: string;
+  parentId?: string;
+  depth?: number;
+  title?: string;
+};
+
+export function childSessionOf(u: unknown): OpencodeChildSession | undefined {
+  if (!isPlainObject(u) || !isPlainObject(u._meta)) return undefined;
+  const raw = u._meta['opencode/child-session'];
+  if (!isPlainObject(raw) || typeof raw.id !== 'string' || !raw.id.trim()) return undefined;
+  return {
+    id: raw.id.trim(),
+    ...(typeof raw.parentID === 'string' && raw.parentID.trim() ? { parentId: raw.parentID.trim() } : {}),
+    ...(typeof raw.depth === 'number' && Number.isInteger(raw.depth) ? { depth: raw.depth } : {}),
+    ...(typeof raw.title === 'string' && raw.title.trim() ? { title: raw.title.trim() } : {}),
+  };
+}
+
+export type AcpOutput = AdapterOutput & { toolRefusal?: string; backgroundShell?: AcpBackgroundShell; subagent?: AcpSubagent };
 
 export type AcpToolCall = {
   toolCallId?: string;
@@ -41,6 +79,8 @@ type AcpToolContent = { type?: string; content?: AcpBlock; path?: string; newTex
 
 type Tool = {
   id: string;
+  // Its input came from Cursor's MCP wrapper, which later frames don't replace.
+  unwrapped?: boolean;
   // The row's item id: the call's own, or the request's it took over
   // (askedFor).
   row: string;
@@ -76,6 +116,7 @@ type Tool = {
   // both rows are already visible and their IDs can no longer be merged.
   approvalLink?: { kind: 'uses' | 'usedBy'; toolCallId: string };
   askedDiffs?: AcpToolContent[];
+  startedAt: number;
 };
 
 function toolKind(acp: string | undefined): ToolKind {
@@ -100,7 +141,7 @@ function toolKind(acp: string | undefined): ToolKind {
 // Every file a permission request names, from what the agent says it touches
 // and from the tool's own arguments, as one could say less than the other.
 // A check takes all of them: more names only makes it stricter.
-const PATH_KEY = /path|file|dest|target|document|^to$|^from$/i;
+const PATH_KEY = /path|file|dest|target|document|searchdirectory|^to$|^from$/i;
 const TEXT_KEY = /^(?:target|replacement|code)?content$|^instruction$|^description$/i;
 const PATCH_KEY = /^(?:patch|diff)(?:_?text)?$/i;
 // The files a patch body names: unified diffs and the `*** Update File:` kind.
@@ -161,7 +202,26 @@ export function requestPaths(call: AcpToolCall): string[] {
 // is all there is. Any other shape might write somewhere nobody has found:
 // such a call can't be covered by "Always allow". Grok's requests say which
 // of its tools as `variant` ("Write"), which names no place.
-const PLAIN_EDIT_KEYS = new Set(['filepath', 'file_path', 'path', 'content', 'oldstring', 'newstring', 'old_string', 'new_string', 'diff', 'replaceall', 'replace_all', 'description', 'variant']);
+const PLAIN_EDIT_STRING_KEYS = new Set([
+  'filepath',
+  'file_path',
+  'path',
+  'targetfile',
+  'content',
+  'codecontent',
+  'oldstring',
+  'newstring',
+  'old_string',
+  'new_string',
+  'targetcontent',
+  'replacementcontent',
+  'diff',
+  'description',
+  'instruction',
+  'variant',
+]);
+const PLAIN_EDIT_BOOL_KEYS = new Set(['replaceall', 'replace_all', 'allowmultiple', 'overwrite', 'append']);
+const PLAIN_EDIT_NUMBER_KEYS = new Set(['startline', 'endline']);
 
 // Whether a patch among the arguments has a file header that can't be read
 // for certain: a quoted or escaped name, a name with spaces in it, a tab
@@ -195,7 +255,12 @@ const EDIT_VARIANTS = new Set(['Write', 'Edit', 'MultiEdit', 'StrReplace']);
 
 export function isPlainEdit(input: Record<string, unknown>): boolean {
   if (hasOddPatchHeader(input)) return false;
-  return Object.entries(input).every(([k, v]) => PLAIN_EDIT_KEYS.has(k.toLowerCase()) && (typeof v === 'string' || typeof v === 'boolean') && (k.toLowerCase() !== 'variant' || EDIT_VARIANTS.has(String(v))));
+  return Object.entries(input).every(([k, v]) => {
+    const lower = k.toLowerCase();
+    if (PLAIN_EDIT_NUMBER_KEYS.has(lower)) return typeof v === 'number' && Number.isInteger(v) && v >= 1;
+    if (PLAIN_EDIT_BOOL_KEYS.has(lower)) return typeof v === 'boolean';
+    return PLAIN_EDIT_STRING_KEYS.has(lower) && typeof v === 'string' && (lower !== 'variant' || EDIT_VARIANTS.has(v));
+  });
 }
 
 // Whether an edit's rawInput actually carries what it writes (new text, a
@@ -248,6 +313,18 @@ function singleReplacementMatches(oldText: string, newText: string, oldVal: stri
   return false;
 }
 
+// Character range [start, end) for 1-indexed inclusive line bounds in text.
+function lineRange(text: string, startLine?: number, endLine?: number): [number, number] | undefined {
+  if (startLine === undefined && endLine === undefined) return [0, text.length];
+  const starts: number[] = [0];
+  for (let i = 0; i < text.length; i++) if (text[i] === '\n') starts.push(i + 1);
+  const lineCount = text.length > 0 && text.endsWith('\n') ? starts.length - 1 : starts.length;
+  const from = startLine ?? 1;
+  const to = endLine ?? lineCount;
+  if (from < 1 || to < from || from > lineCount || to > lineCount) return undefined;
+  return [starts[from - 1], to < lineCount ? starts[to] : text.length];
+}
+
 // Whether every ACP content diff preview agrees with what rawInput says it
 // writes. Contradictory or unverifiable previews bypass Auto's reviewer.
 export function diffsAgreeWithInput(diffs: Record<string, unknown>[], input: Record<string, unknown>, cwd: string): boolean {
@@ -269,6 +346,9 @@ export function diffsAgreeWithInput(diffs: Record<string, unknown>[], input: Rec
   let oldVal: string | undefined;
   let newVal: string | undefined;
   let replaceAll = false;
+  let append = false;
+  let startLine: number | undefined;
+  let endLine: number | undefined;
   let fullCount = 0;
   let newCount = 0;
   let oldCount = 0;
@@ -287,14 +367,36 @@ export function diffsAgreeWithInput(diffs: Record<string, unknown>[], input: Rec
       if (typeof v !== 'string') return false;
       oldVal = v;
       oldCount++;
-    } else if (lower === 'replaceall' || lower === 'replace_all') {
-      replaceAll = v === true;
+    } else if (lower === 'replaceall' || lower === 'replace_all' || lower === 'allowmultiple') {
+      if (typeof v !== 'boolean') return false;
+      replaceAll = v;
+    } else if (lower === 'append') {
+      if (typeof v !== 'boolean') return false;
+      append = v;
+    } else if (lower === 'startline') {
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < 1) return false;
+      startLine = v;
+    } else if (lower === 'endline') {
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < 1) return false;
+      endLine = v;
     }
   }
-  if (fullCount === 1 && newCount === 0 && oldCount === 0) return newText === fullVal;
+  if (fullCount === 1 && newCount === 0 && oldCount === 0) {
+    if (startLine !== undefined || endLine !== undefined) return false;
+    return append ? oldText !== undefined && newText === oldText + fullVal : newText === fullVal;
+  }
   if (fullCount === 0 && newCount === 1 && oldCount === 1 && oldText !== undefined && oldVal !== undefined && newVal !== undefined) {
-    if (replaceAll) return oldVal !== '' && oldText.includes(oldVal) && oldText.replaceAll(oldVal, newVal) === newText;
-    return singleReplacementMatches(oldText, newText, oldVal, newVal);
+    const range = lineRange(oldText, startLine, endLine);
+    if (!range) return false;
+    const [rangeStart, rangeEnd] = range;
+    const suffixLen = oldText.length - rangeEnd;
+    if (newText.length < rangeStart + suffixLen) return false;
+    if (newText.slice(0, rangeStart) !== oldText.slice(0, rangeStart)) return false;
+    if (suffixLen > 0 && newText.slice(newText.length - suffixLen) !== oldText.slice(rangeEnd)) return false;
+    const oldSlice = oldText.slice(rangeStart, rangeEnd);
+    const newSlice = newText.slice(rangeStart, newText.length - suffixLen);
+    if (replaceAll) return oldVal !== '' && oldSlice.includes(oldVal) && oldSlice.replaceAll(oldVal, newVal) === newSlice;
+    return singleReplacementMatches(oldSlice, newSlice, oldVal, newVal);
   }
   return false;
 }
@@ -304,16 +406,14 @@ export function writesFiles(kind: string | undefined): boolean {
   return kind === 'edit' || kind === 'delete' || kind === 'move';
 }
 
-export function isPlainObject(v: unknown): v is Record<string, unknown> {
-  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
-}
 
 const firstLine = (s: string): string => firstLineSafely(s, 200, '…');
 
 // The threadbear tools reach the agent as an MCP server; called
-// `threadbear_end_turn` there, and mcp__threadbear__end_turn everywhere else.
+// `threadbear_end_turn` there (Cursor's "threadbear: end_turn"), and
+// mcp__threadbear__end_turn everywhere else.
 export function canonicalToolName(name: string): string {
-  const m = /^threadbear[_:.-]+(.+)$/.exec(name);
+  const m = /^threadbear[_:.\-\s]+(.+)$/.exec(name);
   return m ? `mcp__threadbear__${m[1]}` : name;
 }
 
@@ -337,16 +437,40 @@ function useToolCall(u: AcpToolCall, t: Tool): { name: string; input: Record<str
 export class AcpNormalizer {
   private ctx: NormalizerContext;
   private tools = new Map<string, Tool>();
+  // Child-session tool frames (OpenCode sub-agents): kept separate from
+  // `this.tools` so they never emit parent rows, count in `hasRunningTools`,
+  // or close in `closeOpen`, while preserving merged frame history for
+  // permission checks (Finding 1, 30 Nov 2026).
+  private childTools = new Map<string, Tool>();
   private text?: { messageId?: string; itemId: string; text: string };
   private thought?: { messageId?: string; itemId: string; text: string };
   private lastAssistant = '';
   costUsd?: number;
 
   private movesAskedCalls: boolean;
+  // Cursor: an MCP call's rawInput is { providerIdentifier, toolName, args },
+  // and its result only says it worked, with the arguments as its content.
+  private wrapsMcpCalls: boolean;
+  // What Threadbear's own MCP server answered a call of one of its tools
+  // (adapter.ts), matched by tool and input: for an agent whose frames don't
+  // carry it, the runner's only way to see the real tool output.
+  private ownResult?: (tool: string, input: Record<string, unknown>, ok: boolean) => { ok: boolean; text: string } | undefined;
+  private now: () => number;
 
-  constructor(ctx: NormalizerContext, o: { movesAskedCalls?: boolean } = {}) {
+  constructor(
+    ctx: NormalizerContext,
+    o: {
+      movesAskedCalls?: boolean;
+      wrapsMcpCalls?: boolean;
+      ownResult?: (tool: string, input: Record<string, unknown>, ok: boolean) => { ok: boolean; text: string } | undefined;
+      now?: () => number;
+    } = {},
+  ) {
     this.ctx = ctx;
     this.movesAskedCalls = o.movesAskedCalls === true;
+    this.wrapsMcpCalls = o.wrapsMcpCalls === true;
+    this.ownResult = o.ownResult;
+    this.now = o.now ?? Date.now;
   }
 
   // The last reply's words, for a Plan first thread's plan card.
@@ -427,7 +551,7 @@ export class AcpNormalizer {
   private tool(id: string): Tool {
     let t = this.tools.get(id);
     if (!t) {
-      t = { id, row: id, emitted: false, done: false, input: {}, paths: [], namedPaths: [], output: [], diffed: new Set() };
+      t = { id, row: id, emitted: false, done: false, input: {}, paths: [], namedPaths: [], output: [], diffed: new Set(), startedAt: this.now() };
       this.tools.set(id, t);
       if (this.tools.size > 500) this.tools.delete(this.tools.keys().next().value!);
     }
@@ -436,7 +560,7 @@ export class AcpNormalizer {
 
   private merge(t: Tool, u: AcpToolCall): void {
     if (typeof u.kind === 'string') t.acpKind = u.kind;
-    if (typeof u.name === 'string' && u.name) t.name = u.name;
+    if (typeof u.name === 'string' && u.name && !t.unwrapped) t.name = u.name;
     if (typeof u.title === 'string' && u.title) t.title = u.title;
     const wrapped = useToolCall(u, t);
     if (wrapped) {
@@ -445,7 +569,21 @@ export class AcpNormalizer {
       // and the thread it reviewed slept on (16 Nov 2026, 53cd067b).
       t.name = wrapped.name;
       t.input = wrapped.input;
-    } else if (isPlainObject(u.rawInput) && Object.keys(u.rawInput).length) t.input = u.rawInput;
+    } else if (
+      this.wrapsMcpCalls &&
+      isPlainObject(u.rawInput) &&
+      typeof u.rawInput.providerIdentifier === 'string' &&
+      u.rawInput.providerIdentifier.trim() &&
+      typeof u.rawInput.toolName === 'string' &&
+      u.rawInput.toolName.trim() &&
+      isPlainObject(u.rawInput.args)
+    ) {
+      // Cursor's wrapper: the row is the tool it calls, with that tool's
+      // arguments, so MCP tool fields reach the runner (27 Nov 2026).
+      t.name = `mcp__${u.rawInput.providerIdentifier}__${u.rawInput.toolName}`;
+      t.input = u.rawInput.args;
+      t.unwrapped = true;
+    } else if (isPlainObject(u.rawInput) && Object.keys(u.rawInput).length && !t.unwrapped) t.input = u.rawInput;
     // Everything this call has ever named, however it was named.
     for (const p of requestPaths(u)) if (!t.paths.includes(p)) t.paths.push(p);
     // An absolute location can supersede earlier relative input. Patch-like
@@ -465,7 +603,7 @@ export class AcpNormalizer {
   // it, or when the call's own updates say it runs: one allowed without a
   // card may be run under another id (Antigravity's create_file, 20 Nov
   // 2026), and a row for the request would be left open, then failed.
-  noteCall(call: AcpToolCall): { id: string; row: string; paths: string[]; kind?: string; input: Record<string, unknown>; title?: string; name?: string } {
+  noteCall(call: AcpToolCall): { id: string; row: string; paths: string[]; kind?: string; input: Record<string, unknown>; title?: string; name?: string; hasPreview: boolean } {
     const id = typeof call.toolCallId === 'string' && call.toolCallId ? call.toolCallId : crypto.randomUUID();
     const t = this.tool(id);
     t.asked = true;
@@ -473,7 +611,93 @@ export class AcpNormalizer {
     const diffs = (Array.isArray(call.content) ? call.content : []).filter((c) => c?.type === 'diff');
     if (diffs.length) t.askedDiffs = diffs;
     t.askedFiles = namedFiles(call);
-    return { id, row: t.row, paths: [...t.paths], kind: t.acpKind, input: t.input, title: t.title, name: t.name };
+    const hasPreview =
+      t.diffed.size > 0 ||
+      [...t.output, ...(t.askedDiffs ?? [])].some((c) => c?.type === 'diff' && typeof c.path === 'string' && typeof c.newText === 'string');
+    return { id, row: t.row, paths: [...t.paths], kind: t.acpKind, input: t.input, title: t.title, name: t.name, hasPreview };
+  }
+
+  // Merges a child-session tool frame (OpenCode sub-agent `tool_call`,
+  // `tool_call_update`, or `session/request_permission`) into `childTools`
+  // without registering a parent transcript row. Returns the full merged view
+  // across all frames seen for this child tool call, plus any nested background
+  // shell or sub-agent announced when the child tool call finishes.
+  noteChildCall(call: AcpToolCall): {
+    id: string;
+    row: string;
+    paths: string[];
+    kind?: string;
+    input: Record<string, unknown>;
+    title?: string;
+    name?: string;
+    hasPreview: boolean;
+    backgroundShell?: AcpBackgroundShell;
+    subagent?: AcpSubagent;
+  } {
+    const id = typeof call.toolCallId === 'string' && call.toolCallId ? call.toolCallId : crypto.randomUUID();
+    let t = this.childTools.get(id);
+    if (!t) {
+      t = { id, row: id, emitted: false, done: false, input: {}, paths: [], namedPaths: [], output: [], diffed: new Set(), startedAt: this.now() };
+      this.childTools.set(id, t);
+      if (this.childTools.size > 500) this.childTools.delete(this.childTools.keys().next().value!);
+    }
+    this.merge(t, call);
+    const diffs = (Array.isArray(call.content) ? call.content : []).filter((c) => c?.type === 'diff');
+    if (diffs.length) t.askedDiffs = [...(t.askedDiffs ?? []), ...diffs];
+    const hasPreview = [...t.output, ...(t.askedDiffs ?? [])].some((c) => c?.type === 'diff' && typeof c.path === 'string' && typeof c.newText === 'string');
+    let backgroundShell: AcpBackgroundShell | undefined;
+    let subagent: AcpSubagent | undefined;
+    if ((call.status === 'completed' || call.status === 'failed') && !t.done) {
+      t.done = true;
+      const ok = call.status === 'completed';
+      const joined = this.toolOutputText(t);
+      backgroundShell = backgroundShellOf(t, ok, joined);
+      subagent = backgroundShell ? undefined : subagentOf(t, ok);
+    }
+    return {
+      id,
+      row: t.row,
+      paths: [...t.paths],
+      kind: t.acpKind,
+      input: t.input,
+      title: t.title,
+      name: t.name,
+      hasPreview,
+      ...(backgroundShell ? { backgroundShell } : {}),
+      ...(subagent ? { subagent } : {}),
+    };
+  }
+
+  private toolOutputText(t: Tool): string {
+    const texts: string[] = [];
+    const pushText = (block: unknown): void => {
+      if (isPlainObject(block) && block.type === 'text' && typeof block.text === 'string') texts.push(block.text);
+    };
+    for (const c of t.output) {
+      if (!c) continue;
+      if (c.type === 'content' && c.content) pushText(c.content);
+      else pushText(c);
+    }
+    if (!texts.length && t.rawOutput !== undefined && t.rawOutput !== null) {
+      if (typeof t.rawOutput === 'string') {
+        if (t.rawOutput) texts.push(t.rawOutput);
+      } else if (Array.isArray(t.rawOutput)) {
+        for (const item of t.rawOutput) {
+          if (typeof item === 'string' && item) texts.push(item);
+          else pushText(item);
+        }
+      } else if (isPlainObject(t.rawOutput)) {
+        const said = t.rawOutput.output ?? t.rawOutput.error ?? t.rawOutput.message ?? t.rawOutput.text;
+        if (typeof said === 'string' && said) texts.push(said);
+        else if (isPlainObject(said)) {
+          for (const v of Object.values(said)) if (typeof v === 'string' && v) texts.push(v);
+        }
+        if (!texts.length && Array.isArray(t.rawOutput.content)) {
+          for (const item of t.rawOutput.content) pushText(item);
+        }
+      }
+    }
+    return texts.join('\n');
   }
 
   // How a request was answered: only one let go ahead can be the call an
@@ -575,7 +799,7 @@ export class AcpNormalizer {
     if (t.emitted) return;
     t.emitted = true;
     const name = canonicalToolName(t.name || t.title || t.acpKind || 'tool');
-    const kind = name.startsWith('mcp__') ? 'mcp' : toolKind(t.acpKind);
+    const kind = isCodeModeVisualCall(name, t.input) ? 'image' : name.startsWith('mcp__') ? 'mcp' : toolKind(t.acpKind);
     out.push({ kind: 'event', event: { type: 'tool.call', itemId: t.row, name, kind, title: this.title(t), input: truncateInput(t.input) } });
   }
 
@@ -589,6 +813,16 @@ export class AcpNormalizer {
 
   private emitResult(t: Tool, ok: boolean, out: AcpOutput[]): void {
     t.done = true;
+    const name = canonicalToolName(t.name || t.title || t.acpKind || 'tool');
+    // Consume our own MCP server's recorded result on both completed and failed
+    // ACP frames so failures never leave stale entries behind for later calls.
+    const own = this.wrapsMcpCalls && !t.refusal && name.startsWith('mcp__threadbear__')
+      ? this.ownResult?.(name.slice('mcp__threadbear__'.length), t.input, ok)
+      : undefined;
+    if (own && (ok || !own.ok)) {
+      out.push({ kind: 'event', event: { type: 'tool.result', itemId: t.row, ok: ok && own.ok, ...truncateResultText(own.text, t.row, this.ctx), images: [] } });
+      return;
+    }
     const texts: string[] = [];
     const images: ImageRef[] = [];
     const pushContentBlock = (block: unknown): void => {
@@ -630,11 +864,13 @@ export class AcpNormalizer {
     }
     const joined = texts.join('\n');
     const backgroundShell = backgroundShellOf(t, ok, joined);
+    const subagent = backgroundShell ? undefined : subagentOf(t, ok);
     out.push({
       kind: 'event',
       event: { type: 'tool.result', itemId: t.row, ok, ...truncateResultText(joined, t.row, this.ctx), images },
       ...(!ok && t.refusal ? { toolRefusal: t.refusal } : {}),
       ...(backgroundShell ? { backgroundShell } : {}),
+      ...(subagent ? { subagent } : {}),
     });
   }
 
@@ -725,6 +961,76 @@ function backgroundShellOf(t: Tool, ok: boolean, text: string): AcpBackgroundShe
     return { id: metaShellId, status: 'ended' };
   }
   return undefined;
+}
+
+const SUBAGENT_TOOL_NAMES = new Set(['subagent', 'task']);
+
+function subagentDescription(t: Tool, agentType: string | undefined): string {
+  const desc = typeof t.input.description === 'string' ? t.input.description.trim() : '';
+  if (desc) return firstLine(desc);
+  const prompt = typeof t.input.prompt === 'string' ? t.input.prompt.trim() : '';
+  if (prompt) return firstLine(prompt);
+  if (agentType) return firstLine(agentType);
+  return 'sub-agent';
+}
+
+function subagentStatusOf(status: string | undefined): AcpSubagent['status'] | undefined {
+  switch ((status ?? '').trim().toLowerCase()) {
+    case 'running':
+    case 'in_progress':
+      return 'running';
+    case 'completed':
+    case 'succeeded':
+    case 'idle':
+      return 'completed';
+    case 'failed':
+    case 'error':
+      return 'failed';
+    case 'interrupted':
+    case 'aborted':
+    case 'cancelled':
+    case 'canceled':
+    case 'stopped':
+      return 'stopped';
+    default:
+      return undefined;
+  }
+}
+
+function subagentOf(t: Tool, ok: boolean): AcpSubagent | undefined {
+  if (!ok) return undefined;
+  const raw = isPlainObject(t.rawOutput) ? t.rawOutput : undefined;
+  const meta = raw && isPlainObject(raw.metadata) ? raw.metadata : raw;
+  if (!meta || typeof meta.shellID === 'string') return undefined;
+  const id = typeof meta.sessionID === 'string' && meta.sessionID.trim() ? meta.sessionID.trim() : undefined;
+  const status = subagentStatusOf(typeof meta.status === 'string' ? meta.status : undefined);
+  if (!id || !status) return undefined;
+  const nameLower = (t.name ?? '').trim().toLowerCase();
+  const titleLower = (t.title ?? '').trim().toLowerCase();
+  const hasPrompt = typeof t.input.prompt === 'string' && t.input.prompt.trim().length > 0;
+  const looksLikeSubagent =
+    SUBAGENT_TOOL_NAMES.has(nameLower) ||
+    SUBAGENT_TOOL_NAMES.has(titleLower) ||
+    (t.acpKind !== 'execute' && hasPrompt && (t.acpKind === 'think' || id.startsWith('ses_')));
+  if (!looksLikeSubagent) return undefined;
+  const agentType =
+    typeof t.input.agent === 'string' && t.input.agent.trim()
+      ? t.input.agent.trim()
+      : typeof t.input.subagent_type === 'string' && t.input.subagent_type.trim()
+        ? t.input.subagent_type.trim()
+        : undefined;
+  const model = typeof t.input.model === 'string' && t.input.model.trim() ? t.input.model.trim() : undefined;
+  const resumed = typeof t.input.sessionID === 'string' && t.input.sessionID.trim().length > 0;
+  return {
+    id,
+    itemId: t.row,
+    status,
+    description: subagentDescription(t, agentType),
+    ...(agentType ? { agentType } : {}),
+    ...(model ? { model } : {}),
+    ...(resumed ? { resumed: true } : {}),
+    startedAt: t.startedAt,
+  };
 }
 
 // Whether a path someone reported is inside the given folder, resolved.

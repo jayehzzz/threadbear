@@ -498,14 +498,13 @@ impl Composer {
         crate::web_panels::keyboard_to_app(window);
     }
 
-    /// `at`: where the click was, for the menu Archive opens while the
-    /// inboxGuess experiment is on (`archive_from_card`). This box's own
-    /// thread, which in a thread's own panel isn't the main panel's.
-    fn archive_thread(&self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Archives (or unarchives) this box's own thread, which in a thread's own
+    /// panel isn't the main panel's.
+    fn archive_thread(&self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(app), Some(id)) = (self.app.upgrade(), self.thread_id.clone()) else {
             return;
         };
-        app.update(cx, |app, cx| app.archive_from_card(id, at, window, cx));
+        app.update(cx, |app, cx| app.toggle_archive_of(id, window, cx));
     }
 
     /// The box under an ask's "Something else" (AskAnswerBox): its own text
@@ -833,11 +832,9 @@ impl Composer {
                 .test_support()
                 .role(Role::Button)
                 .aria_label(tip)
-                .on_click(move |event, window, cx| {
+                .on_click(move |_event, window, cx| {
                     if let Some(this) = this.upgrade() {
-                        this.update(cx, |this, cx| {
-                            this.archive_thread(event.position(), window, cx)
-                        });
+                        this.update(cx, |this, cx| this.archive_thread(window, cx));
                     }
                 })
                 .into_any_element(),
@@ -2413,7 +2410,7 @@ impl Composer {
         self.sync_card(&card, cx);
         let parts: Vec<&str> = action.split(':').collect();
         match parts.as_slice() {
-            ["archive"] => self.archive_thread(window.mouse_position(), window, cx),
+            ["archive"] => self.archive_thread(window, cx),
             ["collapse"] => self.toggle_collapsed(window, cx),
             ["page", n] => self.set_page(n.parse().map_err(|_| "bad page")?, cx),
             ["next", n] => self.toggle_follow_up(n.parse().map_err(|_| "bad index")?, window, cx),

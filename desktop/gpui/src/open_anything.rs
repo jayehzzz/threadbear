@@ -311,8 +311,10 @@ impl Threadbear {
     }
 
     fn anything_catalog(&self) -> Catalog {
+        let plugins_on = self.agent_plugins_enabled();
         let tabs: Vec<(String, String)> = crate::settings_window::Tab::ALL
             .iter()
+            .filter(|t| **t != crate::settings_window::Tab::Plugins || plugins_on)
             .map(|t| (t.name().to_owned(), t.title().to_owned()))
             .collect();
         Catalog::new(
@@ -411,6 +413,11 @@ impl Threadbear {
             Page::Runners => return self.show_activity_panel(shell::RUNNERS, cx),
         };
         self.run_command(command, window, cx);
+    }
+
+    /// Opens the Usage panel where it sits, or under the threads if closed.
+    pub(crate) fn show_usage_panel(&mut self, cx: &mut Context<Self>) {
+        self.show_activity_panel(shell::USAGE, cx);
     }
 
     /// One of the activity bar's panels, brought forward where it is, else

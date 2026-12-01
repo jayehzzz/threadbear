@@ -27,6 +27,8 @@ export type TurnMessage = {
   wakeReason?: string;
   // The reply buttons its text links (API 59, reply-buttons.ts).
   buttons?: MessageButton[];
+  // The asks answered by this user message (API 89).
+  answers?: { action: string; answer: string }[];
   at: string;
 };
 
@@ -51,12 +53,42 @@ export function isNote(m: TurnMessage): boolean {
   return m.role === 'note';
 }
 
+// Whether a runner's message is a code-review delivery (structured,
+// unstructured, or a review/panel put away before finishing), matching
+// desktop/core's ReviewNote::is_review_message.
+export function isReviewMessage(m: TurnMessage): boolean {
+  if (m.role !== 'user' || m.origin !== 'runner') return false;
+  const text = m.text.trim();
+  if (
+    text.startsWith('A review panel checked the change you just made') ||
+    text.startsWith('The review of your change (thread ') ||
+    text.startsWith("The review panel's threads (")
+  ) {
+    return true;
+  }
+  const marker = ' reviewed the change you just made';
+  const at = text.indexOf(marker);
+  if (at <= 0 || at > 60 || text.slice(0, at).includes('\n')) return false;
+  let rest = text.slice(at + marker.length);
+  if (rest.startsWith(' (review round ')) {
+    const close = rest.indexOf(')');
+    if (close > 0) rest = rest.slice(close + 1);
+  }
+  return rest.startsWith(' (thread ');
+}
+
+function isReviewHibernateNote(m: TurnMessage): boolean {
+  return m.role === 'note' && m.text.startsWith('Hibernating until "Review: ');
+}
+
 // Tool calls between two messages go together as one run.
 export function group<M extends TurnMessage>(messages: M[]): Item<M>[] {
   const out: Item<M>[] = [];
   for (const m of messages) {
     const last = out.at(-1);
-    if (m.role === 'tool') {
+    if (m.role === 'note') {
+      out.push({ kind: 'note', m });
+    } else if (m.role === 'tool') {
       if (last?.kind === 'tools') last.items.push(m);
       else out.push({ kind: 'tools', items: [m] });
     } else out.push({ kind: 'message', m });
@@ -70,15 +102,46 @@ export function startsTurn(m: TurnMessage): boolean {
   return m.role === 'user' && m.origin !== 'runner';
 }
 
+// Review-hibernation notes that have already been followed by a review
+// delivery in the same finished stretch fold into `Worked for …` instead of
+// staying out at top level (while one still waiting stays visible).
+function foldedReviewNoteSeqs(messages: TurnMessage[], busy: boolean): Set<number> {
+  const out = new Set<number>();
+  const stretches: TurnMessage[][] = [[]];
+  for (const m of messages) {
+    if (startsTurn(m) && stretches.at(-1)!.length) stretches.push([]);
+    stretches.at(-1)!.push(m);
+  }
+  stretches.forEach((stretch, idx) => {
+    if (busy && idx === stretches.length - 1) return;
+    for (let j = 0; j < stretch.length; j++) {
+      const m = stretch[j]!;
+      if (!isReviewHibernateNote(m)) continue;
+      for (let k = j + 1; k < stretch.length; k++) {
+        const next = stretch[k]!;
+        if (isReviewMessage(next)) {
+          out.add(m.seq);
+          break;
+        }
+        if (isNote(next)) break;
+      }
+    }
+  });
+  return out;
+}
+
 // A thread's items, with each login's note where it happened: after what
 // was on show before it and before the first reply after it. The notes are
 // taken out first, so a turn folds and picks its reply as if they weren't
 // there (nothing else here knows the role), as the Mac keeps them out of
-// its line of work.
-export function fold<M extends TurnMessage>(messages: M[], busy: boolean): Item<M>[] {
-  const notes = messages.filter(isNote);
-  if (!notes.length) return foldTurns(messages, busy);
-  const out = foldTurns(messages.filter((m) => !isNote(m)), busy);
+// its line of work. `keepTurn`: a review turn that needs Mike or failed,
+// whose reply stays visible rather than folding into `Worked for …`.
+export function fold<M extends TurnMessage>(messages: M[], busy: boolean, keepTurn?: string): Item<M>[] {
+  const foldedNotes = foldedReviewNoteSeqs(messages, busy);
+  const notes = messages.filter((m) => isNote(m) && !foldedNotes.has(m.seq));
+  const body = messages.filter((m) => !isNote(m) || foldedNotes.has(m.seq));
+  if (!notes.length) return foldTurns(body, busy, keepTurn);
+  const out = foldTurns(body, busy, keepTurn);
   for (const m of notes) {
     const at = out.findIndex((item) => (placedSeq(item) ?? -Infinity) > m.seq);
     out.splice(at < 0 ? out.length : at, 0, { kind: 'note', m });
@@ -98,7 +161,7 @@ function placedSeq(item: Item): number | undefined {
   return item.m.seq;
 }
 
-function foldTurns<M extends TurnMessage>(messages: M[], busy: boolean): Item<M>[] {
+function foldTurns<M extends TurnMessage>(messages: M[], busy: boolean, keepTurn?: string): Item<M>[] {
   const turns: M[][] = [[]];
   for (const m of messages) {
     if (startsTurn(m) && turns.at(-1)!.length) turns.push([]);
@@ -117,8 +180,16 @@ function foldTurns<M extends TurnMessage>(messages: M[], busy: boolean): Item<M>
     }
     // A plan stays out of the fold wherever it is in the turn, as on the
     // phone: it's what Go ahead approves, and a sent-back one is what Mike
-    // asked to change.
-    const replyOnly = replies(body);
+    // asked to change. If the next stretch starts with Mike's answers to an
+    // asks card, keep the last turn of this stretch visible too.
+    const nextAnswered = Boolean(turns[i + 1]?.[0]?.answers?.length);
+    const keepTurns = new Set<string>();
+    if (keepTurn) keepTurns.add(keepTurn);
+    if (nextAnswered) {
+      const lastTurn = [...body].reverse().find((m) => m.turn !== undefined)?.turn;
+      if (lastTurn) keepTurns.add(lastTurn);
+    }
+    const { shown: replyOnly, foldedReviewEnds } = pickReplies(body, keepTurns);
     const reply = replyOnly.length ? [...new Set([...replyOnly, ...body.flatMap((m, j) => (m.plan ? [j] : []))])] : [];
     if (!reply.length) {
       out.push(...shownWhole(body));
@@ -127,8 +198,8 @@ function foldTurns<M extends TurnMessage>(messages: M[], busy: boolean): Item<M>
     const keep = new Set(reply);
     const folded = body.filter((_, j) => !keep.has(j));
     // Nothing to fold (a quick answer, no tools): just the reply.
-    if (folded.some((m) => m.role === 'tool' || m.role === 'assistant')) {
-      const end = Date.parse(body[Math.max(...reply)]!.at);
+    if (folded.some((m) => m.role === 'tool' || m.role === 'assistant' || isReviewMessage(m))) {
+      const end = Date.parse(body[Math.max(...reply, ...foldedReviewEnds)]!.at);
       const ms = starter ? end - Date.parse(starter.at) : undefined;
       out.push({ kind: 'worked', items: group(folded), ms, key: folded[0]!.seq });
     } else out.push(...group(folded));
@@ -249,8 +320,13 @@ function wakeCause(tasks: WokeTask[]): string | undefined {
 // Which of a finished stretch's messages are its replies, as the Mac picks
 // them: each turn has its own, so one the runner or the CLI started doesn't
 // fold away the answer before it, unless a summary covers them. A summary
-// from a wake-up doesn't.
-export function replies(body: TurnMessage[]): number[] {
+// from a wake-up doesn't. Quiet code-review rounds fold into `Worked for …`
+// behind the reply they reviewed (Mike, 30 Nov 2026).
+export function replies(body: TurnMessage[], keepTurn?: string): number[] {
+  return pickReplies(body, keepTurn ? new Set([keepTurn]) : new Set()).shown;
+}
+
+function pickReplies(body: TurnMessage[], keepTurns: ReadonlySet<string>): { shown: number[]; foldedReviewEnds: number[] } {
   const turns: [number, number][] = [];
   let start = 0;
   for (let i = 1; i < body.length; i++) {
@@ -261,12 +337,31 @@ export function replies(body: TurnMessage[]): number[] {
     }
   }
   if (body.length) turns.push([start, body.length]);
-  let covers = -1;
-  turns.forEach(([a, b], k) => {
-    const wakeUp = a > 0 && body[a]!.role !== 'user';
-    if (!wakeUp && body.slice(a, b).some((m) => m.role === 'assistant' && m.summary)) covers = k;
-  });
-  return turns.slice(Math.max(0, covers)).flatMap(([a, b]) => replyIndexes(body.slice(a, b)).map((j) => j + a));
+  const isFoldedReview = ([a, b]: [number, number]): boolean => {
+    if (!isReviewMessage(body[a]!)) return false;
+    const slice = body.slice(a, b);
+    if (slice.some((m) => m.plan)) return false;
+    if (keepTurns.size && slice.some((m) => m.turn !== undefined && keepTurns.has(m.turn))) return false;
+    return true;
+  };
+  const run = (subset: [number, number][]): number[] => {
+    let covers = -1;
+    subset.forEach(([a, b], k) => {
+      const wakeUp = a > 0 && body[a]!.role !== 'user';
+      if (!wakeUp && body.slice(a, b).some((m) => m.role === 'assistant' && m.summary)) covers = k;
+    });
+    return subset.slice(Math.max(0, covers)).flatMap(([a, b]) => replyIndexes(body.slice(a, b)).map((j) => j + a));
+  };
+  const kept = turns.filter((t) => !isFoldedReview(t));
+  const folded = turns.filter(isFoldedReview);
+  if (folded.length) {
+    const shown = run(kept);
+    if (shown.length) {
+      const foldedReviewEnds = folded.flatMap(([a, b]) => replyIndexes(body.slice(a, b)).map((j) => j + a));
+      return { shown, foldedReviewEnds };
+    }
+  }
+  return { shown: run(turns), foldedReviewEnds: [] };
 }
 
 // A finished turn's reply: the messages after its last step (and before
@@ -292,7 +387,7 @@ export function replyIndexes(body: TurnMessage[]): number[] {
 // ToolSearch, or a message sent into the turn.
 function isStep(m: TurnMessage): boolean {
   if (m.role === 'user') return true;
-  if (m.role === 'assistant') return false;
+  if (m.role === 'assistant' || m.role === 'note') return false;
   return !(m.text.startsWith('threadbear: ') || m.text.startsWith('Find tools: '));
 }
 

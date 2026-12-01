@@ -109,6 +109,18 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Node 24 or newer, else Homebrew's (runner/scripts/find-node.sh).
 . "$ROOT/runner/scripts/find-node.sh"
 NODE="$(threadbear_find_node)" || exit 1
+# Version-manager shims (mise, asdf) are themselves executable, so find-node.sh
+# keeps them. Running a shim under a test that remaps HOME makes mise treat the
+# user's config as an untrusted project file and refuse it. Resolve the real
+# Node binary once up front; under Git Bash convert a Windows drive path.
+if real="$("$NODE" -p 'process.execPath' 2>/dev/null)" && [ -n "$real" ]; then
+  if command -v cygpath >/dev/null 2>&1; then
+    case "$real" in [A-Za-z]:[\\/]*) real="$(cygpath -u "$real")" ;; esac
+  fi
+  if [ -x "$real" ] && [ ! -d "$real" ]; then
+    NODE="$real"
+  fi
+fi
 source_git() {
   "$NODE" "$ROOT/runner/scripts/deploy-git.mjs" "$ROOT" "$@"
 }
@@ -893,15 +905,36 @@ cargo_step() {
   step "$name" "$ROOT/desktop" "${LIMITED[@]}" "$CARGO" "$@"
   [ -z "$record" ] || [ "$FAILED" != "$before" ] || mv "$sums" "$record"
 }
-# The cargo for desktop/: the first on the PATH, unless it says it's another
-# version than rust-toolchain.toml pins and rustup's is here. Homebrew's
-# cargo ignores the pin, and its newer clippy failed code nobody had changed
-# (Ville, 22 Nov). Only a cargo that names another version is passed over,
-# so a stand-in that names none (the tests' fakes) is still used.
+# The cargo for desktop/: the first on the PATH that answers --version, unless
+# it says it's another version than rust-toolchain.toml pins and rustup's is
+# here. Homebrew's cargo ignores the pin, and its newer clippy failed code
+# nobody had changed (Ville, 22 Nov). Only a cargo that names another version
+# is passed over, so a stand-in that names none (the tests' fakes) is still
+# used — but one that errors on --version at all (such as a version-manager
+# shim with no rust configured) is skipped so later PATH entries and rustup's
+# ~/.cargo/bin/cargo still get tried.
 pick_cargo() {
-  local c v pin r=""
-  c="$(command -v cargo || true)"
-  [ -n "$c" ] || [ ! -x "$HOME/.cargo/bin/cargo" ] || c="$HOME/.cargo/bin/cargo"
+  local c="" first="" v pin r="" d
+  local -a dirs=()
+  IFS=: read -ra dirs <<< "${PATH:-}"
+  for d in "${dirs[@]}"; do
+    [ -n "$d" ] && [ -x "$d/cargo" ] && [ ! -d "$d/cargo" ] || continue
+    [ -n "$first" ] || first="$d/cargo"
+    if (cd "$ROOT/desktop" 2>/dev/null && "$d/cargo" --version >/dev/null 2>&1); then
+      c="$d/cargo"
+      break
+    fi
+  done
+  if [ -z "$c" ] && [ -x "$HOME/.cargo/bin/cargo" ] && [ ! -d "$HOME/.cargo/bin/cargo" ]; then
+    [ -n "$first" ] || first="$HOME/.cargo/bin/cargo"
+    if (cd "$ROOT/desktop" 2>/dev/null && "$HOME/.cargo/bin/cargo" --version >/dev/null 2>&1); then
+      c="$HOME/.cargo/bin/cargo"
+    fi
+  fi
+  # If executable cargo binaries exist but none answered --version (e.g. a
+  # broken rustup toolchain pin), return the first candidate so callers fail
+  # loudly instead of silently skipping desktop checks as "no cargo here".
+  [ -n "$c" ] || c="$first"
   [ -n "$c" ] || return 0
   pin="$(sed -n 's/^channel *= *"\([0-9][0-9.]*\)".*/\1/p' "$ROOT/rust-toolchain.toml" 2>/dev/null)"
   v="$(cd "$ROOT/desktop" 2>/dev/null && "$c" --version 2>/dev/null | sed -n 's/^cargo \([0-9][0-9.]*\).*/\1/p')"

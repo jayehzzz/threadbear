@@ -6,37 +6,24 @@ import UserNotifications
 struct ThreadbearApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var model = AppModel()
-    @State private var quick = QuickAskModel()
-    /// A threadbear://quickask link opened from outside: never taken, as any app
-    /// claiming the scheme could have caught it (and its token) first.
-    @State private var refusedQuickAsk = false
     @Environment(\.scenePhase) private var scenePhase
-
-    init() {
-        // The old quick ask log kept what was said and spoken: gone on the first launch after.
-        QuickAskLogFile.removeOldLog()
-    }
 
     var body: some Scene {
         WindowGroup {
             RootView()
                 .environment(model)
-                .environment(quick)
+                .tint(model.accentColor)
                 // Every link in the app: a web page opens, another app's
                 // link asks first (LinkGate).
                 .linksThroughGate()
                 .onAppear {
                     delegate.model = model
-                    delegate.pushTaps.open = { [model] threadId in model.openThreadId = threadId }
-                    quick.keep = { [model] record in try await model.keepQuickAsk(record) }
-                    quick.sendFollowUp = { [model] threadId, text in
-                        guard let backend = model.backend else { throw TransportError.server("Not paired with a Mac.") }
-                        _ = try await backend.send(threadId: threadId, text: text)
+                    DictationWords.shared.onUserChange = { [model] before, after in
+                        model.saveDictationWords(before: before, after: after)
                     }
-                    quick.onKept = { [model] threadId in model.openThreadId = threadId }
+                    delegate.pushTaps.open = { [model] threadId in model.openThreadId = threadId }
                 }
                 .onChange(of: scenePhase, initial: true) { _, phase in
-                    quick.scenePhaseChanged(to: phase)
                     switch phase {
                     case .background:
                         model.wentToBackground()
@@ -51,9 +38,7 @@ struct ThreadbearApp: App {
                 // Ask for notifications once paired, including straight
                 // after pairing, not only on a launch that was already paired.
                 .onChange(of: model.isPaired, initial: true) { _, paired in
-                    // Not for a scripted quick ask: the prompt would keep the app from going
-                    // active, which is when the debug question is asked.
-                    if paired, !model.isFake, !ProcessInfo.processInfo.arguments.contains("-QuickAskDebugQuestion") {
+                    if paired, !model.isFake {
                         // Not for a backend that can't send any (a self-hosted one):
                         // the permission would be for nothing.
                         Task {
@@ -61,7 +46,7 @@ struct ThreadbearApp: App {
                         }
                     }
                 }
-                // threadbear://quickask and threadbear://pair links are never taken from here: any app can
+                // threadbear://pair links are never taken from here: any app can
                 // claim the scheme, so the Mac's code is read by the app's own
                 // scanner instead (Daybreak 127), and an opened one says so.
                 // threadbear://open is Voice Type's keyboard button: coming forward is all
@@ -75,15 +60,9 @@ struct ThreadbearApp: App {
                         if model.isPaired { model.composeText = text }
                         return
                     }
-                    switch QuickAskSetup.parse(url.absoluteString) {
-                    // A Quick Ask link, or a setup code somehow opened as one: both
-                    // are read by Settings › Ask's own scanner instead.
-                    case .failure(.link), .failure(.unusable), .success: refusedQuickAsk = true
-                    case .failure(.notQuickAsk):
-                        // A pairing link from outside is refused, saying to scan
-                        // the code in the app; anything else is "not a pairing code".
-                        model.askToPair(url.absoluteString, from: .opened)
-                    }
+                    // A pairing link from outside is refused, saying to scan
+                    // the code in the app; anything else is "not a pairing code".
+                    model.askToPair(url.absoluteString, from: .opened)
                 }
                 // Cancel leaves the saved pairing and the kept runner keys as they were:
                 // nothing is saved until the yes, and then only once the token works.
@@ -97,35 +76,20 @@ struct ThreadbearApp: App {
                 } message: { request in
                     Text(request.message)
                 }
-                .alert("Threadbear doesn't take Quick Ask links", isPresented: $refusedQuickAsk) {
-                    Button("OK", role: .cancel) {}
-                } message: {
-                    Text(QuickAskSetup.linkRefusal)
-                }
         }
     }
 }
 
 struct RootView: View {
     @Environment(AppModel.self) private var model
-    @Environment(QuickAskModel.self) private var quick
 
     var body: some View {
-        @Bindable var quick = quick
         Group {
             if model.isPaired {
                 InboxView()
             } else {
                 PairView()
             }
-        }
-        // Quick ask goes over whatever's showing, from the Action button or the inbox's mic.
-        .fullScreenCover(isPresented: $quick.isPresented) {
-            QuickAskView { threadId in
-                quick.close()
-                model.openThreadId = threadId
-            }
-            .environment(quick)
         }
     }
 }
@@ -212,8 +176,68 @@ enum NewThreadLink {
 
     static func text(from url: URL) -> String? {
         guard url.scheme?.lowercased() == "threadbear", url.host()?.lowercased() == "new",
-              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return nil }
-        let text = items.first { $0.name == "text" }?.value ?? ""
-        return String(text.prefix(maxText))
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedQueryItems else { return nil }
+        // Read as the Mac's `thread_link::new_thread` does, so a link puts the
+        // same words in the box on both: of a `text` given twice the last
+        // counts, a form's `+` is a space, and a byte that isn't UTF-8 shows
+        // as � rather than emptying the box.
+        let text = decoded(items.last { $0.name == "text" }?.value ?? "")
+        // Counted in scalars, as the Mac does: a character can stack any number.
+        return String(String.UnicodeScalarView(plain(text).unicodeScalars.prefix(maxText)))
+    }
+
+    /// A query value percent-decoded as the Mac's `open_policy::percent_decode`
+    /// does after turning `+` into a space: a `%` not followed by two hex
+    /// digits stays as it is.
+    static func decoded(_ value: String) -> String {
+        let hex = { (b: UInt8) -> UInt8? in
+            switch b {
+            case 0x30...0x39: b - 0x30
+            case 0x41...0x46: b - 0x37
+            case 0x61...0x66: b - 0x57
+            default: nil
+            }
+        }
+        let raw = Array(value.utf8)
+        var bytes: [UInt8] = []
+        var i = 0
+        while i < raw.count {
+            if raw[i] == UInt8(ascii: "+") {
+                bytes.append(UInt8(ascii: " "))
+            } else if raw[i] == UInt8(ascii: "%"), i + 2 < raw.count, let h = hex(raw[i + 1]), let l = hex(raw[i + 2]) {
+                bytes.append(h << 4 | l)
+                i += 3
+                continue
+            } else {
+                bytes.append(raw[i])
+            }
+            i += 1
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    /// Unicode's Default_Ignorable_Code_Point: what draws as nothing.
+    private static let drawsAsNothing: [ClosedRange<UInt32>] = [
+        0x00AD...0x00AD, 0x034F...0x034F, 0x061C...0x061C, 0x115F...0x1160, 0x17B4...0x17B5, 0x180B...0x180F,
+        0x200B...0x200F, 0x202A...0x202E, 0x2060...0x206F, 0x3164...0x3164, 0xFE00...0xFE0F,
+        0xFEFF...0xFEFF, 0xFFA0...0xFFA0, 0xFFF0...0xFFF8, 0x1BCA0...0x1BCA3, 0x1D173...0x1D17A,
+        0xE0000...0xE0FFF,
+    ]
+
+    /// The words as plain lines, as the Mac's `thread_link::plain_words`:
+    /// control characters and anything that draws as nothing out, so a link
+    /// from any page can't hide or reorder what's read before Send.
+    static func plain(_ text: String) -> String {
+        var kept = String.UnicodeScalarView()
+        var lastCR = false
+        for s in text.unicodeScalars {
+            defer { lastCR = s == "\r" }
+            if s == "\n" && lastCR { continue }
+            if s == "\r" || s.value == 0x2028 || s.value == 0x2029 { kept.append("\n"); continue }
+            if s == "\n" || s == "\t" { kept.append(s); continue }
+            if s.properties.generalCategory == .control || drawsAsNothing.contains(where: { $0.contains(s.value) }) { continue }
+            kept.append(s)
+        }
+        return String(kept)
     }
 }

@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { codexAsker, codexExecArgs, isCodexUsageLimit, readCodexReply } from '../../src/models/codex-oneshot.ts';
 import type { Account } from '../../src/protocol.ts';
 import { skipOnWindows } from '../helpers/platform.ts';
@@ -68,7 +68,29 @@ test('readCodexReply parses answers, ignores benign code-mode notice, reads usag
   const err = readCodexReply(errOut, '', 1);
   assert.equal(err.ok, false);
   assert.equal(!err.ok && err.limit, false);
+  assert.equal(!err.ok && err.auth, true);
   assert.match(!err.ok ? err.message : '', /not signed in/);
+
+  const refreshOut = [
+    JSON.stringify({ type: 'turn.started' }),
+    JSON.stringify({ type: 'turn.failed', error: { message: 'Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.' } }),
+  ].join('\n');
+  const refreshErr = readCodexReply(refreshOut, '', 1);
+  assert.equal(refreshErr.ok, false);
+  assert.equal(!refreshErr.ok && refreshErr.limit, false);
+  assert.equal(!refreshErr.ok && refreshErr.auth, true);
+
+  const tokenExpired = readCodexReply('', 'HTTP 401 Unauthorized: token_expired', 1);
+  assert.equal(tokenExpired.ok, false);
+  assert.equal(!tokenExpired.ok && tokenExpired.auth, true);
+
+  const bareUnauth = readCodexReply(JSON.stringify({ type: 'turn.failed', error: { message: 'Unauthorized' } }), '', 1);
+  assert.equal(bareUnauth.ok, false);
+  assert.equal(!bareUnauth.ok && bareUnauth.auth, true);
+
+  const http401 = readCodexReply('', 'HTTP error 401', 1);
+  assert.equal(http401.ok, false);
+  assert.equal(!http401.ok && http401.auth, true);
 
   const toolOut = [
     JSON.stringify({ type: 'turn.started' }),

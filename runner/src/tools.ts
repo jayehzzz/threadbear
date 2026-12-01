@@ -191,6 +191,10 @@ function threadbearTitle(tool: string, input: Record<string, unknown>): string {
       return `Stop thread ${id}`;
     case 'delete_thread':
       return `Delete thread ${id}`;
+    case 'remember':
+      return `Remember: ${firstLine(str(input.hook) || str(input.topic), 80)}`;
+    case 'propose_rule':
+      return `Propose a rule${str(input.topic).trim() ? ` for topic ${firstLine(str(input.topic), 40)}` : ''}: ${firstLine(str(input.rule), 80)}`;
     default:
       return `threadbear: ${tool}`;
   }

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir } from '../helpers/fakes.ts';
+import { tmpDir } from '../helpers/tmp.ts';
 import { loadPatchSet, panelItem, readPatchModule, renderListPanel, runCommand, toggleListPanel } from '../../src/patches.ts';
 
 // A list row's switch (docs/protocol/patches.md, Patches, "Row toggles"): a PRs

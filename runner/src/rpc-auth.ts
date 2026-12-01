@@ -98,4 +98,9 @@ export function answerChallenge(token: string, challenge: unknown, opts: { id?: 
 
 export class RunnerNotProvedError extends Error {
   readonly notProved = true;
+  readonly timedOut: boolean;
+  constructor(message: string, opts: { timedOut?: boolean } = {}) {
+    super(message);
+    this.timedOut = Boolean(opts.timedOut);
+  }
 }

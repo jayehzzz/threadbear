@@ -66,6 +66,12 @@ Then('the composer says the lines {string}', async function (this: ThreadbearWor
   await this.until(`the composer saying ${JSON.stringify(wanted)}`, (d) => d.composer.text === wanted);
 });
 
+// Up and Down reach the ends of the text only on a Mac (main.rs).
+Then('the composer says the lines {string} on a Mac, {string} elsewhere', async function (this: ThreadbearWorld, mac: string, elsewhere: string) {
+  const wanted = (process.platform === 'darwin' ? mac : elsewhere).replace(/\\n/g, '\n');
+  await this.until(`the composer saying ${JSON.stringify(wanted)}`, (d) => d.composer.text === wanted);
+});
+
 Then('the composer holds a new line after {string}', async function (this: ThreadbearWorld, text: string) {
   await this.until(`"${text}" and a new line`, (d) => d.composer.text === `${text}\n`);
 });

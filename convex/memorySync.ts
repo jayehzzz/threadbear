@@ -19,7 +19,9 @@ import type { MutationCtx, QueryCtx } from './_generated/server';
 //                                    folder's part cut off, so it lands under
 //                                    each runner's own home ("~-dev-me-misc"
 //                                    is ~/dev/me/misc; "~" is home itself).
-export const MEMORY_PATH = /^(?:global\/CLAUDE\.md|memory\/~(?:-[A-Za-z0-9-]*)?\/[A-Za-z0-9][A-Za-z0-9._-]*\.md)$/;
+//   vault/<scope>/<file>.md          unified Threadbear Memory Vault files
+//                                    (API 117, memoryVault experiment).
+export const MEMORY_PATH = /^(?:global\/CLAUDE\.md|memory\/~(?:-[A-Za-z0-9-]*)?\/[A-Za-z0-9][A-Za-z0-9._-]*\.md|vault\/(?:global\/(?:RULES|MEMORY)\.md|global\/topics\/[A-Za-z0-9][A-Za-z0-9._-]*\.md|projects\/[A-Za-z0-9][A-Za-z0-9_-]{0,63}\/(?:GOALS|STATE|NOTES|CREW|COORDINATOR|MEMORY)\.md|projects\/[A-Za-z0-9][A-Za-z0-9_-]{0,63}\/topics\/[A-Za-z0-9][A-Za-z0-9._-]*\.md|repos\/~(?:-[A-Za-z0-9-]*)?\/(?:MEMORY\.md|topics\/[A-Za-z0-9][A-Za-z0-9._-]*\.md)))$/;
 export const MAX_MEMORY_PATH = 240;
 // Each file, as UTF-8. The biggest on the M5 was 21 KB (misc's MEMORY.md).
 export const MAX_MEMORY_FILE = 128 * 1024;

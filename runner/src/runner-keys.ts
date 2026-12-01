@@ -308,7 +308,7 @@ export async function runnerKeysCommand(cfg: Pick<Config, 'home' | 'sync'>, args
       if (!f.purge) return 0;
       // A batch a call (convex/sync.ts purgeRunner) until there's nothing left.
       for (let i = 0; i < 10_000; i++) if (((await call('mutation', 'sync:purgeRunner', { runnerId: id })) as { done?: boolean })?.done) break;
-      print(`Took out everything runner ${id} wrote: its threads with their messages and pictures, sidebar rows, Pocket cards, schedules, projects and accounts.`);
+      print(`Took out everything runner ${id} wrote: its threads with their messages and pictures, sidebar rows, schedules, projects and accounts.`);
       return 0;
     }
     // Another Mac can't reach a backend on this Mac's 127.0.0.1, whatever key it has.
@@ -656,7 +656,6 @@ async function auditSnapshot(call: (kind: 'query' | 'mutation', fn: string, a: R
   for (const t of await pages('tokens')) add(t, `phone or browser token "${clean(t.name, 60)}" ${clean(t.tokenKind ?? '', 10)}, made ${clean(t.createdAt, 30)}, expires ${clean(t.expiresAt, 30)}, ${t.ownerKeyPrint ? (t.ownerKeyPrint === ownerKeyPrint ? 'issued with the current main key' : 'issued with an earlier main key') : 'from before tokens said which key made them (any holder of the old shared key could have)'}`);
   for (const k of await pages('runnerKeys', ownRunnerId ? { ownRunnerId } : {})) add(k, `runner key for ${clean(k.runnerId, 64)} "${clean(k.name, 60)}", made ${clean(k.createdAt, 30)}${k.mainMac ? ": THIS MAC'S OWN RUNNER ID, so its holder can act as this Mac" : ''}`);
   for (const sc of await pages('schedules')) add(sc, `schedule on runner ${clean(sc.runnerId, 64)}, "${clean(sc.title, 60)}": "${clean(sc.text, 120)}"${sc.cwd ? `, in ${clean(sc.cwd, 80)}` : ''}${sc.permissionMode ? `, access ${clean(sc.permissionMode, 10)}` : ''}${sc.createdBy ? `, by ${clean(sc.createdBy, 30)}` : ''}`);
-  for (const c of await pages('cards')) add(c, `Pocket card filed with a main key, "${clean(c.title, 60)}"${c.threadId ? ` on thread ${clean(c.threadId, 40)}` : ''}, ${clean(c.updatedAt, 30)}`);
   for (let i = 0; i < Math.max(1, h.length); i += AUDIT_HEADS) {
     const chunk = h.slice(i, i + AUDIT_HEADS);
     if (!chunk.length) break;
