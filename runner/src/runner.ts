@@ -1329,6 +1329,12 @@ export class Runner {
     this.limitRecheck?.stop();
   }
 
+  // On-demand quota refresh (usage.refresh).
+  async refreshLimits(opts?: { force?: boolean }): Promise<void> {
+    if (!this.limitRecheck) return;
+    await this.limitRecheck.refreshNow(opts);
+  }
+
   // accounts.findWork: the Usage panel's Find work for it (spare-week.ts).
   // The thread comes back with it, so the app can open it before
   // threads.created arrives.

@@ -21,7 +21,7 @@ import type { UsageHistory } from './usage-history.ts';
 // room or its block (Gemini's Claude and GPT group): a block never waits on
 // their reset, and a recheck finding them out isn't one still out
 // (Runner.recordReading).
-export type UsageReading = { windows: UsageWindow[]; blocked?: boolean; blockedUntil?: number; email?: string; plan?: string; resets?: UsageResets; aside?: string[] };
+export type UsageReading = { windows: UsageWindow[]; full?: boolean; blocked?: boolean; blockedUntil?: number; email?: string; plan?: string; resets?: UsageResets; aside?: string[] };
 
 // The windows of a reading that can decide its room or block.
 export function decidingWindows(reading: { windows: UsageWindow[]; aside?: string[] }): UsageWindow[] {
@@ -53,6 +53,14 @@ const SINGLE_KINDS = new Set<UsageWindowKind>(['five_hour', 'weekly', 'daily', '
 
 function windowKey(w: UsageWindow): string {
   return SINGLE_KINDS.has(w.kind) ? w.kind : `${w.kind}:${w.title}`;
+}
+
+// How long a window without a resetsAt can remain after a newer reading omits
+// it before it's treated as a retired/legacy window and dropped.
+function timelessMaxAgeMs(kind: UsageWindowKind): number {
+  if (kind === 'five_hour' || kind === 'model_five_hour') return 5 * 3_600_000;
+  if (kind === 'daily') return 24 * 3_600_000;
+  return 7 * 24 * 3_600_000;
 }
 
 // ---- limits.json ----
@@ -258,6 +266,9 @@ export class UsageStore {
     const switched = Boolean(reading.email && prevEmail && reading.email.toLowerCase() !== prevEmail.toLowerCase());
     const next: LiveAccount = have && !switched ? { ...have, windows: [...have.windows] } : { at: now, windows: [] };
     next.at = now;
+    // Full snapshots (e.g. LimitRecheck) list every live window for the
+    // login, so retired/renamed legacy windows don't linger forever.
+    if (reading.full && reading.windows.length > 0) next.windows = [];
     for (const w of reading.windows) {
       const key = windowKey(w);
       const i = next.windows.findIndex((x) => windowKey(x) === key);
@@ -392,6 +403,7 @@ export class UsageStore {
       // only one after it counts.
       const reset = m.w.resetsAt ? Date.parse(m.w.resetsAt) : NaN;
       if (reset <= now && latest > m.at && latest > reset) continue;
+      if (!m.w.resetsAt && latest > m.at && latest - m.at > timelessMaxAgeMs(m.w.kind)) continue;
       windows.push(afterReset(m.w, now));
     }
     if (live && live.at > newest.at) newest = { at: live.at, from: 'live' };

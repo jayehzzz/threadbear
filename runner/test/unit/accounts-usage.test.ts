@@ -224,6 +224,53 @@ test('a window that a reading after its reset leaves out is gone', () => {
   assert.equal(pct(store.usageFor(s.accounts.main), 'weekly'), 13);
 });
 
+test('a timeless legacy window is pruned by a full snapshot or after its window age, while Claude single-window fallback stays', () => {
+  const s = setup();
+  const store = s.make();
+  const agy = s.acct('antigravity-main', '/agy', 'antigravity');
+  // Legacy timeless model_five_hour window recorded earlier.
+  store.record('antigravity-main', {
+    windows: [
+      { kind: 'model_five_hour', title: 'Claude and GPT models · 5h', remainingPercent: 100 },
+      { kind: 'weekly', title: 'Weekly', remainingPercent: 90, resetsAt: new Date(s.clock.now() + 5 * 86_400_000).toISOString() },
+    ],
+  });
+  // A non-full reading 6 hours later that omits the timeless 5h window: aged out in compute().
+  s.clock.advance(6 * 3_600_000);
+  store.record('antigravity-main', {
+    windows: [{ kind: 'weekly', title: 'Weekly', remainingPercent: 85, resetsAt: new Date(s.clock.now() + 5 * 86_400_000).toISOString() }],
+  });
+  assert.deepEqual(store.usageFor(agy)!.windows.map((w) => w.kind), ['weekly']);
+
+  // A full snapshot immediately replaces retired timeless windows (even 1 minute later).
+  store.record('antigravity-main', {
+    windows: [
+      { kind: 'model_weekly', title: 'Old Group · week', remainingPercent: 100 },
+      { kind: 'weekly', title: 'Weekly', remainingPercent: 85 },
+    ],
+  });
+  s.clock.advance(60_000);
+  store.record('antigravity-main', {
+    full: true,
+    windows: [{ kind: 'weekly', title: 'Weekly', remainingPercent: 84 }],
+  });
+  assert.deepEqual(store.usageFor(agy)!.windows.map((w) => w.kind), ['weekly']);
+
+  // Non-full single-window fallback keeps a recent timeless weekly window intact.
+  const claude = s.acct('claude-9', '/elsewhere', 'claude');
+  store.record('claude-9', {
+    windows: [
+      { kind: 'five_hour', title: '5-hour', remainingPercent: 80, resetsAt: new Date(s.clock.now() + 3_600_000).toISOString() },
+      { kind: 'weekly', title: 'Weekly', remainingPercent: 70 },
+    ],
+  });
+  s.clock.advance(30 * 60_000);
+  store.record('claude-9', {
+    windows: [{ kind: 'five_hour', title: '5-hour', remainingPercent: 75, resetsAt: new Date(s.clock.now() + 1_800_000).toISOString() }],
+  });
+  assert.deepEqual(store.usageFor(claude)!.windows.map((w) => w.kind), ['five_hour', 'weekly']);
+});
+
 test("stale: Token Stats quiet for 15 minutes and no live reading in that time", () => {
   const s = setup();
   const store = s.make();

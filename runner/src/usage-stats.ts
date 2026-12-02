@@ -7,6 +7,7 @@ import type { HistoryRow, UsageHistory } from './usage-history.ts';
 
 export const DEFAULT_DAYS = 8;
 export const MAX_DAYS = 14;
+export const DEFAULT_REFRESH_WAIT_MS = 20_000;
 
 export type UsageStats = {
   generatedAt: string;
@@ -32,15 +33,49 @@ export function usageStats(tally: TokenTally, history: UsageHistory, now: number
   };
 }
 
-export function usageStatsMethods(o: { tally: TokenTally; history: UsageHistory; clock: Clock }): Record<string, (p: Record<string, unknown>) => unknown> {
+function parseDays(p: Record<string, unknown>): number {
+  let days = DEFAULT_DAYS;
+  if (p.days !== undefined && p.days !== null) {
+    if (typeof p.days !== 'number' || !Number.isInteger(p.days) || p.days < 1 || p.days > MAX_DAYS) {
+      throw new RpcError(ErrorCode.badParams, `days must be a whole number from 1 to ${MAX_DAYS}`);
+    }
+    days = p.days;
+  }
+  return days;
+}
+
+export function usageStatsMethods(o: {
+  tally: TokenTally;
+  history: UsageHistory;
+  clock: Clock;
+  refreshTokens?: () => Promise<void>;
+  refreshLimits?: (opts?: { force?: boolean }) => Promise<void>;
+  refreshWaitMs?: number;
+}): Record<string, (p: Record<string, unknown>) => unknown> {
+  const waitMs = o.refreshWaitMs ?? DEFAULT_REFRESH_WAIT_MS;
   return {
-    'usage.stats': (p) => {
-      let days = DEFAULT_DAYS;
-      if (p.days !== undefined && p.days !== null) {
-        if (typeof p.days !== 'number' || !Number.isInteger(p.days) || p.days < 1 || p.days > MAX_DAYS) {
-          throw new RpcError(ErrorCode.badParams, `days must be a whole number from 1 to ${MAX_DAYS}`);
+    'usage.stats': (p) => usageStats(o.tally, o.history, o.clock.now(), parseDays(p)),
+    'usage.refresh': async (p) => {
+      const days = parseDays(p);
+      let force = false;
+      if (p.force !== undefined && p.force !== null) {
+        if (typeof p.force !== 'boolean') {
+          throw new RpcError(ErrorCode.badParams, 'force must be a boolean');
         }
-        days = p.days;
+        force = p.force;
+      }
+      const work: Promise<unknown>[] = [];
+      if (o.refreshTokens) work.push(o.refreshTokens().catch(() => undefined));
+      if (o.refreshLimits) work.push(o.refreshLimits({ force }).catch(() => undefined));
+      if (work.length) {
+        let timer: ReturnType<Clock['setTimeout']> | undefined;
+        await Promise.race([
+          Promise.all(work),
+          new Promise<void>((resolve) => {
+            timer = o.clock.setTimeout(resolve, waitMs);
+          }),
+        ]);
+        timer?.cancel();
       }
       return usageStats(o.tally, o.history, o.clock.now(), days);
     },

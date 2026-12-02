@@ -1664,7 +1664,13 @@ async function main(): Promise<void> {
     ...instructionsMethods(instructions),
     ...modelMethods(models),
     ...devicesMethods(sync),
-    ...usageStatsMethods({ tally, history: usageHistory, clock: realClock }),
+    ...usageStatsMethods({
+      tally,
+      history: usageHistory,
+      clock: realClock,
+      refreshTokens: cfg.tokenTally !== false ? () => (draining ? Promise.resolve() : tally.pass()) : undefined,
+      refreshLimits: (opts) => (draining ? Promise.resolve() : runner.refreshLimits(opts)),
+    }),
     ...archiveMethods(agentArchive),
   };
   const MAX_ARTIFACT_BYTES = 10 * 1024 * 1024;

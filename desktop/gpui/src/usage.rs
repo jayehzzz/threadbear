@@ -25,7 +25,6 @@ use std::collections::HashSet;
 // The zoom-aware px (style.rs), in place of GPUI's.
 use crate::style::px;
 use crate::tips::Tip as _;
-use crate::tips::Tip as _;
 use serde_json::{json, Value};
 use std::cell::Cell;
 use std::rc::Rc;
@@ -62,6 +61,13 @@ pub(crate) struct UsageState {
     /// one older than `usage.stats` (its spend isn't shown, and it isn't asked
     /// again).
     pub(crate) supported: Option<bool>,
+    /// `None` until `usage.refresh` has answered; `false` on an older runner
+    /// that returns `-32601`, falling back to `usage.stats`.
+    pub(crate) refresh_supported: Option<bool>,
+    /// True while a manual Refresh click is in flight.
+    refreshing: bool,
+    /// In-flight manual or reconnect refresh task.
+    refresh_task: Option<Task<()>>,
     /// The chart's range, remembered as `usage.chartRange`.
     pub(crate) range: Range,
     /// Settings › General › Usage's switch, remembered as
@@ -139,6 +145,9 @@ impl UsageState {
         UsageState {
             stats: None,
             supported: None,
+            refresh_supported: None,
+            refreshing: false,
+            refresh_task: None,
             range: range.and_then(Range::from_name).unwrap_or_default(),
             show_model_weeks: show_model_weeks.unwrap_or(true),
             finding_work: HashSet::new(),
@@ -162,10 +171,36 @@ impl UsageState {
     }
 }
 
+async fn fetch_usage(
+    client: Arc<threadbear_client::runner::Client>,
+    try_refresh: bool,
+    force: bool,
+) -> (Result<Value, threadbear_client::runner::RpcError>, bool) {
+    if try_refresh {
+        let res = call(
+            client.clone(),
+            "usage.refresh",
+            json!({ "days": 14, "force": force }),
+        )
+        .await;
+        match res {
+            Err(e) if e.code == -32601 => {
+                let fallback = call(client, "usage.stats", json!({ "days": 14 })).await;
+                return (fallback, true);
+            }
+            other => return (other, false),
+        }
+    }
+    (
+        call(client, "usage.stats", json!({ "days": 14 })).await,
+        false,
+    )
+}
+
 impl Threadbear {
-    /// The panel's charts (`loadUsageStats`): asked for when the panel opens
-    /// and once a minute while it's on screen, as the Swift panel's task does;
-    /// the task ends when the panel goes.
+    /// The panel's charts (`loadUsageStats`): asks `usage.refresh` (soft) when
+    /// the panel opens so stale quotas and token counts catch up at once, then
+    /// polls `usage.stats` once a minute while it's on screen; ends when closed.
     fn keep_usage_fresh(&mut self, cx: &mut Context<Self>) {
         if self.usage.poll.is_some() || self.usage.supported == Some(false) {
             return;
@@ -174,12 +209,23 @@ impl Threadbear {
             let mut asked: Option<Instant> = None;
             loop {
                 if asked.is_none_or(|at| at.elapsed() >= REFRESH) {
+                    let first = asked.is_none();
                     asked = Some(Instant::now());
-                    let Ok(client) = this.read_with(cx, |t, _| t.client.clone()) else {
+                    let Ok((client, try_refresh)) = this.read_with(cx, |t, _| {
+                        (
+                            t.client.clone(),
+                            first && t.usage.refresh_supported != Some(false),
+                        )
+                    }) else {
                         break;
                     };
-                    let res = call(client, "usage.stats", json!({ "days": 14 })).await;
+                    let (res, refresh_missing) = fetch_usage(client, try_refresh, false).await;
                     let more = this.update(cx, |t, cx| {
+                        if refresh_missing {
+                            t.usage.refresh_supported = Some(false);
+                        } else if try_refresh && res.is_ok() {
+                            t.usage.refresh_supported = Some(true);
+                        }
                         match res {
                             Ok(v) => {
                                 t.usage.stats = Some(Stats::decode(&v));
@@ -187,7 +233,7 @@ impl Threadbear {
                             }
                             // A runner from before usage.stats.
                             Err(e) if e.code == -32601 => t.usage.supported = Some(false),
-                            // Not connected just now: the next minute tries again.
+                            // Not connected just now: reconnect or the next minute tries again.
                             Err(_) => {}
                         }
                         cx.notify();
@@ -207,6 +253,53 @@ impl Threadbear {
             }
             this.update(cx, |t, _| t.usage.poll = None).ok();
         }));
+    }
+
+    /// Triggers an on-demand `usage.refresh` (falling back to `usage.stats` on
+    /// older runners). `force` comes from the Refresh button and shows a
+    /// spinner while ignoring double-clicks until the runner answers.
+    pub(crate) fn refresh_usage(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.usage.refreshing {
+            return;
+        }
+        if force {
+            self.usage.refreshing = true;
+            cx.notify();
+        }
+        let client = self.client.clone();
+        let try_refresh = self.usage.refresh_supported != Some(false);
+        self.usage.refresh_task = Some(cx.spawn(async move |this, cx| {
+            let (res, refresh_missing) = fetch_usage(client, try_refresh, force).await;
+            this.update(cx, |t, cx| {
+                if refresh_missing {
+                    t.usage.refresh_supported = Some(false);
+                } else if try_refresh && res.is_ok() {
+                    t.usage.refresh_supported = Some(true);
+                }
+                match res {
+                    Ok(v) => {
+                        t.usage.stats = Some(Stats::decode(&v));
+                        t.usage.supported = Some(true);
+                    }
+                    Err(e) if e.code == -32601 => t.usage.supported = Some(false),
+                    Err(_) => {}
+                }
+                t.usage.refreshing = false;
+                t.usage.refresh_task = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Called when the runner reconnects: resets capability flags and refreshes
+    /// immediately if the Usage panel is currently visible.
+    pub(crate) fn on_usage_connected(&mut self, cx: &mut Context<Self>) {
+        self.usage.supported = None;
+        self.usage.refresh_supported = None;
+        if self.dock.read(cx).is_showing(shell::USAGE) {
+            self.refresh_usage(false, cx);
+        }
     }
 
     /// The chart's Today, 7 days, or 14 days: shown at once, and remembered.
@@ -416,11 +509,19 @@ impl Threadbear {
             column = column.child(runway_section(
                 &runways,
                 self.usage.show_runways,
+                self.usage.refreshing,
                 content,
                 now,
                 &p,
                 cx,
             ));
+        } else if self.usage.supported != Some(false) {
+            column = column.child(
+                h_flex()
+                    .items_center()
+                    .child(div().flex_1())
+                    .child(usage_refresh_button(self.usage.refreshing, &p, cx)),
+            );
         }
 
         // 2. Token-first explorer: summary tiles, daily/hourly stacked chart by
@@ -2638,9 +2739,47 @@ fn paint_week(
 /// Top forecast-first section: active quota burn-down cards (Codex + Antigravity
 /// 5h & weekly) in a responsive 1/2/3-column grid, plus grouped color-coded
 /// standby model-access cards (Claude & GPT, Gemini 4 Argon, etc.).
+fn usage_refresh_button(refreshing: bool, p: &Palette, cx: &mut Context<Threadbear>) -> AnyElement {
+    let base = h_flex()
+        .id("usage-refresh")
+        .role(Role::Button)
+        .aria_label("Refresh usage and quotas")
+        .items_center()
+        .gap(px(4.))
+        .px(px(6.))
+        .py(px(2.))
+        .rounded(px(5.))
+        .text_size(px(10.5))
+        .line_height(px(14.))
+        .text_color(p.secondary)
+        .tip("Refresh quota limits and token counts");
+    if refreshing {
+        base.opacity(0.7)
+            .child(
+                crate::spinner::Spinner::new()
+                    .with_size(px(10.))
+                    .color(p.secondary),
+            )
+            .child("Refreshing")
+            .into_any_element()
+    } else {
+        base.cursor_pointer()
+            .hover(|s| s.bg(p.divider))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh_usage(true, cx)))
+            .child(
+                icons::symbol("arrow.clockwise")
+                    .with_size(px(11.))
+                    .text_color(p.secondary),
+            )
+            .child("Refresh")
+            .into_any_element()
+    }
+}
+
 fn runway_section(
     runways: &Runways,
     expanded: bool,
+    refreshing: bool,
     content: f32,
     now: i64,
     p: &Palette,
@@ -2669,9 +2808,10 @@ fn runway_section(
     let mut section = v_flex().gap(px(8.)).child(
         h_flex()
             .items_center()
+            .gap(px(8.))
             .child(toggle)
             .child(div().flex_1())
-            .when(expanded && content >= z(440.), |row| {
+            .when(expanded && content >= z(520.), |row| {
                 row.child(
                     div()
                         .text_size(px(10.5))
@@ -2692,7 +2832,8 @@ fn runway_section(
                             runways.standby.len()
                         )),
                 )
-            }),
+            })
+            .child(usage_refresh_button(refreshing, p, cx)),
     );
     if !expanded {
         return section.into_any_element();
@@ -2987,6 +3128,17 @@ fn runway_card(card: &RunwayCard, now: i64, p: &Palette) -> AnyElement {
             .child(v.text.clone())
     });
 
+    let as_of = card.as_of.as_ref().map(|text| {
+        div()
+            .text_size(px(10.))
+            .line_height(px(13.))
+            .text_color(p.tertiary)
+            .child(text.clone())
+    });
+    let tip = match &card.as_of {
+        Some(text) => format!("{} · {text}", meter.tip),
+        None => meter.tip.clone(),
+    };
     let bg = if card.urgent {
         p.warn_card
     } else {
@@ -3017,8 +3169,9 @@ fn runway_card(card: &RunwayCard, now: i64, p: &Palette) -> AnyElement {
             )
             .child(header)
             .child(picture)
-            .children(verdict),
-        meter.tip.clone(),
+            .children(verdict)
+            .children(as_of),
+        tip,
         gpui_kit::Role::GenericContainer,
     )
     .into_any_element()

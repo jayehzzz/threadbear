@@ -3412,6 +3412,8 @@ pub struct RunwayCard {
     pub accent: RunwayAccent,
     pub meter: Meter,
     pub rate_text: Option<String>,
+    /// Reading timestamp shown when the quota reading is stale or older than OLD_READING_MS.
+    pub as_of: Option<String>,
     pub urgent: bool,
     pub healthy: bool,
 }
@@ -3474,6 +3476,10 @@ pub fn runways_named<Tz: TimeZone>(
         } else {
             prov_base
         };
+        let as_of = u
+            .read_at
+            .filter(|at| u.stale || now - at > OLD_READING_MS)
+            .map(|at| format!("From {}", when(at, now, zone)));
         let extra = if show_model_weeks {
             model_weeks(&u)
         } else {
@@ -3532,6 +3538,7 @@ pub fn runways_named<Tz: TimeZone>(
                         accent,
                         meter,
                         rate_text,
+                        as_of: as_of.clone(),
                         urgent,
                         healthy,
                     },
@@ -3581,6 +3588,10 @@ pub fn runways_named<Tz: TimeZone>(
                 prov_base
             };
             let acct_name = account.name();
+            let as_of = u
+                .read_at
+                .filter(|at| u.stale || now - at > OLD_READING_MS)
+                .map(|at| format!("From {}", when(at, now, zone)));
             for window in main_windows(&u).into_iter().take(3) {
                 let samples = stats.map_or(&[][..], |s| {
                     s.samples(&account.id, &window.kind, Some(&window.title))
@@ -3617,6 +3628,7 @@ pub fn runways_named<Tz: TimeZone>(
                         accent,
                         meter,
                         rate_text: None,
+                        as_of: as_of.clone(),
                         urgent: false,
                         healthy: true,
                     },
@@ -6144,6 +6156,67 @@ mod tests {
             .cards
             .iter()
             .all(|c| c.provider_title.starts_with("Codex · ")));
+    }
+
+    #[test]
+    fn runway_cards_show_as_of_only_when_reading_is_old_or_stale() {
+        let z = zone();
+        let now = at(10, 0);
+        let accounts = vec![
+            Account {
+                id: "codex-fresh".into(),
+                provider: "codex".into(),
+                title: "Fresh".into(),
+                usage: Some(json!({
+                    "readAt": iso_time(now - 5 * 60_000),
+                    "windows": [{ "kind": "weekly", "title": "Weekly", "remainingPercent": 70 }]
+                })),
+                ..Default::default()
+            },
+            Account {
+                id: "codex-old".into(),
+                provider: "codex".into(),
+                title: "Old".into(),
+                usage: Some(json!({
+                    "readAt": iso_time(now - 2 * HOUR),
+                    "windows": [{ "kind": "weekly", "title": "Weekly", "remainingPercent": 43 }]
+                })),
+                ..Default::default()
+            },
+            Account {
+                id: "claude-stale".into(),
+                provider: "claude".into(),
+                title: "Stale".into(),
+                usage: Some(json!({
+                    "readAt": iso_time(now - 2 * 60_000),
+                    "stale": true,
+                    "windows": [{ "kind": "weekly", "title": "Weekly", "remainingPercent": 60 }]
+                })),
+                ..Default::default()
+            },
+        ];
+        let r = runways_named(&accounts, None, false, now, &z, provider_title);
+        let fresh = r
+            .cards
+            .iter()
+            .find(|c| c.account_id == "codex-fresh")
+            .unwrap();
+        let old = r
+            .cards
+            .iter()
+            .find(|c| c.account_id == "codex-old")
+            .unwrap();
+        let stale = r
+            .cards
+            .iter()
+            .find(|c| c.account_id == "claude-stale")
+            .unwrap();
+        assert_eq!(fresh.as_of, None);
+        assert!(old.as_of.as_deref().is_some_and(|s| s.starts_with("From ")));
+        assert!(stale
+            .as_of
+            .as_deref()
+            .is_some_and(|s| s.starts_with("From ")));
     }
 
     #[test]

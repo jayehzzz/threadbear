@@ -79,6 +79,9 @@ export type NormalizerFactory = (ctx: NormalizerContext, o: { threadId: string }
 
 // How long readLimits waits for Codex's answer before giving up.
 export const READ_LIMITS_TIMEOUT_MS = 30_000;
+// How often limit-recheck.ts polls Codex logins so usage spent outside
+// Threadbear stays current even while the login still has room.
+export const CODEX_LIMITS_POLL_MS = 10 * 60_000;
 
 export type CodexAdapterDeps = {
   // What the next process starts (E's codexBinary(): Threadbear's own copy,
@@ -117,6 +120,7 @@ export class CodexAdapter implements AgentAdapter {
   readonly movesFolders = true;
   readonly settingsApplyNextTurn = true;
   readonly wakesAfterTasks = false;
+  readonly limitsPollMs = CODEX_LIMITS_POLL_MS;
   private deps: CodexAdapterDeps;
   private live = new Set<AppServerProcess>();
   // Subagent threads seen per Codex thread, so archive() can archive them

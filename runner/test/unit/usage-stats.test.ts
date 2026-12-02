@@ -256,15 +256,16 @@ test('tally: two logins on the same folder count it once; a stopped tally writes
   assert.equal(fs.existsSync(path.join(s2.data, 'token-tally.json')), false);
 });
 
-function usage(fiveHour: number, weekly: number): AccountUsage {
+function usage(fiveHour: number, weekly: number, readAt = NOW, extra: Partial<AccountUsage> = {}): AccountUsage {
   return {
     windows: [
       { kind: 'five_hour', title: '5-hour', remainingPercent: fiveHour },
       { kind: 'weekly', title: 'Weekly', remainingPercent: weekly },
       { kind: 'weekly_model', title: 'Weekly Fable', remainingPercent: 50 },
     ],
-    readAt: new Date(NOW).toISOString(),
+    readAt: new Date(readAt).toISOString(),
     source: 'tokenStats',
+    ...extra,
   };
 }
 
@@ -272,15 +273,15 @@ test('history: keeps a sample on a move of half a point, a reset, or every 30 mi
   const home = tmpDir();
   const clock = new FakeClock(NOW);
   const h = new UsageHistory({ dataDir: home, clock, log: nullLogger });
-  h.observe('a', usage(80, 50));
+  h.observe('a', usage(80, 50, clock.now()));
   clock.advance(60_000);
-  h.observe('a', usage(79.8, 50)); // too small for either
+  h.observe('a', usage(79.8, 50, clock.now())); // too small for either
   clock.advance(60_000);
-  h.observe('a', usage(79.4, 49)); // both moved
+  h.observe('a', usage(79.4, 49, clock.now())); // both moved
   clock.advance(60_000);
-  h.observe('a', usage(100, 49)); // a reset
+  h.observe('a', usage(100, 49, clock.now())); // a reset
   clock.advance(MAX_GAP_MS);
-  h.observe('a', usage(100, 49)); // flat, but 30 minutes on
+  h.observe('a', usage(100, 49, clock.now())); // flat, fresh reading 30 minutes on
   h.observe('a', undefined);
   const rows = h.rows(0);
   assert.deepEqual(
@@ -300,8 +301,40 @@ test('history: keeps a sample on a move of half a point, a reset, or every 30 mi
   assert.deepEqual(again.rows(0), rows);
   // Older than 8 days goes.
   clock.advance(9 * 24 * HOUR_MS);
-  again.observe('a', usage(90, 40));
+  again.observe('a', usage(90, 40, clock.now()));
   assert.deepEqual(again.rows(0).map((r) => r.samples.length), [1, 1, 1]);
+});
+
+test('history: skips flat-line samples when readAt is stale, but still records resets', () => {
+  const home = tmpDir();
+  const clock = new FakeClock(NOW);
+  const h = new UsageHistory({ dataDir: home, clock, log: nullLogger });
+  const initialReadAt = clock.now();
+  h.observe('codex-main', usage(43, 43, initialReadAt));
+  // Another account polls 30m and 60m later while codex-main keeps the old readAt.
+  clock.advance(MAX_GAP_MS);
+  h.observe('codex-main', usage(43, 43, initialReadAt));
+  clock.advance(MAX_GAP_MS);
+  h.observe('codex-main', usage(43, 43, initialReadAt));
+  // A stale-flagged reading does not stamp flat points either.
+  h.observe('codex-main', usage(43, 43, clock.now(), { stale: true }));
+  assert.deepEqual(
+    h.rows(0).find((r) => r.kind === 'five_hour')?.samples,
+    [[initialReadAt, 43]],
+    'no fabricated flat samples while unpolled',
+  );
+  // A window reset still records even without a new live reading.
+  clock.advance(MAX_GAP_MS);
+  const resetAt = clock.now();
+  h.observe('codex-main', usage(100, 43, initialReadAt));
+  assert.deepEqual(
+    h.rows(0).find((r) => r.kind === 'five_hour')?.samples,
+    [[initialReadAt, 43], [resetAt, 100]],
+  );
+  assert.deepEqual(
+    h.rows(0).find((r) => r.kind === 'weekly')?.samples,
+    [[initialReadAt, 43]],
+  );
 });
 
 test('history: UsageStore feeds it, and a draining runner writes nothing', () => {
@@ -350,6 +383,47 @@ test('usage.stats: the shape, days filtering both, and bad days', async () => {
   for (const days of [0, 15, 2.5, '3']) {
     assert.throws(() => m({ days }), (e: unknown) => e instanceof RpcError && e.code === -32602);
   }
+});
+
+test('usage.refresh: triggers token tally and limit refresh, validates force, and caps slow waits', async () => {
+  const s = setup();
+  const f = path.join(s.claudeDir, 'projects', 'proj', 'a.jsonl');
+  fs.writeFileSync(f, assistant('m1', '2026-10-29T10:00:00Z', { input: 5 }) + '\n');
+  const tally = s.make();
+  const history = new UsageHistory({ dataDir: s.data, clock: s.clock, log: nullLogger });
+  const calls: { force?: boolean }[] = [];
+  const methods = usageStatsMethods({
+    tally,
+    history,
+    clock: s.clock,
+    refreshTokens: () => tally.pass(),
+    refreshLimits: async (opts) => {
+      calls.push(opts ?? {});
+      history.observe('codex-a', usage(90, 80, s.clock.now()));
+    },
+  });
+  const res = (await methods['usage.refresh']({ days: 7, force: true })) as { ready: boolean; tokens: { accountId: string }[]; limits: { accountId: string }[] };
+  assert.equal(res.ready, true);
+  assert.equal(res.tokens.length, 1);
+  assert.equal(res.limits.length, 3);
+  assert.deepEqual(calls, [{ force: true }]);
+  await assert.rejects(
+    async () => methods['usage.refresh']({ force: 'yes' }),
+    (e: unknown) => e instanceof RpcError && e.code === -32602,
+  );
+
+  // A hung limit refresh does not block usage.refresh beyond refreshWaitMs.
+  const slowMethods = usageStatsMethods({
+    tally,
+    history,
+    clock: s.clock,
+    refreshWaitMs: 500,
+    refreshLimits: () => new Promise(() => {}),
+  });
+  const pending = slowMethods['usage.refresh']({}) as Promise<{ ready: boolean }>;
+  s.clock.advance(500);
+  const done = await pending;
+  assert.equal(done.ready, true);
 });
 
 test('tally: Codex tracks model switches across turn_context and survives restart', async () => {

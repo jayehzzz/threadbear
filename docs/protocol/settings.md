@@ -480,9 +480,9 @@ the thread, as the answer is lost.
 
 ## Usage history
 
-The Usage panel shows more than what's left: how many tokens each login
-has spent today, how fast, and how its limits have gone down over the
-week. `usage.stats` answers with what the runner has kept:
+The Usage panel shows more than what's left: tokens spent and how limits
+moved over the week. `usage.stats` returns cached history; `usage.refresh`
+runs an immediate tally pass and on-demand limit re-reads first:
 
 ```ts
 type UsageStats = {
@@ -913,16 +913,15 @@ thread to another login when the one it's on runs out of room.
   still never spends one by itself. The hint changes on its own at the
   moment a reset comes within 3 days of expiring and when it expires, so the
   usage store wakes then and clients get `accounts.updated`.
-- **Rechecking a login that's out** (since 17 Nov 2026). Readings only
-  come from turns, and pools skip a login that reads as out, so a login
-  reset outside Threadbear (a reset used in Codex) read 0% until its old
-  reset time. Every 10 minutes (the first a minute after start) the runner
-  reads each login whose reading says blocked or under 1% again, if that
-  reading is 10 minutes old or more and its provider can read without a
-  turn (Codex: `account/rateLimits/read` in a short-lived app-server;
-  Grok: `_x.ai/billing` in a short-lived `grok agent`, since 24 Nov 2026;
-  `runner/src/limit-recheck.ts`). Gemini is read this way all the time, not
-  only when it's out (ACP agents, "Gemini's plan usage"). The answer goes into the usage store
+- **Rechecking a login that's out** (since 17 Nov 2026). Every 10 minutes
+  (first a minute after start), the runner re-reads logins whose provider
+  can read without a turn (`runner/src/limit-recheck.ts`): Codex
+  (`account/rateLimits/read`), Gemini (`/usage`, ACP agents) and Cursor
+  (with an API key) are polled every 10 minutes whatever their room and
+  soon after turns (at most every 2 minutes); Grok (`_x.ai/billing`, since
+  24 Nov 2026) is read once initially and every 10 minutes while blocked or
+  under 1%. A failed or timed-out read gets one quicker retry after 2
+  minutes, and `usage.refresh` triggers an immediate pass. The answer goes into the usage store
   like a turn's, so room lifts the block and threads waiting for room
   carry on by themselves. A recheck that finds room in every window it
   names (but Gemini's other groups, which never decide: "Gemini's plan

@@ -2033,12 +2033,14 @@ reset. Signed-out logins and ended plans do not count; unknown usage contributes
 no honey. The tooltip distinguishes a short block from an empty week and
 uses reset times from the provider, without burn-rate predictions.
 
-Threadbear learns these numbers from the threads it runs, so a login's bars
-fill in once it has run something. When the newest reading behind a row is
-more than fifteen minutes old, the row says when it was taken ("Numbers from
-11:55 am"). Without Token Stats polling in the background, a reading only
-moves when one of the login's own turns runs, so usage spent in other apps
-shows up here only at the next one.
+Threadbear learns these numbers from the threads it runs and by polling
+Codex, Gemini and Cursor every 10 minutes (costing no tokens), and also
+refreshes stale readings and token counts when you open the Usage panel or
+click Refresh. When the newest reading behind a forecast card or login row
+is more than fifteen minutes old, it says when it was taken ("From 11:55 am"
+or "Numbers from 11:55 am"). For Claude logins without Token Stats polling
+in the background, a reading still updates only when one of the login's own
+turns runs.
 
 At the top, each active quota forecast shows past readings and projects
 your current pace to the time it runs out or resets. Windows with little

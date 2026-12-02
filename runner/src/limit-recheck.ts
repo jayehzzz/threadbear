@@ -38,6 +38,13 @@ export const READ_DEADLINE_MS = 60_000;
 export const FIRST_RECHECK_MS = 60_000;
 // How often a login with no reading at all is tried again when a read failed.
 export const FIRST_READ_RETRY_MS = 60 * 60_000;
+// One quicker retry after a transient read failure or timeout (e.g. across Mac
+// sleep) before falling back to the regular RECHECK_MS interval.
+export const FAILED_RETRY_MS = 2 * 60_000;
+// On-demand refresh thresholds (usage.refresh): automatic refreshes skip logins
+// read or tried within a minute; explicit Refresh clicks wait 10 seconds.
+export const SOFT_REFRESH_MS = 60_000;
+export const FORCE_REFRESH_COOLDOWN_MS = 10_000;
 // After a turn on a login read by polling: a few seconds, so the plan's
 // server has counted it, and never sooner than this after the last read.
 export const AFTER_TURN_DELAY_MS = 5_000;
@@ -96,6 +103,11 @@ export class LimitRecheck {
   // Each with when its turn ended plus AFTER_TURN_DELAY_MS: a pass before
   // then reads it as any other, and its after-turn read still follows.
   private wanted = new Map<string, number>();
+  // One quicker retry after a first failed/timed-out read; cleared on success
+  // or after the retry itself fails so persistent errors back off to RECHECK_MS.
+  private failures = new Map<string, number>();
+  private retryAt = new Map<string, number>();
+  private inFlight = new Map<string, Promise<void>>();
   private again = false;
   private soonTimer?: TimerHandle;
   private soonAt = 0;
@@ -149,6 +161,98 @@ export class LimitRecheck {
     this.timer = this.deps.clock.setTimeout(() => void this.tick().finally(() => this.schedule(RECHECK_MS)), ms);
   }
 
+  // On-demand refresh (usage.refresh): reads every eligible login whose
+  // provider can read without a turn, in parallel, reusing any read already in
+  // flight. Soft refreshes (opening the panel, reconnect) skip logins read or
+  // tried within SOFT_REFRESH_MS; forced clicks use FORCE_REFRESH_COOLDOWN_MS.
+  async refreshNow(opts: { force?: boolean } = {}): Promise<void> {
+    if (this.stopped) return;
+    const force = opts.force === true;
+    const minAge = force ? FORCE_REFRESH_COOLDOWN_MS : SOFT_REFRESH_MS;
+    const now = this.deps.clock.now();
+    const tasks: Promise<void>[] = [];
+    for (const account of this.deps.accounts()) {
+      if (this.stopped) break;
+      const adapter = this.deps.adapters[account.provider];
+      if (!adapter?.readLimits || account.signedOut || account.planEnded) continue;
+      const existing = this.inFlight.get(account.id);
+      if (existing) {
+        tasks.push(existing);
+        continue;
+      }
+      const tried = this.tried.get(account.id);
+      if (tried !== undefined && now - tried < minAge) continue;
+      const dry = this.deps.dry?.(account.id) ?? false;
+      if (!force && !dry && account.usage) {
+        const readAt = Date.parse(account.usage.readAt);
+        if (Number.isFinite(readAt) && now - readAt < minAge) continue;
+      }
+      const eligible = this.wanted.get(account.id);
+      if (eligible !== undefined && now >= eligible) this.wanted.delete(account.id);
+      tasks.push(this.readOne(account, adapter, !!adapter.limitsPollMs));
+    }
+    if (tasks.length) await Promise.all(tasks);
+    this.schedulePendingRetries();
+  }
+
+  private schedulePendingRetries(): void {
+    const accounts = this.deps.accounts();
+    for (const [id, at] of this.retryAt) {
+      if (accounts.some((a) => a.id === id)) this.soon(at);
+      else {
+        this.retryAt.delete(id);
+        this.failures.delete(id);
+      }
+    }
+  }
+
+  private readOne(account: Account, adapter: AgentAdapter, polled: boolean): Promise<void> {
+    const existing = this.inFlight.get(account.id);
+    if (existing) return existing;
+    const readLimits = adapter.readLimits;
+    if (!readLimits) return Promise.resolve();
+    const now = this.deps.clock.now();
+    this.tried.set(account.id, now);
+    this.retryAt.delete(account.id);
+    const before = account.usage?.readAt;
+    const run = (async () => {
+      try {
+        const l = await this.withDeadline(readLimits(account));
+        if (this.stopped) return;
+        this.failures.delete(account.id);
+        if (!l) return;
+        // A turn's reading or a reset's that landed while this one was
+        // out is newer than what it saw: keep that, drop this.
+        const current = this.deps.accounts().find((a) => a.id === account.id);
+        // Gone, signed out or ended meanwhile: nothing to record for it.
+        if (!current || current.signedOut || current.planEnded || current.usage?.readAt !== before) return;
+        this.deps.record(account.id, {
+          windows: l.windows,
+          full: true,
+          ...(l.blocked !== undefined ? { blocked: l.blocked } : {}),
+          ...(l.plan ? { plan: l.plan } : {}),
+          // The account's own email (Cursor's GetMe), which names its row.
+          ...(l.email ? { email: l.email } : {}),
+          ...(l.resets ? { resets: l.resets } : {}),
+          ...(l.aside ? { aside: l.aside } : {}),
+        });
+        if (polled) this.deps.log.debug("read a login's plan usage", { accountId: account.id, windows: l.windows.length });
+        else this.deps.log.info(before === undefined ? "read a login's limits for the first time" : 'read a login that was out of room again', { accountId: account.id, blocked: l.blocked ?? null });
+      } catch (e) {
+        const n = (this.failures.get(account.id) ?? 0) + 1;
+        this.failures.set(account.id, n);
+        if (n === 1 && !this.stopped) {
+          this.retryAt.set(account.id, this.deps.clock.now() + FAILED_RETRY_MS);
+        }
+        this.deps.log.warn("couldn't read a login's limits again", { accountId: account.id, error: String(e) });
+      } finally {
+        this.inFlight.delete(account.id);
+      }
+    })();
+    this.inFlight.set(account.id, run);
+    return run;
+  }
+
   // One pass: each due login in turn, one read at a time.
   async tick(): Promise<void> {
     if (this.stopped) return;
@@ -169,39 +273,29 @@ export class LimitRecheck {
         const tried = this.tried.get(account.id);
         const polled = !!adapter?.limitsPollMs;
         // Signed out, or its plan ended, since the turn: nothing to read.
-        if (!polled || !adapter?.readLimits || account.signedOut || account.planEnded) this.wanted.delete(account.id);
+        if (!adapter?.readLimits || account.signedOut || account.planEnded) {
+          this.wanted.delete(account.id);
+          this.retryAt.delete(account.id);
+          this.failures.delete(account.id);
+          continue;
+        }
+        if (!polled) this.wanted.delete(account.id);
+        // If a newer turn reading landed since the failure, no quick retry needed.
+        const readAt = account.usage ? Date.parse(account.usage.readAt) : NaN;
+        if (tried !== undefined && Number.isFinite(readAt) && readAt > tried) {
+          this.retryAt.delete(account.id);
+          this.failures.delete(account.id);
+        }
         const eligible = this.wanted.get(account.id);
         const afterTurn = polled && eligible !== undefined && now >= eligible && (tried === undefined || now - tried >= AFTER_TURN_GAP_MS);
+        const retry = this.retryAt.get(account.id);
+        const retryDue = retry !== undefined && now >= retry;
         const dry = this.deps.dry?.(account.id) ?? false;
-        if (!afterTurn && !dueForRecheck(account, !!adapter?.readLimits, now, tried, { dry, ...(adapter?.limitsPollMs ? { pollMs: adapter.limitsPollMs } : {}) })) continue;
-        if (!adapter?.readLimits) continue;
+        if (!afterTurn && !retryDue && !dueForRecheck(account, true, now, tried, { dry, ...(adapter.limitsPollMs ? { pollMs: adapter.limitsPollMs } : {}) })) continue;
+        if (this.inFlight.has(account.id)) continue;
         // A turn that ended only just now still gets its read after this one.
         if (eligible !== undefined && now >= eligible) this.wanted.delete(account.id);
-        this.tried.set(account.id, now);
-        const before = account.usage?.readAt;
-        try {
-          const l = await this.withDeadline(adapter.readLimits(account));
-          if (this.stopped) break;
-          if (!l) continue;
-          // A turn's reading or a reset's that landed while this one was
-          // out is newer than what it saw: keep that, drop this.
-          const current = this.deps.accounts().find((a) => a.id === account.id);
-          // Gone, signed out or ended meanwhile: nothing to record for it.
-          if (!current || current.signedOut || current.planEnded || current.usage?.readAt !== before) continue;
-          this.deps.record(account.id, {
-            windows: l.windows,
-            ...(l.blocked !== undefined ? { blocked: l.blocked } : {}),
-            ...(l.plan ? { plan: l.plan } : {}),
-            // The account's own email (Cursor's GetMe), which names its row.
-            ...(l.email ? { email: l.email } : {}),
-            ...(l.resets ? { resets: l.resets } : {}),
-            ...(l.aside ? { aside: l.aside } : {}),
-          });
-          if (polled) this.deps.log.debug("read a login's plan usage", { accountId: account.id, windows: l.windows.length });
-          else this.deps.log.info(before === undefined ? "read a login's limits for the first time" : 'read a login that was out of room again', { accountId: account.id, blocked: l.blocked ?? null });
-        } catch (e) {
-          this.deps.log.warn("couldn't read a login's limits again", { accountId: account.id, error: String(e) });
-        }
+        await this.readOne(account, adapter, polled);
       }
     } finally {
       this.running = false;
@@ -215,6 +309,7 @@ export class LimitRecheck {
         if (this.deps.accounts().some((a) => a.id === id)) this.soonFor(id);
         else this.wanted.delete(id);
       }
+      this.schedulePendingRetries();
     }
   }
 

@@ -67,6 +67,7 @@ export class UsageHistory {
   observe(accountId: string, usage: AccountUsage | undefined): void {
     if (!usage) return;
     const now = this.clock.now();
+    const readAt = Date.parse(usage.readAt);
     let changed = false;
     const seen = new Set<Key>();
     for (const w of usage.windows) {
@@ -79,9 +80,15 @@ export class UsageHistory {
       if (!list) m.set(kind, (list = []));
       const last = list[list.length - 1];
       const pct = Math.round(w.remainingPercent * 10) / 10;
-      // A jump up is a reset, which a move of half a point covers.
-      if (last && Math.abs(pct - last[1]) < MIN_MOVE && now - last[0] < MAX_GAP_MS) continue;
       if (last && now < last[0]) continue; // the clock went back
+      // A jump up is a reset, which a move of half a point covers.
+      const moved = !last || Math.abs(pct - last[1]) >= MIN_MOVE;
+      if (!moved) {
+        if (now - last[0] < MAX_GAP_MS) continue;
+        // Flat-line samples only belong while fresh readings keep arriving:
+        // another account changing must not stamp flat points for an unpolled login.
+        if (usage.stale || !Number.isFinite(readAt) || readAt <= last[0] || now - readAt >= MAX_GAP_MS) continue;
+      }
       list.push([now, pct]);
       changed = true;
     }

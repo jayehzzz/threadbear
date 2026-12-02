@@ -10,10 +10,10 @@ import { nullLogger } from '../../src/log.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { AFTER_TURN_DELAY_MS, AFTER_TURN_GAP_MS, dueForRecheck, FIRST_RECHECK_MS, LimitRecheck, READ_DEADLINE_MS, RECHECK_MS } from '../../src/limit-recheck.ts';
+import { AFTER_TURN_DELAY_MS, AFTER_TURN_GAP_MS, dueForRecheck, FAILED_RETRY_MS, FIRST_RECHECK_MS, FORCE_REFRESH_COOLDOWN_MS, LimitRecheck, READ_DEADLINE_MS, RECHECK_MS, SOFT_REFRESH_MS } from '../../src/limit-recheck.ts';
 import { parseAgyUsage } from '../../src/adapters/acp/agy-usage.ts';
 import { limitsFromAccount, limitsFromRateLimits } from '../../src/adapters/codex/normalize.ts';
-import { mergeCodexIdentity } from '../../src/adapters/codex/adapter.ts';
+import { CODEX_LIMITS_POLL_MS, CodexAdapter, mergeCodexIdentity } from '../../src/adapters/codex/adapter.ts';
 import { makeHarness } from '../helpers/fakes.ts';
 import { accountRoom, UsageStore } from '../../src/usage.ts';
 import type { Account, UsageWindow } from '../../src/protocol.ts';
@@ -64,7 +64,7 @@ test('a reset made outside Threadbear lifts the login on the next look', async (
   clock.advance(FIRST_RECHECK_MS);
   await settle();
   assert.deepEqual(reads, ['codex-main'], 'only the Codex login that reads as out');
-  assert.deepEqual(recorded, [{ id: 'codex-main', reading: { windows: fresh.windows, blocked: false, resets: { available: 1 } } }]);
+  assert.deepEqual(recorded, [{ id: 'codex-main', reading: { windows: fresh.windows, full: true, blocked: false, resets: { available: 1 } } }]);
   r.stop();
 });
 
@@ -141,9 +141,20 @@ test("a read that never answers doesn't hold up the others, or the next pass", a
   assert.deepEqual(reads, ['codex-main', 'codex-2']);
   clock.advance(READ_DEADLINE_MS);
   await settle();
-  clock.advance(RECHECK_MS);
+  // codex-main failed READ_DEADLINE_MS earlier, so its retry arrives first.
+  clock.advance(FAILED_RETRY_MS - READ_DEADLINE_MS);
   await settle();
-  assert.equal(reads.length, 3, 'the next pass came round');
+  assert.equal(reads.length, 3, 'first failure gets a quicker retry');
+  clock.advance(READ_DEADLINE_MS);
+  await settle();
+  assert.equal(reads.length, 4, 'second account retries on its own schedule');
+  clock.advance(READ_DEADLINE_MS);
+  await settle();
+  // Second consecutive failure backs off to the regular RECHECK_MS pass
+  // (scheduled RECHECK_MS after the first pass finished, before the retries).
+  clock.advance(RECHECK_MS - FAILED_RETRY_MS - READ_DEADLINE_MS);
+  await settle();
+  assert.equal(reads.length, 5, 'the next regular pass came round');
   r.stop();
 });
 
@@ -453,4 +464,106 @@ test("a regular pass just after a turn ended doesn't swallow that turn's own rea
   await settle();
   assert.equal(reads.length, 2, "and the turn's own read still came, once the gap was up");
   r.stop();
+});
+
+test('a transient failure retries once after FAILED_RETRY_MS and recovers; persistent failures back off to RECHECK_MS', async () => {
+  const accounts = [gemini({ week: 80, readAt: T0 - POLL })];
+  const clock = new FakeClock(T0);
+  const reads: number[] = [];
+  let failTimes = 1;
+  const recorded: UsageReading[] = [];
+  const adapter = {
+    provider: 'antigravity',
+    limitsPollMs: POLL,
+    readLimits: async () => {
+      reads.push(clock.now());
+      if (failTimes-- > 0) throw new Error('timed out after wake');
+      return { kind: 'limits', windows: [{ kind: 'weekly', title: 'Weekly', remainingPercent: 75 }], blocked: false };
+    },
+  } as unknown as AgentAdapter;
+  const r = new LimitRecheck({ clock, log: nullLogger, accounts: () => accounts, adapters: { antigravity: adapter }, record: (_id, reading) => recorded.push(reading) });
+  r.start();
+  clock.advance(FIRST_RECHECK_MS);
+  await settle();
+  assert.equal(reads.length, 1);
+  assert.equal(recorded.length, 0);
+  // Not before FAILED_RETRY_MS.
+  clock.advance(FAILED_RETRY_MS - 1);
+  await settle();
+  assert.equal(reads.length, 1);
+  // Retries at FAILED_RETRY_MS and succeeds.
+  clock.advance(1);
+  await settle();
+  assert.equal(reads.length, 2);
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0]!.windows[0]!.remainingPercent, 75);
+  r.stop();
+});
+
+test('CodexAdapter enables periodic limits polling at CODEX_LIMITS_POLL_MS', () => {
+  const adapter = new CodexAdapter({ codexBinary: () => 'codex', registry: {} as never, log: nullLogger });
+  assert.equal(adapter.limitsPollMs, CODEX_LIMITS_POLL_MS);
+  assert.equal(CODEX_LIMITS_POLL_MS, RECHECK_MS);
+});
+
+test('refreshNow reads eligible stale logins in parallel, respects soft vs force cooldowns, and reuses in-flight reads', async () => {
+  const accounts = [
+    codex('codex-main', { week: 43, readAt: T0 - 5 * 60_000 }),
+    gemini({ week: 90, readAt: T0 - 10_000 }), // fresh (10s old)
+    codex('codex-out', { week: 50, readAt: T0 - 5 * 60_000, signedOut: true }),
+  ];
+  const clock = new FakeClock(T0);
+  const reads: string[] = [];
+  let releaseCodex!: (v: unknown) => void;
+  const cdx = {
+    provider: 'codex',
+    limitsPollMs: POLL,
+    readLimits: (a: Account) => {
+      reads.push(a.id);
+      return new Promise((res) => (releaseCodex = res));
+    },
+  } as unknown as AgentAdapter;
+  const agy = {
+    provider: 'antigravity',
+    limitsPollMs: POLL,
+    readLimits: async (a: Account) => {
+      reads.push(a.id);
+      return { kind: 'limits', windows: [{ kind: 'weekly', title: 'Weekly', remainingPercent: 88 }], blocked: false };
+    },
+  } as unknown as AgentAdapter;
+  const recorded: string[] = [];
+  const r = new LimitRecheck({
+    clock,
+    log: nullLogger,
+    accounts: () => accounts,
+    adapters: { codex: cdx, antigravity: agy },
+    record: (id) => recorded.push(id),
+  });
+  // Soft refresh skips fresh Gemini (10s < SOFT_REFRESH_MS) and signed-out Codex, reads stale Codex.
+  const p1 = r.refreshNow({ force: false });
+  // A second overlapping call reuses the in-flight read instead of spawning another.
+  const p2 = r.refreshNow({ force: false });
+  assert.deepEqual(reads, ['codex-main']);
+  releaseCodex({ kind: 'limits', windows: [{ kind: 'weekly', title: 'Weekly', remainingPercent: 40 }], blocked: false });
+  await Promise.all([p1, p2]);
+  assert.deepEqual(recorded, ['codex-main']);
+  accounts[0] = codex('codex-main', { week: 40, readAt: clock.now() });
+
+  // Forced refresh right away skips codex-main (within FORCE_REFRESH_COOLDOWN_MS) but reads fresh Gemini (never tried).
+  await r.refreshNow({ force: true });
+  assert.deepEqual(reads, ['codex-main', 'antigravity-main']);
+
+  // After FORCE_REFRESH_COOLDOWN_MS, forced refresh reads codex-main even though its reading is < SOFT_REFRESH_MS old.
+  clock.advance(FORCE_REFRESH_COOLDOWN_MS);
+  const p3 = r.refreshNow({ force: true });
+  assert.equal(reads.filter((id) => id === 'codex-main').length, 2);
+  releaseCodex({ kind: 'limits', windows: [{ kind: 'weekly', title: 'Weekly', remainingPercent: 39 }], blocked: false });
+  await p3;
+
+  // After SOFT_REFRESH_MS, soft refresh reads stale accounts again.
+  clock.advance(SOFT_REFRESH_MS);
+  const p4 = r.refreshNow({ force: false });
+  assert.equal(reads.filter((id) => id === 'codex-main').length, 3);
+  releaseCodex(null);
+  await p4;
 });

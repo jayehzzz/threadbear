@@ -187,6 +187,7 @@ for (const mode of MODES) {
         ['accounts.useReset', { accountId: 'codex-main' }],
         ['accounts.findWork', { accountId: 'codex-main' }],
         ['accounts.recheck', {}],
+        ['usage.refresh', {}],
         ['accounts.yearToken', { accountId: 'claude-main' }],
         ['accounts.yearToken', { accountId: 'claude-main', runnerId: 'cb921b2447ea', code: 'abcdefgh#ijklmnop' }],
         ['runners.shareLogins', { runnerId: 'cb921b2447ea', on: true }],

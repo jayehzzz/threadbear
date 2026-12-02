@@ -1081,10 +1081,12 @@ output cannot renew image work. Rejected oversized output imports no images.
   `transcript.jsonl` logs), so it can show how much room and model usage each
   login has (`runner/src/accounts.ts`, `runner/src/token-tally.ts`;
   `THREADBEAR_TOKEN_TALLY=off` stops the counting). It never reads or copies
-  login tokens or the Keychain. A Codex login that reads as out of room is
-  asked for its limits every 10 minutes, by starting Codex's own
-  `codex app-server` for a moment (`runner/src/limit-recheck.ts`); that costs
-  no tokens. A login with no reading at all (a Codex login
+  login tokens or the Keychain. Each Codex login is asked for its limits a
+  minute after start, every 10 minutes, shortly after a Codex turn (at most
+  every 2 minutes), and on demand when the Usage panel refreshes, by
+  starting Codex's own `codex app-server` for a moment
+  (`runner/src/limit-recheck.ts`); that costs no tokens. A login with no
+  reading at all (a Codex login
   that hasn't run a turn here, or a Grok one) is asked once, a minute after
   the runner starts (hourly again if that fails). A Grok login is asked the
   same way (then every 10 minutes while it reads as out), by

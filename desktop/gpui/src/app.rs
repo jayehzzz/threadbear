@@ -1092,6 +1092,7 @@ impl Threadbear {
                     self.load_recipes(cx);
                     self.load_memory_vault(cx);
                     self.load_setup_devices(cx);
+                    self.on_usage_connected(cx);
                     self.side.update(cx, |side, cx| side.connected(cx));
                     for pane in self.pane.iter().chain(self.thread_panels.panes()) {
                         pane.update(cx, |p, cx| p.load(cx));
