@@ -14,17 +14,25 @@ export type FetchText = (url: string, timeoutMs: number) => Promise<string>;
 // as a result with a code other than 0.
 export const defaultExec: Exec = (command, args, opts = {}) =>
   new Promise((resolve) => {
-    const child = execFile(
-      command,
-      args,
-      { cwd: opts.cwd, env: opts.env, timeout: opts.timeoutMs ?? 60_000, maxBuffer: 32 * 1024 * 1024, encoding: 'utf8', killSignal: 'SIGKILL' },
-      (err, stdout, stderr) => {
-        if (!err) return resolve({ code: 0, stdout, stderr });
-        const e = err as NodeJS.ErrnoException & { code?: number | string; killed?: boolean };
-        const code = typeof e.code === 'number' ? e.code : -1;
-        resolve({ code, stdout: stdout ?? '', stderr: stderr ?? '', error: e.killed ? 'timed out' : e.message });
-      },
-    );
+    let child: ReturnType<typeof execFile>;
+    try {
+      child = execFile(
+        command,
+        args,
+        { cwd: opts.cwd, env: opts.env, timeout: opts.timeoutMs ?? 60_000, maxBuffer: 32 * 1024 * 1024, encoding: 'utf8', killSignal: 'SIGKILL' },
+        (err, stdout, stderr) => {
+          if (!err) return resolve({ code: 0, stdout, stderr });
+          const e = err as NodeJS.ErrnoException & { code?: number | string; killed?: boolean };
+          const code = typeof e.code === 'number' ? e.code : -1;
+          resolve({ code, stdout: stdout ?? '', stderr: stderr ?? '', error: e.killed ? 'timed out' : e.message });
+        },
+      );
+    } catch (err) {
+      // execFile can throw synchronously (for example ENOEXEC on a broken stub).
+      const e = err as NodeJS.ErrnoException;
+      resolve({ code: -1, stdout: '', stderr: '', error: e.message });
+      return;
+    }
     if (opts.input && child.stdin) {
       const source = Readable.from(opts.input);
       child.stdin.on('error', () => source.destroy());

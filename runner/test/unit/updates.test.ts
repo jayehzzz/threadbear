@@ -969,3 +969,28 @@ test('codex: once a first install has failed, a retry under way still reads as a
   assert.equal(t.u.missingCodexNotice()?.level, 'warning');
   t.u.stop();
 });
+
+test("defaultExec: a broken stub that triggers synchronous ENOEXEC resolves non-zero instead of rejecting", async () => {
+  const root = tmpDir("tb-exec-enoexec-");
+  const bad = path.join(root, "claude");
+  // No shebang: on macOS/POSIX, execFile throws ENOEXEC synchronously under Node.
+  fs.writeFileSync(bad, "echo broken\n", { mode: 0o755 });
+  const r = await defaultExec(bad, ["--version"], { timeoutMs: 5000 });
+  assert.notEqual(r.code, 0);
+  assert.ok(r.error && r.error.length > 0, `expected error message, got ${JSON.stringify(r)}`);
+});
+
+test("codex: a broken claude binary (ENOEXEC) does not block bootstrapping Threadbear's own Codex copy", async () => {
+  const root = tmpDir("tb-codex-broken-claude-");
+  const badClaude = path.join(root, "bin", "claude");
+  fs.mkdirSync(path.dirname(badClaude), { recursive: true });
+  fs.writeFileSync(badClaude, "echo broken\n", { mode: 0o755 });
+  const t = setup({ cfg: { claudePath: badClaude } });
+  t.u.start();
+  await t.u.settled();
+  t.u.stop();
+  assert.equal(t.u.codexBinary(), path.join(t.tools, "current"));
+  assert.equal(fs.readlinkSync(path.join(t.tools, "current")), "0.165.0");
+  assert.equal(of(t.u.list(), "codex").installedVersion, "0.165.0");
+  assert.equal(t.u.missingCodexNotice(), undefined);
+});
