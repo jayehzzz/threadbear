@@ -567,3 +567,33 @@ test('refreshNow reads eligible stale logins in parallel, respects soft vs force
   releaseCodex(null);
   await p4;
 });
+
+test("LimitRecheck: readLimits keeps the adapter as `this` for class methods", async () => {
+  const clock = new FakeClock(T0);
+  class ClassAdapter {
+    readonly provider = "codex" as const;
+    readonly limitsPollMs = POLL;
+    private readonly remaining = 55;
+    async readLimits(account: Account) {
+      assert.equal(account.id, "codex-main");
+      return {
+        kind: "limits" as const,
+        windows: [{ kind: "weekly" as const, title: "Weekly", remainingPercent: this.remaining }],
+        blocked: false,
+      };
+    }
+  }
+  const recorded: number[] = [];
+  const r = new LimitRecheck({
+    clock,
+    log: nullLogger,
+    accounts: () => [codex("codex-main", { week: 10, readAt: T0 - POLL })],
+    adapters: { codex: new ClassAdapter() as unknown as AgentAdapter },
+    record: (_id, reading) => {
+      const pct = reading.windows[0]?.remainingPercent;
+      if (pct !== undefined) recorded.push(pct);
+    },
+  });
+  await r.refreshNow({ force: true });
+  assert.deepEqual(recorded, [55]);
+});

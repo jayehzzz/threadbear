@@ -217,7 +217,7 @@ export class LimitRecheck {
     const before = account.usage?.readAt;
     const run = (async () => {
       try {
-        const l = await this.withDeadline(readLimits(account));
+        const l = await this.withDeadline(readLimits.call(adapter, account));
         if (this.stopped) return;
         this.failures.delete(account.id);
         if (!l) return;
