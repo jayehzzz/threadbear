@@ -61,7 +61,7 @@ Feature: The Updates panel
   # "Your changes to the old app"). The Swift app has nothing to rebuild.
   @updates.swiftchanges
   Scenario: My own changes to the old app are listed, and Port this starts a thread for one
-    When my copy has 2 changes of its own to the old app
+    When my copy has 2 old-app changes to bring over
     And I open the Updates panel
     Then the Updates panel lists "You changed the old app in 2 places that aren't in this one yet. Port each to rebuild it here, or dismiss it."
     And the Updates panel lists "  Orange dock badge (2 Nov · abc1234 · Badge.swift)"
@@ -72,6 +72,14 @@ Feature: The Updates panel
     When I press "Start a thread that rebuilds this change in the new app" in the Updates panel
     Then a thread called 'Rebuild "Orange dock badge" in the new app' opens
     And the Updates panel lists '  > Being rebuilt in Rebuild "Orange dock badge" in the new app'
+
+  @updates.swiftchanges
+  Scenario: Updates clears the last old-app change when its port is recorded
+    When my copy has 1 old-app change to bring over
+    And I open the Updates panel
+    Then the Updates panel lists "  Orange dock badge (2 Nov · abc1234 · Badge.swift)"
+    When the runner finds the port recorded on main
+    Then the open Updates panel no longer lists the old-app change "Orange dock badge"
 
   # The app's own update is made up (`updates` with `preview`): a scripted
   # app never follows main, as only the installed one does.

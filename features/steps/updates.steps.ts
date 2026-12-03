@@ -54,12 +54,23 @@ When('Mike has releases of 14 to 16 Nov with cards on the What\'s new page', asy
   await this.app.do({ cmd: 'mock', method: 'updates', params: { state: 'idle', upstream: { state: 'available', release } } });
 });
 
-When('my copy has 2 changes of its own to the old app', async function (this: ThreadbearWorld) {
+When('my copy has {int} old-app change(s) to bring over', async function (this: ThreadbearWorld, count: number) {
   const changes = [
     { commit: 'abc1234def567890abc1234def567890abc1234d', short: 'abc1234', subject: 'Orange dock badge', date: '2026-11-02T09:00:00+08:00', files: ['dock/Sources/Badge.swift'] },
     { commit: '0123456789abcdef0123456789abcdef01234567', short: '0123456', subject: 'Bigger sidebar font', date: '2026-10-20T10:00:00+08:00', files: ['app/Sources/Threadbear/Views/Sidebar.swift'] },
-  ];
+  ].slice(0, count);
   await this.app.do({ cmd: 'mock', method: 'updates', params: { state: 'idle', swiftChanges: { state: 'ready', checkout: '/Users/me/threadbear', changes } } });
+});
+
+When('the runner finds the port recorded on main', async function (this: ThreadbearWorld) {
+  // The runner leaves out swiftChanges once its last entry clears.
+  await this.app.do({ cmd: 'mock', method: 'updates', params: { state: 'idle' } });
+});
+
+Then('the open Updates panel no longer lists the old-app change {string}', async function (this: ThreadbearWorld, subject: string) {
+  await this.until(`the open Updates panel without ${subject}`, (d) => d.updates?.shown === true
+    && d.updates.lines.includes('# App')
+    && !d.updates.lines.some((line) => line === '# Not in the new app yet' || line.startsWith(`  ${subject} (`)));
 });
 
 // The app's own update, made up (`updates` with `preview`, as both apps'
