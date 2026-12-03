@@ -2076,8 +2076,9 @@ reset and the dashed line projects your current pace to the next reset.
 Hover the ring or chart for its rate.
 
 In a week's first half day the pace is the week before's, as a busy first hour
-says little; with no week before to go by, the line just says when it
-resets. If a login's last two weeks of tokens show its weekends are quiet
+says little. A refill near the end of that week leaves the earlier measured
+pace available. With no week before to go by, the line just says when it resets.
+If a login's last two weeks of tokens show its weekends are quiet
 (a weekend day using under a quarter of a weekday's), its week's pace is a
 weekday's and the weekend counts for only what it really uses: a busy
 Friday isn't said to run out on Sunday, a quiet Sunday doesn't make the

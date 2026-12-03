@@ -88,6 +88,14 @@ Feature: The Usage panel and its honey pot
     And its ring's tooltip says "15% a day on weekdays, with quiet weekends"
     And its week chart's dashed line goes flat from Saturday to Monday
 
+  # The dated quota readings and resulting pace are covered in desktop/core/src/usage.rs.
+  @usage.pools @manual
+  Scenario: A refill near the end of a Codex week keeps the earlier pace available
+    Given Codex was using its weekly quota steadily before a refill near the end of the week
+    And it is still the first half day of the new week
+    When I click the honey pot in the activity bar
+    Then the Codex weekly forecast continues at the measured pace from before the refill
+
   # Mike, 18 Nov: the panel's settings were dumped at its foot; they're in
   # Settings › General › Usage now. The frozen Swift app keeps its card.
   @usage.pools

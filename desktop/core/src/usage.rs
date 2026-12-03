@@ -786,16 +786,11 @@ impl Pace {
             now,
             (100. - left).max(0.),
         ));
-        // So early in the week, the week before: what had gone by its last
-        // reading, over the time since it began (each week starts full). No
-        // week before: too early to say.
-        let prev_start = start - span;
-        let week_before = samples
-            .iter()
-            .filter(|s| week && s.at >= prev_start && s.at < start)
-            .max_by_key(|s| s.at)
-            .filter(|last| last.at - prev_start >= 12 * HOUR)
-            .map(|last| (prev_start, last.at, (100. - last.remaining).max(0.)));
+        // Early in the week, use the last stretch of the previous week
+        // long enough to measure a pace.
+        let week_before = week
+            .then(|| previous_week_measure(samples, start))
+            .flatten();
         let measures = [live_five_hour, last_day, so_far, week_before];
         // Points gone an hour by the first measure that will do, its hours
         // counted by `share`. With quiet weekends one needs a few weekday
@@ -842,6 +837,29 @@ impl Pace {
             }
         )
     }
+}
+
+fn previous_week_measure(samples: &[Sample], current_start: i64) -> Option<(i64, i64, f64)> {
+    let previous_start = current_start - WEEK;
+    let mut from = previous_start;
+    let mut initial = 100.;
+    let mut previous = initial;
+    let mut measured = None;
+    for sample in samples
+        .iter()
+        .filter(|s| s.at >= previous_start && s.at < current_start)
+    {
+        if sample.remaining - previous >= RESET_RISE {
+            // A refill begins a new stretch. Keep the earlier measurement
+            // until there is enough history to measure again.
+            from = sample.at;
+            initial = sample.remaining;
+        } else if sample.at - from >= 12 * HOUR {
+            measured = Some((from, sample.at, (initial - sample.remaining).max(0.)));
+        }
+        previous = sample.remaining;
+    }
+    measured
 }
 
 // ---- Quiet weekends ----
@@ -5058,6 +5076,41 @@ mod tests {
         // 95% over 12 hours.
         let later = start + 13 * HOUR;
         assert!((Pace::of(&w, &samples, later).unwrap().rate - 4.).abs() < 0.01);
+    }
+
+    #[test]
+    fn an_early_refill_does_not_erase_the_previous_weeks_usage() {
+        let now = at(12, 0);
+        let start = now - 9 * HOUR;
+        let window = weekly(65., start + WEEK);
+        let samples = [
+            Sample {
+                at: start - DAY,
+                remaining: 43.,
+            },
+            Sample {
+                at: start - 20 * HOUR,
+                remaining: 100.,
+            },
+            Sample {
+                at: start - HOUR,
+                remaining: 62.,
+            },
+            Sample {
+                at: start - 30 * 60_000,
+                remaining: 100.,
+            },
+        ];
+
+        let meter = Meter::new(&window, &samples, None, false, now, &zone());
+        assert!((meter.pace.unwrap().rate - 48.).abs() < 0.01);
+        assert_eq!(
+            meter.burn_chart(now, &zone()).ahead.last(),
+            Some(&Sample {
+                at: now + 32 * HOUR + 30 * 60_000,
+                remaining: 0.,
+            })
+        );
     }
 
     #[test]
