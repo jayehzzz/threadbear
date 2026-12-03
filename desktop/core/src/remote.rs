@@ -33,6 +33,41 @@ pub fn moving_to(thread: &ThreadSummary) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
+/// Reconciles runner ownership on an incoming `thread.updated` summary against
+/// the existing list row and any open/kept pane for that thread.
+///
+/// Returns `true` when a local update (`t.runner_id.is_none()`) arrives for a
+/// thread still owned remotely (in the list, in an open/kept pane after the
+/// remote index dropped the row during a move, or in `made`), so the caller
+/// verifies ownership via `threads.list` before flipping the pane from remote
+/// (sparse scaled seqs) to local.
+pub fn preserve_owner_on_update(
+    t: &mut ThreadSummary,
+    existing: Option<&ThreadSummary>,
+    pane_runner: Option<&str>,
+    is_made: bool,
+) -> bool {
+    let old_runner = existing
+        .and_then(|old| old.runner_id.as_deref())
+        .or(pane_runner)
+        .map(str::to_owned);
+    let arriving = t.runner_id.is_none() && (old_runner.is_some() || is_made);
+    if let Some(old) = existing {
+        t.runner_id = old.runner_id.clone();
+        crate::inbox::keep_local_marks(t, Some(old));
+    } else if let Some(runner_id) = old_runner {
+        t.runner_id = Some(runner_id);
+    }
+    arriving
+}
+
+/// Whether a pane showing `pane_summary` changed runner ownership relative to
+/// `updated` (and must unsubscribe and reload so its feed drops remote sparse
+/// scaled seqs or the previous runner's subscription).
+pub fn pane_owner_changed(pane_summary: &ThreadSummary, updated: &ThreadSummary) -> bool {
+    pane_summary.id == updated.id && pane_summary.runner_id != updated.runner_id
+}
+
 /// A runner the backend knows of (`RemoteRunner`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RemoteRunner {
@@ -1178,5 +1213,84 @@ mod tests {
             token_card(&nameless, &logins).is_none(),
             "nothing to make a token for without its login"
         );
+    }
+
+    #[test]
+    fn preserve_owner_on_update_catches_pane_after_remote_row_dropped() {
+        let mut incoming = ThreadSummary {
+            id: "t-moved".into(),
+            runner_id: None,
+            ..Default::default()
+        };
+        let arriving = preserve_owner_on_update(&mut incoming, None, Some("vps-1"), false);
+        assert!(
+            arriving,
+            "local update for a pane still on a remote runner must trigger load_list"
+        );
+        assert_eq!(
+            incoming.runner_id.as_deref(),
+            Some("vps-1"),
+            "pane ownership must stay remote until load_list confirms local adoption"
+        );
+
+        let existing_remote = ThreadSummary {
+            id: incoming.id.clone(),
+            runner_id: Some("vps-1".into()),
+            ..Default::default()
+        };
+        let mut local_update = ThreadSummary {
+            id: incoming.id.clone(),
+            runner_id: None,
+            ..Default::default()
+        };
+        assert!(preserve_owner_on_update(
+            &mut local_update,
+            Some(&existing_remote),
+            None,
+            false
+        ));
+        assert_eq!(local_update.runner_id.as_deref(), Some("vps-1"));
+
+        let existing_local = ThreadSummary {
+            id: incoming.id.clone(),
+            runner_id: None,
+            ..Default::default()
+        };
+        let mut steady_local = ThreadSummary {
+            id: incoming.id.clone(),
+            runner_id: None,
+            ..Default::default()
+        };
+        assert!(!preserve_owner_on_update(
+            &mut steady_local,
+            Some(&existing_local),
+            None,
+            false
+        ));
+        assert_eq!(steady_local.runner_id, None);
+    }
+
+    #[test]
+    fn pane_owner_changed_triggers_reload_on_runner_flip_only() {
+        let remote_pane = ThreadSummary {
+            id: "t-1".into(),
+            runner_id: Some("vps-1".into()),
+            ..Default::default()
+        };
+        let local_summary = ThreadSummary {
+            id: "t-1".into(),
+            runner_id: None,
+            ..Default::default()
+        };
+        let other_thread = ThreadSummary {
+            id: "t-2".into(),
+            runner_id: None,
+            ..Default::default()
+        };
+        assert!(pane_owner_changed(&remote_pane, &local_summary));
+        assert!(pane_owner_changed(&local_summary, &remote_pane));
+        assert!(!pane_owner_changed(&remote_pane, &remote_pane));
+        assert!(!pane_owner_changed(&local_summary, &local_summary));
+        assert!(!pane_owner_changed(&remote_pane, &other_thread));
     }
 }

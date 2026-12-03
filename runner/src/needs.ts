@@ -157,6 +157,25 @@ export function jobsNudged(events: PersistedEvent[]): boolean {
   return nudgedSince(events, JOBS_NUDGE);
 }
 
+// What end_turn says, once a turn, on a CLI that doesn't wake when background
+// work ends (Codex) while a shell command is still open. Interactive PTYs and
+// REPLs (e.g. a batched command + exit that stayed at the prompt) otherwise
+// promote silently into background tasks on turn/completed and trap the
+// finished thread in "Still running" indefinitely, while a repeat call still
+// allows intentionally leaving legitimate background work running.
+export const OPEN_SHELLS_NUDGE = 'Not ended: a shell command is still running';
+export function openShellsNudge(shells: string[]): string {
+  const which = shells
+    .slice(0, 3)
+    .map((s) => `"${cutSafely(s, 80)}"`)
+    .join(', ');
+  const more = shells.length > 3 ? ` and ${shells.length - 3} more` : '';
+  return `${OPEN_SHELLS_NUDGE} (${which}${more}). Leaving it open keeps this thread under Running ("Still running") after your answer, and this CLI won't wake you when it ends. If it's a finished interactive shell or REPL you meant to close, send it exit on its own (or stop it) and check it exited before calling end_turn again. If you mean to leave legitimate background work running, call end_turn again as you were: this note comes once a turn.`;
+}
+export function openShellsNudged(events: PersistedEvent[]): boolean {
+  return nudgedSince(events, OPEN_SHELLS_NUDGE);
+}
+
 // What end_turn says, once a turn, to a turn ending with nothing for the
 // user when the turn before held asks back for a job (askWhen "jobsEnd")
 // that he never saw: the turn the job's end opens tends to report the job

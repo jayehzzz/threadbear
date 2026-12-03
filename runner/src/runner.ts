@@ -2296,6 +2296,19 @@ export class Runner {
     return st ? this.wakingShells(st).map((t) => t.description || t.type) : [];
   }
 
+  // For end_turn's handler: shells still open on a CLI that doesn't wake
+  // when background work ends (Codex). Combines earlier-turn background
+  // shells with commands still open in the current turn that turn/completed
+  // will promote to background shells (needs.ts, OPEN_SHELLS_NUDGE).
+  openShells(threadId: string): string[] {
+    const st = this.threads.get(threadId);
+    if (!st || this.wakes(st)) return [];
+    return [
+      ...st.rt.tasks.filter((t) => t.kind === 'shell').map((t) => t.description || t.type),
+      ...(st.rt.session?.openShells?.() ?? []),
+    ];
+  }
+
   private wakes(st: ThreadState): boolean {
     return this.adapters[st.rt.sessionProvider ?? st.rec.provider]?.wakesAfterTasks !== false;
   }

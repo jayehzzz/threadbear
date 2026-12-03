@@ -300,6 +300,9 @@ export interface AgentSession {
   // doesn't raise the thread above such a message's ceiling meanwhile
   // (runner/ceiling.ts).
   unstarted?(): string[];
+  // Descriptions of shell commands still open in the current turn that would
+  // remain running as background shells when the turn completes (Codex).
+  openShells?(): string[];
   // Moves the session to another folder from its next turn, in the same
   // native session. Only on adapters with movesFolders.
   setCwd?(cwd: string): Promise<void>;

@@ -35,7 +35,7 @@ import { MEMORY_TYPES, threadTaint, type MemoryThread, type MemoryToolControl } 
 
 export { parseWhen, relativeFuture, relativeTime };
 import { RUNNER_VERSION, expandHome } from './config.ts';
-import { archiveFromTool, askWhenFromTool, awayNudge, awayNudged, jobsNudge, jobsNudged, runsFromTool, waitForFromTool, heldNudge, heldNudged, droppedOpenLines, OPEN_GONE, ALREADY_ENDED, ARCHIVE_ADDED, MAX_UNTIL, MAX_WAIT_FOR, SNOOZE_ADDED, snoozeFromTool, endTurnDescription, endTurnForm, endTurnMisfit, endTurnTaken, strayAskFields, strayAskProblem, openCardsNote, END_TURN_TOOL, BULLETS_ONLY, ENDED, takenEndTurn, MAX_BYLINE, NARRATION_ONLY, NO_REPLY, needsFromTool, oneReplyAccepted, handsOverAStep, oneReplyAlreadyWritten, summaryFromTool, triedFirstNudged, tryFirstNudge, projectStepNudge, projectStepNudged, reviewNudge, unansweredItems, deadEndNudge, deadEndNudged, hasDeadEnd, plainCardNudge, plainCardNudged, wantsPlainCard, turnReply, unreadMessageRefusal, type TurnReply, type UnreadRefusal } from './needs.ts';
+import { archiveFromTool, askWhenFromTool, awayNudge, awayNudged, jobsNudge, jobsNudged, openShellsNudge, openShellsNudged, runsFromTool, waitForFromTool, heldNudge, heldNudged, droppedOpenLines, OPEN_GONE, ALREADY_ENDED, ARCHIVE_ADDED, MAX_UNTIL, MAX_WAIT_FOR, SNOOZE_ADDED, snoozeFromTool, endTurnDescription, endTurnForm, endTurnMisfit, endTurnTaken, strayAskFields, strayAskProblem, openCardsNote, END_TURN_TOOL, BULLETS_ONLY, ENDED, takenEndTurn, MAX_BYLINE, NARRATION_ONLY, NO_REPLY, needsFromTool, oneReplyAccepted, handsOverAStep, oneReplyAlreadyWritten, summaryFromTool, triedFirstNudged, tryFirstNudge, projectStepNudge, projectStepNudged, reviewNudge, unansweredItems, deadEndNudge, deadEndNudged, hasDeadEnd, plainCardNudge, plainCardNudged, wantsPlainCard, turnReply, unreadMessageRefusal, type TurnReply, type UnreadRefusal } from './needs.ts';
 
 // end_turn's needs, both forms: "done" meant this turn's step until 11 Nov
 // 2026, when thread 0222c475 said nothing with three draft PRs unmerged in
@@ -93,6 +93,9 @@ export type ThreadControl = {
   // Its shell jobs still running, by description, when their end wakes it
   // (Runner.shellJobs): end_turn asks whether its asks wait for them.
   shellJobs?: (threadId: string) => string[];
+  // Shells still open on a CLI that doesn't wake when they end (Codex,
+  // Runner.openShells): end_turn warns once so leftover PTYs/REPLs are closed.
+  openShells?: (threadId: string) => string[];
   // Asks its last turn held back for a job, still unseen (Runner.heldAsks).
   heldAsks?: (threadId: string) => string[];
   // What end_turn owes a review by another lab (runner/lab-review.ts).
@@ -440,6 +443,19 @@ export function buildThreadbearTools(
     if (alreadyNoted('jobs', events, jobsNudged(events))) return;
     markNoted('jobs', events);
     throw new Error(jobsNudge(jobs));
+  };
+  // Shells still open on a CLI that doesn't wake when they end (Codex,
+  // needs.ts OPEN_SHELLS_NUDGE): warn once a turn so an accidental leftover
+  // PTY or REPL can be closed instead of leaving the thread in Still running,
+  // while a repeat call still leaves legitimate background work alone.
+  const checkOpenShells = async (input: Record<string, unknown>, events: PersistedEvent[]): Promise<void> => {
+    if (archiveFromTool(input) || snoozeFromTool(input) || waitForFromTool(input)?.length || runsFromTool(input)) return;
+    const shells = control.openShells?.(selfId) ?? [];
+    if (!shells.length) return;
+    if (!codex && !(await replied()).landed) return;
+    if (alreadyNoted('openShells', events, openShellsNudged(events))) return;
+    markNoted('openShells', events);
+    throw new Error(openShellsNudge(shells));
   };
   // A call that would put the thread away while background work of its
   // own runs: its CLI goes as the turn ends, and the work with it
@@ -2049,6 +2065,7 @@ export function buildThreadbearTools(
           throw new Error(deadEndNudge(asks));
         }
         await checkJobs(input, needs, events);
+        await checkOpenShells({ ...input, needs }, events);
         const projectNote = (await coordinatorNote(needs, asks, parsed?.afterJobs)) ?? (await projectStepNote(input, needs, parsed?.next, events));
         if (projectNote) throw new Error(projectNote);
         checkPlainCard(needs, asks, parsed?.next, events);
@@ -2199,6 +2216,7 @@ export function buildThreadbearTools(
           throw new Error(deadEndNudge(asks ?? []));
         }
         await checkJobs(args, needs, events);
+        await checkOpenShells({ ...args, needs }, events);
         const projectNote = (await coordinatorNote(needs, asks ?? [], parsed?.afterJobs)) ?? (await projectStepNote(args, needs, parsed?.next, events));
         if (projectNote) throw new Error(projectNote);
         checkPlainCard(needs, asks ?? [], parsed?.next, events);

@@ -1119,19 +1119,19 @@ impl Threadbear {
                         // Another runner's thread from this Mac's runner (the
                         // relay) stays marked as that runner's.
                         // Relay summaries carry runnerId. A local update for
-                        // a row still labelled remote may be a move arriving;
-                        // its moving flag can already have been cleared at
-                        // claimed, so verify the local list regardless of it.
-                        let arriving = t.runner_id.is_none()
-                            && self.threads.get(&t.id).is_some_and(|old| {
-                                old.is_remote() || self.remote.made.contains(&t.id)
-                            });
-                        if let Some(old) = self.threads.get(&t.id) {
-                            t.runner_id = old.runner_id.clone();
-                            // And another runner's share, which a relayed
-                            // summary can leave out.
-                            threadbear_core::inbox::keep_local_marks(&mut t, Some(old));
-                        }
+                        // a row still labelled remote — or an open/kept pane
+                        // still labelled remote after the remote index dropped
+                        // the row mid-move — may be a move arriving; verify
+                        // the local list before flipping pane ownership.
+                        let pane_runner = self.pane_runner_id(&t.id, cx);
+                        let existing = self.threads.get(&t.id).map(|old| &**old);
+                        let is_made = self.remote.made.contains(&t.id);
+                        let arriving = threadbear_core::remote::preserve_owner_on_update(
+                            &mut t,
+                            existing,
+                            pane_runner.as_deref(),
+                            is_made,
+                        );
                         // An older runner's relay leaves another runner's
                         // mode out, which the composer would read as Full
                         // access (Codex's review, 18 Nov 2026).
@@ -1157,17 +1157,26 @@ impl Threadbear {
                         if let Some(b) = self.remote.box_of(t.runner_id.as_deref()) {
                             threadbear_core::sidebar::dress_box(&mut t, b);
                         }
+                        let update_pane = |p: &mut ThreadPane, cx: &mut Context<ThreadPane>| {
+                            let owner_changed =
+                                threadbear_core::remote::pane_owner_changed(&p.summary, &t);
+                            p.summary_changed(&t, cx);
+                            if owner_changed {
+                                p.unsubscribe();
+                                p.load(cx);
+                            }
+                        };
                         if let Some(pane) = &self.pane {
-                            pane.update(cx, |p, cx| p.summary_changed(&t, cx));
+                            pane.update(cx, update_pane);
                         }
                         if let Some(pane) = &self.subagent_pane {
-                            pane.update(cx, |p, cx| p.summary_changed(&t, cx));
+                            pane.update(cx, update_pane);
                         }
                         if let Some(pane) = self.thread_panel_pane(&t.id) {
-                            pane.update(cx, |p, cx| p.summary_changed(&t, cx));
+                            pane.update(cx, update_pane);
                         }
                         if let Some(pane) = self.kept.get(&t.id, cx) {
-                            pane.update(cx, |p, cx| p.summary_changed(&t, cx));
+                            pane.update(cx, update_pane);
                         }
                         // Into the other runners' list as well, which is
                         // put back over these whenever this Mac's own list

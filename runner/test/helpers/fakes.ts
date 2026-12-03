@@ -57,6 +57,8 @@ export class FakeSession implements AgentSession {
   setCwd?: (cwd: string) => Promise<void>;
   // Set by a test of a message end_turn's call was written without.
   unreadMessage?: () => boolean;
+  // Set by a test of shell commands still open in the current Codex turn.
+  openShells?: () => string[];
   // Set by a test of the context breakdown (Claude's getContextUsage).
   contextUsage?: () => Promise<Omit<import('../../src/protocol.ts').ContextUsage, 'at'> | undefined>;
   async end(opts: { hard?: boolean } = {}): Promise<void> {

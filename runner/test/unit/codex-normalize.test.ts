@@ -776,3 +776,42 @@ test("a patch never says it wrote files, applied or not: patch trust can't tie C
   assert.deepEqual(wrote(done), []);
   assert.ok(done.some((o) => o.kind === 'event' && o.event.type === 'tool.result' && o.event.ok));
 });
+
+test('openShells reports in-turn open commands until they complete or move to background tasks', () => {
+  const n = new CodexNormalizer(env().ctx);
+  n.startingTurn('t1');
+  n.handle('turn/started', { threadId: 'th', turn: { id: 'ct1' } });
+  assert.deepEqual(n.openShells(), []);
+
+  // A command and a non-command tool start; only commandExecution appears in openShells.
+  n.handle('item/started', {
+    threadId: 'th',
+    item: { type: 'commandExecution', id: 'cmd-1', command: 'node -i', status: 'inProgress' },
+  });
+  n.handle('item/started', {
+    threadId: 'th',
+    item: { type: 'mcpToolCall', id: 'mcp-1', server: 'threadbear', tool: 'list_threads', arguments: {}, status: 'inProgress' },
+  });
+  assert.deepEqual(n.openShells(), ['node -i']);
+
+  // A second command starts and finishes within the turn -> disappears from openShells.
+  n.handle('item/started', {
+    threadId: 'th',
+    item: { type: 'commandExecution', id: 'cmd-2', command: 'echo ok', status: 'inProgress' },
+  });
+  assert.deepEqual(n.openShells(), ['node -i', 'echo ok']);
+  n.handle('item/completed', {
+    threadId: 'th',
+    item: { type: 'commandExecution', id: 'cmd-2', command: 'echo ok', status: 'completed', exitCode: 0, aggregatedOutput: 'ok\n' },
+  });
+  assert.deepEqual(n.openShells(), ['node -i']);
+
+  // On turn/completed, the remaining open command promotes to background tasks and leaves openShells.
+  const outs = n.handle('turn/completed', { threadId: 'th', turn: { id: 'ct1', status: 'completed' } });
+  assert.deepEqual(n.openShells(), []);
+  const tasks = outs.find((o) => o.kind === 'tasks');
+  assert.ok(tasks && tasks.kind === 'tasks');
+  assert.equal(tasks.tasks.length, 1);
+  assert.equal(tasks.tasks[0].kind, 'shell');
+  assert.equal(tasks.tasks[0].description, 'node -i');
+});

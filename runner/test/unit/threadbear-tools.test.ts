@@ -3102,3 +3102,65 @@ test('end_turn nudges at most once per turn even when tool.result text is empty,
   assert.match(third.text, /read this card as the user will/);
 });
 
+test('Codex end_turn warns once when a shell is still open, passes once closed or on intentional repeat', async () => {
+  const h = makeHarness(undefined, {}, { accounts: new FakeAccounts(withCodex()) });
+  const { thread } = h.runner.create({ text: 'Check something', accountId: 'codex-main' });
+  const s = h.codex.last;
+  s.init('cx-1', 'gpt-5.4');
+  let open = ['aside repl'];
+  s.openShells = () => open;
+
+  const { call } = tools(h, thread.id, undefined, () => true, { provider: 'codex' });
+
+  // First call: refused with OPEN_SHELLS_NUDGE naming the still-open shell.
+  const first = await call('end_turn', { headline: 'Done checking', needs: 'nothing' });
+  assert.equal(first.error, true);
+  assert.match(first.text, /a shell command is still running \("aside repl"\)/);
+
+  // Closing the shell clears the warning.
+  open = [];
+  const afterClose = await call('end_turn', { headline: 'Done checking', needs: 'nothing' });
+  assert.equal(afterClose.error, false, `closing shell must allow end_turn: ${afterClose.text}`);
+
+  // Finish turn 1 and start turn 2 with an intentionally running background shell.
+  s.text('m1', 'All done.');
+  s.result('completed');
+  h.runner.send(thread.id, 'Start a background watcher');
+  open = ['sleep 10 && echo bg-finished'];
+
+  const warn = await call('end_turn', { headline: 'Watcher started', needs: 'nothing' });
+  assert.equal(warn.error, true);
+  assert.match(warn.text, /sleep 10 && echo bg-finished/);
+
+  // Repeating end_turn in the same turn is accepted so legitimate background work is never hidden or killed.
+  const repeat = await call('end_turn', { headline: 'Watcher started', needs: 'nothing' });
+  assert.equal(repeat.error, false, `intentional repeat must pass: ${repeat.text}`);
+
+  // Also catches an already-backgrounded shell from an earlier turn, unless archiving/snoozing.
+  s.out({ kind: 'tasks', tasks: [{ id: 'bg-1', type: 'commandExecution', kind: 'shell', description: 'node -i' }] });
+  s.text('m2', 'Running.');
+  s.result('completed');
+  open = [];
+  h.runner.send(thread.id, 'Anything else?');
+
+  const arch = await call('end_turn', { headline: 'Archiving', needs: 'nothing', archive: true });
+  assert.equal(arch.error, false, `archive skips open-shells nudge: ${arch.text}`);
+  s.text('m3', 'Archiving.');
+  s.result('completed');
+
+  h.runner.send(thread.id, 'Actually keep it open');
+  const fromPrevTurn = await call('end_turn', { headline: 'Still here', needs: 'nothing' });
+  assert.equal(fromPrevTurn.error, true);
+  assert.match(fromPrevTurn.text, /"node -i"/);
+});
+
+test('Claude end_turn does not fire Codex open-shells nudge for needs nothing', async () => {
+  const h = makeHarness();
+  const { thread, s } = start(h);
+  s.out({ kind: 'tasks', tasks: [{ id: 'bg-1', type: 'local_bash', kind: 'shell', description: 'sleep 10' }] });
+  const { call } = tools(h, thread.id, undefined, () => true);
+  toolCall(s, 'e1', END_TURN, { headline: 'Running in background', needs: 'nothing' });
+  const r = await call('end_turn', { headline: 'Running in background', needs: 'nothing' });
+  assert.equal(r.error, false, `Claude wakes after tasks so needs:nothing must not fire OPEN_SHELLS_NUDGE: ${r.text}`);
+});
+

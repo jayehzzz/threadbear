@@ -1096,6 +1096,10 @@ export class ThreadRouter implements ThreadControl {
     return this.runner.shellJobs(threadId);
   }
 
+  openShells(threadId: string): string[] {
+    return this.runner.openShells(threadId);
+  }
+
   heldAsks(threadId: string): string[] {
     return this.runner.heldAsks(threadId);
   }

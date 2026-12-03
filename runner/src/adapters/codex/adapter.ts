@@ -1271,6 +1271,10 @@ export class CodexSession implements AgentSession {
     return [...ids];
   }
 
+  openShells(): string[] {
+    return this.normalizer.openShells?.() ?? [];
+  }
+
   send(input: UserInput): void {
     this.sendOrder.set(input, this.sends++);
     switch (this.state) {

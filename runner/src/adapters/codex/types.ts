@@ -263,4 +263,5 @@ export interface CodexNormalizerLike {
   startingTurn?(runnerId?: string): void;
   turnAccepted?(codexTurnId: string): void;
   steered?(runnerId: string): void;
+  openShells?(): string[];
 }

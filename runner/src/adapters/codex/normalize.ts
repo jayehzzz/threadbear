@@ -202,6 +202,17 @@ export class CodexNormalizer {
     return [...this.interrupted];
   }
 
+  // Command rows still open in the current turn that turnCompleted would
+  // promote to background shells, so end_turn can warn before leaving an
+  // accidental interactive shell or PTY running.
+  openShells(): string[] {
+    const out: string[] = [];
+    for (const item of this.open.values()) {
+      if (item.type === 'commandExecution' && !item.tooLarge) out.push(item.description || 'shell');
+    }
+    return out;
+  }
+
   // The adapter's line reader skipped a line over its size guard. `head` is
   // the start of it. If it was an item's completion, that item is closed as
   // "Too large to show" when the turn ends instead of as interrupted.

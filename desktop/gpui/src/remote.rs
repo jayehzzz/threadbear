@@ -371,6 +371,20 @@ impl Threadbear {
         crate::open_motion::forget_titles(|id| listed.contains(id));
     }
 
+    pub(crate) fn pane_runner_id(&self, id: &str, cx: &App) -> Option<String> {
+        self.pane
+            .iter()
+            .chain(self.subagent_pane.iter())
+            .chain(self.thread_panels.panes())
+            .chain(self.kept.panes())
+            .find_map(|pane| {
+                let summary = &pane.read(cx).summary;
+                (summary.id == id)
+                    .then(|| summary.runner_id.clone())
+                    .flatten()
+            })
+    }
+
     pub(crate) fn sync_thread_panes(&mut self, reload: &HashSet<String>, cx: &mut Context<Self>) {
         let panes: Vec<_> = self
             .pane
@@ -389,8 +403,9 @@ impl Threadbear {
                 continue;
             };
             pane.update(cx, |p, cx| {
+                let owner_changed = threadbear_core::remote::pane_owner_changed(&p.summary, &t);
                 p.summary_changed(&t, cx);
-                if reload.contains(&t.id) {
+                if reload.contains(&t.id) || owner_changed {
                     p.unsubscribe();
                     p.load(cx);
                 }
