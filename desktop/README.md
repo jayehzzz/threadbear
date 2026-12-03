@@ -1,16 +1,16 @@
 # Threadbear for Mac, Windows and Linux (GPUI)
 
 One native desktop app, drawn with [GPUI](https://gpui.rs) (Zed's UI
-framework) and [gpui-kit](https://gpui-kit.com)'s components. It's growing
-to replace the Swift Mac app in `app/`; `docs/gpui-port.md` has the plan and
-what's left. The iPhone app stays Swift.
+framework) and [gpui-kit](https://gpui-kit.com)'s components. It replaced
+the Swift Mac app, deleted on 2 Dec 2026; `docs/gpui-port.md` has the story
+and what's left. The iPhone app stays Swift.
 
-Like the Mac app, it holds no agent state of its own. It talks to a runner
+It holds no agent state of its own. It talks to a runner
 (`runner/`) over the protocol in [`../docs/protocol.md`](../docs/protocol.md).
 
-So far it signs in to the runner, shows the inbox, opens a thread (live, as
+It signs in to the runner, shows the inbox, opens a thread (live, as
 it streams), answers a card's asks and approvals, sends messages and stops a
-turn, in the Swift app's window: the panels in BearDock with the activity bar
+turn, in the Swift app's window layout: the panels in BearDock with the activity bar
 and right rail, the thread's title line and menu, banners, notes, the menu bar
 and the keyboard shortcuts. It starts new threads (the new-thread page, on any
 runner) and offers the slash command palette. Other runners' threads are listed
@@ -21,11 +21,11 @@ folder browser.
 ## How it's put together
 
 - **`core/`, what the app knows with no window**: the inbox rules, and
-  `reducer/`, a port of how the Swift app turns events into rows, checked
-  against golden files both languages test (`core/tests/golden`).
+  `reducer/`, a port of how the Swift app turned events into rows, checked
+  against golden files (`core/tests/golden`).
 - **`dock/`, BearDock for GPUI**: splits, tabs, panel dragging and torn-out
   windows, the shell of the app's window (`gpui/src/shell.rs`). Its layout tree
-  (`dock/layout`) has no GPUI in it and reads what the Swift `dock/` saved. See
+  (`dock/layout`) has no GPUI in it and reads what the old Swift `dock/` saved. See
   `dock/README.md`.
 - **`gpui/src/settings.rs`, what the app remembers** (window frame, zoom,
   folds, the Inbox's sort, the panel layout): one JSON file in the runner's data
@@ -47,8 +47,8 @@ folder browser.
   `docs/gpui-port.md`.
 - **`gpui/`, the app.** GPUI has no tokio, so the connection runs on its own
   runtime and its events cross on a channel (`main.rs`). With the `automation`
-  feature (never in a release) `automation.rs` takes the same scripted commands
-  as the Swift app, which is how `features/` drives it.
+  feature (never in a release) `automation.rs` takes the scripted commands
+  `features/` drives it with (the Swift app's, kept).
 - **Which runner.** The one in `THREADBEAR_HOME` (default `~/Library/Application
   Support/Threadbear`, which the runner uses on Linux too), on the port from
   its `runner.json` (default 8797), as `tb` finds it.
@@ -85,18 +85,18 @@ the app with `THREADBEAR_HOME=/tmp/tb-mock`.
 
 ## Installing it on a Mac
 
-The Swift app offers it ("Try the new Threadbear app", which runs
-`scripts/switch-from-swift.sh`), or from a terminal:
+`./threadbear setup` installs it (`scripts/switch-from-swift.sh`), or from a
+terminal:
 
 ```bash
 scripts/install-app.sh                      # builds here, about 10 minutes
 scripts/install-app.sh --build-on <host>    # builds on another Mac and copies it
 ```
 
-That puts `Threadbear GPUI.app` in `~/Applications`, beside the Swift app, using
-the same runner.
+That puts `Threadbear GPUI.app` in `~/Applications`, using the runner
+already there.
 
-The installed app then follows main as the Swift app does
+The installed app then follows main
 (`gpui/src/app_update.rs`, built on a check host), so after landing a change an
 agent calls `wait_for_app_restart` and hears when it's back on the new build
 (docs/protocol/updates.md, "App restarts"), then checks it with `tb export` of the
@@ -208,7 +208,7 @@ child of the other (`dock/src/view/overlay.rs`), or handing one side a
 callback (`PreviewLife`'s `OnClose` in `web/src/mac/preview.rs`).
 
 `scripts/spec.sh` is the one-command version for use through `remote.sh`: it
-builds the app (Swift or GPUI), keeps its own copy of the GPUI binary so another
+builds the app, keeps its own copy of the GPUI binary so another
 checkout's build can't swap it mid-run (the cargo target folder is shared), and
 runs specs by tag or takes a picture (`--shot "<thread title>" out.png`).
 
@@ -241,8 +241,7 @@ says whose is whose. An instance quits after an hour with no command.
   (`click-at` with `x`, `y` for what has no label), read it with `dump` and
   look at it with `shot <file.png>`. After an edit, `rebuild` restarts it on
   the new build with the same thread open. Look at the images before saying
-  it works, then `stop`. The commands are in `gpui/src/automation.rs` and the
-  Swift app's README ("Seeing and driving it from a script").
+  it works, then `stop`. The commands are in `gpui/src/automation.rs`.
 - A scripted app is never in front, so opening a thread doesn't mark it read
   until you send `{"cmd":"focus"}`.
 - A click that asks first says so: `click` and `click-at` reply "ok, and it

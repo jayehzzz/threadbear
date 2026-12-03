@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
-import { PatchTrust, patchHash } from '../../src/patch-trust.ts';
+import { PatchTrust, cardHash } from '../../src/patch-trust.ts';
 import { SHELL } from '../helpers/platform.ts';
 import { findWorktreePatch, isolatePatchCode } from '../../src/patches.ts';
 import { LIVE_POLL_MS } from '../../src/runner.ts';
@@ -60,7 +60,7 @@ for (const trusted of [false, true]) {
   test(`in box mode a patch's code never runs in the runner's process, nor its functions anywhere (${trusted ? 'trusted by hash, from its bytes' : 'trusted outright'})`, async () => {
     const f = folder();
     const trust = trusted ? new PatchTrust({ file: path.join(tmpDir(), 'patch-trust.json') }) : undefined;
-    if (trust) assert.ok(trust.trust(f.file, patchHash(f.file).hash));
+    if (trust) assert.ok(trust.trust(f.file, cardHash(f.file)));
     const h = makeHarness(undefined, {}, { panelsRoot: fs.realpathSync(tmpDir()), ...(trust ? { patchTrust: trust } : {}), actionShell: SHELL, actionTimeoutMs: 5000 });
     const t = h.runner.create({ text: 'go', accountId: 'claude-main', cwd: f.dir }).thread;
     h.runner.get(t.id);

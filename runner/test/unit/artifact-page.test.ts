@@ -32,7 +32,7 @@ test('artifacts allow up to 10 MiB and run authored scripts inside an opaque off
   assert.equal(response.status, 200);
   const page = await response.text();
   assert.ok(!page.includes(html));
-  assert.match(page, /sandbox="allow-scripts allow-downloads"/);
+  assert.match(page, /sandbox="allow-scripts allow-forms allow-downloads"/);
   const encoded = [...page.matchAll(/parts.push\("([A-Za-z0-9+/=]+)"\)/g)].map((m) => Buffer.from(m[1], 'base64'));
   assert.equal(Buffer.concat(encoded).toString('utf8'), html);
   assert.equal(response.headers.get('cache-control'), 'no-store');
@@ -78,6 +78,8 @@ test('private artifact gate uses a fresh nonce CSP and never embeds authored HTM
   assert.ok(html.includes(`<script nonce="${nonceA}">`));
   assert.ok(html.includes("localStorage.getItem('threadbear.token')"));
   assert.ok(html.includes('"/a/auth"'));
+  // Same specificity, so the dark rules only win if they come after the light card.
+  assert.ok(html.indexOf('@media (prefers-color-scheme: dark)') > html.indexOf('.card {'));
 });
 
 test('ticket cookie helpers format, parse, skip malformed values, and clear cleanly', () => {

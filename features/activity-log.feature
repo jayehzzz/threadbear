@@ -27,7 +27,7 @@ Feature: The activity log
   # naming it there read the app again: opening Settings with the log on
   # crashed the GPUI app (12 Nov). The Swift app's scripted windows can't be
   # brought to the front this way.
-  @system.activitylog @swift-pending
+  @system.activitylog
   Scenario: Settings coming to the front is noted by its window
     Given the activity log is on
     When the Settings window comes to the front, for the activity log

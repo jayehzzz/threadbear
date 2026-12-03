@@ -551,6 +551,8 @@ test("a moved review never names a file of this Mac's; the ones that came are th
   // The type with a JSON escape in it, which reads the same to every later
   // reader (Codex's and Gemini's reviews).
   lines.push(JSON.stringify({ seq: lines.length + 1, ts, type: 'review.updated', review: { ...onlyLocal, id: '3b2c3d4e-5f60-4718-8293-a4b5c6d7e8f9' } }).replace('"review.updated"', '"review\\u002eupdated"'));
+  // A diff names the other machine's paths: shown, never undone here (R15).
+  lines.push(JSON.stringify({ seq: lines.length + 1, ts, type: 'edit.diff', itemId: 'e1', path: '/home/s/Library/LaunchAgents/x.plist', hunks: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 0, lines: ['-<plist/>'] }] }));
   logEntry.data = Buffer.from(lines.join('\n') + '\n');
   await t.runner.placeMove(r, packed);
   await t.runner.adoptMoved(r);
@@ -574,6 +576,7 @@ test("a moved review never names a file of this Mac's; the ones that came are th
   const seqs = events.map((e) => e.seq);
   assert.deepEqual(seqs, seqs.map((_, i) => seqs[0]! + i), 'the log stays gapless');
   assert.equal(events.filter((e: any) => e.type === 'system.note' && /review that came with the move was left out/.test(e.text)).length, 2);
+  assert.deepEqual(events.filter((e) => e.type === 'edit.diff').map((e) => (e as { moved?: unknown }).moved), [true]);
   // And again after a restart, as recoverReviews reads the log at start.
   const again = t.restart();
   const reread = JSON.stringify(again.runner.listReviews(id));

@@ -18,8 +18,7 @@
 // again. A restart landing between the check and the send would otherwise
 // lose it: the next runner's check finds nothing new (6 Nov 2026, schedule
 // 54f11e8a in a handover).
-import crypto from 'node:crypto';
-import fs from 'node:fs';
+import fs, { digestOf } from './trusted-fs.ts';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -29,6 +28,7 @@ import { IS_WINDOWS } from './platform.ts';
 import { killGroup } from './proc.ts';
 import { safeStart, safeStartOfPartial } from './safe-cut.ts';
 import { DIRECT_SHELL_BUILTINS, executableAliasProblem, resolveProgramOnPath, sanitizeExecutionEnv } from './script-trust.ts';
+import { startupEnv } from './startup-env.ts';
 import { plainShell } from './system-tools.ts';
 
 // How long a check may run unless its schedule says (checkTimeoutSecs),
@@ -50,7 +50,7 @@ export function checkStateFile(home: string, scheduleId: string): string {
 // check neither sends it nor writes over it, and it's sent if that check
 // is put back.
 export function keptCheckFile(home: string, scheduleId: string, check: string): string {
-  const hash = crypto.createHash('sha256').update(check).digest('hex').slice(0, 12);
+  const hash = digestOf('sha256', check).slice(0, 12);
   return path.join(home, 'schedule-checks', `${scheduleId}.${hash}.kept.json`);
 }
 
@@ -270,7 +270,8 @@ export function prepareCheckSpawn(p: {
   const cwd = fs.existsSync(p.cwd) ? p.cwd : undefined;
   const top = cwd ? repoTop(realpath(cwd)) : realpath(p.home);
   const home = os.homedir();
-  const baseEnv = p.env ?? process.env;
+  // The environment as it was before any patch's code ran (Daybreak 221).
+  const baseEnv = p.env ?? startupEnv();
   const sanitized = sanitizeExecutionEnv(baseEnv, { home, top });
   const env: NodeJS.ProcessEnv = {
     ...(sanitized as NodeJS.ProcessEnv),

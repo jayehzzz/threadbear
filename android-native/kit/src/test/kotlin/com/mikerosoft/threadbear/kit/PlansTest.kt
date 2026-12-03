@@ -22,6 +22,23 @@ class PlansTest {
         assertEquals("No heading\nmore", Plans.body("No heading\nmore"))
     }
 
+    // The card's few lines keep the plan's steps as a numbered list, one a
+    // line, as the Mac and the website draw them (parity run, 3 Dec).
+    @Test fun previewKeepsStepsAsAList() {
+        assertEquals("1. Add a bots table\n2. Call the webhook on each new message", Plans.preview("1. Add a bots table\n2. Call the webhook on each new message"))
+        assertEquals("Context\nWhy\n• one\n• two", Plans.preview("## Context\nWhy\n\n- one\n* two\n```\ncode"))
+    }
+
+    // What became of a plan (planDecision, backend API 76), as the Mac marks it.
+    @Test fun decisionIsApprovedOrSentBack() {
+        assertEquals("Approved", Plans.decisionLabel("go"))
+        assertEquals("Sent back", Plans.decisionLabel("revise"))
+        assertNull(Plans.decisionLabel(null))
+        val row = PhoneMessage.read(kotlinx.serialization.json.Json.parseToJsonElement(
+            """{"seq":3.0,"role":"assistant","text":"# P","plan":true,"planDecision":"go","at":"2026-10-26T12:00:00.000Z"}""") as JsonObject)
+        assertEquals("go", row.planDecision)
+    }
+
     @Test fun fileNameIsTheTitleInWords() {
         assertEquals("bots-webhook-triggers-for-threadbear.md", Plans.fileName("# Bots & webhook triggers for Threadbear"))
         assertEquals("plan.md", Plans.fileName("# !!!"))

@@ -230,6 +230,9 @@ async fn serve(stream: tokio::net::TcpStream, state: Arc<Mutex<Runner>>, port: u
                         None
                     }
                 },
+                // A file of 13 MiB read for the pane, as base64: one frame
+                // past tungstenite's default 16 MiB limit.
+                "files.read" => Some(answer(json!({ "data": "A".repeat(17 << 20) }))),
                 "threads.list" => Some(answer(json!({ "threads": [s.summary.clone()] }))),
                 "threads.events" => {
                     let after = params["afterSeq"].as_i64().unwrap_or(0);
@@ -320,6 +323,31 @@ fn resend(text: &str, after_seq: i64, was_idle: bool) -> Resend {
 /// Lets the client hear what's just been sent to it.
 async fn settle() {
     tokio::time::sleep(Duration::from_millis(150)).await;
+}
+
+// A reply over tungstenite's default 16 MiB frame (a file of 12 MiB and up
+// read for the pane comes as base64 in one frame) arrives. It used to end
+// the connection, and the pane asked again on every reconnect.
+#[tokio::test]
+async fn a_reply_over_sixteen_mib_arrives() {
+    let fake = Fake::start().await;
+    let (client, mut rx) = connect(&fake).await;
+    let got = tokio::time::timeout(
+        Duration::from_secs(20),
+        client.call("files.read", json!({ "path": "/big.png" })),
+    )
+    .await
+    .expect("answered in time")
+    .expect("answered, not cut off");
+    assert_eq!(got["data"].as_str().map(str::len), Some(17 << 20));
+    settle().await;
+    while let Ok(status) = rx.try_recv() {
+        assert!(
+            !matches!(status, Status::Disconnected { .. }),
+            "the connection stayed up"
+        );
+    }
+    assert_eq!(fake.state.lock().unwrap().connection, 1);
 }
 
 // A hello that fails ends that session and the next one tries again, as

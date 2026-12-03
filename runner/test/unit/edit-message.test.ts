@@ -103,6 +103,18 @@ test('editing during a turn stops it first; messages queued behind it go, ones s
   assert.deepEqual(after, ['Edited', 'sent during the edit']);
 });
 
+test('deleting a thread while an edit waits for its turn to end lets the edit go, saying the thread is gone', async () => {
+  const h = makeHarness();
+  const { thread, s, seq } = await twoTurns(h);
+  h.runner.send(thread.id, 'And another thing');
+  const editing = h.runner.editMessage(thread.id, seq, 'Edited');
+  await tick();
+  assert.equal(s.interrupts, 1, 'waiting for the stopped turn to end');
+  h.runner.delete(thread.id);
+  const answer = await Promise.race([editing.then(() => 'done', (e: Error) => e.message), new Promise((r) => setTimeout(() => r('still waiting'), 2000))]);
+  assert.match(String(answer), /not found/i);
+});
+
 test('only Alex\'s own messages that started a turn can be edited', async () => {
   const h = makeHarness();
   const { thread, s, seq } = await twoTurns(h);

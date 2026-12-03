@@ -133,13 +133,11 @@ export function rewrite(text, map, root) {
 const SELF = ['runner/test/unit/format-tool.test.ts', 'runner/test/unit/protocol-split.test.ts', 'runner/test/unit/protocol-citations.test.ts', 'scripts/protocol-citations.mjs', 'scripts/split-protocol.mjs'];
 
 // Tracked text files that might cite it: not the protocol itself, not
-// pictures or lock files, and not the frozen Swift app (scripts/
-// swift-freeze.sh: its citations keep the old form, which still reads),
-// the finished plans in docs/archive/, which are history, or the
-// experiments' table (docs/experiments.md and the files it's made from),
+// pictures or lock files, and not the finished plans in docs/archive/,
+// which are history, or the experiments' table (docs/experiments.md and the files it's made from),
 // a row a line, where any rewrite conflicts with a branch adding a row.
 export function trackedFiles(root) {
-  // Links (ios/ shares the Swift app's files that way) are the file they point at.
+  // Links are the file they point at.
   let all;
   try {
     const listed = execFileSync('git', ['-C', root, 'ls-files', '-s', '-z'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }).split('\0').filter(Boolean);
@@ -148,7 +146,7 @@ export function trackedFiles(root) {
     // A copy without its git folder (a check host's): every file but builds.
     all = walk(root, '');
   }
-  const frozen = (f) => f.startsWith('app/') || f.startsWith('dock/') || f.startsWith('docs/archive/') || f === 'docs/experiments.md' || f.startsWith('runner/src/experiments/') || SELF.includes(f);
+  const frozen = (f) => f.startsWith('docs/archive/') || f === 'docs/experiments.md' || f.startsWith('runner/src/experiments/') || SELF.includes(f);
   return all.filter((f) => f !== INDEX && !f.startsWith(`${DIR}/`) && !frozen(f) && /\.(ts|tsx|mts|mjs|js|cjs|swift|rs|kt|kts|md|sh|json|toml|yml|yaml|feature|html|css|txt)$/.test(f) && !/(^|\/)package-lock\.json$/.test(f));
 }
 

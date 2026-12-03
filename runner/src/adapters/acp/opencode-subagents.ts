@@ -40,6 +40,7 @@ export type OpencodeSubagentSnapshot = {
   idleOutcome?: string;
   toolUses: number;
   activity?: string;
+  activeTools?: string[];
   summary?: string;
 };
 
@@ -216,6 +217,7 @@ export function probeOpencodeSubagents(ids: string[], dbPath = defaultOpencodeDb
         `)
       : undefined;
 
+    const activeToolsBySession = new Map<string, string[]>();
     if (hasParts) {
       const countRows = db
         .prepare(`SELECT session_id, COUNT(*) AS n FROM session_part WHERE type = 'tool' AND session_id IN (${placeholders}) GROUP BY session_id`)
@@ -223,6 +225,29 @@ export function probeOpencodeSubagents(ids: string[], dbPath = defaultOpencodeDb
       for (const r of countRows) {
         if (typeof r.session_id === 'string' && typeof r.n === 'number') toolCounts.set(r.session_id, r.n);
       }
+      const runningRows = db
+        .prepare(`
+          SELECT session_id, json_extract(data, '$.name') AS name
+          FROM session_part
+          WHERE type = 'tool'
+            AND session_id IN (${placeholders})
+            AND length(data) <= ${MAX_POLL_TOOL_JSON_BYTES}
+            AND json_valid(data)
+            AND lower(json_extract(data, '$.state.status')) IN ('running', 'pending')
+        `)
+        .all(...unique) as { session_id?: unknown; name?: unknown }[];
+      for (const r of runningRows) {
+        const sid = optStr(r.session_id);
+        const name = optStr(r.name);
+        if (!sid || !name) continue;
+        let list = activeToolsBySession.get(sid);
+        if (!list) {
+          list = [];
+          activeToolsBySession.set(sid, list);
+        }
+        if (!list.includes(name)) list.push(name);
+      }
+      for (const list of activeToolsBySession.values()) list.sort();
     }
 
     for (const r of rows) {
@@ -244,6 +269,7 @@ export function probeOpencodeSubagents(ids: string[], dbPath = defaultOpencodeDb
         const partRow = latestToolStmt.get(id) as Record<string, unknown> | undefined;
         activity = toolActivityFromRow(partRow);
       }
+      const activeTools = activeToolsBySession.get(id);
       let summary: string | undefined;
       if (currentlyIdle && latestTextStmt) {
         const textRow = latestTextStmt.get(id) as { text?: unknown } | undefined;
@@ -261,6 +287,7 @@ export function probeOpencodeSubagents(ids: string[], dbPath = defaultOpencodeDb
         idleOutcome: optStr(r.idle_outcome),
         toolUses: toolCounts.get(id) ?? 0,
         activity,
+        ...(activeTools?.length ? { activeTools } : {}),
         summary,
       });
     }

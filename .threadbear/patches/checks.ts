@@ -9,13 +9,13 @@ export default {
   // this repo works on a thread/<id8> branch in its own worktree, and
   // `tb land` puts it on main once the quick check passes. Setup links
   // node_modules to the main checkout's (see worktree-setup.sh). `keep`
-  // reuses an archived thread's worktree, Swift build caches and all, for
-  // the next thread: in a fresh one the app's first build took 5 to 10
-  // minutes, as SwiftPM's cache only works in the folder it was built in.
+  // reuses an archived thread's worktree, build caches and all, for the next
+  // thread: SwiftPM's cache only works in the folder it was built in. (It
+  // kept the Swift Mac app's until that was deleted, 2 Dec 2026.)
   worktree: {
     setup: "./worktree-setup.sh",
     check: "./check.sh --quick",
-    keep: ["app/.build", "dock/.build"],
+    keep: ["ios/ThreadbearKit/.build", "desktop/target"],
   },
   panels: [
     // Several threads work on this repo at once, each in its own worktree:

@@ -29,10 +29,19 @@ Built 28 Oct 2026 (thread 66935d23).
   each with `/<id>`, a project's with `/<runnerId>/<id>` as its id is only
   its runner's own), which subscribe only while they're showing. A schedule
   has Pause and Run now (`phone:schedule`); anything else, and any change to a
-  project, is on the Mac or through an agent. A project's page lists all its
+  project other than adding and ticking its tasks, is on the Mac or through an agent. A project's page lists all its
   threads, live then archived, newest first, from `phone:projectThreads`
   for that runner's project (Show
-  more for older ones). A runner's page has its CPU, memory and disk, reported
+  more for older ones), and above them its tasks and open questions
+  (`phone:projectTasks`), grouped as the Mac's page
+  has them by `web/src/project-tasks.ts`; a task's circle ticks it off or
+  opens it again (`phone:setTaskState`), at once, rolled back with a short
+  note if it's refused or the task changed meanwhile. A New task field at
+  the top adds one (`phone:createTask`, titles up to 80 characters): it
+  clears at once and a row with no number stands in until the live list has
+  it, or goes with a short note and the title back in the field if it's
+  refused. On a backend older than API 126 there's no field, and the section
+  shows only when the project has tasks. A runner's page has its CPU, memory and disk, reported
   only while that view is open (docs/protocol/moves.md, Sync, "Runner figures"), and
   its tile an orange dot while it's low on memory or disk. The sidebar and rail
   read `phone:wakes`, not the schedules. On a phone the rail is a tab bar, with Runners and Usage under

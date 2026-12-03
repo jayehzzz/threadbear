@@ -49,6 +49,9 @@ test('planCommand: Claude runs its own; Codex gets the app-server ones, the runn
   assert.deepEqual(p('codex', '/deslop'), { kind: 'cli' });
   // ...but a skill of that name wins over a terminal-only command.
   assert.deepEqual(planCommand('codex', parseCommand('/init')!, new Set(['init'])), { kind: 'cli' });
+  // A name an object has by inheritance isn't one of the terminal's (R15:
+  // /constructor answered with Object's source and was never sent).
+  for (const name of ['constructor', 'tostring', 'hasownproperty']) assert.deepEqual(p('codex', `/${name} x`), { kind: 'cli' }, name);
 });
 
 test('commandList puts Threadbear\'s own first and hides Claude\'s terminal-only ones', () => {

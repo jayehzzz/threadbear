@@ -14,9 +14,9 @@ Mike, since it's his app first and other people patch their own copy.
 
 How it works today (file references are in the research notes at the bottom):
 
-- **Install** is two hand-run scripts: `app/install.sh` builds the Mac app (since
-  18 Nov 2026 setup builds the GPUI app instead, with
-  `desktop/scripts/switch-from-swift.sh`), and
+- **Install** was two hand-run scripts: `app/install.sh` built the old Swift Mac app
+  (since 18 Nov 2026 setup builds the GPUI app instead, with
+  `desktop/scripts/switch-from-swift.sh`, and the Swift app was deleted on 2 Dec 2026), and
   `runner/scripts/install-runner.sh` installs the runner's LaunchAgent. Node was pinned
   to Mike's nvm path (since 9 Nov, the node on PATH or nvm's newest), and some defaults are his (`~/dev/me/misc`, `claude-2` for
   Convex work, Token Stats for account limits).
@@ -338,7 +338,7 @@ app gets a thread about it (docs/protocol/updates.md, "A dialog on a Mac's scree
 
 How things work today, from a read of the repo on 28 Oct:
 
-- Install: `app/install.sh` (checks swift and python3, runs `setup_mac.sh`, which runs
+- Install: `app/install.sh`, the Swift app's, since deleted (checks swift and python3, runs `setup_mac.sh`, which runs
   `build-app.sh`); `runner/scripts/install-runner.sh` (main's tip only, not from inside a
   thread, Node 24 or newer from `scripts/find-node.sh`, writes the LaunchAgent, first release through
   `deploy.mjs`). Since 28 Oct the LaunchAgent's program is `~/Applications/Threadbear
@@ -349,7 +349,8 @@ How things work today, from a read of the repo on 28 Oct:
   the local checkout's `refs/heads/main`, builds when the runner's tree changed, idle
   restart); `runner/launch.mjs` (rollback to `lastGood` after 3 bad boots in 10 minutes).
 - App updates: `app/Sources/Threadbear/AppUpdate.swift` and `app/stage-update.sh` (same
-  local-main model, swaps the bundle on quit or launch).
+  local-main model, swaps the bundle on quit or launch); the GPUI app's are
+  `desktop/core/src/app_update.rs` and `desktop/scripts/stage-update.sh`.
 - Convex: `convex/lib.ts` (`RUNNER_KEY`), `runner/src/sync.ts` (`sync.url` and
   `secrets/convex-key`), `convex/push.ts` (`APNS_*` env), docs/convex-backend.md.
 - Phone: `ios/ThreadbearKit/Sources/ThreadbearKit/Pairing.swift` (only `*.convex.cloud`

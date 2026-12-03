@@ -84,7 +84,7 @@ export const labReviewPart = {
   // none to do.
   startLabReview(this: Runner, st: ThreadState, turnId: string, reply: string | undefined, upTo?: number): string[] | undefined {
     const { rec } = st;
-    if (rec.reviewOf || rec.archivedAt || this.activeCoordinator(rec.id)) return undefined;
+    if (rec.reviewOf || rec.archivedAt || this.activeCoordinator(rec.id) || this.hasPendingReview(rec)) return undefined;
     if (!this.cfg.labReview) return undefined;
     if ((rec.labReviews ?? 0) >= LAB_REVIEW_ROUNDS) return undefined;
     const change = this.turnChange(st, turnId, upTo);
@@ -205,10 +205,23 @@ export const labReviewPart = {
     return open.length ? { open } : undefined;
   },
 
+  // Active review wait entries on a thread: pendingReview (survives wakes),
+  // falling back to legacy waitingOn review entries from an older release.
+  reviewWaits(this: Runner, rec: ThreadRecord): NonNullable<ThreadRecord['waitingOn']> {
+    if (rec.pendingReview?.length) return rec.pendingReview;
+    return (rec.waitingOn ?? []).filter((w) => w.review);
+  },
+
+  hasPendingReview(this: Runner, rec: ThreadRecord): boolean {
+    return this.reviewWaits(rec).length > 0;
+  },
+
   // A review thread the thread it reviews is still waiting on.
   awaitedReview(this: Runner, rec: ThreadRecord): boolean {
     if (!rec.reviewOf) return false;
-    return Boolean(this.threads.get(rec.reviewOf)?.rec.waitingOn?.some((w) => w.threadId === rec.id && w.review && !w.done));
+    const parent = this.threads.get(rec.reviewOf);
+    if (!parent || parent.rt.deleted || parent.rec.archivedAt) return false;
+    return this.reviewWaits(parent.rec).some((w) => w.threadId === rec.id && !w.done);
   },
 
   // A review that failed: the thread it reviews wakes with that and

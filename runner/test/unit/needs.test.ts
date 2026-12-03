@@ -591,10 +591,21 @@ test('a card with answers to pick from gets the plain-card note, unless it opens
   // Lettered mockups in a show_options review are fine as they are.
   assert.ok(!wantsPlainCard([{ action: 'Which thumbnail?', options: ['A: glitch', 'B: scanner'], links: [{ title: 'Compare them', url: 'review:abc-123' }] }]));
   assert.ok(wantsPlainCard([{ action: 'Which design?', options: ['B: thin machine'], links: [{ title: 'Read the assessment', url: '/Users/x/assessment.md' }] }]));
+  // Done cards with non-empty `next` rows also get the plain-card check.
+  assert.ok(wantsPlainCard([], ['Tune Quiet inbox for scorecards']));
+  assert.ok(!wantsPlainCard([], []));
+  assert.ok(!wantsPlainCard([], ['   ', '']));
+  assert.ok(!wantsPlainCard([{ action: 'Done?' }], ['Stray next']), 'non-empty asks takes precedence');
   const note = plainCardNudge();
   assert.ok(note.startsWith(PLAIN_CARD_NUDGE));
   assert.match(note, /call end_turn again as it was/);
   assert.match(note, /once a turn/);
+  const nextNote = plainCardNudge('next');
+  assert.ok(nextNote.startsWith(PLAIN_CARD_NUDGE));
+  assert.match(nextNote, /follow-up rows/);
+  assert.match(nextNote, /reply doesn't explain/);
+  assert.match(nextNote, /call end_turn again as it was/);
+  assert.match(nextNote, /once a turn/);
   for (const provider of ['claude', 'codex'] as const)
     for (const [bullets, oneReply] of [[true, false], [false, false], [false, true]] as const)
       assert.doesNotMatch(endTurnDescription(provider, bullets, oneReply), /read this card as the user will/, 'not standing context');
@@ -870,9 +881,11 @@ test('unansweredItems: items an earlier project-step note listed before a Done t
 });
 
 test('plainCardNudged recognizes Antigravity-prefixed tool errors too', () => {
-  const events = [
-    { seq: 1, ts: '2026-11-26T00:00:00.000Z', threadId: 't', type: 'turn.started' as const, turnId: 'turn-1' },
-    { seq: 2, ts: '2026-11-26T00:00:01.000Z', threadId: 't', type: 'tool.result' as const, itemId: 'c1', ok: false, text: `Encountered error in step execution: ${plainCardNudge()}`, truncated: false, images: [] },
-  ];
-  assert.equal(plainCardNudged(events), true);
+  for (const kind of ['asks', 'next'] as const) {
+    const events = [
+      { seq: 1, ts: '2026-11-26T00:00:00.000Z', threadId: 't', type: 'turn.started' as const, turnId: 'turn-1' },
+      { seq: 2, ts: '2026-11-26T00:00:01.000Z', threadId: 't', type: 'tool.result' as const, itemId: 'c1', ok: false, text: `Encountered error in step execution: ${plainCardNudge(kind)}`, truncated: false, images: [] },
+    ];
+    assert.equal(plainCardNudged(events), true, kind);
+  }
 });

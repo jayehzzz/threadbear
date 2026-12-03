@@ -106,7 +106,10 @@ export const prWatchPart = {
       for (const a of actions) {
         const keys = a.kind === 'send' ? [a.key] : a.keys;
         try {
-          if (a.kind === 'send') this.send(a.thread, a.text);
+          // The runner's own note, not words Mike typed (as red-watch's are,
+          // 8e7292052): stored without an origin, the apps and every look
+          // back at a thread counted it as his.
+          if (a.kind === 'send') this.send(a.thread, a.text, [], { origin: 'runner', wakeReason: 'A pull request it watches needs a fix' });
           else this.update({ threadId: a.thread, snoozedUntil: new Date(this.clock.now() + 86_400_000).toISOString() });
           for (const k of keys) if (state[k]) Object.assign(state[k], a.done, { error: undefined });
         } catch (e) {

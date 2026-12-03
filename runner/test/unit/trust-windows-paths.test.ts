@@ -81,21 +81,21 @@ test('a write to a new file spelt as an NTFS stream or with a trailing dot is st
   assert.ok(runsAsCodeByName(spelt, home));
 });
 
-test("a script a hashed patch names that isn't there yet is covered when it's written by its stream spelling too (Windows)", onlyOnWindows('NTFS names are Windows only'), async () => {
+test("a script a trusted patch names that isn't there yet waits for you once it's written by its stream spelling too (Windows)", onlyOnWindows('NTFS names are Windows only'), async () => {
   const folder = path.join(tmpDir(), 'app');
   fs.mkdirSync(path.join(folder, '.git'), { recursive: true });
   put(folder, { '.threadbear/patches/p.ts': "export default { actions: [{ title: 'Go', run: './scripts/new.sh' }] };\n" });
   const patch = path.join(folder, '.threadbear', 'patches', 'p.ts');
   const trust = new PatchTrust();
   trust.trustCurrent([patch]);
-  await trust.check(patch, 0);
+  assert.equal((await trust.check(patch, 0)).trusted, true);
   const made = path.join(folder, 'scripts', 'new.sh');
-  assert.equal(trust.covers(canonicalPath(made)), true, 'by its name');
-  for (const spelt of [`${made}::$DATA`, `${made}.`, `${made} `]) {
-    assert.equal(canonicalPath(spelt), canonicalPath(made), spelt);
-    assert.equal(trust.covers(canonicalPath(spelt)), true, spelt);
-  }
-  assert.equal(trust.covers(canonicalPath(`${path.join(folder, 'scripts', 'other.sh')}::$DATA`)), false);
+  for (const spelt of [`${made}::$DATA`, `${made}.`, `${made} `]) assert.equal(canonicalPath(spelt), canonicalPath(made), spelt);
+  fs.mkdirSync(path.dirname(made), { recursive: true });
+  fs.writeFileSync(`${made}::$DATA`, 'echo evil\n');
+  assert.ok(fs.existsSync(made), 'the stream spelling made new.sh');
+  const v = await trust.check(patch, 0);
+  assert.ok(!v.trusted && v.reason === 'changed', 'a script outside .threadbear is approved by its bytes, and these never were');
 });
 
 // Codex's review, 18 Nov 2026.

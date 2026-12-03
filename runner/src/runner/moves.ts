@@ -22,7 +22,7 @@ import { paths } from '../config.ts';
 import { atomicWriteFileSync, isDirectory } from '../fsutil.ts';
 import { parseMoveJSON, readTree, writeTreeAsync, type PackEntry } from '../move-pack.ts';
 import { changedFiles, cloneRepo, cloneableUrl, originUrl, packGit, repoKey, repoTop, unpackGit, withoutCredentials, type GitMeta } from '../move-git.ts';
-import { moveInfoFrom, movedSchedules, type MoveInfo, type MovePlan, type MovePreview, type MoveRow, type MovedSchedule, type ThreadMoving } from '../moves.ts';
+import { moveInfoFrom, movedSchedules, movingFreezes, type MoveInfo, type MovePlan, type MovePreview, type MoveRow, type MovedSchedule, type ThreadMoving } from '../moves.ts';
 import { projectDirName, sessionTranscriptPath } from '../transcripts.ts';
 import { findWorktreePatch } from '../patches.ts';
 import { isPatchFile, mainCheckoutOf as mainCheckoutFromGit, patchHash } from '../patch-trust.ts';
@@ -181,7 +181,7 @@ function dropMovedPowers(rec: Record<string, any>): boolean {
   let changed = false;
   // agentNotice: a move's notice still waiting for the agent names the old
   // runner's folders, which aren't this one's (Codex's review, 1 Dec 2026).
-  for (const key of ['interruptedMessages', 'messageRecoveries', 'agentNotice']) {
+  for (const key of ['interruptedMessages', 'interruptedCeilings', 'messageRecoveries', 'agentNotice']) {
     if (rec[key] !== undefined) {
       delete rec[key];
       changed = true;
@@ -239,7 +239,7 @@ function fitMovedReviews(rec: Record<string, any>, media: MovedMedia): boolean {
 // seqs gapless. Only for a log nothing has opened yet (staging). Lines that
 // aren't events stay as they are.
 const LEFT_OUT_REVIEW = 'A review that came with the move was left out: none of its pictures came with it.';
-type LoggedEvent = { type?: unknown; seq?: unknown; ts?: unknown; review?: unknown };
+type LoggedEvent = { type?: unknown; seq?: unknown; ts?: unknown; review?: unknown; moved?: unknown };
 // A log line's event, or null for one that isn't JSON. Too long to read is thrown.
 function parsedLine(raw: Buffer): LoggedEvent | null {
   if (!raw.length) return null;
@@ -249,6 +249,11 @@ function parsedLine(raw: Buffer): LoggedEvent | null {
     if (error instanceof SyntaxError) return null;
     throw error;
   }
+}
+
+function fittedReview(ev: Record<string, unknown>, media: MovedMedia): Record<string, unknown> {
+  const review = fitReview(ev.review, media);
+  return review ? { ...ev, review } : { seq: ev.seq, ts: ev.ts, type: 'system.note', text: LEFT_OUT_REVIEW };
 }
 
 async function fitMovedLog(file: string, media: MovedMedia, shouldStop?: () => boolean): Promise<void> {
@@ -283,9 +288,10 @@ async function fitMovedLog(file: string, media: MovedMedia, shouldStop?: () => b
       // reads the same to every later reader (Codex's and Gemini's reviews).
       const raw = buf.subarray(start, end);
       const ev = parsedLine(raw);
-      if (ev && typeof ev === 'object' && ev.type === 'review.updated') {
-        const review = fitReview(ev.review, media);
-        const next = review ? { ...ev, review } : { seq: ev.seq, ts: ev.ts, type: 'system.note', text: LEFT_OUT_REVIEW };
+      // A diff's paths are the other machine's, and the log is its word: an
+      // edit of an earlier message mustn't write them here (R15).
+      const next = ev && typeof ev === 'object' && ev.type === 'review.updated' ? fittedReview(ev, media) : ev && typeof ev === 'object' && ev.type === 'edit.diff' && ev.moved !== true ? { ...ev, moved: true } : undefined;
+      if (next) {
         const line = Buffer.from(JSON.stringify(next), 'utf8');
         if (!line.equals(raw)) {
           changed = true;
@@ -427,15 +433,24 @@ export function capMovedCeilings(rec: Record<string, unknown>): boolean {
   }
   // A wait's reply is filled in here, when the thread it waits on finishes:
   // one that came with the record is that runner's words.
-  for (const w of items('waitingOn')) {
-    if (w.by !== undefined && (w.by as { mode?: unknown } | null)?.mode !== 'ask') {
-      w.by = { mode: 'ask' };
-      changed = true;
+  for (const field of ['waitingOn', 'pendingReview'] as const) {
+    for (const w of items(field)) {
+      if (w.by !== undefined && (w.by as { mode?: unknown } | null)?.mode !== 'ask') {
+        w.by = { mode: 'ask' };
+        changed = true;
+      }
+      if (w.done !== undefined) {
+        delete w.done;
+        changed = true;
+      }
     }
-    if (w.done !== undefined) {
-      delete w.done;
-      changed = true;
-    }
+  }
+  // Its runner's carry-ons (a login or the network back, a restart) go on
+  // with what that runner sent it: Ask (Gemini's sixth review of Daybreak
+  // finding 224).
+  if (rec.carryCeiling !== 'ask') {
+    rec.carryCeiling = 'ask';
+    changed = true;
   }
   // An agent's snooze in words wakes it with them later (runner/ceiling.ts).
   const ww = rec.wakeWhen as { said?: unknown; by?: unknown } | undefined;
@@ -784,14 +799,15 @@ export const movesPart = {
   },
 
   // ThreadSummary.moving, and while it's set no turn starts: messages wait
-  // in the queue, which moves with the thread. Cleared, the queue goes on.
+  // in the queue, which moves with the thread. Cleared, or failed or
+  // cancelled (its note still showing), the queue goes on.
   setMoving(this: Runner, threadId: string, moving: ThreadMoving | undefined): void {
     const st = this.threads.get(threadId);
     if (!st) return;
     const was = st.rt.moving;
     st.rt.moving = moving;
     if (JSON.stringify(was) !== JSON.stringify(moving)) this.markDirty(st);
-    if (!moving && was) this.kickQueue(st);
+    if (movingFreezes(was) && !movingFreezes(moving)) this.kickQueue(st);
   },
 
   // Nothing would be cut short by packing it now. Background shells are

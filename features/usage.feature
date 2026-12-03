@@ -27,7 +27,7 @@ Feature: The Usage panel and its honey pot
   # Option B of Mike's 17 Nov review: a card per login with its logo, a ring
   # with its week, and one line where "Limit reached" sat over "Used up". A
   # login with no number says why. The frozen Swift app has none of it.
-  @usage.pools @swift-pending
+  @usage.pools
   Scenario: Each login's card has its logo, a ring and one line saying how it stands
     When I click the honey pot in the activity bar
     Then in the "Claude" card, "alex@example.com" has the "claude" logo and a ring at 78%
@@ -43,7 +43,7 @@ Feature: The Usage panel and its honey pot
   # Google plan with antigravity-acp's own /usage: the Gemini models' 5-hour
   # and weekly windows decide its room, and the Claude and GPT group's week
   # gets a meter of its own that never does.
-  @usage.pools @swift-pending
+  @usage.pools
   Scenario: A Gemini login shows how much of its Google plan is left
     When I click the honey pot in the activity bar
     And a Gemini login with its plan's usage is added
@@ -53,7 +53,7 @@ Feature: The Usage panel and its honey pot
   # Option A of Mike's 27 Nov 2026 review: OpenCode has no weekly quota for
   # pay-as-you-go API keys, so its row shows today's spend badge, today/week
   # spend, and expands to a 7-day chart and Google vs OpenCode breakdown.
-  @usage.pools @swift-pending
+  @usage.pools
   Scenario: An OpenCode login shows its API spend inline and breaks it down when opened
     When an OpenCode login with API spend is added
     And I click the honey pot in the activity bar
@@ -65,7 +65,7 @@ Feature: The Usage panel and its honey pot
   # Option A of Mike's 20 Nov review: a card per login with its own chart
   # took a screen for two or three logins, so each is one row now, and its
   # charts and buttons wait until it's clicked open.
-  @usage.pools @swift-pending
+  @usage.pools
   Scenario: A login's row opens to its charts and buttons when clicked, and shuts again
     When I click the honey pot in the activity bar
     Then in the "Claude" card, "alex@example.com" is shut
@@ -75,9 +75,22 @@ Feature: The Usage panel and its honey pot
     When I click "claude-main"'s row in the Usage panel
     Then in the "Claude" card, "alex@example.com" is shut
 
+  # Ville Lahdenvuo-Malta, 30 Nov: a Monday-to-Friday week was run on
+  # around the clock, so a busy Friday said it ran out on Sunday. The demo
+  # runner has no two weeks of tokens to show it; `quiet_weekends`, the
+  # `Pace` tests and the week chart's in desktop/core/src/usage.rs cover it.
+  @usage.pools @manual
+  Scenario: A login that keeps weekends quiet gets a weekday pace that skips the weekend
+    Given "alex@example.com" has two weeks of tokens on weekdays only
+    And it is Friday noon with 40% of its week left, after four weekdays
+    When I click the honey pot in the activity bar
+    Then in the "Claude" card, "alex@example.com"'s line doesn't say it runs out
+    And its ring's tooltip says "15% a day on weekdays, with quiet weekends"
+    And its week chart's dashed line goes flat from Saturday to Monday
+
   # Mike, 18 Nov: the panel's settings were dumped at its foot; they're in
   # Settings › General › Usage now. The frozen Swift app keeps its card.
-  @usage.pools @swift-pending
+  @usage.pools
   Scenario: Weekly Fable can be switched off in Settings, and stays off
     When I open Settings
     Then Settings' "Show Weekly Fable" switch is on
@@ -93,7 +106,7 @@ Feature: The Usage panel and its honey pot
     Then in the "Claude" card, "alex@example.com" has "Weekly 78% left"
 
   # Option C of Mike's 18 Nov review: the action beside "will go unused".
-  @usage.pools @swift-pending
+  @usage.pools
   Scenario: A login whose week will go unused offers Find work for it, which opens a thread on it
     When I click the honey pot in the activity bar
     Then in the "Claude" card, "alex@example.com"'s line starts "About"
@@ -105,14 +118,14 @@ Feature: The Usage panel and its honey pot
     Then the open thread is "Ideas for alex@example.com's spare week"
     And there is one thread called "Ideas for alex@example.com's spare week"
 
-  @settings.general @swift-pending
+  @settings.general
   Scenario: The spare week nudge can be turned off in Settings
     When I open Settings
     Then Settings says spare week nudges are on
     When I press "Start a thread with ideas a day before" in Settings
     Then Settings says spare week nudges are off
 
-  @rail.honeypot @swift-pending
+  @rail.honeypot
   Scenario: A pinned thread fills the honey pot from only its own login
     When a usage thread "Pinned allowance" uses "claude-main" in pool ""
     And I open the thread "Pinned allowance"
@@ -124,7 +137,7 @@ Feature: The Usage panel and its honey pot
     When "claude-main"'s week resets
     Then the honey pot is 100% full, for "claude-main"
 
-  @rail.honeypot @swift-pending
+  @rail.honeypot
   Scenario: Switching threads follows the provider average in its pool
     When a usage thread "Pool allowance" uses "claude-4" in pool "claude"
     And I open the thread "Pool allowance"
@@ -139,7 +152,7 @@ Feature: The Usage panel and its honey pot
     Then the honey pot is 6% full, for "claude-4"
     And a line of the honey pot's tooltip starts "Claude: 6% left (2 of 3 ready, next back "
 
-  @rail.honeypot @swift-pending
+  @rail.honeypot
   Scenario: Main honey excludes backups and the tooltip explains a short block
     When the usage example has three Claude logins, blocked Gemini and backup Grok and OpenCode
     And I open the thread "Main allowance"
@@ -156,7 +169,7 @@ Feature: The Usage panel and its honey pot
 
   # From Claude Code 2.1.325 a sign-in ends 28 days after it was made, and
   # claude-1's ended unnoticed on 14 Nov 2026. The frozen Swift app has none of it.
-  @usage.sign-in @swift-pending
+  @usage.sign-in
   Scenario: A login that's signed out, or whose sign-in ends in days, says so with a dot on the honey pot
     Then the honey pot has no dot
     When "claude-3"'s sign-in ends in 50 hours
@@ -173,7 +186,7 @@ Feature: The Usage panel and its honey pot
   # A Claude sign-in lasts 28 days; `claude setup-token` makes a token that
   # lasts a year. Mike, 17 Nov 2026: let each login opt in. The frozen Swift
   # app has none of it.
-  @usage.sign-in @swift-pending
+  @usage.sign-in
   Scenario: Each Claude login offers a year-long token, and one on a token says until when
     When I click the honey pot in the activity bar
     Then in the "Claude" card, "alex+3@example.com" offers a year-long token
@@ -184,7 +197,7 @@ Feature: The Usage panel and its honey pot
 
   # claude-main's cancelled Max ran out on 16 Nov 2026 while its row still
   # offered Sign in… and a weekly reset. The frozen Swift app has none of it.
-  @usage.sign-in @swift-pending
+  @usage.sign-in
   Scenario: A login whose paid plan has ended says so, with no sign-in warning
     When "claude-3"'s sign-in ends in 50 hours
     And "claude-3"'s plan has ended
@@ -198,7 +211,7 @@ Feature: The Usage panel and its honey pot
   # have offered one. The runner works out the hint (runner/src/reset-hint.ts);
   # the app draws it where he looks anyway, quietly: no notification, no
   # thread. The frozen Swift app has none of it.
-  @usage.resets @swift-pending
+  @usage.resets
   Scenario: A login out of room with resets left says so in Usage, on the honey pot and in the login list, and Use a reset lifts it
     Then the honey pot has no dot
     When "codex-main" is out of room with 2 resets left
@@ -214,7 +227,7 @@ Feature: The Usage panel and its honey pot
     And the honey pot has no dot
     And the "model" menu has no line ending "[2 resets left: Use a reset]"
 
-  @usage.resets @swift-pending
+  @usage.resets
   Scenario: A Claude reset opens Claude Usage for confirmation
     When "claude-main" is out of room with 2 resets left
     And I click the honey pot in the activity bar
@@ -226,7 +239,7 @@ Feature: The Usage panel and its honey pot
     Then "https://claude.ai/settings/usage" was opened through the app
     And in the "Claude" card, "alex@example.com" offers "Open Claude Usage"
 
-  @usage.resets @swift-pending
+  @usage.resets
   Scenario: A reset about to expire on a login that has used its week says so, and one with room to spare doesn't
     When "codex-main" has a reset expiring in 2 days
     And I click the honey pot in the activity bar

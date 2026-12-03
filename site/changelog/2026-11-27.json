@@ -43,7 +43,7 @@
     {
       "kind": "changed",
       "title": "Code reviews come back as a checklist",
-      "text": "When another lab's review comes back, each finding is a row with its file and line. Once the agent answers, each says Fixed, Disputed or Left in place, with why.",
+      "text": "When another lab's review comes back, each finding is a row with its file and line. Once the agent answers, each says Fixed, Disputed or Left for you, with why.",
       "media": {
         "type": "image",
         "src": "review-checklist.webp",

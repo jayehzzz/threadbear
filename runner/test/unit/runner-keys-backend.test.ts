@@ -241,6 +241,32 @@ test("a share slug is one thread's: Mac mini's key can't take a live or retired 
 // that had it, nor on another of its threads. Keeping a link that's still
 // live on the same row is fine; the thread that had a retired one still
 // mirrors, without it.
+// R15 (2 Dec 2026): each new link a runner key gave a thread left a
+// tombstone for good, and its slug's size was the 8 KB row's: a key looping
+// on new 7 KB slugs grew the table without end, until the thread's own purge
+// couldn't read its tombstones. A runner key's new link is a link's shape,
+// and a thread with 50 retired keeps the link it has.
+test("Mac mini's key can't give a thread a link of any size, or new links without end", async () => {
+  const s = await setup();
+  const shareOf = (id: string) => s.rows('threads').find((t) => t.threadId === id)?.share;
+  const slug = (n: number) => `link${String(n).padStart(4, '0')}abcdefghijklmn`;
+  await s.mini.upsert(thread('M1', MINI, { share: { access: 'link', slug: slug(0) } }));
+  assert.equal(await outcome(s.mini.upsert(thread('M1', MINI, { share: { access: 'link', slug: 'x'.repeat(7000) } }))), 'ok');
+  assert.equal(shareOf('M1').slug, slug(0), 'kept the link it had');
+  assert.equal(await outcome(s.mini.upsert(thread('M1', MINI, { share: { access: 'link', slug: 'a b/c' } }))), 'ok');
+  assert.equal(shareOf('M1').slug, slug(0));
+  assert.equal(s.rows('threadTombstones').length, 0);
+  for (let n = 1; n <= 50; n++) await s.mini.upsert(thread('M1', MINI, { share: { access: 'link', slug: slug(n) } }));
+  assert.equal(shareOf('M1').slug, slug(50));
+  assert.equal(s.rows('threadTombstones').length, 50);
+  await s.mini.upsert(thread('M1', MINI, { share: { access: 'link', slug: slug(51) } }));
+  assert.equal(shareOf('M1').slug, slug(50), 'past 50 retired, it keeps the link it has');
+  assert.equal(s.rows('threadTombstones').length, 50);
+  // Stopping sharing still goes in, on the link it has.
+  await s.mini.upsert(thread('M1', MINI, { share: { access: 'off', slug: slug(52) } }));
+  assert.deepEqual([shareOf('M1').access, shareOf('M1').slug], ['off', slug(50)]);
+});
+
 test("Mac mini's key can't bring back a retired link of its own, on the same thread or another", async () => {
   const s = await setup();
   const view = async (slug: string) => (await call(s.ctx, load('share').preview, { slug })) !== null;

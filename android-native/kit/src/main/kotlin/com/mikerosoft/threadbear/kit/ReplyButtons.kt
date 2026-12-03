@@ -12,8 +12,6 @@ object ReplyButtons {
     data class Link(val id: String, val title: String)
     data class Trailing(val text: String, val links: List<Link>)
 
-    private val trailingLink = Regex("""(?s)(.*?)[\s,;·|]*\[([^\]\n]+)\]\(button:([a-z0-9]{8})\)[\s.,;·|]*""")
-
     /**
      * A line's button links at its end, peeled off so they can be drawn as
      * real buttons after its words ("- Pebble form due. [Fill it in](button:x)").
@@ -23,12 +21,45 @@ object ReplyButtons {
         var rest = text
         val links = mutableListOf<Link>()
         while (true) {
-            val match = trailingLink.matchEntire(rest) ?: break
-            links.add(0, Link(match.groupValues[3], match.groupValues[2]))
-            rest = match.groupValues[1]
+            val (before, link) = lastButton(rest) ?: break
+            links.add(0, link)
+            rest = before
         }
         return Trailing(rest.trim { it == ' ' || it == '\t' }, links)
     }
+
+    /**
+     * The button link `text` ends in, and the words before it: what
+     * `(?s)(.*?)[\s,;·|]*\[([^\]\n]+)\]\(button:([a-z0-9]{8})\)[\s.,;·|]*`
+     * matches whole, read from the end in one pass. That match tried every
+     * start, seconds on the main thread for a long run of `[` or `|`, even
+     * one made to end like a button (the iPhone's endsInButton check only
+     * spared text that doesn't; R19 cross-lab review).
+     */
+    internal fun lastButton(text: String): Pair<String, Link>? {
+        var end = text.length
+        while (end > 0 && (isSpace(text[end - 1]) || text[end - 1] in ".,;·|")) end--
+        // "](button:" then the 8-character id then ")".
+        if (end < 18 || text[end - 1] != ')') return null
+        val id = text.substring(end - 9, end - 1)
+        if (!id.all { it in 'a'..'z' || it in '0'..'9' }) return null
+        val close = end - 18
+        if (!text.startsWith("](button:", close)) return null
+        // The title runs back to the last `]` or new line; it starts after the
+        // first `[` in that run that leaves it some words (the regex's lazy start).
+        var from = close
+        while (from > 0 && text[from - 1] != ']' && text[from - 1] != '\n') from--
+        val open = text.indexOf('[', from).takeIf { it in from until close - 1 } ?: return null
+        var before = open
+        while (before > 0 && (isSpace(text[before - 1]) || text[before - 1] in ",;·|")) before--
+        return text.substring(0, before) to Link(id, text.substring(open + 1, close))
+    }
+
+    /**
+     * `\s` as the phone's regexes had it: Android's are Unicode, so a
+     * no-break space counted too (as on the iPhone), where a JVM's are ASCII.
+     */
+    private fun isSpace(c: Char) = c.isWhitespace()
 
     private val anyButton = Regex("""\[([^\]\n]+)\]\(button:([^)\s]*)\)""")
 

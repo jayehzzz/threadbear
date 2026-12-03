@@ -1,0 +1,199 @@
+{
+  "release": "2026-12-01",
+  "highlights": [
+    {
+      "kind": "added",
+      "title": "Recipes",
+      "text": "The book in the left rail opens Recipes: routines like a morning brief, and habits like \"show me a few options\". Switch one on and an agent sets it up with you.",
+      "media": {
+        "type": "clip",
+        "src": "recipes.mp4",
+        "poster": "recipes.webp",
+        "width": 920,
+        "height": 820,
+        "alt": "Clicking the book in the left rail opens Recipes, a grid of cards like Daily brief and Email watcher with on switches; clicking Daily brief opens its page with a picture, what it does, its runs over 30 days and a log."
+      }
+    },
+    {
+      "kind": "added",
+      "title": "Live pages in replies",
+      "text": "When an agent shows you something that moves, like an animation or a 3D model, it comes as a page in the reply. Press Run and it plays right there, on the Mac and the iPhone.",
+      "media": {
+        "type": "clip",
+        "src": "live-pages.mp4",
+        "poster": "live-pages.webp",
+        "width": 540,
+        "height": 550,
+        "alt": "A reply with a Garden lights card; pressing Run starts it, and coloured lights chase along strings on a set of stairs as it slowly turns."
+      }
+    },
+    {
+      "kind": "added",
+      "title": "Share an HTML preview on the web",
+      "text": "Open an HTML file in the side pane and it gets a private web link. Make it Anyone with link from its menu to share it.",
+      "media": {
+        "type": "clip",
+        "src": "publish-html-preview.mp4",
+        "poster": "publish-html-preview.webp",
+        "width": 860,
+        "height": 600,
+        "alt": "Clicking gallery.html in a reply opens the page in the side pane with Open on web, a Private menu and Copy link; the menu offers Private, Anyone with link, Update web copy and Remove web copy."
+      }
+    },
+    {
+      "kind": "added",
+      "title": "Run a command with !",
+      "credit": "Ville Lahdenvuo-Malta",
+      "text": "Start a message with ! and press Return: it runs in the thread's Terminal, and the agent never sees it.",
+      "media": {
+        "type": "clip",
+        "src": "the-bang-command.mp4",
+        "poster": "the-bang-command.webp",
+        "width": 540,
+        "height": 570,
+        "alt": "Typing !git log --oneline in the message box and pressing Return; the Terminal under the thread runs it and lists three commits."
+      }
+    },
+    {
+      "kind": "added",
+      "title": "Star your favourite models",
+      "text": "Hover a model in the picker and click its star. Your favourites wait under the star tab, on the Mac and the phone.",
+      "media": {
+        "type": "clip",
+        "src": "starred-models.mp4",
+        "poster": "starred-models.webp",
+        "width": 500,
+        "height": 560,
+        "alt": "The model picker opens; clicking the star beside Opus 5.5 and Sonnet 5.5, then the star tab, which lists just those two."
+      }
+    },
+    {
+      "kind": "added",
+      "title": "Ready for review on draft PRs",
+      "credit": "David Clark",
+      "text": "A draft pull request's tab has Ready for review where Merge would be, so you can merge without going to GitHub.",
+      "media": {
+        "type": "clip",
+        "src": "draft-ready-for-review.mp4",
+        "poster": "draft-ready-for-review.webp",
+        "width": 860,
+        "height": 650,
+        "alt": "A PR link in a reply opens the PR tab beside the thread, marked Draft with a Ready for review button; clicking it shows Marking ready, then the status reads Open and Merge appears."
+      }
+    },
+    {
+      "kind": "changed",
+      "title": "Rename without opening the thread",
+      "credit": "ryryo",
+      "text": "Rename in a thread's right-click menu asks in a small box. Return saves, Escape cancels.",
+      "media": {
+        "type": "clip",
+        "src": "rename-box.mp4",
+        "poster": "rename-box.webp",
+        "width": 920,
+        "height": 820,
+        "alt": "Right-clicking Morning brief in the thread list and choosing Rename opens a small Rename thread box; typing Evening brief and pressing Return renames the row while the open thread stays put."
+      }
+    },
+    {
+      "kind": "changed",
+      "title": "Diagrams and wide tables get room",
+      "text": "Diagrams and HTML in replies can be zoomed, panned and resized, and wide ones and wide tables spread past the reading column.",
+      "media": {
+        "type": "clip",
+        "src": "wide-diagrams.mp4",
+        "poster": "wide-diagrams.webp",
+        "width": 1240,
+        "height": 820,
+        "alt": "Hiding the thread list widens the thread, and a flowchart and a six-column table in the reply spread out past the reading column so the table fits on one line per row."
+      }
+    },
+    {
+      "kind": "changed",
+      "title": "A failed update says why",
+      "credit": "Ville Lahdenvuo-Malta",
+      "text": "When the app's update fails to build, Updates shows the line that says why, the icon gets a blue dot, and Try Again builds it again.",
+      "media": {
+        "type": "clip",
+        "src": "failed-update.mp4",
+        "poster": "failed-update.webp",
+        "width": 380,
+        "height": 550,
+        "alt": "The Updates panel says the app's last build from main failed: cargo: command not found, with Try Again and Show the Log; clicking Try Again shows Building the app from main."
+      }
+    }
+  ],
+  "added": [
+    "Pages an agent shares can keep their own data, like RSVPs or votes, and a Data view in the Mac app lets you browse it.",
+    "Send videos from the iPhone and Android apps.",
+    "On iPhone, Undo after archiving or hibernating a thread.",
+    "Settings > General > Quiet inbox can archive your own finished threads when a model is sure you didn't need to read the reply.",
+    "Use a Claude folder you already sign in to by hand as a login, by listing it in runner.json.",
+    "Threadbear clears its own old build caches before your disk fills up.",
+    {
+      "text": "The Usage panel shows Cursor's plan usage once you give it a Cursor API key.",
+      "credit": "cpo-olli"
+    },
+    {
+      "text": "The Convex panel opens a self-hosted Convex's own dashboard.",
+      "credit": "eeharumt"
+    },
+    {
+      "text": "threadbear://settings links open Settings, and Windows and Linux get an About row there.",
+      "credit": "Yukihiro Shinoda, eeharumt"
+    }
+  ],
+  "changed": [
+    "Highlights shows one line per row, with open questions first.",
+    "Anything that needs you puts a blue dot on its rail icon, even over a count.",
+    "The model picker shows a pool's logins as small pills on one row.",
+    "Your phone reconnects by itself when its connection to the runner goes quiet.",
+    "A thread runs on another login when Antigravity hits its usage limit or Codex refuses a sign in.",
+    {
+      "text": "On a Mac, Up on a text box's first line goes to the start, and Down on its last line to the end.",
+      "credit": "David Clark"
+    },
+    {
+      "text": "A thread whose folder was deleted carries on in your default folder.",
+      "credit": "Yukihiro Shinoda"
+    },
+    "Scrolling over a page on the comparison board scrolls that page, and zooms the board where the page can't scroll."
+  ],
+  "fixed": [
+    "Trackpad swipes back and forward no longer stick or fire twice.",
+    {
+      "text": "Changing the default folder takes effect without restarting the app.",
+      "credit": "UomoMacchina"
+    },
+    {
+      "text": "An automatic update that was cut off part way recovers by itself.",
+      "credit": "しまぶー"
+    },
+    {
+      "text": "Updates from Mike stay in Settings after the runner restarts.",
+      "credit": "George Clark"
+    },
+    {
+      "text": "A failed CLI update says why in plain text.",
+      "credit": "eeharumt"
+    },
+    {
+      "text": "The Android app no longer freezes when you come back to it.",
+      "credit": "eeharumt"
+    },
+    {
+      "text": "Six problems with cloud runners on Fly.",
+      "credit": "Wayne Sutton"
+    },
+    {
+      "text": "A done card no longer says a fork's work isn't on main once it was merged upstream.",
+      "credit": "Crispaul Obana"
+    },
+    {
+      "text": "threadbear://new links can't hide invisible characters in a new thread's message.",
+      "credit": "David Clark"
+    },
+    "iPhone dictation no longer adds a \"Thank you.\" at the end.",
+    "Security: restricted threads can't gain Full access through runner files or old schedules, moving threads and runners between Macs is checked at both ends, shared pages can't send you elsewhere, and Mac downloads are checked against the published builds."
+  ]
+}

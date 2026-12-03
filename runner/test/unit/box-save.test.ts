@@ -17,7 +17,7 @@ import { projectDirName } from '../../src/transcripts.ts';
 import { openSave, restoreSave, SaveHold, saveThread, sealSave, SAVE_MAX_BYTES, type SaveLimits } from '../../src/box-save.ts';
 import { prepareBoxFolder, readBoxSecrets, setSaveHold, writeBoxSecrets, type BoxSecrets } from '../../src/box-mode.ts';
 import { spawn, spawnSync } from 'node:child_process';
-import { PatchTrust, patchHash } from '../../src/patch-trust.ts';
+import { PatchTrust, cardHash } from '../../src/patch-trust.ts';
 import { SHELL } from '../helpers/platform.ts';
 import { LIVE_POLL_MS, LIVE_SHARE_MS } from '../../src/runner.ts';
 import { toMessageDoc } from '../../src/sync.ts';
@@ -658,7 +658,7 @@ test("a save's hold stops a patch's live poll from running its functions and the
   fs.writeFileSync(file, 'export default { panels: [{ title: "Live", url: "http://127.0.0.1:1/", badge: async ({ sh }) => Number(await sh("node ./poll.mjs")) }] };\n');
   fs.writeFileSync(path.join(dir, 'poll.mjs'), "import fs from 'node:fs';\nfs.appendFileSync('polled.log', 'x\\n');\nconsole.log(1);\n");
   const trust = new PatchTrust({ file: path.join(tmpDir(), 'patch-trust.json') });
-  assert.ok(trust.trust(file, patchHash(file).hash));
+  assert.ok(trust.trust(file, cardHash(file)));
   const h = makeHarness(undefined, {}, { panelsRoot: fs.realpathSync(tmpDir()), patchTrust: trust, actionShell: SHELL, actionTimeoutMs: 5000, boxThread: THREAD });
   h.runner.create({ text: 'go', accountId: 'claude-main', cwd: dir, id: THREAD });
   await until(() => h.adapter.sessions.length === 1, 'the CLI to start');

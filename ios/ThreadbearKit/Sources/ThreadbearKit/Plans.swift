@@ -62,6 +62,38 @@ public enum Plans {
         return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// The card's few lines under the title: up to six, a line each, with
+    /// steps kept as a numbered list and bullets as dots, as the Mac and the
+    /// website draw them; headings lose their marks, tables and rules go,
+    /// and a code block ends it.
+    public static func preview(of body: String) -> String {
+        var out: [String] = []
+        for raw in body.components(separatedBy: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("```") { break }
+            if line.isEmpty || line.hasPrefix("|") || line == "---" { continue }
+            var l = Substring(line)
+            if l.first == "#" {
+                while l.first == "#" { l = l.dropFirst() }
+            } else if let bullet = l.firstMatch(of: /^[-*+]\s+/) {
+                l = "• " + l[bullet.range.upperBound...]
+            }
+            out.append(l.trimmingCharacters(in: .whitespaces))
+            if out.count == 6 { break }
+        }
+        return out.joined(separator: "\n")
+    }
+
+    /// What became of a plan (`planDecision`, backend API 76), as its card
+    /// marks it on the Mac: nil while it waits.
+    public static func decisionLabel(_ decision: String?) -> String? {
+        switch decision {
+        case "go": "Approved"
+        case "revise": "Sent back"
+        default: nil
+        }
+    }
+
     /// A file name for sharing: the title in lowercase words, `plan.md` if
     /// there are none.
     public static func fileName(for text: String) -> String {

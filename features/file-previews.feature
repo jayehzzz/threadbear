@@ -22,7 +22,7 @@ Feature: Files opened in the side pane
   # through the runner, so nothing waits there and the picture just opens:
   # its failure picture on CI showed it open. Gone for 10 seconds, so a
   # slow machine still clicks before the runner's back.
-  @file.host @swift-pending
+  @file.host
   Scenario: A file clicked while the runner restarts opens once it's back
     When I open the thread "Rebuild the three landing pages"
     And the runner restarts and is gone for 10 seconds
@@ -32,7 +32,7 @@ Feature: Files opened in the side pane
     And the pane shows a picture
 
   # The Swift app is frozen (AGENTS.md, "The GPUI port"), so this is GPUI's only.
-  @file.restore @swift-pending
+  @file.restore
   Scenario: A file open in the pane is open again after a relaunch, until Back closes it
     When I open the thread "Rebuild the three landing pages"
     And I click the highlight "copy-review.md"
@@ -119,7 +119,7 @@ Feature: Files opened in the side pane
   # A sound file plays in the same player, its controls a bar across the
   # middle of the pane (Mike, 24 Nov: "You should be able to play these
   # inside of Threadbear"). On Windows and Linux it opens in its own app.
-  @file.video @swift-pending @windows-pending @linux-pending
+  @file.video @windows-pending @linux-pending
   Scenario: A sound file plays in the pane
     When I open the thread "Rebuild the three landing pages"
     And I open "recordings/standup-note.wav" in the thread's folder in the pane
@@ -131,7 +131,7 @@ Feature: Files opened in the side pane
   # A panel in a window of its own can't place the player yet, so the video
   # stops and goes with the pane, and says it shows in the main window
   # (Codex's review, 12 Nov: it stayed up, unplaced, for good).
-  @file.host @swift-pending
+  @file.host
   Scenario: Files and folders open as normal panels beside Highlights and follow their thread unless moved
     When I open the thread "Rebuild the three landing pages"
     And I click the highlight "copy-review.md"
@@ -148,7 +148,7 @@ Feature: Files opened in the side pane
     And I open the thread "Draft the release notes for 0.4"
     Then the file panel "src/hero.ts" stays open across threads
 
-  @file.video @swift-pending @windows-pending @linux-pending
+  @file.video @windows-pending @linux-pending
   Scenario: A video stops when its pane goes into a window of its own
     When I open the thread "Rebuild the three landing pages"
     And I open "screens/hero-walkthrough.mp4" in the thread's folder in the pane
@@ -167,7 +167,7 @@ Feature: Files opened in the side pane
   # Read-only Quick Look thumbnails on the Mac. Other systems still offer
   # the document's own app, through the open gate. Swift's frozen dump only
   # names its full Quick Look view; it cannot confirm a rendered thumbnail.
-  @file.quicklook @swift-pending @windows-pending @linux-pending
+  @file.quicklook @windows-pending @linux-pending
   Scenario: An Office document previews without launching another app
     When I open the thread "Rebuild the three landing pages"
     And I open a sample Office document in the pane
@@ -178,7 +178,7 @@ Feature: Files opened in the side pane
   # thread does, never straight to the system: PDFKit's own handling would
   # open a file link to a program without asking (Codex's review, 12 Nov).
   # The Swift app's Quick Look view hands its links to the system itself.
-  @file.quicklook @swift-pending @windows-pending @linux-pending
+  @file.quicklook @windows-pending @linux-pending
   Scenario: A link in a PDF in the pane opens through the app
     When I open the thread "Rebuild the three landing pages"
     And I open "docs/launch-brief.pdf" in the thread's folder in the pane
@@ -197,7 +197,7 @@ Feature: Files opened in the side pane
   # names, no network, its scripts off until Run them for those bytes. The
   # GPUI app draws it with the web runtime; the dump's bar words, the page's
   # title and Run them are its own, so these wait on the Swift app's dump.
-  @file.htmlpreview @web-runtime @swift-pending
+  @file.htmlpreview @web-runtime
   Scenario: A local page shows in the pane with its scripts off, and says it has some
     Given the web runtime is installed
     When I open the thread "Rebuild the three landing pages"
@@ -206,7 +206,7 @@ Feature: Files opened in the side pane
     And the pane's page says "This page has scripts"
     And the local page in the pane is titled "Drawn mockup"
 
-  @file.runthem @web-runtime @swift-pending
+  @file.runthem @web-runtime
   Scenario: Run them runs the page's scripts, which still read only what it names
     Given the web runtime is installed
     When I open the thread "Rebuild the three landing pages"
@@ -214,7 +214,7 @@ Feature: Files opened in the side pane
     And I press Run them over the page in the pane
     Then the local page in the pane is titled "named 200, unnamed 404, dotfile 404, away blocked, frame guarded yes, webrtc none"
 
-  @file.publish @web-runtime @swift-pending
+  @file.publish @web-runtime
   Scenario: Auto-upload an HTML preview, change visibility, open on web, and remove it
     Given the web runtime is installed
     And the owner runner can publish HTML

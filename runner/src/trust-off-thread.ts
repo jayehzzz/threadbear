@@ -18,13 +18,18 @@
 // brought hooks the earlier look missed.
 import { SHARE_ENV, Worker } from 'node:worker_threads';
 import { claudeCommandsKinds, type ClaudeCommands } from './claude-trust.ts';
+import { lookAhead, type AheadReply } from './look-ahead.ts';
 import { codeOfUnhashedPatch, type UnsureWhy } from './unhashed-scan.ts';
 import { noFifoReads } from './no-fifo-reads.ts';
+import { startupEnv } from './startup-env.ts';
 import { spawnGateInstalled } from './spawn-gate.ts';
 
-export type TrustRequest = { id: number } & (
+// `env`: the runner's environment from before any patch ran (startup-env.ts).
+export type TrustRequest = { id: number; env?: Record<string, string | undefined> } & (
   // One look per kind of thread (grants or not), one after the other.
   | { kind: 'claudeCommands'; cwd: string; home: string; grants: boolean[] }
+  // The same look taken ahead of a new thread's first message (look-ahead.ts).
+  | { kind: 'claudeAhead'; cwd: string; home: string; grants: boolean[] }
   | { kind: 'editsAsk'; file: string; from: string; now: number; maxAgeMs?: number }
 );
 // `ready`: sent once, when the worker's code has loaded.
@@ -47,6 +52,7 @@ const LOAD_TIMEOUT_MS = 30_000;
 function inline(ask: Ask): unknown {
   return noFifoReads(() => {
     if (ask.kind === 'claudeCommands') return claudeCommandsKinds(ask.cwd, ask.home, ask.grants);
+    if (ask.kind === 'claudeAhead') return lookAhead(ask.cwd, ask.home, ask.grants);
     const scan = codeOfUnhashedPatch(ask.file, ask.from, ask.now, ask.maxAgeMs);
     return { all: scan.all, ...(scan.why ? { why: scan.why } : {}) };
   });
@@ -57,7 +63,7 @@ type Call = { ask: Ask; resolve: (v: unknown) => void; reject: (e: Error) => voi
 // What a call looks at: the folder, or the patch file and the folder its
 // commands are followed from (a hung folder isn't the patch's fault).
 function whatOf(ask: Ask): string {
-  return ask.kind === 'claudeCommands' ? ask.cwd : `${ask.file} (from ${ask.from})`;
+  return ask.kind === 'editsAsk' ? `${ask.file} (from ${ask.from})` : ask.cwd;
 }
 
 // At most this many workers stuck in reads the OS won't let go of, both
@@ -102,6 +108,17 @@ class OneWorker {
       this.queue.push({ ask, resolve, reject });
       this.next();
     });
+  }
+
+  // Starts the worker loading, with nothing for it yet, so a call that
+  // comes soon doesn't wait for it to load.
+  load(): void {
+    if (this.worker || this.closed) return;
+    try {
+      this.start();
+    } catch {
+      // As a call would find: it runs on this thread then.
+    }
   }
 
   close(): void {
@@ -156,7 +173,7 @@ class OneWorker {
     }, this.timeoutMs);
     timer.unref();
     this.current = { call, id, timer };
-    worker.postMessage({ ...call.ask, id } satisfies TrustRequest);
+    worker.postMessage({ ...call.ask, id, env: startupEnv() } satisfies TrustRequest);
   }
 
   private start(): Worker {
@@ -279,6 +296,18 @@ export class TrustOffThread {
   // (grants or not), looked at one after the other.
   claudeCommands(cwd: string, home: string, grants: boolean[], lane: Lane): Promise<(ClaudeCommands | undefined)[]> {
     return this.ask({ kind: 'claudeCommands', cwd, home, grants }, lane) as Promise<(ClaudeCommands | undefined)[]>;
+  }
+
+  // A look taken ahead of a new thread's first message, on the background
+  // lane, as nothing waits on it.
+  claudeAhead(cwd: string, home: string, grants: boolean[]): Promise<AheadReply> {
+    return this.ask({ kind: 'claudeAhead', cwd, home, grants }, 'background') as Promise<AheadReply>;
+  }
+
+  // The urgent lane's worker loading ahead of the message whose look may
+  // need it (it loads at its first call otherwise, about 40 ms).
+  loadUrgent(): void {
+    this.lanes.urgent.load();
   }
 
   editsAsk(file: string, from: string, now: number, maxAgeMs?: number): Promise<EditsAsk> {

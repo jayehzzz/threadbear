@@ -267,6 +267,20 @@ test("a Full access thread can't make a year-long token, here or on another runn
   }
 });
 
+test("a Full access thread can't call the methods between runners (drain.*)", async () => {
+  const { h, server, token, url } = await serve();
+  const me = thread(h, 'full');
+  try {
+    const c = await as(url, token, me.id);
+    for (const [method, params] of [['drain.tasks', { op: 'create', args: [{ projectId: 'p1', title: 'x', state: 'bad' }] }], ['drain.projects', { op: 'list', args: [{}] }], ['drain.hello', {}]] as const) {
+      await assert.rejects(c.call(method, params), /Only a runner/);
+    }
+    c.close();
+  } finally {
+    await server.close();
+  }
+});
+
 test('tb outside a thread uses the token and can do everything', async () => {
   const { h, server, url } = await serve();
   try {
@@ -1656,4 +1670,92 @@ test("on Windows the helper's environ and jobsOf questions asked together go as 
   // A failed question fails only those it was for.
   const failing = batched(async () => { throw new Error('the helper exited'); });
   await assert.rejects(failing([9]), /exited/);
+});
+
+// Daybreak finding 222: calls on one connection run side by side, so a
+// thread's own key can start a schedules.create, lower itself in the next
+// frame, and have the create land afterwards. The gate stamps the mode the
+// create was allowed at, and the scheduler checks it again as it saves.
+test('auto: a schedule made over a thread key is refused if the thread lowers itself while it waits', async () => {
+  const { h, server, token, url, scheduler } = await serve();
+  const me = thread(h, 'auto');
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  // Finding the runner it's for waits, as the backend would.
+  const s = scheduler as unknown as { resolveRunner(id: string): Promise<string> };
+  const resolve = s.resolveRunner.bind(scheduler);
+  s.resolveRunner = async (id) => {
+    await held;
+    return resolve(id);
+  };
+  try {
+    const c = await as(url, token, me.id);
+    const at = new Date(Date.now() + 60_000).toISOString();
+    const made = c.call('schedules.create', { text: 'x', at, cwd: h.home, accountId: 'claude-3', runnerId: 'runner', title: 'Stale' });
+    await c.call('threads.update', { threadId: me.id, permissionMode: 'ask' });
+    assert.equal(h.runner.get(me.id).permissionMode, 'ask');
+    release();
+    await assert.rejects(made, (e: { code?: number; message?: string }) => refused(e) && /less access now/.test(e.message ?? ''));
+    assert.equal(scheduler.list().find((x) => x.title === 'Stale'), undefined, 'no Auto schedule kept');
+    // At the mode it has now, the same call goes through.
+    const ok = await c.call<{ schedule: { permissionMode?: string } }>('schedules.create', { text: 'x', at, cwd: h.home, accountId: 'claude-3', runnerId: 'runner', title: 'Fine' });
+    assert.equal(ok.schedule.permissionMode, 'ask');
+    c.close();
+  } finally {
+    await server.close();
+  }
+});
+
+test("the gate stamps a thread's own mode on what it creates, whatever the call says", () => {
+  const h = makeHarness();
+  const me = thread(h, 'auto');
+  const full = thread(h, 'full');
+  const gate = new CallerGate({ runner: h.runner });
+  assert.equal(gate.check(me.id, 'schedules.create', { text: 'x', creatorMode: 'full' }).creatorMode, 'auto');
+  assert.equal(gate.check(me.id, 'threads.create', { text: 'x', creatorMode: 'full' }).creatorMode, 'auto');
+  assert.equal(gate.check(full.id, 'threads.create', { text: 'x', creatorMode: 'ask' }).creatorMode, 'full');
+});
+
+test("a limited thread's key can't start a thread above Ask on another runner, which couldn't check it again", () => {
+  const h = makeHarness();
+  const me = thread(h, 'auto');
+  const gate = new CallerGate({ runner: h.runner });
+  assert.throws(() => gate.check(me.id, 'threads.create', { text: 'x', runnerId: 'r-other' }), (e: { code?: number; message?: string }) => refused(e) && /create_thread/.test(e.message ?? ''));
+  assert.equal(gate.check(me.id, 'threads.create', { text: 'x', runnerId: 'r-other', permissionMode: 'ask' }).permissionMode, 'ask');
+  assert.equal(gate.check(me.id, 'threads.create', { text: 'x' }).permissionMode, 'auto', 'here, as before');
+});
+
+test("a limited thread's key can't schedule new threads above Ask on another runner", () => {
+  const h = makeHarness();
+  const me = thread(h, 'auto');
+  const scheduler = new Scheduler({ runner: h.runner, home: h.home, clock: h.clock, log: nullLogger, zone: () => 'UTC' });
+  const gate = new CallerGate({ runner: h.runner, schedules: scheduler });
+  assert.throws(() => gate.check(me.id, 'schedules.create', { text: 'x', cron: '@daily', runnerId: 'r-other' }), (e: { code?: number }) => refused(e));
+  assert.equal(gate.check(me.id, 'schedules.create', { text: 'x', cron: '@daily', runnerId: 'r-other', permissionMode: 'ask' }).permissionMode, 'ask');
+});
+
+test("which page's Data view is open, and when its rows change, reaches the app but no agent", async () => {
+  const { h, server, token, url } = await serve();
+  const me = thread(h, 'full');
+  try {
+    const owner = await RunnerClient.connect(url, token);
+    const agent = await as(url, token, me.id);
+    const heard = { owner: [] as string[], agent: [] as string[] };
+    owner.onNotification((m) => heard.owner.push(m));
+    agent.onNotification((m) => heard.agent.push(m));
+    h.runner.publish({ method: 'artifacts.dataChanged', params: { path: '/Users/me/party.html' } });
+    // A note every client gets, after it: once both have it, the first has arrived where it was going.
+    h.runner.publish({ method: 'recipes.updated', params: {} });
+    const until = Date.now() + 5000;
+    while ((!heard.owner.includes('recipes.updated') || !heard.agent.includes('recipes.updated')) && Date.now() < until) {
+      await new Promise((r) => setImmediate(r));
+    }
+    assert.ok(heard.owner.includes('artifacts.dataChanged'));
+    assert.ok(heard.agent.includes('recipes.updated'));
+    assert.ok(!heard.agent.includes('artifacts.dataChanged'));
+    owner.close();
+    agent.close();
+  } finally {
+    await server.close();
+  }
 });

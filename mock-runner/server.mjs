@@ -705,7 +705,7 @@ function addRecipesDemo() {
       { title: 'Daily brief', reply: '**Today**\n- 9:00 school assembly\n- 13:00 lunch with Jo\n\n**Needs you**\n- The plumber can come Thursday or Friday: pick one', card: { headline: 'The plumber wants a day', options: ['Thursday', 'Friday', 'Neither'] } },
     ],
     state: 'on', schedules: [{ id: 'sch_daily-brief', title: 'Daily brief', paused: false, nextRunAt: new Date(at(-1, 6, 30)).toISOString(), whenText: 'Every day at 6:30' }] });
-  make({ id: 'email-watcher', name: 'Email watcher', icon: '✉️', color: '#4a7bd8', experiment: 'mailWatch', when: 'Every 5 minutes',
+  make({ id: 'email-watcher', name: 'Email watcher', icon: '✉️', color: '#4a7bd8', feature: 'mailWatch', when: 'Every 5 minutes',
     description: "New emails wake the threads waiting on them, reach the threads they're about, or wait on a twice-daily list.",
     about: 'Every few minutes the runner looks at your new emails and a small model sorts them against your threads. A reply a thread was waiting on wakes it; an email about a thread\'s work is kept for it; anything else that needs you goes on a list that comes twice a day.',
     example: '**4 pm list**\n- Ana: invoice for October, wants it by Friday. *Suggest: reply with the PDF.*\n- GitHub: a security advisory on a package you use. *Suggest: start a thread to update it.*',
@@ -2226,7 +2226,6 @@ async function dispatch(client, method, p) {
     case 'projects.create':
     case 'projects.update':
     case 'projects.setIcon':
-    case 'projects.refreshTasks':
     case 'projects.merge':
     case 'projects.delete':
     case 'threads.setProjects':
@@ -2416,14 +2415,6 @@ async function dispatch(client, method, p) {
     case 'mock.forgetSubagent': {
       const t = need(p.threadId);
       t.subagentEvents?.delete(p.subagentId);
-      return { ok: true };
-    }
-    case 'mock.boardMore': {
-      const t = need(p.threadId);
-      const project = needProject(t.summary.projects[0].id);
-      const count = Math.min(30, Math.max(0, Math.trunc(p.count ?? 5)));
-      for (let n = 1; n <= count; n += 1) project.tasks.items.push({ id: `board_more_${n}`, title: `Additional board card ${n}`, url: `https://www.notion.so/board_more_${n}`, status: 'To do', who: [] });
-      broadcastProjects();
       return { ok: true };
     }
     case 'mock.phoneOnlyPicture': {
@@ -4154,8 +4145,14 @@ function tasksOf(projectId) {
   projectTasks ??= demoTasks();
   return projectTasks.filter((x) => !projectId || x.projectId === projectId);
 }
+// TB_MOCK_TASKS_OFF: the projectTasks experiment off, as a runner with it
+// off answers (no list, and changes refused).
 function taskRequest(method, p) {
   projectTasks ??= demoTasks();
+  if (process.env.TB_MOCK_TASKS_OFF) {
+    if (method === 'tasks.list') return { on: false, tasks: [] };
+    throw rpcError(-32602, 'Project tasks are an experiment that is off here.');
+  }
   if (method === 'tasks.list') return { on: true, tasks: tasksOf(p.projectId) };
   let task;
   if (method === 'tasks.create') {
@@ -4168,7 +4165,13 @@ function taskRequest(method, p) {
     task = projectTasks.find((x) => x.id === p.taskId);
     if (!task) throw rpcError(-32602, `No task ${p.taskId}.`);
     if (p.rev !== undefined && p.rev !== task.rev) throw rpcError(-32000, `Task #${task.number} changed meanwhile. Load it again.`);
-    for (const key of ['title', 'type', 'state', 'details', 'answer']) if (p[key] !== undefined) task[key] = p[key];
+    for (const key of ['title', 'type', 'state', 'details', 'answer']) {
+      if (p[key] === null) delete task[key];
+      else if (p[key] !== undefined) task[key] = p[key];
+    }
+    if (typeof p.addThread === 'string' && p.addThread && !task.threadIds.includes(p.addThread)) {
+      task.threadIds.push(p.addThread);
+    }
     if (p.state) task.closedAt = p.state === 'done' || p.state === 'dropped' ? iso() : undefined;
     task.rev += 1;
     task.updatedAt = iso();
@@ -4205,22 +4208,11 @@ function projectRequest(method, p) {
         if (project[key] !== value) throw rpcError(-32602, 'The project changed while you were editing. Your text has not been saved.');
       }
       for (const key of ['title', 'folders', 'goals', 'notes', 'links']) if (p[key] !== undefined) project[key] = p[key];
-      if (p.notion !== undefined) {
-        project.notion = p.notion || undefined;
-        project.tasks = p.notion ? { url: p.notion, columns: [], items: [], loading: true } : undefined;
-      }
       if (p.state !== undefined) { project.state = p.state; project.stateUpdatedAt = iso(); }
       if (p.archived !== undefined) project.archived = Boolean(p.archived) || undefined;
       project.updatedAt = iso();
       if (p.title !== undefined) for (const s of membersOf(project.id)) { renameIn(s, project); broadcastSummary(s.id); }
       broadcastProjects();
-      return { project: projectView(project) };
-    }
-    // The board is canned (addDemoProjects); a read just moves its time on.
-    case 'projects.refreshTasks': {
-      const project = needProject(p.projectId);
-      if (!project.notion) throw rpcError(-32602, `${project.title} has no Notion page.`);
-      if (project.tasks && !project.tasks.loading) project.tasks.fetchedAt = iso();
       return { project: projectView(project) };
     }
     case 'projects.setIcon': {
@@ -4490,31 +4482,6 @@ function broadcastLibrarian() {
 // transcript's note saying so), and Walkies giving the dark mode thread
 // its Convex panel from another folder. The librarian is part way through
 // a look with three more queued, and has done eight things today.
-function walkiesTasks(fetchedAt) {
-  const card = (n, title, status, who, extra = {}) => ({ id: `t${n}`, title, url: `https://www.notion.so/t${n}`, status, who, ...extra });
-  return {
-    url: 'https://www.notion.so/1a2b3c4d5e6f40718293a4b5c6d7e8f9',
-    fetchedAt,
-    columns: [
-      { name: 'To do', kind: 'todo', color: 'gray' },
-      { name: 'Doing', kind: 'doing', color: 'blue' },
-      { name: 'Waiting', kind: 'doing', color: 'orange' },
-      { name: 'Done', kind: 'done', color: 'green' },
-    ],
-    items: [
-      card(1, 'Share a walk with a friend', 'To do', ['Alex']),
-      card(2, 'Walk replay at the end is too long', 'To do', ['Alex'], { due: '2026-11-07' }),
-      card(3, 'Pick the share button colour', 'Doing', ['Alex'], { thread: 'demo_button_colour' }),
-      card(4, 'Dark mode for the dashboard', 'Waiting', ['Sam'], { thread: 'demo_dark_mode' }),
-      card(5, 'App Store screenshots for 1.1', 'Waiting', ['Sam', 'Alex'], { due: '2026-11-29', dueEnd: '2026-12-04' }),
-      card(6, 'Battery check on the old phone', 'Done', ['Alex']),
-      card(7, 'Car trips stop counting as walks', 'Done', ['Alex']),
-      card(8, 'Fix the 5.1.1 rejection', 'Done', ['Alex']),
-      card(9, 'Sentry on the backend', 'Done', ['Alex']),
-    ],
-  };
-}
-
 function addDemoProjects() {
   const now = Date.now();
   const ago = (minutes) => new Date(now - minutes * 60_000).toISOString();
@@ -4548,9 +4515,6 @@ function addDemoProjects() {
       { title: 'Admin', url: 'https://walkies.example.app/admin' },
       { title: 'App Store', url: 'https://apps.apple.com/app/walkies/id6700000000' },
     ],
-    // A task board from Notion (docs/protocol/projects.md, "Notion task boards").
-    notion: 'https://www.notion.so/Walkies-1a2b3c4d5e6f40718293a4b5c6d7e8f9',
-    tasks: walkiesTasks(ago(2)),
   };
   projects = [tb, photo, walkies];
   // `why` is the librarian's reason, behind the project's ⓘ in Highlights.

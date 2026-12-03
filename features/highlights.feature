@@ -69,7 +69,7 @@ Feature: Highlights, what a thread has made and shared
     And it says "The librarian put it here."
     And it offers "Keep, Take out, Open project"
 
-  @highlights.projects @swift-pending
+  @highlights.projects
   Scenario: A project's inline brief shows its state, other open threads and jumps to them
     When I open the thread "Pick a colour for the new Share button"
     Then the project brief for "Walkies" shows the state "Share button colour being picked"
@@ -77,7 +77,7 @@ Feature: Highlights, what a thread has made and shared
     When I click the project brief item "Add dark mode to the dashboard"
     Then the open thread is "Add dark mode to the dashboard"
 
-  @highlights.projects @swift-pending
+  @highlights.projects
   Scenario: Secondary projects on a multi-project thread start folded until opened
     When I open the thread "Why is the build slow on CI?"
     Then the "Photo sync" project brief in Highlights is expanded
@@ -85,7 +85,7 @@ Feature: Highlights, what a thread has made and shared
     When I press the control "Show Threadbear"
     Then the "Threadbear" project brief in Highlights is expanded
 
-  @highlights.projects @coordinators @swift-pending
+  @highlights.projects @coordinators @project-tasks-off
   Scenario: A coordinated project's inline brief jumps straight to its tasks and coordinator
     When I open the project "Threadbear"
     And the coordinator publishes a task board

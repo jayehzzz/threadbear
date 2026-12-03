@@ -1,5 +1,8 @@
 # The Mac-only parts, audited for the GPUI port
 
+History: the Swift app this audits was deleted on 2 Dec 2026, so the `app/`
+and `dock/` paths below are only in git history (`git show f948d0152:app/...`).
+
 Read from the code on 9 Nov 2026 for docs/gpui-port.md. Tags say what was read and what was inferred.
 
 Nothing was edited, built or run; this is all from reading code. Tags: **[code]** I read it, **[comment]** only the code's own comments say so, **[inferred]** my reasoning. Short paths are under ``. GPUI facts come from the crates the spike already pulled, in `~/.cargo/registry/src/*/` (`gpui-pre-0.3.11`, `gpui-pre-macos-0.3.11`, `gpui-base-0.9.0`, `gpui-component-0.9.0`).

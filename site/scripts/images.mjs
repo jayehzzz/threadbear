@@ -5,8 +5,10 @@
 //
 //   node scripts/images.mjs [mac shots dir] [iPhone shots dir]
 //
-// Mac shots: app/Tools/screenshots.sh <dir> --appearance dark (the mock runner's demo threads,
-// made-up data; nothing from a real thread). Dark, as every screenshot of the app is by default
+// Mac shots: the Swift app's app/Tools/screenshots.sh <dir> --appearance dark made them (the mock
+// runner's demo threads, made-up data; nothing from a real thread). That app was deleted on 2 Dec
+// 2026: new ones come from the desktop app (desktop/scripts/film.sh shot), under the file names
+// in MAC below. Dark, as every screenshot of the app is by default
 // (Mike, 5 Nov 2026). iPhone shots: ios/scripts/sim-shots.sh <dir> --dark (the
 // FakeBackend's sample threads). Defaults are where those scripts were last pointed.
 import { execFileSync } from "node:child_process";
@@ -35,7 +37,7 @@ function webp(from, to, width, quality = 82, crop) {
   console.log(to.replace(site + "/", ""));
 }
 
-// The Mac app, from Screenshots.swift's scenes (2480 x 1640, a 1240 x 820 window at 2x). The
+// The Mac app, from the old Screenshots.swift's scenes (2480 x 1640, a 1240 x 820 window at 2x). The
 // hero is the whole window; the feature cards get the part that matters, cropped at full size,
 // since the whole window shrunk into a card is too small to read.
 const MAC = {

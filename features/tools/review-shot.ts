@@ -1,21 +1,18 @@
-// Pictures of the design review window in both apps, for checking the GPUI
-// one against the Swift one (settings-shot.ts does Settings, compare.ts the
-// threads). Opens the mock's "Compare account picker designs" review, or for
-// the states starting "shots" one with several shots an option, a page and a
-// clip (support/review-demo.ts), and takes the window in each state below.
+// Pictures of the GPUI app's design review window. Opens the mock's "Compare
+// account picker designs" review, or for the states starting "shots" one with
+// several shots an option, a page and a clip (support/review-demo.ts), and
+// takes the window in each state below.
 //
 //   node features/tools/review-shot.ts <out folder> [state ...]
 //
 // States by name (see `states`); with none, all of them. TB_APPEARANCE sets
-// the look, TB_APPS=swift or gpui takes one app only. Needs the apps built
-// and a desktop, so on Tinker Desk (compare.ts's header says how). Each pair
-// also gets an overlay (pixel-overlay.swift) where both apps made one.
-import { execFileSync } from 'node:child_process';
+// the look. Needs the app built with automation and a desktop, so on Tinker
+// Desk:
+//
+//   desktop/scripts/remote.sh tinker-desk --desk -- bash -c '(cd desktop && cargo build -p threadbear-gpui --features automation | tail -1) && node features/tools/review-shot.ts <out folder> ...'
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { GpuiDriver } from '../support/gpui.ts';
-import { SwiftDriver } from '../support/swift.ts';
 import { okValue, sleep, type Driver } from '../support/driver.ts';
 import { SHOTS_REVIEW, shotsReview } from '../support/review-demo.ts';
 import { ensurePerfLock } from './perf-lock.ts';
@@ -45,9 +42,8 @@ const states: Record<string, Record<string, unknown>[]> = {
   'shots-video': [{ show: 2 }],
 };
 const names = wanted.length ? wanted : Object.keys(states);
-const apps = (process.env.TB_APPS ?? 'swift,gpui').split(',');
 
-async function shoot(name: 'swift' | 'gpui', app: Driver): Promise<void> {
+async function shoot(name: 'gpui', app: Driver): Promise<void> {
   await app.start();
   try {
     let id = '';
@@ -90,18 +86,5 @@ async function shoot(name: 'swift' | 'gpui', app: Driver): Promise<void> {
   }
 }
 
-if (apps.includes('swift')) await shoot('swift', new SwiftDriver());
-if (apps.includes('gpui')) await shoot('gpui', new GpuiDriver());
-
-const overlay = path.join(path.dirname(new URL(import.meta.url).pathname), 'pixel-overlay.swift');
-for (const state of names) {
-  const [swift, gpui] = ['swift', 'gpui'].map((n) => path.join(out, `${state}-${n}.png`));
-  if (os.platform() === 'darwin' && fs.existsSync(swift) && fs.existsSync(gpui)) {
-    try {
-      execFileSync('swift', [overlay, 'overlay', swift, gpui, path.join(out, `${state}-overlay.png`)], { stdio: 'ignore' });
-    } catch {
-      // Pictures of different sizes; the pair is still there to look at.
-    }
-  }
-}
+await shoot('gpui', new GpuiDriver());
 process.exit(0);

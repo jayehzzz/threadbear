@@ -23,14 +23,23 @@ export function BudgetedPicture({ src, style, onRefused, ...props }: ImgHTMLAttr
       const abort = new AbortController();
       let url: string | undefined;
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let timedOut = false;
+      let stopped = false;
+      // Given up only when no bytes come for a while: a whole-file limit
+      // cut off every big screenshot on a slow phone, and nothing tried again.
+      const waitForBytes = () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => { timedOut = true; abort.abort(); }, 15_000);
+      };
       stop = () => {
+        stopped = true;
         abort.abort(); clearTimeout(timer); downloads.hide(key); decoders.hide(key);
         if (url) URL.revokeObjectURL(url);
         setChecked(undefined);
       };
       downloads.show(key, (active) => {
         if (!active || abort.signal.aborted) return;
-        timer = setTimeout(() => abort.abort(), 5000);
+        waitForBytes();
         void (async () => {
           const res = await fetch(src, { signal: abort.signal, redirect: 'error', referrerPolicy: 'no-referrer' });
           const max = 10 * 1024 * 1024;
@@ -42,6 +51,7 @@ export function BudgetedPicture({ src, style, onRefused, ...props }: ImgHTMLAttr
             for (;;) {
               const { done, value } = await reader.read();
               if (done) break;
+              waitForBytes();
               size += value.byteLength;
               if (size > max || abort.signal.aborted) throw new Error('Picture exceeds the byte budget');
               chunks.push(value);
@@ -58,7 +68,7 @@ export function BudgetedPicture({ src, style, onRefused, ...props }: ImgHTMLAttr
             setChecked({ source: src, url });
             downloads.hide(key);
           }, image.decodedPixels)) throw new Error('Picture exceeds available decoded memory');
-        })().catch(() => { downloads.hide(key); if (!abort.signal.aborted) refused.current?.(); }).finally(() => clearTimeout(timer));
+        })().catch(() => { downloads.hide(key); if (!stopped && (!abort.signal.aborted || timedOut)) refused.current?.(); }).finally(() => clearTimeout(timer));
       });
     }, { rootMargin: '100px' });
     observer.observe(img);

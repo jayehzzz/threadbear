@@ -1,21 +1,18 @@
-// The Swift and GPUI apps side by side on the same thing: how long from the
-// real pointer moving onto a thread list row to the row's highlight showing
-// on the screen, timed from outside the app with ScreenCaptureKit
-// (hover-glass.swift), so neither app needs to time itself. The same mock
-// data for both (TB_MOCK_PERF_PROJECTS: 1,400 real-sized threads). Real
+// How long from the real pointer moving onto a thread list row to the row's
+// highlight showing on the screen in the GPUI app, timed from outside the app
+// with ScreenCaptureKit (hover-glass.swift), so the app needn't time itself.
+// Mock data of 1,400 real-sized threads (TB_MOCK_PERF_PROJECTS). Real
 // events and Screen Recording, so Tinker Desk's desktop only:
 //
 //   desktop/scripts/remote.sh tinker-desk --desk --perf -- \
 //     env TB_GPUI_BIN=<release build> node features/tools/hover-glass.ts [rounds=3]
 //
-// The Swift app is the debug build dev-app.sh starts (features/support/swift.ts),
-// so it's no faster than a release would be. HOVER_GLASS_ONLY=gpui|swift runs one.
+// It timed the Swift app the same way beside it until that was deleted (2 Dec 2026).
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GpuiDriver } from '../support/gpui.ts';
-import { SwiftDriver } from '../support/swift.ts';
 import { sleep } from '../support/driver.ts';
 import { assertInFront, work } from './real-screen.ts';
 import { ensurePerfLock } from './perf-lock.ts';
@@ -54,9 +51,8 @@ function frontWindow(): { pid: number; x: number; y: number; w: number; h: numbe
 const pct = (xs: number[], q: number) => (xs.length ? xs[Math.min(xs.length - 1, Math.floor(q * xs.length))] : NaN);
 const out: Record<string, unknown> = {};
 
-for (const which of ['gpui', 'swift'] as const) {
-  if (process.env.HOVER_GLASS_ONLY && process.env.HOVER_GLASS_ONLY !== which) continue;
-  const app = which === 'gpui' ? new GpuiDriver() : new SwiftDriver();
+for (const which of ['gpui'] as const) {
+  const app = new GpuiDriver();
   await app.start();
   try {
     for (let i = 0; i < 600; i += 1) {
@@ -64,8 +60,7 @@ for (const which of ['gpui', 'swift'] as const) {
       if (d?.sidebar?.sections?.some((s: { threads: unknown[] }) => s.threads.length)) break;
       await sleep(100);
     }
-    // The Swift app opens at 1180 x 800 (swift.ts): the GPUI one the same.
-    if (which === 'gpui') await app.do({ cmd: 'resize', w: 1180, h: 800 });
+    await app.do({ cmd: 'resize', w: 1180, h: 800 });
     await app.do({ cmd: 'front' });
     await sleep(1500);
     const win = frontWindow();

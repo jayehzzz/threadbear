@@ -1089,8 +1089,8 @@ impl Composer {
         })
     }
 
-    /// The Stop button (⌘. goes through ThreadPane::stop too).
-    fn stop(&mut self, cx: &mut Context<Self>) {
+    /// The Stop button, and ⌘. (shell.rs).
+    pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
         self.stopping = Some(crate::now_ms());
         if let Some(pane) = self.pane() {
             pane.update(cx, |p, cx| p.stop(cx));

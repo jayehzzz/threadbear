@@ -43,6 +43,7 @@ test('nothing an agent reads names Mike, apart from the user line', () => {
     ['NO_REPLY', NO_REPLY],
     ['tryFirstNudge', tryFirstNudge()],
     ['plainCardNudge', plainCardNudge()],
+    ['plainCardNudge(next)', plainCardNudge('next')],
     ['NAMESPACE_DESCRIPTION', NAMESPACE_DESCRIPTION],
     ['TOOL_GUIDANCE', TOOL_GUIDANCE],
     ['librarian SYSTEM', SYSTEM],

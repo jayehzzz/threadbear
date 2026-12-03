@@ -4,7 +4,8 @@
 //
 // The mascot is a rounded tile on a dark square. iOS wants a full-bleed,
 // opaque square and rounds the corners itself, so this finds the tile (as
-// app/icons/make-icon.swift does), crops to it and fills the canvas. The
+// the Mac app's app/icons/make-icon.swift did, before it was deleted on
+// 2 Dec 2026), crops to it and fills the canvas. The
 // tile's own corners are rounder than nothing but tighter than iOS's mask,
 // so the little bit of backdrop left in them is masked away on the phone.
 import AppKit

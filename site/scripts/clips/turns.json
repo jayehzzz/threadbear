@@ -72,11 +72,11 @@
       "tools": [
         {
           "title": "git fetch upstream --tags",
-          "result": "* [new tag] release/2026-11-05",
+          "result": "* [new tag] release/2026-12-02",
           "ms": 700
         },
         {
-          "title": "git merge --no-commit release/2026-11-05",
+          "title": "git merge --no-commit release/2026-12-02",
           "result": "Automatic merge went well; stopped before committing as requested",
           "ms": 800
         },

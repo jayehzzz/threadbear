@@ -17,7 +17,7 @@ Feature: The menu bar's standard menus
 
   # A scripted Swift app is never the key window, so its menu bar's Select
   # All and Cut, which go to the key window's text view, reach nothing there.
-  @menu.edit @swift-pending
+  @menu.edit
   Scenario: Select All, Cut and Paste from the Edit menu work in the message box
     Given I open the thread "Morning brief"
     And I type "Ship it on Friday" in the composer
@@ -63,7 +63,7 @@ Feature: The menu bar's standard menus
 
   # The GPUI app reads its About window's lines back; the Swift command only
   # says the window's up.
-  @tour.about @swift-pending
+  @tour.about
   Scenario: The About window says what the app knows and who made it
     When I choose "About Threadbear" in the app menu
     Then the About window says "Threadbear"

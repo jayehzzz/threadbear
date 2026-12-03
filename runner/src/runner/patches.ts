@@ -15,18 +15,18 @@ import { isDirectory } from '../fsutil.ts';
 import { checkReach, commandFiles, isPatchFile, type ClaudeVerdict } from '../patch-trust.ts';
 import type { AgentWrite } from '../adapters/types.ts';
 import { CLAUDE_PATCH_ID, claudeCommands, claudeOptions, settingsCommands, settingsNamedPaths, type ClaudeOptions } from '../claude-trust.ts';
-import { canonicalPath, runsAsCodeByName, type CodeWrite } from '../code-writes.ts';
+import { canonicalPath, inPatchFolder, runsAsCodeByName, type CodeWrite } from '../code-writes.ts';
 import type { PatchInfo } from '../protocol.ts';
 import { plainLine, waitingWhy } from '../patch-changes.ts';
-import { automaticTrust, isBoundAction, isInside, EMPTY_PATCH_SET, PATCH_EXTENSIONS, patchDirs, projectRoots, hookApplies, loadPatchSet, applyLive, hasLive, projectPanels, renderListPanel, renderPanel, toggleListPanel, NoSwitches, runCommand, verifiedActionCommand, PATCH_SH_MAX_BYTES, type CommandOutcome, type LiveRunOptions, type PanelRender, type PatchSet, type PatchThread, type ProjectFolder, projectPatchFiles } from '../patches.ts';
+import { automaticTrust, isInside, EMPTY_PATCH_SET, PATCH_EXTENSIONS, patchDirs, projectRoots, hookApplies, loadPatchSet, applyLive, hasLive, projectPanels, renderListPanel, renderPanel, toggleListPanel, NoSwitches, runCommand, PATCH_SH_MAX_BYTES, type CommandOutcome, type LiveRunOptions, type PanelRender, type PatchSet, type PatchThread, type ProjectFolder, projectPatchFiles } from '../patches.ts';
 import { realpath, repoTop } from '../module-scan.ts';
-import { sanitizeExecutionEnv } from '../script-trust.ts';
+import { trustBoundEnv } from '../script-trust.ts';
 import { plainShell } from '../system-tools.ts';
 import { liveCommandEnv } from '../shell-allowlist.ts';
 import { SCAN_SHOWN_MS, codeOfUnhashedPatch, commandShown, shellWords, type CodeScan, type UnsureWhy } from '../unhashed-scan.ts';
 import type { EditsAsk } from '../trust-off-thread.ts';
 export { codeOfUnhashedPatch, commandShown, shellWords, type UnsureWhy };
-import fs from 'node:fs';
+import fs from '../trusted-fs.ts';
 import os from 'node:os';
 import path from 'node:path';
 import type { ThreadState, Turn } from '../runner.ts';
@@ -132,7 +132,9 @@ export const patchesPart = {
     // threadPatchesIdle spinning on it. readPatches marks the entry
     // refreshing before its first await.
     const started = st.rt.patches && !st.rt.patches.refreshing ? st.rt.patches : undefined;
-    const read = this.readPatches(st);
+    // Every caller leaves it to run, so a failure after its loads (an event
+    // append on a full disk) is a warning here, not an unhandled rejection.
+    const read = this.readPatches(st).catch((e: unknown) => this.log.warn('could not finish reading the patches', { threadId: st.rec.id, error: String(e) }));
     if (started?.refreshing) started.read = read;
     this.patchReads.add(read);
     void read.finally(() => this.patchReads.delete(read));
@@ -178,7 +180,7 @@ export const patchesPart = {
       const claude = rec.provider === 'claude' ? await this.claudePatchInfo(cwd, claudeOptions(rec)) : undefined;
       if (claude) base = { ...base, patches: [...base.patches, claude] };
       base = await this.withEditsAsk(base, cwd);
-      set = await applyLive(base, { cwd, threadId: rec.id, thread: this.patchThread(rec), run: (command, dir, opts) => this.runLiveCommand(rec.id, command, dir, opts), verify: (file, hash) => this.patchTrust.verify(file, hash) });
+      set = await applyLive(base, { cwd, threadId: rec.id, thread: this.patchThread(rec), run: (command, dir, opts) => this.runLiveCommand(rec.id, command, dir, opts), verify: (file, hash) => this.patchTrust.verify(file, hash), outside: (command, dir, all) => this.patchTrust.outsideProblem?.(command, dir, all) });
       const pressesBefore = entry.presses ?? 0;
       const borrowed = await this.borrowedPanelSet(st);
       if (borrowed.length) set = { ...set, panels: [...set.panels, ...borrowed] };
@@ -258,7 +260,7 @@ export const patchesPart = {
       const panel = theirs.panels.find((p) => p.id === panelId && p.kind === 'url');
       if (!panel) return undefined;
       const one = { ...EMPTY_PATCH_SET, panels: [panel], patches: theirs.patches.filter((p) => p.id === panel.patch) };
-      const live = await applyLive(one, { cwd, threadId: rec.id, thread: this.patchThread(rec), run: (command, dir, opts) => this.runLiveCommand(rec.id, command, dir, opts), verify: (file, hash) => this.patchTrust.verify(file, hash) });
+      const live = await applyLive(one, { cwd, threadId: rec.id, thread: this.patchThread(rec), run: (command, dir, opts) => this.runLiveCommand(rec.id, command, dir, opts), verify: (file, hash) => this.patchTrust.verify(file, hash), outside: (command, dir, all) => this.patchTrust.outsideProblem?.(command, dir, all) });
       return live.panels[0];
     } catch (e) {
       this.log.warn('could not read a panel button\'s panel', { threadId: rec.id, cwd, error: String(e) });
@@ -350,8 +352,9 @@ export const patchesPart = {
   // Trust-bound project patches (opts.sanitizePath) avoid login-shell PATH
   // modification and run with a sanitized PATH (Daybreak 209).
   runPatchCommand(this: Runner, threadId: string, command: string, cwd: string, opts?: LiveRunOptions) {
-    const rawEnv = { ...process.env, ...threadEnv(threadId, this.cfg.home) };
-    const env = opts?.sanitizePath ? sanitizeExecutionEnv(rawEnv, { home: os.homedir(), top: opts.top ?? repoTop(realpath(cwd)) }) : rawEnv;
+    const env = opts?.sanitizePath
+      ? trustBoundEnv((runnerPath) => threadEnv(threadId, this.cfg.home, runnerPath), { home: os.homedir(), top: opts.top ?? repoTop(realpath(cwd)) })
+      : { ...process.env, ...threadEnv(threadId, this.cfg.home) };
     const shell = opts?.sanitizePath ? (this.actionShell ?? plainShell()) : this.actionShell;
     return runCommand(command, { cwd, env: { ...env, ...liveCommandEnv(env) }, shell, timeoutMs: this.actionTimeoutMs, killGroup: true, maxBytes: PATCH_SH_MAX_BYTES });
   },
@@ -427,6 +430,20 @@ export const patchesPart = {
     return { trusted };
   },
 
+  // patches.untrust: stops trusting the repo one of the thread's project
+  // patches is in (loaded or waiting), then reads every thread's patches
+  // again: its patches wait for a yes in Patches.
+  async untrustPatches(this: Runner, threadId: string, file: string): Promise<{ untrusted: boolean }> {
+    const st = this.mustGet(threadId);
+    const mine = this.patchSet(st).patches.find((p) => p.file === file && p.source === 'project');
+    if (!mine) throw new RpcError(ErrorCode.badParams, `${file} isn't one of this thread's project patches`);
+    const untrusted = this.patchTrust.untrust(file);
+    this.log.info('patches untrusted', { threadId, file, untrusted });
+    this.rereadAllPatches();
+    await this.threadPatchesIdle(st);
+    return { untrusted };
+  },
+
   // Trusts patch files a Full access thread's verified edit wrote (an
   // adapter's 'wrote' on 'full', never a preview: the caller checks), as
   // that edit left them: each only while it still hashes to `sha256`,
@@ -443,7 +460,9 @@ export const patchesPart = {
       done.push(...this.patchTrust.trustAgentWrite(file, sha256, base, folder));
       if (claude && !isPatchFile(file) && this.patchTrust.trustClaudeEdit(folder, file, sha256, base)) done.push(file);
     }
-    if (done.length) this.rereadAllPatches();
+    // A patch file written in a repo already trusted loads as it is: read
+    // it now, so the agent sees what it wrote.
+    if (done.length || files.some(({ path: f }) => inPatchFolder(f))) this.rereadAllPatches();
   },
 
   // Whether an edit of `file` (absolute) by the thread `rec` changes code
@@ -451,7 +470,6 @@ export const patchesPart = {
   // by name. Outside Full access such an edit always asks. Fails closed:
   // anything it can't read or follow asks.
   //
-  // - What a patch the runner has hashed covers (covers()).
   // - The runner's own data dir: patch-trust.json is the trust itself,
   //   runner.json names the CLIs it runs.
   // - Every Claude login's user settings (by their own name and what a link
@@ -473,7 +491,7 @@ export const patchesPart = {
     const home = this.panelsRoot ?? os.homedir();
     const real = canonicalPath(file).toLowerCase();
     const same = (f: string) => canonicalPath(f).toLowerCase() === real;
-    if (runsAsCodeByName(file, home) || this.patchTrust.covers(canonicalPath(file))) return true;
+    if (runsAsCodeByName(file, home)) return true;
     try {
       const data = canonicalPath(this.cfg.home).toLowerCase();
       const rel = path.relative(data, real);
@@ -731,6 +749,7 @@ export const patchesPart = {
       thread: this.patchThread(st.rec),
       run: (command: string, cwd: string, opts?: LiveRunOptions) => this.runPatchCommand(threadId, command, cwd, opts),
       verify: (file: string, hash: string) => this.patchTrust.verify(file, hash),
+      outside: (command: string, dir: string, all?: boolean) => this.patchTrust.outsideProblem?.(command, dir, all),
     };
   },
 
@@ -831,15 +850,16 @@ export const patchesPart = {
       // a script changed since the last look isn't run.
       if (hook.exec) {
         const by = automaticTrust(hook.exec);
-        if (!by || !this.patchTrust.verify(by.file, by.hash)) {
+        if (!by || !this.patchTrust.verify(by.file, by.hash) || this.patchTrust.outsideProblem?.(hook.exec, path.dirname(path.dirname(path.dirname(by.file))))) {
           this.emit(st, { type: 'system.note', text: `Didn't run the hook "${hook.title}": its patch or a script it runs changed since it was trusted.` });
           this.rereadAllPatches();
           continue;
         }
       }
       const cwd = (Object.hasOwn(hook, 'folder') && typeof hook.folder === 'string' ? hook.folder : undefined) ?? st.rec.cwd;
-      const rawEnv = { ...process.env, ...threadEnv(st.rec.id, this.cfg.home) };
-      const env = hook.exec ? sanitizeExecutionEnv(rawEnv, { home: os.homedir(), top: repoTop(realpath(cwd)) }) : rawEnv;
+      const env = hook.exec
+        ? trustBoundEnv((runnerPath) => threadEnv(st.rec.id, this.cfg.home, runnerPath), { home: os.homedir(), top: repoTop(realpath(cwd)) })
+        : { ...process.env, ...threadEnv(st.rec.id, this.cfg.home) };
       const outcome = await runCommand(hook.exec ?? hook.command, {
         cwd,
         env,
@@ -932,30 +952,24 @@ export const patchesPart = {
     }
     const running = (st.rt.runningActions ??= new Set());
     if (running.has(actionId)) throw new RpcError(ErrorCode.busy, `${action.title} is already running.`);
-    // It runs from the folder, so what the patch's hash covered must still
-    // be what's there as it starts, read afresh, however long ago the patch
-    // was last looked at; what changed then asks in Patches. verifiedActionCommand
-    // returns the exact verified string once so no prototype accessor can alter
-    // it between check and execution (Daybreak 210).
-    const checked = verifiedActionCommand(action, set.patches.find((p) => p.id === action.patch), (file, hash, expected) => this.patchTrust.verify(file, hash, expected), (dir) => this.patchTrust.loadsUnhashed(dir));
-    if ('refused' in checked) {
+    // A press runs the command as you, as written, from the folder (yours to
+    // press, as running it in a terminal would be), while its repo is still
+    // trusted: one untrusted since, or whose folder waits again, doesn't.
+    const info = set.patches.find((p) => p.id === action.patch);
+    if (info?.untrusted || info?.error) {
       this.rereadAllPatches();
-      throw new RpcError(ErrorCode.other, `Didn't run ${action.title}: ${checked.refused}`);
+      throw new RpcError(ErrorCode.other, `Didn't run ${action.title}: its patch isn't trusted now. Look in Patches.`);
     }
-    const verifiedCmd = checked.command;
+    const command = Object.getOwnPropertyDescriptor(action, 'command')?.value;
+    if (typeof command !== 'string') throw new RpcError(ErrorCode.other, `Didn't run ${action.title}: it has no command.`);
     running.add(actionId);
     try {
       const actionCwd = (Object.hasOwn(action, 'folder') && typeof action.folder === 'string' ? action.folder : undefined) ?? st.rec.cwd;
-      const rawEnv = { ...process.env, ...threadEnv(threadId, this.cfg.home) };
-      // Trusted-by-hash project actions run with a sanitized PATH and without
-      // a login shell so `.zprofile` cannot prepend a repository bin directory
-      // after trust analysis (Codex R2 #7).
-      const bound = isBoundAction(action);
-      const env = bound ? sanitizeExecutionEnv(rawEnv, { home: os.homedir(), top: repoTop(realpath(actionCwd)) }) : rawEnv;
-      const outcome = await runCommand(verifiedCmd, {
+      const env = { ...process.env, ...threadEnv(threadId, this.cfg.home) };
+      const outcome = await runCommand(command, {
         cwd: actionCwd,
         env,
-        shell: bound ? (this.actionShell ?? plainShell()) : this.actionShell,
+        shell: this.actionShell,
         // Landing waits for the repo lock as well as the remote check
         // queue. The ordinary ten-minute action limit can kill it before
         // validation has even started.
@@ -967,7 +981,7 @@ export const patchesPart = {
         actionId,
         patch: action.patch,
         title: action.title,
-        command: verifiedCmd,
+        command,
         ok: outcome.ok,
         text: outcome.text,
         truncated: outcome.truncated,

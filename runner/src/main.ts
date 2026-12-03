@@ -2,7 +2,11 @@
 // scripts/install-runner.sh); tests run it with THREADBEAR_HOME and
 // THREADBEAR_PORT pointing at temp places.
 // First, so every process the runner starts on Windows has no console window.
+import { Exposure, exposure, setExposure } from './patch-exposure.ts';
 import './win32-hide.ts';
+// Before any patch can run: patch trust reads files through its own copy of
+// node:fs, taken here (trusted-fs.ts, Daybreak 220).
+import './trusted-fs.ts';
 import { onYearToken } from './year-token.ts';
 import { YearTokenMaker } from './year-token-maker.ts';
 import { realCopy } from './real-copy.ts';
@@ -23,7 +27,7 @@ import { win32Helper } from './win32-helper.ts';
 import { RELEASE, markConfigStop, markGoodLater, onStopRequest, onSupervisorGone, ownCheckout, readRelease, readState, requestHandover, supervised, takeRollbackNotice, tellLaunchListening } from './release.ts';
 import { PatchTrust } from './patch-trust.ts';
 import type { RunnerUpdates } from './runner.ts';
-import { dropScheduled, scheduledSendMethods, sendScheduled, Peers, PrimaryLink, ThreadRouter, drainChildrenName, drainFile, listDrainInfos, peersElsewhere, phoneCommands, processRegistryProof, primaryElsewhere, primaryRemote, projectRouter, removeDrainInfo, scheduleRouter, writeDrainInfo, type CrossRunnerHooks, type Elsewhere } from './handover.ts';
+import { dropScheduled, scheduledSendMethods, sendScheduled, Peers, PrimaryLink, ThreadRouter, drainChildrenName, drainFile, listDrainInfos, peersElsewhere, phoneCommands, processRegistryProof, primaryElsewhere, primaryRemote, projectRouter, removeDrainInfo, scheduleRouter, taskRouter, writeDrainInfo, type CrossRunnerHooks, type Elsewhere } from './handover.ts';
 import { RunnerUpdater, releaseTreeAt, releaseTreeAtAsync } from './update.ts';
 import { forgetProven, noteProven, readProven } from './proven-runners.ts';
 import { RELEASE_NOTES_SYSTEM, SETTLE_MS, Upstream } from './upstream.ts';
@@ -33,7 +37,7 @@ import { commitBefore, commitOnMain, RemoteUpdateFixer, reportedOnDisk, UpdateFi
 import { followOriginOn } from './follow-origin.ts';
 import { bringInSetting, spareWeekOn } from './settings.ts';
 import { SpareWeek, looksByItself, spareWeekBinding } from './spare-week.ts';
-import { MAIL_WATCH, MailWatch } from './mail-watch.ts';
+import { MailWatch, mailWatchSettings, mailWatchStatus, migrateMailWatchSetting, setMailWatchEnabled } from './mail-watch.ts';
 import { handoverResumes, Restarter, restartMethods } from './restart.ts';
 import { AppRestarts } from './app-restarts.ts';
 import { Scheduler, scheduleMethods } from './schedules.ts';
@@ -50,12 +54,11 @@ import { ruleProposalHost } from './rule-cards.ts';
 import { Reinstaller } from './reinstall.ts';
 import { MacScreen } from './mac-screen.ts';
 import { Projects, drainProjectMethods, projectMethods } from './projects.ts';
-import { ProjectTaskStore, taskMethods, type TasksSource } from './project-tasks-store.ts';
+import { ProjectTaskStore, drainTaskMethods, taskMethods, type TasksSource } from './project-tasks-store.ts';
 import { Coordinators, coordinatorMethods } from './coordinators.ts';
 import { Librarian, librarianMethods } from './librarian.ts';
 import { ConnectorsMonitor, connectorsMethods } from './connectors.ts';
 import { DEFAULT_RECIPES_FOLDER, Recipes, recipeMethods } from './recipes.ts';
-import { TaskBoards, gatewayCaller, helperHeaders } from './notion-tasks.ts';
 import { createLogger } from './log.ts';
 import { hidIdleMs, isAtMac, screenLocked } from './presence.ts';
 import { ThreadStore } from './store.ts';
@@ -89,7 +92,8 @@ import { RpcServer } from './rpc.ts';
 import { AppSeen } from './app-seen.ts';
 import { realClock } from './clock.ts';
 import { acquireLock } from './lock.ts';
-import { isDirectory, removeTempFiles, removeTempFilesAsync } from './fsutil.ts';
+import { guardRunnerPaths, isDirectory, removeTempFiles, removeTempFilesAsync } from './fsutil.ts';
+import { protectedRunnerPaths } from './secrets-guard.ts';
 import { Models } from './models/index.ts';
 import { SettingsService, modelMethods, settingsMethods } from './settings.ts';
 import { SelfProfiler, profileMethods, watchStalls } from './self-profile.ts';
@@ -116,13 +120,15 @@ import { filesMethods } from './files.ts';
 import { devicesMethods } from './devices.ts';
 import { flushSentry, reportException, reportLoggedError, reportLoggedWarning, startSentry, useSentryMask } from './sentry.ts';
 import { ERROR_EXIT_CODE, ERROR_LEAVE_DEADLINE_MS, ERROR_STOP_DEADLINE_MS, decideErrorExit, errorMode, guardHolds, guardNotice, readErrorExits, takeErrorEnv, testThrow, writeErrorExits } from './error-exits.ts';
-import { ALWAYS_ASK_TOOLS, NEVER_ASK_TOOLS, LIVE_PAGES_LINE, RICH_BLOCKS_LINE, WEB_PAGES_LINE, SERVER_NAME, buildThreadbearTools, threadbearMcpServer, type RemoteControl } from './threadbear-mcp.ts';
+import { ALWAYS_ASK_TOOLS, NEVER_ASK_TOOLS, LIVE_PAGES_LINE, RICH_BLOCKS_LINE, WEB_PAGES_LINE, SERVER_NAME, buildThreadbearTools, taskLines, threadbearMcpServer, type RemoteControl } from './threadbear-mcp.ts';
+import { moveBoards } from './coordinator-board-move.ts';
 import { CrossRunner } from './cross-runner.ts';
 import { FAILED_SHOWN_MS, MovePreviews, Moves, moveInfoFrom, previewInfo, stillRunner, type ThreadMoving } from './moves.ts';
 import type { RemoteThreads } from './thread-index.ts';
 import { FarReports, ROWS as FAR_ROWS, TICK_MS as FAR_TICK_MS, type FarRow } from './far-reports.ts';
 import { ceilingMode, higherMode, lowerMode } from './runner/ceiling.ts';
 import { EFFORT_LEVELS, ErrorCode, RpcError, isPermissionMode, type EffortLevel, type PermissionMode } from './protocol.ts';
+import { ArtifactWatches } from './artifact-watch.ts';
 
 // Tells launch.mjs this runner calls its listening() hook (release.ts), so
 // it may stop one that hasn't started listening in time.
@@ -220,6 +226,10 @@ async function main(): Promise<void> {
     process.exit(1);
   }
   process.on('exit', () => lock.release());
+  // When an agent below Full access could have written a patch folder with
+  // nothing to stop it, kept across restarts (patch-exposure.ts).
+  setExposure(new Exposure({ file: path.join(cfg.home, 'patch-exposure.json') }));
+  process.on('exit', () => exposure().flush());
 
   // Box mode's first step, before anything else talks to the backend: the
   // boot exchange, then the thread's folder (a clone, or its last save).
@@ -292,6 +302,7 @@ async function main(): Promise<void> {
   // threads/ (potentially thousands of subfolders) sweeps asynchronously once
   // the server is listening so startup doesn't stall on it.
   removeTempFiles(cfg.home, paths.run(cfg.home));
+  guardRunnerPaths(protectedRunnerPaths(cfg.home));
 
   const registry = new ProcessRegistry(paths.run(cfg.home), log);
   const registryKey = readRegistryKey(cfg.home);
@@ -474,7 +485,7 @@ async function main(): Promise<void> {
     registry,
     log,
     mcpServersFor: (threadId, opts) => ({
-      [SERVER_NAME]: threadbearMcpServer(router(), threadId, scheduleControl(), projectControl(), appRestarts, () => cfg.bulletReplies, () => cfg.oneReply, () => cfg.connectorsUrl, gatewayHealth, remoteControl, () => runner.coordinators, vaultTools, () => taskStore),
+      [SERVER_NAME]: threadbearMcpServer(router(), threadId, scheduleControl(), projectControl(), appRestarts, () => cfg.bulletReplies, () => cfg.oneReply, () => cfg.connectorsUrl, gatewayHealth, remoteControl, () => runner.coordinators, vaultTools, () => taskControl),
       ...Object.fromEntries(
         Object.entries(sessionMcpServers(opts)).map(([name, server]) => [
           name,
@@ -496,7 +507,7 @@ async function main(): Promise<void> {
   // What Codex and ACP agents get beside the tools: the rich blocks and
   // live pages.
   const richGuidance = () => `${RICH_BLOCKS_LINE} ${LIVE_PAGES_LINE} ${WEB_PAGES_LINE}`;
-  const codexStyleTools = (threadId: string, unreadRefusal?: 'nextPrompt') => buildThreadbearTools(router(), threadId, Date.now, scheduleControl(), projectControl(), appRestarts, { provider: 'codex', ...(unreadRefusal ? { unreadRefusal } : {}), bulletReplies: () => cfg.bulletReplies, oneReply: () => cfg.oneReply, gateway: () => cfg.connectorsUrl, gatewayHealth, remote: remoteControl, coordinators: () => runner.coordinators, memory: vaultTools, tasks: () => taskStore });
+  const codexStyleTools = (threadId: string, unreadRefusal?: 'nextPrompt') => buildThreadbearTools(router(), threadId, Date.now, scheduleControl(), projectControl(), appRestarts, { provider: 'codex', ...(unreadRefusal ? { unreadRefusal } : {}), bulletReplies: () => cfg.bulletReplies, oneReply: () => cfg.oneReply, gateway: () => cfg.connectorsUrl, gatewayHealth, remote: remoteControl, coordinators: () => runner.coordinators, memory: vaultTools, tasks: () => taskControl });
   // One app-server per live Codex thread, each starting what E says is
   // current, with the same threadbear tools as dynamic tools.
   const codex = new CodexAdapter({
@@ -554,6 +565,8 @@ async function main(): Promise<void> {
     source: () => tasksSource(),
     projectExists: (id) => Boolean(projects.find(id)),
   });
+  // What the task tools drive: the new runner's tasks once this one hands over.
+  const taskControl = taskRouter(taskStore, () => primaryLink, { draining: () => draining });
   // Presence as the Convex mirror last checked it, for the line a phone
   // message gets (Runner.forAgent). Only phone messages read it, and they
   // only come through that mirror.
@@ -630,7 +643,7 @@ async function main(): Promise<void> {
         memoryVault.importLegacyOnce({
           home: os.homedir(),
           claudeDirs: runner.safeAccounts().filter((a) => a.provider === 'claude').map((a) => a.configDir),
-          projects: projects.list({ archived: true }),
+          projects: projects.forVault(),
         }),
       // The global rules by exactly one route per provider, topics whole for Codex and the injected ones (vault-rules.ts).
       rules: (rec) =>
@@ -734,9 +747,14 @@ async function main(): Promise<void> {
   // Before any queue is started: a reminder an older release queued goes by
   // its schedule's ceiling, Ask until the Scheduler is up (runner/ceiling.ts).
   runner.scheduleCeiling = (id) => (scheduler ? scheduler.ceilingById(id) : 'ask');
+  // A thread a draining runner keeps, starting one here (create_thread from
+  // its kept turn): its mode as that runner says it.
+  runner.modeElsewhere = (id) => peers.find(id)?.permissionMode;
   // Load shared project memory before recovery can dispatch a coordinator.
   projects.start(runner);
-  const coordinators = new Coordinators({ home: cfg.home, host: runner, projects, clock: realClock, log, enabled: () => !box && experimentOn(cfg.home, 'coordinators'), elsewhere: (id) => peers.find(id) });
+  const coordinators = new Coordinators({ home: cfg.home, host: runner, projects, clock: realClock, log, enabled: () => !box && experimentOn(cfg.home, 'coordinators'), elsewhere: (id) => peers.find(id),
+    tasksOn: () => taskStore.on(),
+    projectTaskLines: (projectId) => taskLines(taskStore.list({ projectId }), projects.find(projectId)?.title ?? projectId) });
   runner.coordinators = coordinators;
   runner.start({ skip: kept, deferBackground: true });
   // App-restart watches with words from before ceilings: bound now.
@@ -826,7 +844,7 @@ async function main(): Promise<void> {
     memoryVault.importLegacyOnce({
       home: os.homedir(),
       claudeDirs: runner.safeAccounts().filter((a) => a.provider === 'claude').map((a) => a.configDir),
-      projects: projects.list({ archived: true }),
+      projects: projects.forVault(),
     });
   // The librarian needs both the loaded projects and the recovered threads.
   const librarian = new Librarian({
@@ -879,17 +897,6 @@ async function main(): Promise<void> {
     log,
     onChange: (s) => runner.publish({ method: 'connectors.updated', params: { connectors: s } }),
   });
-  // Projects' task boards in Notion, read through the same gateway
-  // (notion-tasks.ts). With no gateway, a project with a Notion page
-  // shows why its board is empty.
-  projects.useTaskBoards(
-    new TaskBoards({
-      home: cfg.home,
-      ...(cfg.connectorsClient ? { call: gatewayCaller({ mcpUrl: cfg.connectorsClient.mcpUrl, headers: helperHeaders(cfg.connectorsClient.headersHelper) }) } : {}),
-      log,
-      onChange: () => projects.boardChanged(),
-    }),
-  );
   // The Convex mirror the phone reads (docs/convex-backend.md). Best
   // effort: off without a URL and key, and never in the way of a turn.
   // The RPC server is made further down; presence asks it once it's there.
@@ -1090,7 +1097,7 @@ async function main(): Promise<void> {
         memoryVault.importLegacyOnce({
           home: os.homedir(),
           claudeDirs: runner.safeAccounts().filter((a) => a.provider === 'claude').map((a) => a.configDir),
-          projects: projects.list({ archived: true }),
+          projects: projects.forVault(),
         });
         const files = memoryVault.scanForSync();
         // RULES.md as last approved, never left out (and so gone) for being unreadable now (vault-rules.ts).
@@ -1115,7 +1122,9 @@ async function main(): Promise<void> {
   // Keep each project's vault mirror in step (including clears/archives) whenever projects.json changes.
   runner.onNotification((n) => {
     if (n.method !== 'projects.updated' || !experimentOn(cfg.home, VAULT_EXPERIMENT)) return;
-    for (const p of projects.list({ archived: true })) memoryVault.syncProject(p);
+    // As Full threads are told it (projects.ts, Brief ceilings): every
+    // session of the vault's reads these.
+    for (const p of projects.forVault()) memoryVault.syncProject(p);
   });
   // Made once the fixers are (below); the first heartbeats can come before.
   // Off with followMain, like the rest of following main.
@@ -1446,10 +1455,17 @@ async function main(): Promise<void> {
     ...spareWeekBinding(runner),
   });
   runner.spareWeek = spareWeek;
-  // The email watcher (experiment mailWatch, mail-watch.ts): new emails wake
-  // the threads waiting on them, go to the threads they're about, or wait
-  // on a pile that comes as one thread at set times. Only the main Mac's
-  // runner looks, and never a copy of the real data dir's.
+  // The email watcher (mail-watch.ts): new emails wake the threads waiting
+  // on them, go to the threads they're about, or wait on a pile that comes
+  // as one thread at set times. Only the main Mac's runner looks, and never
+  // a copy of the real data dir's.
+  if (!box && !copyOfReal) {
+    try {
+      migrateMailWatchSetting(cfg.home);
+    } catch (e) {
+      log.warn('mailWatch migration failed', { error: String((e as Error)?.message ?? e) });
+    }
+  }
   const mailWatch = new MailWatch({
     home: cfg.home,
     clock: realClock,
@@ -1468,9 +1484,8 @@ async function main(): Promise<void> {
       start: (r) => runner.create({ text: r.text, title: r.title, cwd: r.cwd, ...(r.careful ? { permissionMode: 'auto' as const } : {}), startedBy: { kind: 'runner', label: 'Email', why: r.why } }).thread.id,
       open: openThread,
     },
-    on: () => experimentOn(cfg.home, MAIL_WATCH),
     looks: () => !sync.secondRunner(),
-    settings: () => peekRunnerJson(cfg.home).mailWatch,
+    settings: () => mailWatchSettings(cfg.home),
     generate: (p) => models.generate(p),
     isPrivate: (cwd) => models.isPrivateFolder(cwd),
   });
@@ -1495,6 +1510,10 @@ async function main(): Promise<void> {
     publish: () => runner.publish({ method: 'recipes.updated', params: {} }),
     experimentOn: (id) => experimentOn(cfg.home, id),
     setExperiment: (id, on) => settings.update({ experiments: { [id]: on } }),
+    featureStatus: (id) => (id === 'mailWatch' ? mailWatchStatus(cfg.home) : { configured: false, on: false }),
+    setFeature: (id, on, opts) => {
+      if (id === 'mailWatch') setMailWatchEnabled(cfg.home, on, opts);
+    },
     schedules: { list: () => scheduler.list(), update: (p) => scheduler.update(p), delete: (id) => scheduler.delete(id) },
     threads: (since) => runner.recipeRunsSince(since),
     start: (p) => runner.create({ text: p.text, title: p.title, cwd: p.cwd, worktree: false, startedBy: { kind: 'runner', label: 'Recipes', why: p.title } }).thread,
@@ -1621,6 +1640,9 @@ async function main(): Promise<void> {
   const webRuntimeUpdates = new WebRuntimeUpdates({ home: cfg.home, clock: realClock, platform: process.arch === 'arm64' ? 'macosarm64' : 'macosx64', installed: () => runtimeInstalled(path.join(cfg.home, 'web-runtime')), changed: publishUpdates });
   updaterReady = true;
 
+  // Its first statuses check Codex's copy, which reads its archives: wait
+  // for that read-ahead here rather than blocking the event loop (seconds).
+  await updates.prepared();
   runner.attachClis(updates);
   // The thread on a held Codex version: archiving or deleting it changes
   // what its Updates row says. (Here, as the runner is made after updates.)
@@ -1635,6 +1657,11 @@ async function main(): Promise<void> {
       }
     }
   });
+  const artifactWatches = new ArtifactWatches({
+    slug: (source) => sync.artifactWatchSlug(source),
+    subscribe: (slug, onUpdate, onError) => sync.subscribeArtifactData(slug, onUpdate, onError),
+    changed: (file) => runner.publish({ method: 'artifacts.dataChanged', params: { path: file } }),
+  });
   const methods = {
     ...restartMethods(restarter),
     ...scheduleMethods(scheduler),
@@ -1642,6 +1669,7 @@ async function main(): Promise<void> {
     ...taskMethods(taskStore),
     ...coordinatorMethods(coordinators),
     ...drainProjectMethods(projects),
+    ...drainTaskMethods(taskStore),
     ...librarianMethods(librarian),
     ...memoryVaultMethods({
       vault: memoryVault,
@@ -1743,6 +1771,19 @@ async function main(): Promise<void> {
     const source = crypto.createHash('sha256').update(p.path).digest('hex');
     const expected = typeof p.expected === 'string' && p.expected.length <= 4096 ? p.expected : undefined;
     return sync.artifactData(source, req, expected);
+  };
+  // While a page's Data view is open the app asks every minute, naming the
+  // view; its rows changing sends `artifacts.dataChanged` with the page's
+  // file, to the app and tb only (rpc.ts), never to an agent.
+  methods['artifacts.watchData'] = (p) => {
+    if (typeof p.path !== 'string' || !path.isAbsolute(p.path) || !/\.html?$/i.test(p.path) || p.path.length > 4096) {
+      throw new RpcError(ErrorCode.badParams, 'Choose a local HTML file.');
+    }
+    if (typeof p.view !== 'string' || p.view.length === 0 || p.view.length > 200) {
+      throw new RpcError(ErrorCode.badParams, 'Name the Data view.');
+    }
+    const source = crypto.createHash('sha256').update(p.path).digest('hex');
+    return artifactWatches.watch(p.path, source, p.view, p.on !== false);
   };
   methods['artifacts.manage'] = (p) => {
     if (typeof p.path !== 'string' || !path.isAbsolute(p.path) || !/\.html?$/i.test(p.path) || p.path.length > 4096) {
@@ -2019,6 +2060,7 @@ async function main(): Promise<void> {
   setInterval(() => void farReports.tick(), FAR_TICK_MS).unref();
   const cross = new CrossRunner({
     self: () => ({ id: syncRunnerId, name: cfg.sync.name ?? defaultRunnerName() }),
+    savedMode: (id) => (runner.has(id) ? runner.authoritySaved(id).mode : peers.find(id)?.permissionMode),
     backend: () => sync,
     runners: async () => (await scheduler.runners()).map((r) => ({ id: r.id, name: r.name, self: r.self, online: r.online })),
     createHere: async (p) => {
@@ -2443,6 +2485,16 @@ async function main(): Promise<void> {
     }
   };
   if (!copyOfReal && !box) step('start coordinators', () => coordinators.start());
+  // Each coordinator's Tasks board, into its project's tasks, once
+  // (coordinator-board-move.ts); a moved due date wakes the coordinator.
+  if (!copyOfReal && !box && taskStore.on()) step('move coordinator boards', () => {
+    const boards = coordinators.boardsToMove();
+    const soonest = moveBoards({ home: cfg.home, boards, store: taskStore, projectExists: (id) => Boolean(projects.find(id)), log });
+    for (const [projectId, at] of soonest) {
+      const b = boards.find((x) => x.projectId === projectId);
+      if (b?.state === 'active' && (!b.wakeAt || b.wakeAt > at)) coordinators.update(projectId, { wakeAt: at });
+    }
+  });
   step('resume after restart', () => handover.ready());
   step('tell stopped work', () => runner.tellStoppedWork());
   step('carry on stopped', () => runner.carryOnStopped());

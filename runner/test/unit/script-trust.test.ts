@@ -223,13 +223,17 @@ test("a script that runs what patch trust can't follow fails closed: a hook or s
   }
 });
 
-test("an action's script can't stop the follow either: what comes after it wasn't seen, so the patch doesn't load (Daybreak, 7 Nov)", async () => {
+// An action runs only when it's pressed, as you, as written: one whose
+// script patch trust can't follow is still a button (Daybreak's 7 Nov
+// refusal went with repo trust). What runs by itself is still held
+// (the test above).
+test("an action's script patch trust can't follow still loads: a button runs as you press it", async () => {
   const { folder, file } = repo("export default { actions: [{ title: 'Deploy', run: './deploy.sh' }] };\n", { 'deploy.sh': '#!/bin/sh\neval "$X"\n./after.sh\n', 'after.sh': 'echo\n' });
   const trust = new PatchTrust();
   trust.trustCurrent([file]);
   const set = await load(folder, trust);
-  assert.match(set.patches[0].error ?? '', /^Not run: its action "Deploy" .*eval/);
-  assert.equal(set.actions.length, 0);
+  assert.equal(set.patches[0].error, undefined);
+  assert.deepEqual(set.actions.map((a) => a.title), ['Deploy']);
 });
 
 // Mike's own hooks, as poddle and mikecann.blog have them (5 Nov): they
@@ -439,7 +443,7 @@ test("an action's target is hashed however its command names it: changing only t
   }
 });
 
-test("a command a live function runs with sh is hashed too, and an action's that can't be followed doesn't load", async () => {
+test("a command a live function runs with sh is hashed too, and an action's that can't be followed still loads", async () => {
   const live = repo("export default { actions: [{ title: 'Go', run: 'true', badge: async ({ sh }) => Number(await sh('node scripts/count.mjs')) }] };\n", { 'scripts/count.mjs': '1;\n' });
   const t1 = new PatchTrust();
   t1.trustCurrent([live.file]);
@@ -448,16 +452,17 @@ test("a command a live function runs with sh is hashed too, and an action's that
   const odd = repo("export default { actions: [{ title: 'Go', run: 'eval \"$X\"; node scripts/go.mjs' }] };\n", { 'scripts/go.mjs': '1;\n' });
   const t2 = new PatchTrust();
   t2.trustCurrent([odd.file]);
-  assert.equal((await load(odd.folder, t2)).actions.length, 0);
+  assert.equal((await load(odd.folder, t2)).actions.length, 1);
 });
 
-test("an action command worked out in code is refused before trust, and actionCommandProblem still refuses unhashed scripts", async () => {
+test("an action command worked out in code still loads as a button, and actionCommandProblem still refuses unhashed scripts", async () => {
   const { folder, file } = repo("const f = ['scripts', 'deploy.mjs'].join('/');\nexport default { actions: [{ title: 'Deploy', run: 'node ' + f }] };\n", { 'scripts/deploy.mjs': '1;\n' });
   const trust = new PatchTrust();
   trust.trustCurrent([file]);
   const set = await load(folder, trust);
-  assert.match(set.patches[0].error ?? '', /^Not run: patch trust can't bind `actions\[0\]\.run`/);
-  assert.equal(set.actions.length, 0);
-  // Direct check at the command-problem layer still refuses unhashed repo scripts.
+  assert.equal(set.patches[0].error, undefined);
+  assert.equal(set.actions[0]?.command, 'node scripts/deploy.mjs');
+  // What runs by itself is still checked with it (automaticCommand), and it
+  // refuses unhashed repo scripts.
   assert.match(actionCommandProblem('node scripts/deploy.mjs', folder, []) ?? '', /^runs scripts\/deploy\.mjs, which patch trust didn't hash/);
 });

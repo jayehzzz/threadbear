@@ -79,6 +79,7 @@ export type CallerGateDeps = {
   images?: { take(threadId: string, images: unknown): { path: string }[]; releaseHeld(images: unknown): void };
   schedules?: {
     find(idOrPrefix: string): { id: string; title: string; threadId?: string; permissionMode?: PermissionMode; check?: string; paused?: boolean };
+    isHere?(runnerId: string): boolean;
     list(threadId?: string): { threadId?: string; check?: string }[];
   };
 };
@@ -143,7 +144,7 @@ export class CallerGate {
   // mode filled in, what only a client with the token may say taken out).
   check(threadId: string, method: string, p: Params): Params {
     if (method === 'artifacts.manage') throw new RpcError(ErrorCode.notAllowed, 'Use Publish in the HTML preview in Threadbear.');
-    if (method === 'artifacts.data') throw new RpcError(ErrorCode.notAllowed, 'Open the page\'s Data view in Threadbear.');
+    if (method === 'artifacts.data' || method === 'artifacts.watchData') throw new RpcError(ErrorCode.notAllowed, 'Open the page\'s Data view in Threadbear.');
     // Pausing a coordinator and answering its helpers' questions are the
     // user's, from the project home. Starting one and handing it a charter
     // and to-dos is open to an ordinary thread on Full access (below it,
@@ -207,12 +208,17 @@ export class CallerGate {
     // this key belongs to, at any access, never what the call says: the
     // memory vault answers a thread's writes by them (memory-vault.ts
     // threadTaint). Only the runner says a schedule or itself started one.
-    if (method === 'schedules.create') p = { ...p, createdBy: threadId };
+    // With the mode it's allowed at now, which the scheduler and the runner
+    // check again just before they save it: requests on one connection run
+    // side by side, so one lowering this thread can land while a create
+    // waits (Daybreak finding 222).
+    const creatorMode = known?.mode ?? 'ask';
+    if (method === 'schedules.create') p = { ...p, createdBy: threadId, creatorMode };
     if (method === 'schedules.update') p = { ...p, by: threadId };
     if (method === 'threads.create') {
       const given = p.startedBy && typeof p.startedBy === 'object' ? (p.startedBy as Params) : {};
       const { scheduledBy: _s, editedBy: _e, ...said } = given;
-      p = { ...p, startedBy: { ...said, kind: given.kind === 'tool' ? 'tool' : 'thread', threadId, label: typeof given.label === 'string' && given.label ? given.label : 'Agent' } };
+      p = { ...p, creatorMode, startedBy: { ...said, kind: given.kind === 'tool' ? 'tool' : 'thread', threadId, label: typeof given.label === 'string' && given.label ? given.label : 'Agent' } };
     }
     // Words a thread sends are never the runner's note or the phone's, at
     // any access (Codex's review, 25 Nov): only the owner's tools say so.
@@ -254,6 +260,10 @@ export class CallerGate {
         // runner's default (which may be full).
         const mode = (p.permissionMode ?? caller.mode) as PermissionMode;
         if (above({ mode }, caller)) throw needs(`starting a thread with ${MODE_NAMES[mode] ?? mode}`, 'create_thread');
+        // Another runner can't check this thread again once the request is
+        // on its way, so a lowering meanwhile couldn't stop it: above Ask, it
+        // asks (Daybreak finding 222).
+        if (typeof p.runnerId === 'string' && raises(mode, 'ask')) throw needs(`starting a thread with ${MODE_NAMES[mode] ?? mode} on another runner`, 'create_thread');
         const given = p.startedBy && typeof p.startedBy === 'object' ? (p.startedBy as Params) : {};
         // `unconfine` is only ever the user's: an older runner across a
         // handover still reads it (the sandbox taken out 16 Nov 2026).
@@ -387,6 +397,10 @@ export class CallerGate {
     }
     const mode = (p.permissionMode ?? caller.mode) as PermissionMode;
     if (above({ mode }, caller)) throw needs(`scheduling new threads with ${MODE_NAMES[mode] ?? mode}`, 'schedule_message');
+    // Another runner can't check this thread again once it has the
+    // schedule: above Ask, it asks (Daybreak finding 222).
+    const there = str(p, 'runnerId');
+    if (there && !this.deps.schedules?.isHere?.(there) && raises(mode, 'ask')) throw needs(`scheduling new threads with ${MODE_NAMES[mode] ?? mode} on another runner`, 'schedule_message');
     return { ...p, permissionMode: mode, createdBy: threadId };
   }
 

@@ -9,7 +9,7 @@ Feature: The setup cards on first launch
   # A new install gets them by itself (tour.feature, "A new install gets the
   # setup cards"); Help brings them back. The whole run against a real dev
   # runner, sign-in and all, is desktop/scripts/hello-e2e.mjs.
-  @tour.hello @swift-pending
+  @tour.hello
   Scenario: The cards go one at a time, each with one thing to decide
     When I choose "Set Up Threadbear" from the menu bar
     Then the setup cards show "Hi, I'm Threadbear"
@@ -21,13 +21,13 @@ Feature: The setup cards on first launch
     When I go back in the setup cards
     Then the setup cards show "Your agents"
 
-  @tour.hello @swift-pending
+  @tour.hello
   Scenario: Esc puts the cards away for good
     When I choose "Set Up Threadbear" from the menu bar
     And I put the setup cards away
     Then no setup card shows
 
-  @tour.hello @swift-pending
+  @tour.hello
   Scenario: Done on the last card opens a new thread, ready to type in
     When I choose "Set Up Threadbear" from the menu bar
     And I skip to the last setup card

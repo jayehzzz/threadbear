@@ -44,6 +44,7 @@ import {
   readPublished as readPublishedArtifact,
   runArtifactData,
   runArtifactDataHttp,
+  watchArtifactTables,
 } from './artifacts';
 
 export const manageArtifact = mutation({
@@ -64,6 +65,17 @@ export const artifactData = mutation({
   handler: async (ctx, { key, slug, req }) => {
     await runnerAuth(ctx, key, 'artifactData');
     return runArtifactData(ctx, { slug, isOwner: true, req });
+  },
+});
+
+// The owner's runner follows this while a page's Data view is open in the
+// app (API 125), and tells the app to read the rows again when it changes.
+export const artifactDataWatch = query({
+  args: { key: v.string(), slug: v.string() },
+  returns: v.array(v.object({ id: v.string(), rows: v.number(), version: v.number(), specAt: v.number() })),
+  handler: async (ctx, { key, slug }) => {
+    await runnerAuth(ctx, key, 'artifactDataWatch');
+    return watchArtifactTables(ctx, slug);
   },
 });
 
@@ -314,6 +326,11 @@ async function slugState(ctx: QueryCtx | MutationCtx, caller: Caller, threadId: 
   return retired ? 'retired' : 'free';
 }
 
+// A share link's slug as a runner makes one (16 random bytes, base64url),
+// with room: what a runner key may put on a row (upsertThreads).
+const LINK_SLUG = /^[A-Za-z0-9_-]{1,64}$/;
+const MAX_TOMBSTONES_A_THREAD = 50;
+
 async function retireSlug(ctx: MutationCtx, threadId: string, runnerId: string, slug: string): Promise<void> {
   for await (const t of ctx.db.query('threadTombstones').withIndex('by_slug', (q) => q.eq('slug', slug))) if (t.threadId === threadId && t.runnerId === runnerId) return;
   await ctx.db.insert('threadTombstones', { threadId, runnerId, slug, at: Date.now() });
@@ -388,6 +405,9 @@ async function mustMayUseStorage(ctx: MutationCtx, caller: Caller, storageId: Id
   const uploader = await uploadedBy(ctx, storageId);
   if (!mayUseStorage(caller, uploader) || (await ownerFenced(ctx, caller, uploader))) throw forbidden("use a stored file its runner didn't upload");
   const row = await ctx.db.query('storageOwners').withIndex('by_storageId', (q) => q.eq('storageId', storageId)).first();
+  // A move's chunk goes when the move ends: named as a picture, it would
+  // go from under it (Gemini's review, R15).
+  if (row?.moveId) throw forbidden("use a move's chunk as a stored file");
   if (row && !row.attachedAt) await ctx.db.patch(row._id, { attachedAt: Date.now() });
 }
 
@@ -1171,7 +1191,13 @@ export const upsertThreads = mutation({
       if (!existing && !(await claimable(ctx, caller, t.threadId))) throw forbidden(`write thread ${t.threadId}`);
       let slug = t.share?.slug;
       if (slug) {
-        const state = await slugState(ctx, caller, t.threadId, slug);
+        const threadId = t.threadId;
+        let state = await slugState(ctx, caller, threadId, slug);
+        // A runner key's new link is kept to a link's shape, and to so many
+        // retired ones a thread: each change leaves a tombstone for good, and
+        // a key looping on 7 KB slugs grew the table until the thread's own
+        // purge couldn't read them (R15). Past that it keeps the link it has.
+        if (state === 'free' && !caller.owner && existing?.share?.slug !== slug && (!LINK_SLUG.test(slug) || (await ctx.db.query('threadTombstones').withIndex('by_threadId', (q) => q.eq('threadId', threadId)).take(MAX_TOMBSTONES_A_THREAD)).length >= MAX_TOMBSTONES_A_THREAD)) state = 'retired';
         // A write that stops sharing always goes in (on the link the row
         // has): only one that would show a link is refused.
         if (state === 'taken' && t.share?.access === 'link') throw forbidden('use that share link');

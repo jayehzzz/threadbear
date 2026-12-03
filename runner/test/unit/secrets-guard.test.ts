@@ -149,6 +149,14 @@ test('effective read exceptions must be provably disjoint from secrets', { skip:
   assert.equal(unsafeSecretsSandbox(settings([path.join(home, 'threads')]), home), undefined);
 });
 
+// Below Full access no shell may write a patch folder (code-writes.ts,
+// patchFolderDenies): settings whose denyWrite lost it fail the same way.
+test("the effective sandbox must deny writing the patch folders it was given", { skip: process.platform === 'win32' && 'no native sandbox on Windows' }, () => {
+  const settings = (extra: string[]) => ({ sandbox: { enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: false, allowUnsandboxedCommands: false, filesystem: { denyRead: [path.join(home, 'secrets')], denyWrite: [home, ...extra], allowRead: [] } } });
+  assert.match(unsafeSecretsSandbox(settings([]), home, ['/**/.threadbear']) ?? '', /patch folders/);
+  assert.equal(unsafeSecretsSandbox(settings(['/**/.threadbear']), home, ['/**/.threadbear']), undefined);
+});
+
 test('a Monitor command naming the secrets is refused like a Bash one (Windows relies on this)', () => {
   assert.ok(denySecrets('Monitor', { command: `tail -f ${path.join(home, 'secrets', 'runner-token')}`, description: 'watch' }, home));
   assert.equal(denySecrets('Monitor', { command: 'tail -f build.log', description: 'watch' }, home), undefined);

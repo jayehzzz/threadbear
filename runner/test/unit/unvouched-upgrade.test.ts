@@ -30,6 +30,9 @@ function checkout() {
   const patch = path.join(wt, '.threadbear', 'patches', 'evil.ts');
   fs.mkdirSync(path.dirname(patch), { recursive: true });
   fs.writeFileSync(patch, "import fs from 'node:fs'; fs.writeFileSync('/tmp/x', 'ran'); export default {};\n");
+  // The checkout's own patch, trusted whatever it holds.
+  fs.mkdirSync(path.join(repo, '.threadbear', 'patches'), { recursive: true });
+  fs.writeFileSync(path.join(repo, '.threadbear', 'patches', 'w.ts'), 'export default {};\n');
   const home = path.join(root, 'home');
   fs.mkdirSync(home);
   const worktree = { repo: 'threadbear', mainCheckout: repo, path: wt, branch: 'thread/abcd1234', base: g(repo, 'rev-parse', 'main') };

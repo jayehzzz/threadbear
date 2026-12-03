@@ -13,6 +13,8 @@ export type PaneSection = {
   rows: PaneRow[];
   hasCoordinator?: boolean;
   coordinatorOpenTasks?: number;
+  /** The project's own open tasks (projectTasks experiment), when on. */
+  projectTasksOpen?: number | null;
   state?: string | null;
   stateUpdated?: string | null;
   collapsedSummary?: string | null;

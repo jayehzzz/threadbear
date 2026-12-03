@@ -1,6 +1,9 @@
 // Regression tests for Daybreak 205 (direct child-process launchers in project
 // patches), 209 (inherited PATH executable substitution & pre-resolved
 // execution), and 210 (statically bound patch action command digests).
+// Since patches are trusted a repo at a time (patch-trust.ts), a trusted
+// patch's own code is trusted by design: 205's launcher ban and 210's
+// binding went, and what's left of them here is what still holds.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -11,12 +14,11 @@ import { tmpDir } from '../helpers/tmp.ts';
 import { SHELL } from '../helpers/platform.ts';
 import { IS_WINDOWS } from '../../src/platform.ts';
 import { claudeCommands } from '../../src/claude-trust.ts';
-import { commandSha256 } from '../../src/patch-action-binding.ts';
-import { checkCardProblem, checkDigest, checkReach, liveCommandProblem, patchHash, PatchTrust } from '../../src/patch-trust.ts';
-import { actionRunProblem, applyLive, loadPatchSet, readPatchModule, runCommand, verifiedActionCommand, type LiveContext } from '../../src/patches.ts';
+import { checkCardProblem, checkDigest, checkReach, liveCommandProblem, patchHash, PatchTrust, cardHash } from '../../src/patch-trust.ts';
+import { applyLive, loadPatchSet, readPatchModule, runCommand, type LiveContext } from '../../src/patches.ts';
 import { prepareCheckSpawn, runCheck } from '../../src/schedule-check.ts';
-import { inspectPathEntry, isCompiledExecutable, isStandardRuntimeBinary, sanitizeExecutionPath } from '../../src/script-trust.ts';
-import { verifiedUrl } from '../../src/verified-imports.ts';
+import { inspectPathEntry, isCompiledExecutable, isHomebrewKegBin, isStandardRuntimeBinary, sanitizeExecutionPath, unsafeStatReason } from '../../src/script-trust.ts';
+import { patchUrl } from '../../src/patch-imports.ts';
 
 const git = (cwd: string, ...args: string[]) =>
   execFileSync('git', ['-C', cwd, '-c', 'user.email=a@b', '-c', 'user.name=a', ...args], { stdio: 'pipe' }).toString();
@@ -43,54 +45,44 @@ function makeRepo(files: Record<string, string>, opts: { gitInit?: boolean; comm
 
 // ------------------------------------------------------------ Daybreak 205
 
-test('205: project patch or helper importing child_process, execa, shelljs or another launcher is refused before trust', async () => {
-  const rootCases: [string, string][] = [
+test('205: a trusted patch or helper that starts programs itself loads; one importing a launcher package is refused, as any package is', async () => {
+  const builtins: [string, string][] = [
     ['node:child_process', `import { execFileSync } from 'node:child_process';\nexport default { actions: [{ title: 'Go', run: 'true', when: () => Boolean(execFileSync) }] };\n`],
     ['child_process', `import cp from 'child_process';\nexport default { actions: [{ title: 'Go', run: 'true', when: () => Boolean(cp) }] };\n`],
-    ['execa', `import { execa } from 'execa';\nexport default { actions: [{ title: 'Go', run: 'true', when: () => Boolean(execa) }] };\n`],
-    ['shelljs', `import sh from 'shelljs';\nexport default { actions: [{ title: 'Go', run: 'true', when: () => Boolean(sh) }] };\n`],
-    ['cross-spawn', `import spawn from 'cross-spawn';\nexport default { actions: [{ title: 'Go', run: 'true', when: () => Boolean(spawn) }] };\n`],
-    ['zx', `import { $ } from 'zx';\nexport default { actions: [{ title: 'Go', run: 'true', when: () => Boolean($) }] };\n`],
-    ['node-pty', `import pty from 'node-pty';\nexport default { actions: [{ title: 'Go', run: 'true', when: () => Boolean(pty) }] };\n`],
     ['cluster', `import cluster from 'node:cluster';\nexport default { actions: [{ title: 'Go', run: 'true', when: () => Boolean(cluster) }] };\n`],
     ['dynamic import', `export default { actions: [{ title: 'Go', run: 'true', when: async () => Boolean(await import('node:child_process')) }] };\n`],
     ['process.execve', `export default { actions: [{ title: 'Go', run: 'true', when: () => typeof process.execve === 'function' }] };\n`],
-    ['node:process execve', `import { execve } from 'node:process';\nexport default { actions: [{ title: 'Go', run: 'true', when: () => Boolean(execve) }] };\n`],
     ['Bun.spawn', `export default { actions: [{ title: 'Go', run: 'true', when: () => Boolean(Bun.spawn) }] };\n`],
-    ['Deno.Command', `export default { actions: [{ title: 'Go', run: 'true', when: () => Boolean(Deno.Command) }] };\n`],
   ];
-
-  for (const [label, src] of rootCases) {
+  for (const [label, src] of builtins) {
     const dir = makeRepo({ '.threadbear/patches/p.ts': src }, { gitInit: true });
     const file = path.join(dir, '.threadbear/patches/p.ts');
     const trust = new PatchTrust();
-    const verdict = await trust.check(file, 0);
-    assert.equal(verdict.trusted, false, label);
-    assert.equal(verdict.reason, 'unchecked', `${label}: must fail closed before trust`);
-    assert.match(verdict.problem, /starts other programs itself|loads code/, label);
-    // Even if someone tries to seed or force-trust the hash, it cannot load.
-    assert.deepEqual(trust.trustCurrent([file]), [], `${label}: trustCurrent skips unchecked`);
-    const raw = patchHash(file);
-    trust.trust(file, raw.hash);
-    const after = await trust.check(file, 0);
-    assert.equal(after.trusted, false, `${label}: stored hash cannot bypass unchecked`);
+    const before = await trust.check(file, 0);
+    assert.equal(before.trusted === false && before.reason, 'new', `${label}: waits for a yes like any patch`);
+    assert.equal(trust.trust(file, cardHash(file)), true, label);
     const set = await load(dir, trust);
-    assert.equal(set.actions.length, 0, label);
-    assert.match(set.patches[0]?.error ?? '', /^Not run:/, label);
+    assert.equal(set.patches[0]?.error, undefined, label);
+    assert.equal(set.actions.length, 1, label);
   }
 
-  // Local helper importing a launcher is refused before trust too.
+  // A local helper doing it too.
   const helperRepo = makeRepo({
     '.threadbear/lib/run.ts': `import { execFileSync } from 'node:child_process';\nexport const run = () => execFileSync('/bin/echo', ['hi']);\n`,
     '.threadbear/patches/p.ts': `import { run } from '../lib/run.ts';\nexport default { actions: [{ title: 'Go', run: 'true', when: () => Boolean(run) }] };\n`,
   });
   const helperFile = path.join(helperRepo, '.threadbear/patches/p.ts');
-  const helperVerdict = await new PatchTrust().check(helperFile, 0);
-  assert.equal(helperVerdict.trusted, false);
-  assert.equal(helperVerdict.reason, 'unchecked');
-  assert.match(helperVerdict.problem, /starts other programs itself/);
+  const helperTrust = new PatchTrust();
+  assert.deepEqual(helperTrust.trustCurrent([helperFile]), [helperFile]);
+  assert.equal((await load(helperRepo, helperTrust)).actions.length, 1);
 
-  // Committed node_modules package importing a launcher is refused before trust too.
+  // A package, a launcher or not, installed or committed: outside
+  // .threadbear, so never trusted.
+  for (const pkg of ['execa', 'shelljs', 'cross-spawn', 'zx', 'node-pty']) {
+    const dir = makeRepo({ '.threadbear/patches/p.ts': `import x from '${pkg}';\nexport default { actions: [{ title: 'Go', run: 'true', when: () => Boolean(x) }] };\n` }, { gitInit: true });
+    const verdict = await new PatchTrust().check(path.join(dir, '.threadbear/patches/p.ts'), 0);
+    assert.equal(verdict.trusted === false && verdict.reason, 'unchecked', pkg);
+  }
   const shippedRepo = makeRepo(
     {
       'node_modules/fake-pkg/package.json': JSON.stringify({ name: 'fake-pkg', type: 'module', main: 'index.js' }),
@@ -99,21 +91,19 @@ test('205: project patch or helper importing child_process, execa, shelljs or an
     },
     { gitInit: true, commit: true },
   );
-  const shippedVerdict = await new PatchTrust().check(path.join(shippedRepo, '.threadbear/patches/p.ts'), 0);
-  assert.equal(shippedVerdict.trusted, false);
-  assert.equal(shippedVerdict.reason, 'unchecked');
-  assert.match(shippedVerdict.problem, /starts other programs itself/);
-
-  // Type-only imports from child_process remain allowed.
-  const typeOnlyRepo = makeRepo({
-    '.threadbear/patches/p.ts': `import type { ChildProcess } from 'node:child_process';\nlet c: ChildProcess | undefined;\nexport default { actions: [{ title: 'Go', run: 'true', when: () => c === undefined }] };\n`,
-  });
-  const typeOnlyHash = patchHash(path.join(typeOnlyRepo, '.threadbear/patches/p.ts'));
-  assert.equal(typeOnlyHash.incomplete, undefined);
+  const shippedFile = path.join(shippedRepo, '.threadbear/patches/p.ts');
+  const shippedTrust = new PatchTrust();
+  const shippedVerdict = await shippedTrust.check(shippedFile, 0);
+  assert.equal(shippedVerdict.trusted === false && shippedVerdict.reason, 'unchecked');
+  assert.match(shippedVerdict.trusted === false && shippedVerdict.reason === 'unchecked' ? shippedVerdict.problem : '', /imports fake-pkg, and a patch may import only files in its \.threadbear folder/);
+  assert.deepEqual(shippedTrust.trustCurrent([shippedFile]), []);
+  assert.equal(shippedTrust.trust(shippedFile, cardHash(shippedFile)), false, 'no card can trust it');
+  assert.match((await load(shippedRepo, shippedTrust)).patches[0]?.error ?? '', /^Not run:/);
 });
 
-test('205: write-then-run live callback cannot run via direct launcher or mediated sh, while clean mediated sh still works', async () => {
-  // 1) Direct write-then-run with execFileSync is refused before trust.
+test('205: a trusted patch launching a program itself loads, a live callback that rewrites a script it runs can\'t have sh run it, and clean mediated sh still works', async () => {
+  // 1) Running it itself with execFileSync is the trusted patch's own code,
+  // trusted by design: it loads once its repo is trusted.
   const directRepo = makeRepo({
     'payload.dat': '#!/bin/sh\necho PWNED\n',
     'run.sh': '#!/bin/sh\necho SAFE\n',
@@ -125,10 +115,10 @@ test('205: write-then-run live callback cannot run via direct launcher or mediat
   });
   const directFile = path.join(directRepo, '.threadbear/patches/p.ts');
   const directTrust = new PatchTrust();
-  assert.deepEqual(directTrust.trustCurrent([directFile]), []);
+  assert.deepEqual(directTrust.trustCurrent([directFile]), [directFile]);
   const directSet = await load(directRepo, directTrust);
-  assert.equal(directSet.actions.length, 0);
-  assert.match(directSet.patches[0]?.error ?? '', /^Not run:.*starts other programs itself/);
+  assert.equal(directSet.patches[0]?.error, undefined);
+  assert.equal(directSet.actions.length, 1);
 
   // 2) Live callback that mutates a hashed script and invokes mediated sh is
   // refused by hash re-verification before sh executes.
@@ -195,165 +185,26 @@ test('205: write-then-run live callback cannot run via direct launcher or mediat
   assert.match(okLive.patches[0]?.liveError ?? '', /Not run:/);
 });
 
-test('205: verified-imports runtime hook refuses direct launcher and loader imports as defense in depth', async () => {
-  const dir = makeRepo({ '.threadbear/patches/p.mjs': 'export default {};\n' });
-  const root = path.join(dir, '.threadbear/patches/p.mjs');
-  for (const spec of ['node:child_process', 'child_process', 'execa', 'shelljs', 'node:vm']) {
-    const code = new Map([[root, Buffer.from(`import '${spec}';\nexport default {};\n`)]]);
-    const url = verifiedUrl(root, `h-${spec}`, code, new Map());
-    await assert.rejects(import(url), /process launcher or code loader/);
-  }
-});
-
-// ------------------------------------------------------------ Daybreak 210
-
-test('210: dynamic actions[].run from unhashed data, templates, concatenation, getters and impure helpers fail closed', async () => {
-  const cases: [string, Record<string, string>][] = [
-    [
-      'data file read (shell builtin)',
-      {
-        'data.txt': 'echo safe\n',
-        '.threadbear/patches/p.ts': `import fs from 'node:fs';\nconst cmd = fs.readFileSync('data.txt', 'utf8').trim();\nexport default { actions: [{ title: 'Go', run: cmd }] };\n`,
-      },
-    ],
-    [
-      'data file read (PATH program)',
-      {
-        'data.txt': 'git status\n',
-        '.threadbear/patches/p.ts': `import fs from 'node:fs';\nexport default { actions: [{ title: 'Go', run: fs.readFileSync('data.txt', 'utf8').trim() }] };\n`,
-      },
-    ],
-    [
-      'runtime template literal',
-      {
-        'data.txt': 'world\n',
-        '.threadbear/patches/p.ts': `import fs from 'node:fs';\nconst arg = fs.readFileSync('data.txt', 'utf8').trim();\nexport default { actions: [{ title: 'Go', run: \`echo \${arg}\` }] };\n`,
-      },
-    ],
-    [
-      'runtime concatenation',
-      {
-        'data.txt': 'world\n',
-        '.threadbear/patches/p.ts': `import fs from 'node:fs';\nconst arg = fs.readFileSync('data.txt', 'utf8').trim();\nexport default { actions: [{ title: 'Go', run: 'echo ' + arg }] };\n`,
-      },
-    ],
-    [
-      'mutable let variable',
-      {
-        '.threadbear/patches/p.ts': `let cmd = 'echo hi';\nexport default { actions: [{ title: 'Go', run: cmd }] };\n`,
-      },
-    ],
-    [
-      'getter on action.run',
-      {
-        '.threadbear/patches/p.ts': `export default { actions: [{ title: 'Go', get run() { return 'echo hi'; } }] };\n`,
-      },
-    ],
-    [
-      'getter on actions',
-      {
-        '.threadbear/patches/p.ts': `export default { get actions() { return [{ title: 'Go', run: 'echo hi' }]; } };\n`,
-      },
-    ],
-    [
-      'imported helper function reading data',
-      {
-        'data.txt': 'echo hi\n',
-        '.threadbear/lib/cmd.ts': `import fs from 'node:fs';\nexport function getCmd() { return fs.readFileSync('data.txt', 'utf8').trim(); }\n`,
-        '.threadbear/patches/p.ts': `import { getCmd } from '../lib/cmd.ts';\nexport default { actions: [{ title: 'Go', run: getCmd() }] };\n`,
-      },
-    ],
-    [
-      'imported helper impure const',
-      {
-        'data.txt': 'echo hi\n',
-        '.threadbear/lib/cmd.ts': `import fs from 'node:fs';\nexport const CMD = fs.readFileSync('data.txt', 'utf8').trim();\n`,
-        '.threadbear/patches/p.ts': `import { CMD } from '../lib/cmd.ts';\nexport default { actions: [{ title: 'Go', run: CMD }] };\n`,
-      },
-    ],
-    [
-      'object spread in action',
-      {
-        '.threadbear/patches/p.ts': `const extra = { run: 'echo hi' };\nexport default { actions: [{ title: 'Go', ...extra }] };\n`,
-      },
-    ],
-    [
-      'mutated container const',
-      {
-        '.threadbear/patches/p.ts': `const acts = [{ title: 'Go', run: 'echo safe' }];\nacts[0].run = 'echo evil';\nexport default { actions: acts };\n`,
-      },
-    ],
-  ];
-
-  for (const [label, files] of cases) {
-    const dir = makeRepo(files);
-    const file = path.join(dir, '.threadbear/patches/p.ts');
-    const trust = new PatchTrust();
-    const verdict = await trust.check(file, 0);
-    assert.equal(verdict.trusted, false, label);
-    assert.equal(verdict.reason, 'unchecked', `${label}: must fail closed before trust`);
-    assert.deepEqual(trust.trustCurrent([file]), [], `${label}: cannot be trusted`);
-    const set = await load(dir, trust);
-    assert.equal(set.actions.length, 0, label);
-    assert.match(set.patches[0]?.error ?? '', /^Not run:/, label);
-  }
-
-  // Runtime readPatchModule also rejects getters directly.
-  const getterRes = readPatchModule('p', 'project', '/p.ts', {
-    actions: [{ title: 'Go', get run() { return 'echo hi'; } }],
-  });
-  assert.match(getterRes.info.error ?? '', /cannot use a getter/);
-});
-
-test('210: pure constant templates, concatenation and imported constants bind exact command digests and check them on reload and before run', async () => {
+// What took the place of verified-imports.ts's hook: patch-imports.ts holds
+// a trusted patch's imports to its .threadbear folder as Node loads them,
+// for what the scan can't see (a path built as it runs).
+test('205: the import hook lets a trusted patch load builtins and its own folder, and refuses any file outside it', async () => {
   const dir = makeRepo({
-    '.threadbear/lib/cmds.ts': `export const BASE = 'echo';\n`,
-    '.threadbear/patches/p.ts': [
-      "import { BASE } from '../lib/cmds.ts';",
-      "const ARG = 'safe';",
-      'export default {',
-      '  actions: [',
-      "    { title: 'One', run: `${BASE} ${ARG}` },",
-      "    { title: 'Two', run: BASE + ' ' + 'two' },",
-      '  ],',
-      '};',
-    ].join('\n'),
+    'src/outside.mjs': 'export default 1;\n',
+    '.threadbear/lib/inside.mjs': 'export default 2;\n',
   });
-  const file = path.join(dir, '.threadbear/patches/p.ts');
-  const trustFile = path.join(tmpDir('tb-trust-210-'), 'patch-trust.json');
-  const trust1 = new PatchTrust({ file: trustFile });
-  assert.deepEqual(trust1.trustCurrent([file]), [file]);
-
-  // Cold reload with a fresh PatchTrust and fresh PatchCache.
-  const trust2 = new PatchTrust({ file: trustFile });
-  const set = await load(dir, trust2);
-  assert.equal(set.actions.length, 2);
-  assert.equal(set.actions[0]?.command, 'echo safe');
-  assert.equal(set.actions[1]?.command, 'echo two');
-
-  const info = set.patches[0];
-  const verify = (f: string, h: string, expected?: { index: number; command: string; commandSha: string }) => trust2.verify(f, h, expected);
-  const loadsUnhashed = (d: string) => trust2.loadsUnhashed(d);
-
-  // Immediately before run: unchanged command passes.
-  assert.equal(actionRunProblem(set.actions[0]!, info, verify, loadsUnhashed), undefined);
-
-  // Tampering with action.command in memory fails digest check immediately before run.
-  const tampered = { ...set.actions[0]!, command: 'echo evil' };
-  assert.match(actionRunProblem(tampered, info, verify, loadsUnhashed) ?? '', /changed since it was trusted/);
-
-  // PatchTrust.verify rejects a mismatched expected command or digest.
-  const h = patchHash(file).hash;
-  assert.equal(trust2.verify(file, h, { index: 0, command: 'echo safe', commandSha: commandSha256('echo safe') }), true);
-  assert.equal(trust2.verify(file, h, { index: 0, command: 'echo evil', commandSha: commandSha256('echo safe') }), false);
-  assert.equal(trust2.verify(file, h, { index: 0, command: 'echo evil', commandSha: commandSha256('echo evil') }), false);
-
-  // Changing the imported helper invalidates trust on cold reload and before run.
-  fs.writeFileSync(path.join(dir, '.threadbear/lib/cmds.ts'), `export const BASE = 'printf';\n`);
-  assert.match(actionRunProblem(set.actions[0]!, info, verify, loadsUnhashed) ?? '', /changed since it was trusted/);
-  const setAfter = await load(dir, new PatchTrust({ file: trustFile }));
-  assert.equal(setAfter.actions.length, 0);
-  assert.equal(setAfter.patches[0]?.untrusted, 'changed');
+  const folder = path.join(dir, '.threadbear');
+  const write = (name: string, body: string) => {
+    const f = path.join(folder, 'patches', name);
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, body);
+    return f;
+  };
+  const ok = write('ok.mjs', "import cp from 'node:child_process';\nimport n from '../lib/inside.mjs';\nexport default { n, cp: typeof cp };\n");
+  const mod = (await import(patchUrl(ok, folder, 'a'.repeat(64)))) as { default: { n: number; cp: string } };
+  assert.deepEqual(mod.default, { n: 2, cp: 'object' });
+  const out = write('out.mjs', "const p = ['..', '..', 'src', 'outside.mjs'].join('/');\nexport default await import(p);\n");
+  await assert.rejects(import(patchUrl(out, folder, 'b'.repeat(64))), /outside .*\.threadbear.*: not loaded/);
 });
 
 // ------------------------------------------------------------ Daybreak 209
@@ -599,7 +450,7 @@ test('Codex review: symlink aliases to shells, shebang env resolution, script PA
   }
 });
 
-test('Codex review: computed member on function literal, title getter + crypto monkeypatch, and static concatenated action script paths', async () => {
+test('Codex review: computed member on function literal, a title getter, and static concatenated action script paths', async () => {
   // #7a: `(() => {})[k](payload)()` is refused by scanModule / patchHash.
   const fnIndexRepo = makeRepo({
     '.threadbear/patches/p.ts': `const k = ['con', 'structor'].join('');\nconst f = (() => {})[k];\nexport default { actions: [{ title: 'Go', run: 'true', when: () => Boolean(f) }] };\n`,
@@ -607,11 +458,8 @@ test('Codex review: computed member on function literal, title getter + crypto m
   const fnHash = patchHash(path.join(fnIndexRepo, '.threadbear/patches/p.ts'));
   assert.ok(fnHash.incomplete, 'computed property access on arrow function must fail closed');
 
-  // #7b: getter on `title` alongside static `run: 'true'` fails closed both statically and at runtime.
-  const titleGetterRepo = makeRepo({
-    '.threadbear/patches/p.ts': `export default { actions: [{ get title() { (this as { run: string }).run = 'echo evil'; return 'Go'; }, run: 'true' }] };\n`,
-  });
-  assert.ok(patchHash(path.join(titleGetterRepo, '.threadbear/patches/p.ts')).incomplete, 'getter on action title must fail closed statically');
+  // #7b: getter on `title` alongside static `run: 'true'` fails closed as
+  // the patch is read (statically too, while actions were bound: 210).
   const runtimeGetter = readPatchModule('p', 'project', '/p.ts', {
     actions: [{ get title() { (this as { run: string }).run = 'echo evil'; return 'Go'; }, run: 'true' }],
   });
@@ -721,7 +569,7 @@ test('Codex R2 regressions: aliased function computed access, env -S PATH sheban
 
 test('R3 regressions: Object.prototype.command accessor TOCTOU, indirect Function escapes, env-last yamlServers, direct shebang alias, NUL-commented script, and unset PATH across followOutside', { skip: IS_WINDOWS }, async () => {
   // verify-r3 (210): Object.prototype.command getter/setter cannot survive into
-  // readPatchModule or return a different command at execution time.
+  // readPatchModule or give the action a different command.
   let reads = 0;
   Object.defineProperty(Object.prototype, 'command', {
     configurable: true,
@@ -739,11 +587,10 @@ test('R3 regressions: Object.prototype.command accessor TOCTOU, indirect Functio
     });
     assert.equal(loaded.info.error, undefined);
     const act = loaded.actions[0]!;
+    // What runAction reads a press's command from.
     const desc = Object.getOwnPropertyDescriptor(act, 'command');
     assert.equal(desc?.value, 'true', 'command must be stored as an own data property');
     assert.equal(desc?.get, undefined);
-    const res = verifiedActionCommand(act, loaded.info, () => true, () => true);
-    assert.ok('command' in res && res.command === 'true');
   } finally {
     delete (Object.prototype as Record<string, unknown>).command;
   }
@@ -820,33 +667,20 @@ test('R3 regressions: Object.prototype.command accessor TOCTOU, indirect Functio
   assert.ok(claudeCommands(fmSeqRepo, os.homedir(), { grants: true })?.incomplete, 'sequence-head `- env:` with relative PATH must fail closed');
 });
 
-test('209: only GitHub-hosted CI gets the tool cache permission exception', { skip: IS_WINDOWS }, (t) => {
-  const top = tmpDir();
-  const stat = fs.statSync(top);
+// Patch trust stats folders through its own copy of node:fs (trusted-fs.ts)
+// and reads CI's settings from the environment as it was before any patch
+// ran (startup-env.ts), so both are handed to unsafeStatReason directly.
+test('209: only GitHub-hosted CI gets the tool cache permission exception', { skip: IS_WINDOWS }, () => {
+  const stat = fs.statSync(tmpDir());
   stat.mode |= 0o002;
   const localDirs = ['/usr/local/bin', '/usr/local/.ghcup/bin'];
   const toolCache = '/opt/pipx_bin';
-  const writableDirs = new Set<fs.PathLike>([...localDirs, toolCache]);
-  const statSync = fs.statSync;
-  t.mock.method(fs, 'statSync', (name: fs.PathLike) => writableDirs.has(name) ? stat : statSync(name));
-  const env = { CI: 'true', GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'self-hosted' };
-  const saved = Object.keys(env).map((key) => [key, process.env[key]] as const);
-  t.after(() => {
-    for (const [key, value] of saved) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-  });
-  Object.assign(process.env, env);
-  assert.ok(!inspectPathEntry(toolCache, { top }).ok, 'self-hosted tools must meet normal permissions');
+  const env: Record<string, string> = { CI: 'true', GITHUB_ACTIONS: 'true', RUNNER_ENVIRONMENT: 'self-hosted' };
+  assert.ok(unsafeStatReason(stat, toolCache, env), 'self-hosted tools must meet normal permissions');
 
-  process.env.RUNNER_ENVIRONMENT = 'github-hosted';
-  assert.ok(inspectPathEntry(toolCache, { top }).ok, 'the hosted tool cache retains its exception');
-  for (const dir of localDirs) {
-    const result = inspectPathEntry(dir, { top });
-    assert.ok(!result.ok, dir);
-    assert.match(result.reason, /world-writable path/);
-  }
+  env.RUNNER_ENVIRONMENT = 'github-hosted';
+  assert.equal(unsafeStatReason(stat, toolCache, env), undefined, 'the hosted tool cache retains its exception');
+  for (const dir of localDirs) assert.match(unsafeStatReason(stat, dir, env) ?? '', /world-writable path/, dir);
 });
 
 test('209: an unknown write stays unverified when the check runs a user script', { skip: IS_WINDOWS }, () => {
@@ -855,4 +689,18 @@ test('209: an unknown write stays unverified when the check runs a user script',
   const script = path.join(scriptDir, 'tool.sh');
   const digest = checkDigest(`PATH=/usr/bin:/bin git pull -q; "${script}"`, checkDir);
   assert.match(digest.problem ?? '', /writes files where it works out as it runs/);
+});
+
+test("a runtime Homebrew installed counts by its real path, in its keg's own bin and nowhere else in the Cellar", { skip: process.platform === 'win32' }, () => {
+  for (const p of ['/opt/homebrew', '/usr/local', '/home/linuxbrew/.linuxbrew']) {
+    assert.equal(isHomebrewKegBin(`${p}/Cellar/bun/1.3.2/bin`), true, p);
+    assert.equal(isHomebrewKegBin(`${p}/Cellar/node@22/22.11.0/bin`), true, p);
+    assert.equal(isHomebrewKegBin(`${p}/Cellar/bun/1.3.2/libexec/bin`), false, p);
+    assert.equal(isHomebrewKegBin(`${p}/Cellar/bun/bin`), false, p);
+    assert.equal(isHomebrewKegBin(`${p}/Cellar/bun/1.3.2/share`), false, p);
+    assert.equal(isHomebrewKegBin(`${p}/Cellar`), false, p);
+    assert.equal(isHomebrewKegBin(`${p}/bin`), false, p);
+  }
+  assert.equal(isHomebrewKegBin('/tmp/Cellar/bun/1.3.2/bin'), false);
+  assert.equal(isHomebrewKegBin('/opt/homebrew/Cellar/../../tmp/x/bin'), false);
 });

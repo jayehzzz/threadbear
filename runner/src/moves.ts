@@ -335,6 +335,9 @@ export type MovePreview = {
 
 // What ThreadSummary.moving says on S while it goes.
 export type ThreadMoving = { moveId: string; to: string; toName: string; state: MoveState; note?: string };
+// A move that failed or was cancelled shows its note a while (FAILED_SHOWN_MS)
+// but no longer holds the thread: S unfreezes it at once (docs/protocol/moves.md).
+export const movingFreezes = (m: ThreadMoving | undefined): boolean => Boolean(m && m.state !== 'failed' && m.state !== 'cancelled');
 
 export type MovesBackend = {
   // Every update of the moves this runner is in (moves:moves).
@@ -520,8 +523,9 @@ export class Moves {
       this.d.log.warn('a move step failed', { moveId: row.moveId, state: row.state, error: note });
       if (!ENDED.includes(row.state)) {
         this.ended.add(row.moveId);
-        await this.backend()
-          .call('moveFailed', { moveId: row.moveId, note })
+        // backend() throws once sync has stopped (a handover): caught too.
+        await Promise.resolve()
+          .then(() => this.backend().call('moveFailed', { moveId: row.moveId, note }))
           .catch((err) => this.d.log.warn("couldn't fail a move", { moveId: row.moveId, error: String(err) }));
       }
       this.done.add(key);

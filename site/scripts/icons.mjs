@@ -26,7 +26,7 @@ const ICONS = {
   // The docs pages' own icons (site/docs-icons.json).
   "chats-circle": "ChatsCircle", "paper-plane-tilt": "PaperPlaneTilt", "archive": "Archive", "push-pin": "PushPin",
   "stack": "Stack", "clock": "Clock", "users-three": "UsersThree", "keyboard": "Keyboard", "flask": "Flask",
-  "plugs-connected": "PlugsConnected", "warning-circle": "WarningCircle", "hard-drives": "HardDrives",
+  "plugs-connected": "PlugsConnected", "envelope": "Envelope", "warning-circle": "WarningCircle", "hard-drives": "HardDrives",
   "lifebuoy": "Lifebuoy", "compass": "Compass", "book-open": "BookOpen",
   // The docs search box (src/docs-search.js).
   "magnifying-glass": "MagnifyingGlass",

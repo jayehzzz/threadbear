@@ -88,7 +88,7 @@ function sourceFiles(dir: string, ext: string[]): string[] {
 }
 
 test('strings shown or sent in a fork only name Mike where he is meant', () => {
-  const files = [...sourceFiles(path.join(REPO, 'runner/src'), ['.ts']), ...sourceFiles(path.join(REPO, 'app/Sources'), ['.swift'])].filter((f) => !/\/Automation[^/]*\.swift$/.test(f.replace(/\\/g, '/')));
+  const files = sourceFiles(path.join(REPO, 'runner/src'), ['.ts']);
   const found: string[] = [];
   for (const file of files) {
     // By line, whatever a Windows checkout ends them with: a stray \r stops
@@ -119,7 +119,6 @@ const MIKES_OWN = /\b(bruce|tinker-desk|Tinker Desk|the Pixel)\b|HEAD:cloud\/|[\
 test("text that runs in a fork names none of Mike's machines or addresses", () => {
   const files = [
     ...sourceFiles(path.join(REPO, 'runner/src'), ['.ts', '.md']),
-    ...sourceFiles(path.join(REPO, 'app/Sources'), ['.swift']),
     ...['gpui', 'core', 'client', 'dock', 'web'].flatMap((d) => sourceFiles(path.join(REPO, 'desktop', d, 'src'), ['.rs'])),
     // The native Android app (added 10 Nov) ships to other people's phones
     // too, so the 11 Nov fork-leak review added it here.
@@ -127,7 +126,7 @@ test("text that runs in a fork names none of Mike's machines or addresses", () =
     ...['ios/Threadbear', 'ios/ThreadbearKit/Sources', 'ios/NotificationService'].flatMap((d) => sourceFiles(path.join(REPO, d), ['.swift'])),
     ...sourceFiles(path.join(REPO, 'web/src'), ['.ts', '.tsx']),
     ...sourceFiles(path.join(REPO, 'convex'), ['.ts']).filter((f) => !f.includes('/_generated/')),
-  ].filter((f) => !/\/Automation[^/]*\.swift$/.test(f) && !/\.test\.tsx?$/.test(f));
+  ].filter((f) => !/\.test\.tsx?$/.test(f));
   const found: string[] = [];
   for (const file of files) {
     const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);

@@ -341,7 +341,11 @@ too).
    session from before this, and every Codex thread), the runner reverses
    the `edit.diff` events after the message itself, newest first
    (`how: "diffs"`); a file that has changed since in a way the diff
-   doesn't fit is left alone and listed in `failed` with the reason.
+   doesn't fit is left alone and listed in `failed` with the reason, as is
+   one reached through a link (any in the thread's folder; outside it, one
+   a person or agent made), a hard link, a named pipe, one over 16 MB, and
+   anything in Threadbear's own folder. Diffs that came with a moved thread
+   (`moved: true`, or before its "Moved from" note) are never undone.
    Changes made by shell commands are never undone.
 5. **Records it.** A `thread.rewound` event (`fromSeq` = `seq`, `toSeq`
    its own seq - 1, `files`), then the edited text starts a new turn as a
@@ -371,6 +375,36 @@ idea why it exists. `ThreadSummary.startedBy` says who did; his own threads
 
 A `kind` the runner doesn't know (from a newer caller) starts the thread with
 no `startedBy` rather than refusing it.
+
+A thread another thread or a schedule started holds its first message to a
+ceiling (`runner/src/runner/ceiling.ts`), kept on its record
+(`scheduleStartCeiling`, named for when only a schedule's had one) so a
+queue, a restart or a handover keeps it: a thread's, what that thread had as
+it asked (`threads.create`'s `creatorMode`), or the new thread's own mode if
+Mike allowed more on a card; with no `creatorMode` (another Mac's thread),
+the new thread's own mode; a schedule's, the mode it starts the thread at.
+A create the main Mac relays to another runner for one of its threads
+starts with a line naming that thread (`[Sent by the agent in the thread …`,
+`[Started by thread …` or `[Asked for by thread …`), and that runner holds such a first message to
+the new thread's own mode. Raised above it before the message reaches its
+agent (while its worktree is made, say), the thread gets a `system.note`
+and goes to Needs you instead, with no turn (Daybreak finding 224, 2 Dec
+2026). Mike's own new threads, and the runner's, have none. For any
+message with a ceiling, a raise above it is refused (busy) while the CLI
+still holds the message to start a turn with later (Codex while it starts
+or steers, ACP during a turn, Claude's CLI while it queues one:
+`Session.unstarted`), since that turn would start at the raised mode, and
+so is approving a plan that would leave plan mode above it (the card stays
+up). Lowering a thread, or setting the mode it has, is never refused.
+Words with a ceiling below Full that its agent may not have read stay held
+after their turn: until a turn of its agent's completes or new work from
+Mike (or a sender with Full) starts one, the runner's own carry-ons (the
+network or a login back, a restart, stopped work, a lapsed card, a shell
+nudge) carry the lowest such ceiling (`carryCeiling`; a coordinator's
+helper goes by its run's instead), and a message a Stop saved for Mike's
+next one keeps its own (`interruptedCeilings`), which the combined message
+carries when it's merged in, so a raise meanwhile has them withheld with a
+`system.note` rather than sent at the raised mode.
 
 The row marks such a thread with the kind's symbol (the tool's `icon`) before
 its project or folder, which every row names, and the symbol's tooltip says
@@ -686,8 +720,8 @@ sub-agents, with no "coordinator" mark (mockups in
   finding 164, 22 Nov 2026). One held before ceilings counts only the
   sender's access now.
 
-Mac (GPUI) app only for now; the phone, the website and the Swift app show
-threads as before.
+The desktop app only for now; the phone and the website show threads as
+before.
 
 ## A quiet inbox
 
@@ -898,7 +932,7 @@ own secret questions were declined (Codex approvals). Now:
   and calls `phone:secret { token, threadId, approvalId, sealed?: { epk,
   nonce, box }, decline?: true }` (backend API 35), which queues a
   `respond` command with `{ approvalId, decision: "answered" | "deny",
-  sealed? }`. The runner opens it; `sync:finishCommand` drops `sealed`
+  secret: true, sealed? }`. The runner opens it; `sync:finishCommand` drops `sealed`
   from the row whether or not that worked. A runner only puts a secret on
   the row for a backend of 35 or later (an older one's schema would refuse
   the write). A phone from before API 35 draws a card it doesn't know as

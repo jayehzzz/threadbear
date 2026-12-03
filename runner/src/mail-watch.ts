@@ -1,7 +1,6 @@
-// The email watcher (experiment mailWatch; docs/guide.md, "Email"): every
-// few minutes it runs a command of the owner's that prints new emails, and
-// the small model sorts each batch against the threads they might be for.
-// Each email:
+// The email watcher (docs/guide.md, "Email watcher"): every few minutes it
+// runs a command of the owner's that prints new emails, and the small model
+// sorts each batch against the threads they might be for. Each email:
 //
 // - wakes a hibernating thread that was waiting on it (Peter's reply woke
 //   nothing on 19 Nov 2026: the thread that wrote to him sat parked until
@@ -27,11 +26,12 @@ import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
 import type { ModelResult } from './models/index.ts';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
+import { peekRunnerJson, readRunnerJson, writeRunnerJson } from './config.ts';
 import { cutSafely, tailSafely } from './safe-cut.ts';
 
-export const MAIL_WATCH = 'mailWatch';
-
 export type MailWatchSettings = {
+  // false pauses the watcher without removing its command. Default: true whenever command is set.
+  enabled?: boolean;
   // A shell command that prints new emails as a JSON list (Email below).
   command?: string;
   everyMinutes?: number;
@@ -45,6 +45,66 @@ export type MailWatchSettings = {
   // false: never act, only wake, pass on and pile.
   act?: boolean;
 };
+
+// Reads mailWatch settings from runner.json, honouring an unmigrated
+// experiments.mailWatch === false so a previously paused watcher never starts
+// sending mail to the model after upgrading.
+export function mailWatchSettings(home: string): MailWatchSettings | undefined {
+  const json = peekRunnerJson(home);
+  const mw = json.mailWatch;
+  if (!mw) return undefined;
+  if (mw.enabled === undefined && json.experiments?.mailWatch === false) {
+    return { ...mw, enabled: false };
+  }
+  return mw;
+}
+
+export function mailWatchStatus(home: string): { configured: boolean; on: boolean } {
+  const mw = mailWatchSettings(home);
+  const configured = Boolean(mw?.command?.trim());
+  return { configured, on: configured && mw?.enabled !== false };
+}
+
+// Persists mailWatch.enabled in runner.json while keeping command and all
+// other settings intact. On remove, drops the mailWatch section from
+// runner.json (like remove deletes schedules for schedule recipes; the script
+// file in the recipe folder stays on disk), so re-adding starts cleanly in
+// settingUp without a stale command lingering.
+export function setMailWatchEnabled(home: string, on: boolean, opts?: { remove?: boolean }): void {
+  const json = readRunnerJson(home);
+  let hadExp = false;
+  if (json.experiments && 'mailWatch' in json.experiments) {
+    delete json.experiments.mailWatch;
+    if (!Object.keys(json.experiments).length) delete json.experiments;
+    hadExp = true;
+  }
+  if (opts?.remove) {
+    if (json.mailWatch) {
+      const { mailWatch: _mw, ...rest } = json;
+      writeRunnerJson(home, rest);
+    } else if (hadExp) {
+      writeRunnerJson(home, json);
+    }
+    return;
+  }
+  json.mailWatch = { ...json.mailWatch, enabled: on };
+  writeRunnerJson(home, json);
+}
+
+// One-time migration from the old `experiments.mailWatch` switch: carries an
+// explicit `false` onto `mailWatch.enabled: false` when a command is set, and
+// removes the obsolete experiment key.
+export function migrateMailWatchSetting(home: string): void {
+  const json = readRunnerJson(home);
+  if (!json.experiments || !('mailWatch' in json.experiments)) return;
+  const was = json.experiments.mailWatch;
+  if (was === false && json.mailWatch?.command?.trim() && json.mailWatch.enabled === undefined) {
+    json.mailWatch = { ...json.mailWatch, enabled: false };
+  }
+  delete json.experiments.mailWatch;
+  if (!Object.keys(json.experiments).length) delete json.experiments;
+  writeRunnerJson(home, json);
+}
 
 // One email as the command prints it. Only id and from or subject are
 // needed; text is the start of the newest message.
@@ -98,8 +158,6 @@ export type MailWatchDeps = {
   clock: Clock;
   log: Logger;
   host: MailWatchHost;
-  // The experiment's switch, read each look.
-  on: () => boolean;
   // Only the main Mac's runner looks.
   looks: () => boolean;
   settings: () => MailWatchSettings | undefined;
@@ -221,9 +279,9 @@ export class MailWatch {
   // One look: new emails sorted and dealt with, then the pile's list if
   // one is due. Returns what it did, for tests and logs.
   async look(): Promise<{ emails: number; ignored?: number; woke: number; held: number; acted: number; piled: number; digest?: string } | undefined> {
-    if (this.stopped || this.busy || !this.d.on() || !this.d.looks()) return undefined;
+    if (this.stopped || this.busy || !this.d.looks()) return undefined;
     const settings = this.d.settings();
-    if (!settings?.command?.trim()) return undefined;
+    if (settings?.enabled === false || !settings?.command?.trim()) return undefined;
     this.busy = true;
     let finished = () => {};
     this.looking = new Promise((resolve) => (finished = resolve));

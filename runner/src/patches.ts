@@ -19,9 +19,10 @@
 //
 //   The runner imports the file (Node runs TypeScript as it is) and reads
 //   that object; a file that can't be loaded is listed with its error and
-//   gives nothing. A project's file is only imported once it's trusted
-//   (patch-trust.ts): until then it's listed as `untrusted` and gives
-//   nothing, so opening a thread in someone else's repo runs none of it.
+//   gives nothing. A project's file is only imported once its repo is
+//   trusted (patch-trust.ts): until then it's listed as `untrusted` and
+//   gives nothing, so opening a thread in someone else's repo runs none of
+//   it.
 //
 // Patches are found by walking up from the thread's folder to the home
 // folder, so a thread started in a package of a monorepo still gets the
@@ -59,10 +60,10 @@ import { LIMITS } from './protocol.ts';
 import { imageRefFor } from './media.ts';
 import { FolderCache } from './folder-cache.ts';
 import { hasLineBreak, stripEnvComment } from './linear-text.ts';
-import { actionCommandProblem, automaticCommand, liveCommandProblem, TRUST_ALL, worktreeOf, type PatchCommandBindings, type PatchGate } from './patch-trust.ts';
+import { automaticCommand, liveCommandProblem, patchFolderOf, TRUST_ALL, worktreeOf, type PatchGate } from './patch-trust.ts';
 import { repoTop } from './module-scan.ts';
-import { commandSha256 } from './patch-action-binding.ts';
-import { verifiedUrl } from './verified-imports.ts';
+import { patchUrl } from './patch-imports.ts';
+import { sealStartupEnv } from './startup-env.ts';
 import { inBackground } from './background.ts';
 import { CUT_LOOKAHEAD, safeEnd, safeEndOfPartial } from './safe-cut.ts';
 import { groupAlive, killGroup } from './proc.ts';
@@ -401,7 +402,9 @@ export type ChildLoad = {
   source: 'home' | 'project';
   file: string;
   mtimeMs: number;
-  verified?: { hash: string; root: string; code: Map<string, Buffer>; edges: Map<string, Map<string, string>> };
+  // A trusted repo's patch: its `.threadbear` folder (real path) and
+  // version, which its imports are held to (patch-imports.ts).
+  guarded?: { dir: string; hash: string };
 };
 
 // The reply comes on a channel of its own (fd 3), one line of JSON, so
@@ -416,9 +419,7 @@ async function loadInChild(p: ChildLoad): Promise<LoadedPatch> {
     source: p.source,
     file: p.file,
     mtimeMs: p.mtimeMs,
-    ...(p.verified
-      ? { verified: { hash: p.verified.hash, root: p.verified.root, code: [...p.verified.code].map(([f, b]) => [f, b.toString('base64')]), edges: [...p.verified.edges].map(([f, m]) => [f, [...m]]) } }
-      : {}),
+    ...(p.guarded ? { guarded: p.guarded } : {}),
   });
   const child = spawn(process.execPath, [CHILD], { cwd: path.dirname(p.file), detached: true, stdio: ['pipe', 'ignore', 'ignore', 'pipe'] });
   const reply = child.stdio[3] as NodeJS.ReadableStream & { destroy(): void };
@@ -491,13 +492,24 @@ async function loadPatchFile(file: string, source: 'home' | 'project', cache: Pa
   const id = path.basename(file, path.extname(file));
   const mtimeMs = dirs.mtimeMs(file);
   if (mtimeMs === undefined) return { info: { id, source, file, error: `can't read ${file}` }, panels: [], actions: [], hooks: [] };
-  // Before the cache: a file imported once and then changed by a pull is
-  // asked about again, whatever's cached for it.
+  // Before the cache: a file imported once whose repo isn't trusted now
+  // (or whose folder waits again) gives nothing, whatever's cached for it.
   let files: string[] | undefined;
-  let bins: string[] | undefined;
   let blocked: Record<string, string> | undefined;
-  let boundCommands: PatchCommandBindings | undefined;
-  let verified: { hash: string; root: string; code: Map<string, Buffer>; edges: Map<string, Map<string, string>> } | undefined;
+  let guarded: { dir: string; hash: string } | undefined;
+  // Home's patches load as they are, unless their folder waits for you
+  // (patch-trust.ts, checkAlways).
+  if (source === 'home') {
+    let verdict;
+    try {
+      verdict = gate.checkHome?.(file);
+    } catch (e) {
+      return { info: { id, source, file, error: firstLine(e) }, panels: [], actions: [], hooks: [] };
+    }
+    if (verdict && !verdict.trusted && verdict.reason === 'unchecked') return { info: { id, source, file, error: `Not run: ${verdict.problem}` }, panels: [], actions: [], hooks: [] };
+    if (verdict && !verdict.trusted) return { info: { id, source, file, untrusted: verdict.reason, hash: verdict.hash, ...(verdict.changes ? { changes: verdict.changes } : {}) }, panels: [], actions: [], hooks: [] };
+    if (verdict?.trusted && verdict.guard) guarded = { dir: verdict.guard.dir, hash: verdict.guard.version };
+  }
   if (source === 'project') {
     let verdict;
     try {
@@ -509,26 +521,30 @@ async function loadPatchFile(file: string, source: 'home' | 'project', cache: Pa
     // version of it to say yes to (patch-trust.ts).
     if (!verdict.trusted && verdict.reason === 'unchecked') return { info: { id, source, file, error: `Not run: ${verdict.problem}` }, panels: [], actions: [], hooks: [] };
     if (!verdict.trusted) return { info: { id, source, file, untrusted: verdict.reason, hash: verdict.hash, ...(verdict.helpers ? { helpers: verdict.helpers } : {}), ...(verdict.changes ? { changes: verdict.changes } : {}) }, panels: [], actions: [], hooks: [] };
-    files = verdict.files;
-    bins = verdict.bins;
+    files = verdict.files ? [...verdict.files] : undefined;
     blocked = verdict.blocked;
-    boundCommands = verdict.boundCommands;
-    if (verdict.hash && verdict.root && verdict.code && verdict.edges) verified = { hash: verdict.hash, root: verdict.root, code: verdict.code, edges: verdict.edges };
-    // Trusted by hash, it's imported from the bytes that hash was made
-    // from (verified-imports.ts); one without them can't be.
-    else if (files) return { info: { id, source, file, error: "Not run: patch trust didn't keep the code it checked." }, panels: [], actions: [], hooks: [] };
+    if (verdict.guard) guarded = { dir: verdict.guard.dir, hash: verdict.guard.version };
+    if (verdict.hash) {
+      // Its imports held to its `.threadbear` folder (patch-imports.ts).
+      const placed = patchFolderOf(file);
+      if ('problem' in placed) return { info: { id, source, file, error: `Not run: ${placed.problem}` }, panels: [], actions: [], hooks: [] };
+      guarded = { dir: placed.dir, hash: verdict.hash };
+    } else if (files) return { info: { id, source, file, error: "Not run: patch trust didn't say which version it checked." }, panels: [], actions: [], hooks: [] };
   }
-  const key = verified ? `v:${verified.hash}` : `m:${mtimeMs}`;
+  const key = guarded ? `t:${guarded.hash}` : `m:${mtimeMs}`;
   const hit = cache.get(file);
   if (!files) liveBindings.delete(file);
-  if (hit && hit.key === key) return files ? bindAutomatic(hit.loaded, file, [...files, ...(bins ?? [])], blocked, verified?.hash, boundCommands) : hit.loaded;
+  if (hit && hit.key === key) return files ? bindAutomatic(hit.loaded, file, files, blocked, guarded?.hash) : hit.loaded;
   let loaded: LoadedPatch;
   try {
     // The query makes Node load the file again after an edit: a module URL
     // is loaded once per process.
-    if (isolated) loaded = await loadInChild({ id, source, file, mtimeMs, ...(verified ? { verified } : {}) });
+    if (isolated) loaded = await loadInChild({ id, source, file, mtimeMs, ...(guarded ? { guarded } : {}) });
     else {
-      const url = verified ? verifiedUrl(verified.root, verified.hash, verified.code, verified.edges) : `${pathToFileURL(file).href}?mtime=${mtimeMs}`;
+      const url = guarded ? patchUrl(file, guarded.dir, guarded.hash) : `${pathToFileURL(file).href}?mtime=${mtimeMs}`;
+      // What automatic commands start from is the environment as it was
+      // before any patch's code ran here (startup-env.ts).
+      sealStartupEnv();
       const mod = (await import(url)) as { default?: unknown };
       loaded = readPatchModule(id, source, file, mod.default);
     }
@@ -536,7 +552,7 @@ async function loadPatchFile(file: string, source: 'home' | 'project', cache: Pa
     loaded = { info: { id, source, file, error: firstLine(e) }, panels: [], actions: [], hooks: [] };
   }
   cache.set(file, { key, loaded });
-  return files ? bindAutomatic(loaded, file, [...files, ...(bins ?? [])], blocked, verified?.hash, boundCommands) : loaded;
+  return files ? bindAutomatic(loaded, file, files, blocked, guarded?.hash) : loaded;
 }
 
 // The patch version each bound automatic command (a hook's `exec`, a
@@ -548,112 +564,26 @@ export function automaticTrust(run: string): { file: string; hash: string } | un
   return boundBy.get(run);
 }
 
-// What a trusted-by-hash patch's live functions' `sh` commands are held to
+// What a trusted repo's patch's live functions' `sh` commands are held to
 // (liveCommandProblem), by patch file: the folder holding `.threadbear/`
 // (where its commands were followed from for the hash, and where they
 // run, except a tool patch's, which runs in the folder it applies in),
 // the files the hash covered, the scripts it can't follow, and the hash,
 // checked again before they run. A patch trusted whatever it holds (home's,
 // Threadbear's own) has none.
-type LiveBinding = { folder: string; files: string[]; blocked?: Record<string, string>; hash: string; tool: boolean; actionCommands: ({ text: string; sha: string } | null)[] };
+type LiveBinding = { folder: string; files: string[]; blocked?: Record<string, string>; hash: string; tool: boolean };
 const liveBindings = new Map<string, LiveBinding>();
 
-// The patch version and exact approved command string & digest a
-// trusted-by-hash patch's command action was approved by (Daybreak 210).
-// Comparing both exact string equality and a native-captured SHA-256 digest
-// prevents a patch from forging digests by mutating `crypto.createHash`
-// (Codex review #7). On the action itself, as an action outlives its patch's
-// next look (a thread's patch set is cached), and that look can drop what's
-// kept by file. A symbol, as this is the runner's and not the protocol's:
-// copying an action keeps it (`{...a}`), and JSON leaves it out. runAction
-// refuses a project patch's command without one (actionRunProblem).
-const ACTION_TRUST = Symbol('actionTrust');
-type BoundAction = Action & { [ACTION_TRUST]?: { file: string; hash: string; index: number; command: string; commandSha: string } };
-
-export function isBoundAction(action: Action): boolean {
-  return Boolean((action as BoundAction)[ACTION_TRUST]);
-}
-
-// Reads an action's own `command` data property without invoking inherited
-// accessors (e.g. a patch-installed `Object.prototype.command` getter that
-// returns different text on validation vs execution: verify-fix R3 on 210).
-export function ownCommandString(action: Action): string | undefined {
-  const desc = Object.getOwnPropertyDescriptor(action, 'command');
-  if (!desc || 'get' in desc && desc.get !== undefined || 'set' in desc && desc.set !== undefined) return undefined;
-  return typeof desc.value === 'string' ? desc.value : undefined;
-}
-
-// Why an action of a trusted-by-hash patch mustn't run now, or undefined
-// when it may: what the hash covered may have changed since the patch was
-// last looked at, and an action runs from the folder, not from the bytes
-// that were hashed, so the patch is hashed afresh as the action starts, as
-// for a hook (Daybreak, 7 Nov). Also compares the exact command string and
-// digest immediately before execution (Daybreak 210). `loadsUnhashed`:
-// whether this patch runs whatever it holds (home's, Threadbear's own),
-// which has no hash to check.
-export function actionRunProblem(
-  action: Action,
-  info: PatchInfo | undefined,
-  verify: (file: string, hash: string, expectedAction?: { index: number; command: string; commandSha: string }) => boolean,
-  loadsUnhashed: (patchesDir: string) => boolean,
-): string | undefined {
-  if (action.kind !== 'command') return undefined;
-  const by = (action as BoundAction)[ACTION_TRUST];
-  if (!by) {
-    const open = !info?.file || info.source !== 'project' || loadsUnhashed(path.dirname(info.file));
-    return open ? undefined : "patch trust has no version of its patch to check it against.";
-  }
-  const bound = liveBindings.get(by.file);
-  const command = ownCommandString(action);
-  const boundSlot = bound?.actionCommands[by.index];
-  if (
-    !bound ||
-    bound.hash !== by.hash ||
-    command === undefined ||
-    command !== by.command ||
-    commandSha256(command) !== by.commandSha ||
-    !boundSlot ||
-    boundSlot.text !== by.command ||
-    boundSlot.sha !== by.commandSha ||
-    !verify(by.file, by.hash, { index: by.index, command: by.command, commandSha: by.commandSha })
-  ) {
-    return 'its patch, or a file it runs, changed since it was trusted.';
-  }
-  // A tool patch runs in the folder it applies in, and is checked from both,
-  // as a live command is (liveSh).
-  for (const dir of new Set([action.folder ?? bound.folder, bound.folder])) {
-    const problem = actionCommandProblem(command, dir, bound.files, bound.blocked);
-    if (problem) return problem;
-  }
-  return undefined;
-}
-
-// Returns the exact verified command string to pass straight to `runCommand`
-// without re-reading `action.command` (eliminating check-to-sink accessor
-// TOCTOU even if `Object.prototype.command` was tampered with).
-export function verifiedActionCommand(
-  action: Action,
-  info: PatchInfo | undefined,
-  verify: (file: string, hash: string, expectedAction?: { index: number; command: string; commandSha: string }) => boolean,
-  loadsUnhashed: (patchesDir: string) => boolean,
-): { command: string } | { refused: string } {
-  const refused = actionRunProblem(action, info, verify, loadsUnhashed);
-  if (refused) return { refused };
-  const by = (action as BoundAction)[ACTION_TRUST];
-  if (by) return { command: by.command };
-  return { command: ownCommandString(action) ?? '' };
-}
-
-// A trusted-by-hash patch's commands that run by themselves (its hooks and
+// A trusted repo's patch's commands that run by themselves (its hooks and
 // worktree setup and teardown) as they'll run: each must be one hashed
 // script and plain words (automaticCommand), or the whole patch is refused
-// with why, as a patch whose code can't all be checked is. A copy, as
-// `loaded` is cached.
-// Actions aren't held to it, as one runs only when it's pressed, but what
-// each runs must match its statically bound command string & digest
-// (Daybreak 210), be followable and hashed (actionCommandProblem), and be
-// checked again when it's pressed (actionRunProblem).
-function bindAutomatic(loaded: LoadedPatch, file: string, files: string[], blocked?: Record<string, string>, hash?: string, boundCommands?: PatchCommandBindings): LoadedPatch {
+// with why, as a patch whose code can't all be checked is. Those scripts
+// are outside `.threadbear/`, where an agent that asks first may write, so
+// they're held to the bytes you approved, checked again just before each
+// runs (automaticTrust, PatchTrustStore.verify). A copy, as `loaded` is
+// cached. Actions aren't held to it: one runs only when you press it, as
+// you, as written (runner/patches.ts, runAction).
+function bindAutomatic(loaded: LoadedPatch, file: string, files: string[], blocked?: Record<string, string>, hash?: string): LoadedPatch {
   liveBindings.delete(file);
   if (loaded.info.error) return loaded;
   const note = (run: string) => {
@@ -662,95 +592,40 @@ function bindAutomatic(loaded: LoadedPatch, file: string, files: string[], block
   };
   const folder = path.dirname(path.dirname(path.dirname(file)));
   const refuse = (what: string, problem: string): LoadedPatch => ({ info: { ...loaded.info, error: `Not run: its ${what} ${problem}` }, panels: [], actions: [], hooks: [] });
-  // Windows, for now (platform.ts, clicksOnly): nothing of a patch trusted
-  // by its hash runs by itself. Its hooks, setup and teardown go, not just
-  // their bound form: one without it runs as written (runner/patches.ts).
+  // Windows, for now (platform.ts, clicksOnly): nothing of a trusted repo's
+  // patch runs by itself. Its hooks, setup and teardown go, not just their
+  // bound form: one without it runs as written (runner/patches.ts).
   const quiet = Boolean(hash) && clicksOnly();
   const skipped = quiet && (loaded.hooks.length > 0 || Boolean(loaded.worktree?.setup || loaded.worktree?.teardown));
-  if (hash && !boundCommands) return refuse('commands', 'have no static command bindings from patch trust.');
-  const keptIndices = (loaded as LoadedPatch & { keptActionIndices?: number[] }).keptActionIndices;
-  if (hash && boundCommands) {
-    if (keptIndices) {
-      if (keptIndices.length !== loaded.actions.length || keptIndices.some((idx) => idx < 0 || idx >= boundCommands.actions.length)) {
-        return refuse('actions', 'do not match the statically trusted actions in its patch.');
-      }
-    } else if (loaded.actions.length !== boundCommands.actions.length) {
-      return refuse('actions', 'do not match the statically trusted actions in its patch.');
-    }
-  }
   const hooks: Hook[] = [];
-  const activeHooks = quiet ? [] : loaded.hooks;
-  if (hash && boundCommands && !quiet && activeHooks.length !== boundCommands.hooks.length) {
-    return refuse('hooks', 'do not match the statically trusted hooks in its patch.');
-  }
-  for (const [i, hook] of activeHooks.entries()) {
-    const slot = boundCommands?.hooks[i];
-    if (hash && boundCommands && (!slot || hook.command !== slot.text || commandSha256(hook.command) !== slot.sha)) {
-      return refuse(`hook "${hook.title}"`, 'command does not match the statically trusted command in its patch.');
-    }
+  for (const hook of quiet ? [] : loaded.hooks) {
     const bound = automaticCommand(hook.command, folder, files, blocked);
     if ('problem' in bound) return refuse(`hook "${hook.title}"`, bound.problem);
     const boundHook: Hook = { ...hook, exec: note(bound.run) };
     if (Object.hasOwn(hook, 'folder') && typeof hook.folder === 'string') setOwnData(boundHook, 'folder', hook.folder);
     hooks.push(boundHook);
   }
-  // Actions run from the folder holding .threadbear/, where their commands
-  // were followed for the hash from. One whose command reaches a file the
-  // hash didn't cover (it's worked out in code), does not match its static
-  // command string & digest, or can't be followed all the way, can't be
-  // vouched for, so it refuses the patch as a hook does.
-  const actions: BoundAction[] = [];
-  for (const [i, action] of loaded.actions.entries()) {
-    const slotIndex = keptIndices ? keptIndices[i]! : i;
-    if (action.kind === 'command') {
-      const cmd = ownCommandString(action);
-      if (!cmd) return refuse(`action "${action.title}"`, 'has no own command value.');
-      const commandSha = commandSha256(cmd);
-      const slot = boundCommands?.actions[slotIndex];
-      if (hash && boundCommands && (!slot || cmd !== slot.text || commandSha !== slot.sha)) {
-        return refuse(`action "${action.title}"`, 'command does not match the statically trusted command in its patch.');
-      }
-      const problem = actionCommandProblem(cmd, folder, [file, realPathSync(file), ...files], blocked);
-      if (problem) return refuse(`action "${action.title}"`, problem);
-      const ownFolder = Object.hasOwn(action, 'folder') && typeof action.folder === 'string' ? action.folder : realPathSync(folder);
-      const boundAction: BoundAction = { ...action, ...(hash ? { [ACTION_TRUST]: { file, hash, index: slotIndex, command: cmd, commandSha } } : {}) };
-      setOwnData(boundAction, 'folder', ownFolder);
-      setOwnData(boundAction, 'command', cmd);
-      actions.push(boundAction);
-    } else {
-      if (hash && boundCommands && boundCommands.actions[slotIndex] !== null) {
-        return refuse(`action "${action.title}"`, 'does not match the statically trusted action kind in its patch.');
-      }
-      actions.push(action);
-    }
-  }
+  // Actions run from the folder holding .threadbear/, unless a project's
+  // folder or a tool's says otherwise.
+  const actions = loaded.actions.map((action) => {
+    if (action.kind !== 'command' || (Object.hasOwn(action, 'folder') && typeof action.folder === 'string')) return action;
+    const out = { ...action };
+    setOwnData(out, 'folder', realPathSync(folder));
+    return out;
+  });
   let worktree = loaded.worktree;
   if (quiet && worktree) {
     // `heldSetup`, so a new worktree's thread is told its setup didn't run.
     const { setup, teardown: _teardown, ...rest } = worktree;
     worktree = { ...rest, ...(setup ? { heldSetup: setup } : {}) };
   }
-  if (hash && boundCommands && worktree?.check) {
-    const slot = boundCommands.worktree?.check;
-    if (!slot || worktree.check !== slot.text || commandSha256(worktree.check) !== slot.sha) {
-      return refuse('worktree check', 'command does not match the statically trusted command in its patch.');
-    }
-  }
   if (worktree?.setup) {
-    const slot = boundCommands?.worktree?.setup;
-    if (hash && boundCommands && (!slot || worktree.setup !== slot.text || commandSha256(worktree.setup) !== slot.sha)) {
-      return refuse('worktree setup', 'command does not match the statically trusted command in its patch.');
-    }
     const bound = automaticCommand(worktree.setup, folder, files, blocked);
     if ('problem' in bound) return refuse('worktree setup', bound.problem);
     worktree = { ...worktree, setupRun: note(bound.run) };
   }
   // Held to the same: it runs by itself too, as the thread is archived.
   if (worktree?.teardown) {
-    const slot = boundCommands?.worktree?.teardown;
-    if (hash && boundCommands && (!slot || worktree.teardown !== slot.text || commandSha256(worktree.teardown) !== slot.sha)) {
-      return refuse('worktree teardown', 'command does not match the statically trusted command in its patch.');
-    }
     const bound = automaticCommand(worktree.teardown, folder, files, blocked);
     if ('problem' in bound) return refuse('worktree teardown', bound.problem);
     worktree = { ...worktree, teardownRun: note(bound.run) };
@@ -763,7 +638,6 @@ function bindAutomatic(loaded: LoadedPatch, file: string, files: string[], block
     ...(blocked ? { blocked } : {}),
     hash: hash ?? '',
     tool: loaded.appliesTo !== undefined,
-    actionCommands: boundCommands?.actions ?? [],
   });
   return { ...loaded, ...(skipped ? { info: { ...loaded.info, liveError: CLICKS_ONLY_NOTE } } : {}), actions, hooks, ...(worktree ? { worktree } : {}) };
 }
@@ -846,7 +720,7 @@ export function readPatchModule(id: string, source: 'home' | 'project', file: st
       const keep = w.keep;
       const relative = (p: unknown) => typeof p === 'string' && p.trim() !== '' && !path.isAbsolute(p) && !p.split('/').includes('..');
       if (!Array.isArray(keep) || !keep.length || !keep.every(relative)) {
-        return problem('worktree.keep should be a list of folders inside the repo, like "app/.build".');
+        return problem('worktree.keep should be a list of folders inside the repo, like "desktop/target".');
       }
       worktree.keep = keep as string[];
     }
@@ -1266,6 +1140,10 @@ export type LiveContext = {
   thread?: PatchThread;
   run: (command: string, cwd: string, opts?: LiveRunOptions) => Promise<CommandOutcome>;
   verify?: (file: string, hash: string) => boolean;
+  // Why a command can't run for a script it runs outside the repo it runs
+  // in (PatchTrust.outsideProblem), for any patch's; `all`, for one
+  // trusted whatever it holds, for the repo's own scripts too.
+  outside?: (command: string, dir: string, all?: boolean) => string | undefined;
   timeoutMs?: number;
 };
 
@@ -1305,7 +1183,19 @@ function liveSh(file: string | undefined, cwd: string, ctx: LiveContext): LiveSh
   const close = () => {
     closed = true;
   };
-  if (!bound) return { dir: cwd, key: cwd, run: (command) => ctx.run(command, cwd), close };
+  if (!bound) {
+    return {
+      dir: cwd,
+      key: cwd,
+      close,
+      run: async (command) => {
+        if (!file || !ctx.outside) return ctx.run(command, cwd);
+        const why = ctx.outside(command, cwd, true);
+        // With the PATH the check followed, not a login shell's.
+        return why ? refuse(why) : ctx.run(command, cwd, { sanitizePath: true, top: repoTop(realPathSync(cwd)) });
+      },
+    };
+  }
   const dir = bound.tool ? cwd : bound.folder;
   return {
     dir,
@@ -1320,6 +1210,8 @@ function liveSh(file: string | undefined, cwd: string, ctx: LiveContext): LiveSh
       // path to a script of the tool's that the hash didn't cover is refused.
       const problem = liveCommandProblem(command, dir, bound.files, bound.blocked) ?? (bound.tool ? liveCommandProblem(command, bound.folder, bound.files, bound.blocked) : undefined);
       if (problem) return refuse(problem);
+      const why = ctx.outside?.(command, dir);
+      if (why) return refuse(why);
       return ctx.run(command, dir, { sanitizePath: true, top: repoTop(bound.folder) });
     },
   };

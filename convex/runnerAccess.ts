@@ -171,6 +171,7 @@ export type Access = 'owner' | 'own' | 'shared';
 export const ACCESS: Record<string, Access> = {
   manageArtifact: 'owner',
   artifactData: 'owner',
+  artifactDataWatch: 'owner',
   upsertThreads: 'own',
   setPresence: 'own',
   removeThreads: 'own',

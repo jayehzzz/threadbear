@@ -33,7 +33,7 @@ const DOC = [
   '',
   'A patch file.',
   '',
-  "### Trusting a folder's patches",
+  "### Trusting a repo's patches",
   '',
   'Trusted as left.',
   '',

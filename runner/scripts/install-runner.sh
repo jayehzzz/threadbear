@@ -914,6 +914,7 @@ echo "If nobody sits at this Mac, give Threadbear Runner Full Disk Access:"
 echo "  System Settings > Privacy & Security > Full Disk Access, then add $RUNNER_APP"
 # THREADBEAR_INSTALL_QUIET: the runner reinstalling itself, with nobody
 # there to have asked for a settings window.
-if [ -z "${THREADBEAR_INSTALL_QUIET:-}" ] && [ "$SANDBOX" = 0 ] && [ ! -d "/Applications/Threadbear.app" ] && [ ! -d "$HOME/Applications/Threadbear.app" ]; then
+if [ -z "${THREADBEAR_INSTALL_QUIET:-}" ] && [ "$SANDBOX" = 0 ] && [ ! -d "/Applications/Threadbear.app" ] && [ ! -d "$HOME/Applications/Threadbear.app" ] \
+  && [ ! -d "/Applications/Threadbear GPUI.app" ] && [ ! -d "$HOME/Applications/Threadbear GPUI.app" ]; then
   open "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles" 2>/dev/null || true
 fi

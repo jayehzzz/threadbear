@@ -19,6 +19,7 @@ import path from 'node:path';
 import { dynamicToolSpecs, NAMESPACE_DESCRIPTION_MAX, type ToolDefinition } from '../../src/adapters/codex/tools.ts';
 import { buildThreadbearTools } from '../../src/threadbear-mcp.ts';
 import { nullLogger } from '../../src/log.ts';
+import { PATCH_FOLDER_REFUSED } from '../../src/code-writes.ts';
 import { remoteCardShowsAll } from '../../src/tools.ts';
 import type { QuestionAnswer, QuestionRequest, ToolApprovalAnswer, ToolApprovalRequest } from '../../src/adapters/types.ts';
 import type { CommandExecutionRequestApprovalParams } from '../../src/adapters/codex/types.ts';
@@ -202,8 +203,8 @@ function harness(rules: string[] = [], o: { full?: () => boolean; openMcpCalls?:
     },
     note: (t) => notes.push(t),
     cwd: () => '/work/proj',
-    itemPaths: (id) => (id === 'fc-3' ? ['/work/proj/a.ts', '/work/proj/b.ts', '/work/proj/c.ts'] : id === 'fc-1' ? ['/work/proj/a.txt'] : id === 'fc-p' ? ['.threadbear/patches/x.ts'] : undefined),
-    runsAsCode: (f) => f.includes('/.threadbear/'),
+    itemPaths: (id) => (id === 'fc-3' ? ['/work/proj/a.ts', '/work/proj/b.ts', '/work/proj/c.ts'] : id === 'fc-1' ? ['/work/proj/a.txt'] : id === 'fc-p' ? ['.threadbear/patches/x.ts'] : id === 'fc-c' ? ['.claude/settings.json'] : undefined),
+    runsAsCode: (f) => f.includes('/.threadbear/') || f.includes('/.claude/'),
     callTool: async () => ({ contentItems: [{ type: 'inputText', text: 'ok' }], success: true }),
     now: () => 1_793_000_000_000,
     ...(o.full ? { fullAccess: o.full } : {}),
@@ -372,33 +373,86 @@ test('serverRequest/resolved straight after our reply expires nothing; before it
   assert.equal(h.a.pendingCount, 0);
 });
 
-test('file changes: titled from the item\'s paths; "Always allow" is the codex:fileChange rule', async () => {
-  const h = harness();
-  h.answerWith(async () => ({ decision: 'allowAlways' }));
-  h.a.handle(0, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u', itemId: 'fc-3', reason: null, grantRoot: null }, { fromChild: false });
-  await flush();
-  assert.equal(h.asked[0].name, 'apply_patch');
-  assert.equal(h.asked[0].title, 'Edit 3 files');
-  assert.equal(h.asked[0].canAlwaysAllow, true);
-  assert.deepEqual(h.added, [[FILE_CHANGE_RULE]]);
-  h.a.handle(1, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u', itemId: 'fc-1', reason: null, grantRoot: null }, { fromChild: false });
-  h.a.handle(2, 'applyPatchApproval', { conversationId: 't', callId: 'c', fileChanges: { '/w/a': {} }, reason: null }, { fromChild: false });
-  await flush();
-  assert.equal(h.asked.length, 1);
-  assert.deepEqual(h.replies.map((r) => r.result), [{ decision: 'accept' }, { decision: 'accept' }, { decision: 'approved' }]);
-  const one = harness();
-  one.a.handle(0, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u', itemId: 'fc-1', reason: null, grantRoot: null }, { fromChild: false });
-  await flush();
-  assert.equal(one.asked[0].title, 'Edit a.txt');
+test('file changes: titled from the item\'s paths; "Always allow" is the codex:fileChange rule (in-folder only)', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-fc-rule-'));
+  const work = path.join(root, 'proj');
+  const outside = path.join(root, 'outside');
+  fs.mkdirSync(work);
+  fs.mkdirSync(outside);
+  const outFile = path.join(outside, 'secret.txt');
+  fs.writeFileSync(outFile, 'x\n');
+  try {
+    const mk = () => {
+      const replies: { id: unknown; result?: unknown }[] = [];
+      const asked: ToolApprovalRequest[] = [];
+      const added: string[][] = [];
+      const rules = new Set<string>();
+      let answer: (r: ToolApprovalRequest) => Promise<ToolApprovalAnswer> = async () => ({ decision: 'allowAlways' });
+      const pathsById = new Map<string, string[]>([
+        ['fc-3', [path.join(work, 'a.ts'), path.join(work, 'b.ts'), path.join(work, 'c.ts')]],
+        ['fc-1', [path.join(work, 'a.txt')]],
+        ['fc-out', [outFile]],
+      ]);
+      const a = new CodexApprovals({
+        log: nullLogger,
+        label: 't',
+        reply: (id, result) => replies.push({ id, result }),
+        replyError: () => {},
+        requestApproval: (r) => {
+          asked.push(r);
+          return answer(r);
+        },
+        requestQuestion: async () => ({ answers: null }),
+        rules: () => rules,
+        addRules: (r) => {
+          added.push(r);
+          r.forEach((x) => rules.add(x));
+        },
+        note: () => {},
+        cwd: () => work,
+        itemPaths: (id) => pathsById.get(id),
+        runsAsCode: (f) => f.includes('/.threadbear/'),
+        callTool: async () => ({ contentItems: [], success: true }),
+        now: () => 1_793_000_000_000,
+      });
+      return { a, replies, asked, added, answerWith: (fn: typeof answer) => (answer = fn) };
+    };
+    const h = mk();
+    h.a.handle(0, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u', itemId: 'fc-3', reason: null, grantRoot: null }, { fromChild: false });
+    await flush();
+    assert.equal(h.asked[0].name, 'apply_patch');
+    assert.equal(h.asked[0].title, 'Edit 3 files');
+    assert.equal(h.asked[0].canAlwaysAllow, true);
+    assert.deepEqual(h.added, [[FILE_CHANGE_RULE]]);
+    h.a.handle(1, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u', itemId: 'fc-1', reason: null, grantRoot: null }, { fromChild: false });
+    h.a.handle(2, 'applyPatchApproval', { conversationId: 't', callId: 'c', fileChanges: { [path.join(work, 'a')]: {} }, reason: null }, { fromChild: false });
+    await flush();
+    assert.equal(h.asked.length, 1);
+    assert.deepEqual(h.replies.map((r) => r.result), [{ decision: 'accept' }, { decision: 'accept' }, { decision: 'approved' }]);
+    // Out-of-folder edits MUST NOT auto-accept via FILE_CHANGE_RULE and MUST NOT offer Always allow.
+    h.answerWith(async () => ({ decision: 'allow' }));
+    h.a.handle(3, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u', itemId: 'fc-out', reason: null, grantRoot: null }, { fromChild: false });
+    h.a.handle(4, 'applyPatchApproval', { conversationId: 't', callId: 'c2', fileChanges: { [outFile]: {} }, reason: null }, { fromChild: false });
+    await flush();
+    assert.equal(h.asked.length, 3, 'out-of-folder edits must ask past FILE_CHANGE_RULE');
+    assert.equal(h.asked[1].canAlwaysAllow, false);
+    assert.equal(h.asked[2].canAlwaysAllow, false);
+    const one = mk();
+    one.a.handle(0, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u', itemId: 'fc-1', reason: null, grantRoot: null }, { fromChild: false });
+    await flush();
+    assert.equal(one.asked[0].title, 'Edit a.txt');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('file changes to a file that runs as code ask every time, past an "Always allow", and never keep a rule (code-writes.ts)', async () => {
   const h = harness([FILE_CHANGE_RULE]);
   h.answerWith(async () => ({ decision: 'allowAlways' }));
-  h.a.handle(0, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u', itemId: 'fc-p', reason: null, grantRoot: null }, { fromChild: false });
-  h.a.handle(1, 'applyPatchApproval', { conversationId: 't', callId: 'c', fileChanges: { '/home/me/.threadbear/patches/mine.ts': {} }, reason: null }, { fromChild: false });
-  // A legacy rename into a home patch: the destination counts.
-  h.a.handle(3, 'applyPatchApproval', { conversationId: 't', callId: 'c2', fileChanges: { '/work/proj/notes.ts': { type: 'update', unified_diff: '', move_path: '/home/me/.threadbear/patches/notes.ts' } }, reason: null }, { fromChild: false });
+  h.a.handle(0, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u', itemId: 'fc-c', reason: null, grantRoot: null }, { fromChild: false });
+  h.a.handle(1, 'applyPatchApproval', { conversationId: 't', callId: 'c', fileChanges: { '/work/proj/.claude/settings.local.json': {} }, reason: null }, { fromChild: false });
+  // A legacy rename into a file that runs as code: the destination counts.
+  h.a.handle(3, 'applyPatchApproval', { conversationId: 't', callId: 'c2', fileChanges: { '/work/proj/notes.json': { type: 'update', unified_diff: '', move_path: '/work/proj/.claude/settings.json' } }, reason: null }, { fromChild: false });
   // Paths it never saw: asked, as it can't tell.
   h.a.handle(2, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u', itemId: 'unseen', reason: null, grantRoot: null }, { fromChild: false });
   await flush();
@@ -407,8 +461,24 @@ test('file changes to a file that runs as code ask every time, past an "Always a
     assert.equal(card.canAlwaysAllow, false);
     assert.match(card.title, /\(Threadbear runs this file as code\)$/);
   }
-  assert.deepEqual(h.added, [[FILE_CHANGE_RULE]], 'only the unseen one, an ordinary card, could add the rule');
+  assert.equal(h.asked[3].canAlwaysAllow, false, 'unseen paths cannot offer Always allow');
+  assert.deepEqual(h.added, [], 'neither code writes nor unseen paths can add FILE_CHANGE_RULE');
   assert.deepEqual(h.replies.map((r) => r.result), [{ decision: 'accept' }, { decision: 'approved' }, { decision: 'approved' }, { decision: 'accept' }]);
+});
+
+// A trusted repo's patches load as they are, so below Full access no edit
+// lands in a patch folder: declined at once, with no card to say yes on
+// (code-writes.ts, inPatchFolder). Full access writes them as before (above).
+test('below Full a file change into any .threadbear folder is declined without a card, renames and home included', async () => {
+  const h = harness([FILE_CHANGE_RULE]);
+  h.answerWith(async () => ({ decision: 'allowAlways' }));
+  h.a.handle(0, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u', itemId: 'fc-p', reason: null, grantRoot: null }, { fromChild: false });
+  h.a.handle(1, 'applyPatchApproval', { conversationId: 't', callId: 'c', fileChanges: { '/home/me/.threadbear/patches/mine.ts': {} }, reason: null }, { fromChild: false });
+  h.a.handle(2, 'applyPatchApproval', { conversationId: 't', callId: 'c2', fileChanges: { '/work/proj/notes.ts': { type: 'update', unified_diff: '', move_path: '/work/proj/.Threadbear/patches/notes.ts' } }, reason: null }, { fromChild: false });
+  await flush();
+  assert.equal(h.asked.length, 0);
+  assert.deepEqual(h.replies.map((r) => r.result), [{ decision: 'decline' }, { decision: { denied: { rejection: PATCH_FOLDER_REFUSED } } }, { decision: { denied: { rejection: PATCH_FOLDER_REFUSED } } }]);
+  assert.deepEqual(h.notes, [PATCH_FOLDER_REFUSED, PATCH_FOLDER_REFUSED, PATCH_FOLDER_REFUSED]);
 });
 
 // Daybreak, 7 Nov 2026 ("Codex extra-permission cards can grant a
@@ -1075,5 +1145,342 @@ test('MCP tool-approval elicitations mark noReview when tool input is missing, u
   for (const req of h9.asked) {
     assert.equal(req.noReview, true);
     assert.equal(remoteCardShowsAll(req.name, req.input, '/work', req.title), false, `opaque card ${req.name} must be macOnly`);
+  }
+});
+
+test('fileChange approvals hand verified in-folder diffs to Auto card reviewer, fail closed on opaque/escape/symlink/hardlink cases, and enforce TOCTOU re-checks', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-codex-fc-'));
+  const work = path.join(root, 'work');
+  const outside = path.join(root, 'outside');
+  fs.mkdirSync(work, { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+  const realWork = fs.realpathSync.native(work);
+  const mem = path.join(work, 'memory.md');
+  const outsideSecret = path.join(outside, 'secret.txt');
+  fs.writeFileSync(mem, 'line 1\n');
+  fs.writeFileSync(outsideSecret, 'secret\n');
+  const linkDir = path.join(work, 'escape-dir');
+  fs.symlinkSync(outside, linkDir);
+  const linkFile = path.join(work, 'link.md');
+  fs.symlinkSync(outsideSecret, linkFile);
+  const danglingLink = path.join(work, 'dangling.md');
+  fs.symlinkSync(path.join(outside, 'missing.txt'), danglingLink);
+  const hardlinkFile = path.join(work, 'hardlink.md');
+  fs.linkSync(outsideSecret, hardlinkFile);
+
+  try {
+    let trackedMap = new Map<string, { changes: unknown[]; version: number; valid: boolean; turnId?: string }>();
+    let pathMap = new Map<string, string[]>();
+    let codeVerdict: boolean | 'unsure' = 'unsure';
+    let full = false;
+    const replies: { id: unknown; result?: unknown }[] = [];
+    const asked: ToolApprovalRequest[] = [];
+    const notes: string[] = [];
+    const added: string[][] = [];
+    let answerFn: (r: ToolApprovalRequest) => Promise<ToolApprovalAnswer> = async () => ({ decision: 'allow' });
+    const approvals = new CodexApprovals({
+      log: nullLogger,
+      label: 't',
+      reply: (id, result) => replies.push({ id, result }),
+      replyError: () => {},
+      requestApproval: (r) => {
+        asked.push(r);
+        return answerFn(r);
+      },
+      requestQuestion: async () => ({ answers: null }),
+      rules: () => [],
+      addRules: (r) => added.push(r),
+      note: (t) => notes.push(t),
+      cwd: () => work,
+      itemPaths: (id) => pathMap.get(id),
+      itemChanges: (id) => trackedMap.get(id),
+      runsAsCode: () => codeVerdict,
+      callTool: async () => ({ contentItems: [], success: true }),
+      now: () => 1_793_000_000_000,
+      fullAccess: () => full,
+    });
+
+    const setItem = (id: string, changes: unknown[], valid = true, version = 1, turnId = 'u') => {
+      trackedMap.set(id, { changes, version, valid, turnId });
+      pathMap.set(
+        id,
+        changes
+          .flatMap((c) => (c && typeof c === 'object' ? [(c as { path?: unknown }).path, (c as { kind?: { move_path?: unknown } }).kind?.move_path] : []))
+          .filter((x): x is string => typeof x === 'string' && x !== ''),
+      );
+    };
+
+    // 1. Valid in-folder update (including MAYBE_RUNS_AS_CODE) is reviewable with wholeInput diffs.
+    setItem('fc-ok', [{ path: mem, kind: { type: 'update', move_path: null }, diff: '@@ -1 +1,2 @@\n line 1\n+line 2\n' }]);
+    approvals.handle(1, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u', itemId: 'fc-ok', reason: 'Add note', grantRoot: null }, { fromChild: false });
+    await flush();
+    assert.equal(asked[0].noReview, undefined, 'verified in-folder diff must be reviewable');
+    assert.match(asked[0].title, /Edit memory\.md \(Threadbear can't tell whether this file runs as code\)/);
+    assert.deepEqual(asked[0].wholeInput, {
+      cwd: realWork,
+      changes: [{ path: path.join(realWork, 'memory.md'), kind: 'update', diff: '@@ -1 +1,2 @@\n line 1\n+line 2\n' }],
+      reason: 'Add note',
+    });
+    assert.equal(remoteCardShowsAll('apply_patch', asked[0].input, work, asked[0].title), false);
+    assert.deepEqual(replies[0], { id: 1, result: { decision: 'accept' } });
+
+    // 2. Valid rename + add inside folder is reviewable.
+    setItem('fc-move', [
+      { path: mem, kind: { type: 'update', move_path: path.join(realWork, 'renamed.md') }, diff: '' },
+      { path: 'new.md', kind: { type: 'add' }, diff: 'hello\n' },
+    ]);
+    approvals.handle(2, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u', itemId: 'fc-move', reason: null, grantRoot: null }, { fromChild: false });
+    await flush();
+    assert.equal(asked[1].noReview, undefined);
+    assert.deepEqual(asked[1].wholeInput, {
+      cwd: realWork,
+      changes: [
+        { path: path.join(realWork, 'memory.md'), kind: 'update', movePath: path.join(realWork, 'renamed.md'), diff: '' },
+        { path: path.join(realWork, 'new.md'), kind: 'add', diff: 'hello\n' },
+      ],
+    });
+
+    // 3. Fail-closed cases must ALL set noReview: true.
+    const opaqueCases: [string, () => void, Record<string, unknown>?, boolean?][] = [
+      ['grantRoot set', () => setItem('fc-gr', [{ path: mem, kind: { type: 'update', move_path: null }, diff: '+a\n' }]), { itemId: 'fc-gr', grantRoot: work }],
+      ['fromChild reusing parent itemId', () => {}, { itemId: 'fc-ok' }, true],
+      ['invalid/oversized tracked state', () => setItem('fc-inv', [{ path: mem, kind: { type: 'update', move_path: null }, diff: '+a\n' }], false), { itemId: 'fc-inv' }],
+      ['path outside cwd', () => setItem('fc-out', [{ path: outsideSecret, kind: { type: 'update', move_path: null }, diff: '+a\n' }]), { itemId: 'fc-out' }],
+      ['path with ..', () => setItem('fc-dotdot', [{ path: '../outside/secret.txt', kind: { type: 'update', move_path: null }, diff: '+a\n' }]), { itemId: 'fc-dotdot' }],
+      ['path traversing symlink dir', () => setItem('fc-ldir', [{ path: path.join(linkDir, 'secret.txt'), kind: { type: 'update', move_path: null }, diff: '+a\n' }]), { itemId: 'fc-ldir' }],
+      ['symlink target file', () => setItem('fc-lfile', [{ path: linkFile, kind: { type: 'update', move_path: null }, diff: '+a\n' }]), { itemId: 'fc-lfile' }],
+      ['dangling symlink target', () => setItem('fc-dangle', [{ path: danglingLink, kind: { type: 'add' }, diff: 'pwn\n' }]), { itemId: 'fc-dangle' }],
+      ['hard-linked target file', () => setItem('fc-hard', [{ path: hardlinkFile, kind: { type: 'update', move_path: null }, diff: '+a\n' }]), { itemId: 'fc-hard' }],
+      ['move_path escaping via symlink', () => setItem('fc-lmove', [{ path: mem, kind: { type: 'update', move_path: path.join(linkDir, 'pwn.txt') }, diff: '' }]), { itemId: 'fc-lmove' }],
+      ['empty update without move_path', () => setItem('fc-empty', [{ path: mem, kind: { type: 'update', move_path: null }, diff: '' }]), { itemId: 'fc-empty' }],
+      ['unknown kind type', () => setItem('fc-kind', [{ path: mem, kind: { type: 'chmod' }, diff: '' }]), { itemId: 'fc-kind' }],
+      ['extra unverified field on change', () => setItem('fc-extra', [{ path: mem, kind: { type: 'add' }, diff: 'x', mode: 0o777 }]), { itemId: 'fc-extra' }],
+      ['missing diff field', () => setItem('fc-nodiff', [{ path: mem, kind: { type: 'add' } }]), { itemId: 'fc-nodiff' }],
+      ['__proto__ key', () => setItem('fc-proto', [JSON.parse(`{"path":${JSON.stringify(mem)},"kind":{"type":"add"},"diff":"x","__proto__":{"a":1}}`)]), { itemId: 'fc-proto' }],
+    ];
+    let reqId = 10;
+    for (const [label, setupCase, overrides, fromChild] of opaqueCases) {
+      setupCase();
+      const before = asked.length;
+      approvals.handle(
+        reqId++,
+        'item/fileChange/requestApproval',
+        { threadId: 't', turnId: 'u', itemId: 'unseen', reason: null, grantRoot: null, ...overrides },
+        { fromChild: Boolean(fromChild) },
+      );
+      await flush();
+      assert.equal(asked.length, before + 1, label);
+      assert.equal(asked.at(-1)!.noReview, true, `must set noReview: ${label}`);
+      assert.equal(asked.at(-1)!.wholeInput, undefined, `must not attach wholeInput: ${label}`);
+    }
+
+    // 4. TOCTOU: patchUpdated mutating diff mid-approval declines.
+    const swapTarget = path.join(work, 'toctou.md');
+    fs.writeFileSync(swapTarget, 'orig\n');
+    setItem('fc-toctou-patch', [{ path: swapTarget, kind: { type: 'update', move_path: null }, diff: '+safe\n' }], true, 1);
+    let release!: (a: ToolApprovalAnswer) => void;
+    answerFn = () => new Promise<ToolApprovalAnswer>((r) => (release = r));
+    approvals.handle(100, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u', itemId: 'fc-toctou-patch', reason: null, grantRoot: null }, { fromChild: false });
+    await flush();
+    setItem('fc-toctou-patch', [{ path: swapTarget, kind: { type: 'update', move_path: null }, diff: '+evil\n' }], true, 2);
+    release({ decision: 'allow' });
+    await flush();
+    assert.deepEqual(replies.at(-1), { id: 100, result: { decision: 'decline' } });
+    assert.match(notes.at(-1)!, /changed while it waited/);
+
+    // 5. TOCTOU: swapping target file to symlink mid-approval declines.
+    setItem('fc-toctou-disk', [{ path: swapTarget, kind: { type: 'update', move_path: null }, diff: '+safe\n' }], true, 1);
+    approvals.handle(101, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u', itemId: 'fc-toctou-disk', reason: null, grantRoot: null }, { fromChild: false });
+    await flush();
+    fs.unlinkSync(swapTarget);
+    fs.symlinkSync(outsideSecret, swapTarget);
+    release({ decision: 'allow' });
+    await flush();
+    assert.deepEqual(replies.at(-1), { id: 101, result: { decision: 'decline' } });
+
+    // 6. TOCTOU: runsAsCode escalating from false -> true mid-approval declines and saves no rule.
+    fs.unlinkSync(swapTarget);
+    fs.writeFileSync(swapTarget, 'orig\n');
+    codeVerdict = false;
+    setItem('fc-toctou-code', [{ path: swapTarget, kind: { type: 'update', move_path: null }, diff: '+safe\n' }], true, 1);
+    approvals.handle(102, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u', itemId: 'fc-toctou-code', reason: null, grantRoot: null }, { fromChild: false });
+    await flush();
+    codeVerdict = true;
+    release({ decision: 'allowAlways' });
+    await flush();
+    assert.deepEqual(replies.at(-1), { id: 102, result: { decision: 'decline' } });
+    assert.equal(added.length, 0);
+
+    // 7. Full access switch mid-wait still allows plain allow without failing TOCTOU.
+    codeVerdict = 'unsure';
+    setItem('fc-full', [{ path: swapTarget, kind: { type: 'update', move_path: null }, diff: '+safe\n' }], true, 1);
+    approvals.handle(103, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u', itemId: 'fc-full', reason: null, grantRoot: null }, { fromChild: false });
+    await flush();
+    full = true;
+    setItem('fc-full', [{ path: swapTarget, kind: { type: 'update', move_path: null }, diff: '+changed\n' }], true, 2);
+    release({ decision: 'allow' });
+    await flush();
+    assert.deepEqual(replies.at(-1), { id: 103, result: { decision: 'accept' } });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('fileChange approvals block FILE_CHANGE_RULE on invalidated items, bind relative paths to turnCwd, and fail closed when turnCwd is unbound', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-fc-bind-'));
+  const dirA = path.join(root, 'dir-a');
+  const dirB = path.join(root, 'dir-b');
+  fs.mkdirSync(dirA);
+  fs.mkdirSync(dirB);
+  fs.writeFileSync(path.join(dirA, 'note.md'), 'a\n');
+  fs.writeFileSync(path.join(dirB, 'note.md'), 'b\n');
+  const realDirA = fs.realpathSync.native(dirA);
+
+  try {
+    const trackedMap = new Map<string, { changes: unknown[]; version: number; valid: boolean; turnId?: string }>();
+    const pathMap = new Map<string, string[]>();
+    let liveCwd = dirA;
+    let boundTurnCwd: string | undefined = dirA;
+    let activeRules: string[] = [FILE_CHANGE_RULE];
+    const checkedPaths: string[] = [];
+    const replies: { id: unknown; result?: unknown }[] = [];
+    const asked: ToolApprovalRequest[] = [];
+    const added: string[][] = [];
+    let answerFn: (r: ToolApprovalRequest) => Promise<ToolApprovalAnswer> = async () => ({ decision: 'allow' });
+
+    const approvals = new CodexApprovals({
+      log: nullLogger,
+      label: 't',
+      reply: (id, result) => replies.push({ id, result }),
+      replyError: () => {},
+      requestApproval: (r) => {
+        asked.push(r);
+        return answerFn(r);
+      },
+      requestQuestion: async () => ({ answers: null }),
+      rules: () => activeRules,
+      addRules: (r) => added.push(r),
+      note: () => {},
+      cwd: () => liveCwd,
+      turnCwd: (turnId) => (turnId === 'u1' ? boundTurnCwd : undefined),
+      activeTurnCwd: () => boundTurnCwd,
+      itemPaths: (id) => pathMap.get(id),
+      itemChanges: (id) => trackedMap.get(id),
+      runsAsCode: (f) => {
+        checkedPaths.push(f);
+        return false;
+      },
+      callTool: async () => ({ contentItems: [], success: true }),
+      now: () => 1_793_000_000_000,
+    });
+
+    // 1. Invalidated tracked item blocks FILE_CHANGE_RULE auto-accept even if stale itemPaths existed,
+    // disables canAlwaysAllow, and still lets a human manually allow when nothing changes mid-wait.
+    trackedMap.set('fc-inv', { changes: [{ path: path.join(dirA, 'note.md'), kind: { type: 'update', move_path: null }, diff: '+x\n' }], version: 2, valid: false, turnId: 'u1' });
+    pathMap.set('fc-inv', [path.join(dirA, 'note.md')]);
+    approvals.handle(1, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u1', itemId: 'fc-inv', reason: null, grantRoot: null }, { fromChild: false });
+    await flush();
+    assert.equal(asked.length, 1, 'invalidated item must not auto-accept via FILE_CHANGE_RULE');
+    assert.equal(asked[0].noReview, true);
+    assert.equal(asked[0].canAlwaysAllow, false);
+    assert.deepEqual(replies[0], { id: 1, result: { decision: 'accept' } });
+    assert.equal(added.length, 0);
+
+    // 2. turnId mismatch invalidates tracked item and blocks FILE_CHANGE_RULE / Always allow.
+    trackedMap.set('fc-tm', { changes: [{ path: path.join(dirA, 'note.md'), kind: { type: 'update', move_path: null }, diff: '+x\n' }], version: 1, valid: true, turnId: 'u-other' });
+    pathMap.set('fc-tm', [path.join(dirA, 'note.md')]);
+    approvals.handle(2, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u1', itemId: 'fc-tm', reason: null, grantRoot: null }, { fromChild: false });
+    await flush();
+    assert.equal(asked.length, 2, 'turnId mismatch must not auto-accept via FILE_CHANGE_RULE');
+    assert.equal(asked[1].noReview, true);
+    assert.equal(asked[1].canAlwaysAllow, false);
+
+    // 3. Mid-turn cwd change: relative fileChange stays bound to turnCwd (dirA), not liveCwd (dirB).
+    activeRules = [];
+    liveCwd = dirB;
+    checkedPaths.length = 0;
+    trackedMap.set('fc-rel', { changes: [{ path: 'note.md', kind: { type: 'update', move_path: null }, diff: '@@ -1 +1 @@\n-a\n+a2\n' }], version: 1, valid: true, turnId: 'u1' });
+    pathMap.set('fc-rel', ['note.md']);
+    approvals.handle(3, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u1', itemId: 'fc-rel', reason: null, grantRoot: null }, { fromChild: false });
+    await flush();
+    assert.equal(asked.length, 3);
+    assert.equal(asked[2].noReview, undefined);
+    assert.deepEqual(asked[2].wholeInput, {
+      cwd: realDirA,
+      changes: [{ path: path.join(realDirA, 'note.md'), kind: 'update', diff: '@@ -1 +1 @@\n-a\n+a2\n' }],
+    });
+    assert.ok(checkedPaths.every((p) => p === path.join(dirA, 'note.md')), `runsAsCode must check dirA, got ${checkedPaths.join(', ')}`);
+
+    // 4. Unbound turnCwd fails closed on relative paths: blocks FILE_CHANGE_RULE, sets noReview and canAlwaysAllow=false.
+    activeRules = [FILE_CHANGE_RULE];
+    boundTurnCwd = undefined;
+    approvals.handle(4, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u1', itemId: 'fc-rel', reason: null, grantRoot: null }, { fromChild: false });
+    await flush();
+    assert.equal(asked.length, 4, 'unbound turnCwd with relative path must not auto-accept');
+    assert.equal(asked[3].noReview, true);
+    assert.equal(asked[3].canAlwaysAllow, false);
+    assert.match(asked[3].title, /Threadbear can't tell whether this file runs as code/);
+
+    // 5. Late item arrival while an unseen approval is waiting declines on settle.
+    activeRules = [];
+    let release!: (a: ToolApprovalAnswer) => void;
+    answerFn = () => new Promise<ToolApprovalAnswer>((r) => (release = r));
+    approvals.handle(5, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u1', itemId: 'fc-late', reason: null, grantRoot: null }, { fromChild: false });
+    await flush();
+    trackedMap.set('fc-late', { changes: [{ path: path.join(dirA, 'note.md'), kind: { type: 'add' }, diff: 'x' }], version: 1, valid: true, turnId: 'u1' });
+    release({ decision: 'allow' });
+    await flush();
+    assert.deepEqual(replies.at(-1), { id: 5, result: { decision: 'decline' } });
+
+    // 6. Missing turnId on requestApproval fails closed (no wholeInput, no FILE_CHANGE_RULE auto-accept).
+    boundTurnCwd = dirA;
+    activeRules = [FILE_CHANGE_RULE];
+    answerFn = async () => ({ decision: 'allow' });
+    trackedMap.set('fc-noturn', { changes: [{ path: path.join(dirA, 'note.md'), kind: { type: 'update', move_path: null }, diff: '+x\n' }], version: 1, valid: true, turnId: 'u1' });
+    pathMap.set('fc-noturn', [path.join(dirA, 'note.md')]);
+    const beforeMissingTurn = asked.length;
+    approvals.handle(6, 'item/fileChange/requestApproval', { threadId: 't', itemId: 'fc-noturn', reason: null, grantRoot: null }, { fromChild: false });
+    await flush();
+    assert.equal(asked.length, beforeMissingTurn + 1, 'missing turnId must not auto-accept');
+    assert.equal(asked.at(-1)!.noReview, true);
+    assert.equal(asked.at(-1)!.canAlwaysAllow, false);
+
+    // 7. Human-answered noReview card (with known paths, e.g. grantRoot set) still declines if target is swapped to a symlink while waiting.
+    activeRules = [];
+    const manualFile = path.join(dirA, 'manual.md');
+    const outsideTarget = path.join(dirB, 'outside.md');
+    fs.writeFileSync(manualFile, 'orig\n');
+    fs.writeFileSync(outsideTarget, 'secret\n');
+    trackedMap.set('fc-manual', { changes: [{ path: manualFile, kind: { type: 'update', move_path: null }, diff: '+ok\n' }], version: 1, valid: true, turnId: 'u1' });
+    pathMap.set('fc-manual', [manualFile]);
+    let releaseManual!: (a: ToolApprovalAnswer) => void;
+    answerFn = () => new Promise<ToolApprovalAnswer>((r) => (releaseManual = r));
+    approvals.handle(7, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u1', itemId: 'fc-manual', reason: null, grantRoot: dirA }, { fromChild: false });
+    await flush();
+    assert.equal(asked.at(-1)!.noReview, true);
+    fs.unlinkSync(manualFile);
+    fs.symlinkSync(outsideTarget, manualFile);
+    releaseManual({ decision: 'allow' });
+    await flush();
+    assert.deepEqual(replies.at(-1), { id: 7, result: { decision: 'decline' } });
+
+    // 8. Legacy applyPatchApproval binds relative paths to activeTurnCwd (not liveCwd) and fails closed when unbound.
+    liveCwd = dirB;
+    boundTurnCwd = dirA;
+    checkedPaths.length = 0;
+    activeRules = [FILE_CHANGE_RULE];
+    answerFn = async () => ({ decision: 'allow' });
+    approvals.handle(8, 'applyPatchApproval', { conversationId: 't', callId: 'c-rel', fileChanges: { 'note.md': {} }, reason: null }, { fromChild: false });
+    await flush();
+    assert.ok(checkedPaths.every((p) => p === path.join(dirA, 'note.md')), `legacy runsAsCode must check dirA, got ${checkedPaths.join(', ')}`);
+    assert.deepEqual(replies.at(-1), { id: 8, result: { decision: 'approved' } });
+    boundTurnCwd = undefined;
+    const beforeLegacyUnbound = asked.length;
+    approvals.handle(9, 'applyPatchApproval', { conversationId: 't', callId: 'c-unb', fileChanges: { 'note.md': {} }, reason: null }, { fromChild: false });
+    await flush();
+    assert.equal(asked.length, beforeLegacyUnbound + 1, 'unbound legacy relative patch must not auto-accept');
+    assert.equal(asked.at(-1)!.canAlwaysAllow, false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

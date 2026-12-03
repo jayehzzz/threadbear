@@ -80,6 +80,20 @@ test('an expired box past its days again goes, with its thread and runner, and n
   assert.ok(w.history.some((h) => h.machine === 'box' && h.event === 'PURGE'), 'the step is in its history');
 });
 
+test("a box that booted goes too, with its token grant, which is never in a final state", async () => {
+  const w = await world();
+  const now = Date.now();
+  const booted = await w.box(1, { kind: 'expired', at: now - (DAYS + 1) * DAY });
+  const refused = await w.box(2, { kind: 'expired', at: now - (DAYS + 1) * DAY });
+  // As the boot exchange leaves it, and as a box's own refusal does.
+  await w.ctx.db.insert('boxTokenGrants', { boxId: booted.id, login: 'claude-main', keyHash: 'k1', sealedToken: 'sealed', grantState: { kind: 'issued', setAt: 1 } } as never);
+  await w.ctx.db.insert('boxTokenGrants', { boxId: refused.id, login: 'claude-main', keyHash: 'k2', sealedToken: 'sealed', grantState: { kind: 'refused', setAt: 1, afterSetAt: 1, reportedAt: 1 } } as never);
+  await purgeAll(w);
+  assert.deepEqual(w.rows('boxes').map((r) => r._id), [], 'both boxes went');
+  assert.equal(w.rows('boxTokenGrants').length, 0, 'their grants, with the sealed login token, went too');
+  assert.ok(!w.rows('runners').some((r) => r.runnerId === booted.runnerId || r.runnerId === refused.runnerId));
+});
+
 test('many expired boxes go a box a run, each run under its batch', async () => {
   const w = await world();
   for (let n = 0; n < 7; n++) await w.box(n, { kind: 'expired', at: Date.now() - 30 * DAY });

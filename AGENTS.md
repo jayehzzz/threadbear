@@ -7,8 +7,8 @@ the doc that owns it ("Doing X? Read Y"). Put detail there and link it, not here
 - `runner/`: the runner (runner/README.md). The contract between it and the apps is
   docs/protocol/, a file per area; `docs/protocol.md` says which section is in which.
 - `desktop/`: the GPUI app for Mac, Windows and Linux, the one Mike uses
-  (desktop/README.md, docs/gpui-port.md). `app/` and `dock/`: the SwiftUI Mac app and
-  BearDock, frozen (app/README.md). `features/`: their behaviour specs.
+  (desktop/README.md, docs/gpui-port.md); `features/`: its behaviour specs. The old
+  SwiftUI Mac app (`app/`, `dock/`) was deleted on 2 Dec 2026.
 - `convex/`: the mirror other runners, the iPhone app (`ios/`) and the website (`web/`)
   read (docs/convex-backend.md, ios/README.md, docs/website.md). `site/`: the landing
   page, its own package; each release gets a What's new entry (docs/changelog.md).
@@ -36,8 +36,6 @@ landing); one change they ask for by name can be cherry-picked.
 - Never restart the live runner (`deploy-runner.sh --now`, `install-runner.sh`,
   `tb restart` on it, `launchctl kickstart`, stopping its node): it ends your turn and
   stops other threads' work. If one is needed, tell Mike the exact command.
-- Never run `app/restart.sh` or `app/install.sh`: they relaunch Mike's app in front of
-  his work and throw away what he's typed.
 - Transcripts, fixtures from real sessions, `tb export`s and shots of them, and
   `tb activity` are private: out of git (`.fixtures/` is ignored) and out of anything
   posted or sent, and deleted when done.
@@ -56,10 +54,10 @@ landing); one change they ask for by name can be cherry-picked.
 
 Anything needing the real pointer, keys or a window in front (a drag, a gesture, a cursor
 check) never runs on the Mac Mike's working on: it takes his pointer, and a stray drop
-lands in whatever's on top. There, use `dev-app.sh`'s automation commands; run the real
-thing on Tinker Desk's desktop from a throwaway copy (`ssh tinker-desk
-'~/.local/bin/desk "<cmd>"'`), removed after. How: features/README.md, "Real screen".
-`app/Tools/perf-run.sh` and `run-mock.sh` take the front too: ask Mike first.
+lands in whatever's on top. There, use `desktop/scripts/dev-app.sh`'s automation
+commands; run the real thing on Tinker Desk's desktop from a throwaway copy (`ssh
+tinker-desk '~/.local/bin/desk "<cmd>"'`), removed after. How: features/README.md,
+"Real screen".
 
 ## Where work goes
 
@@ -107,7 +105,7 @@ thing on Tinker Desk's desktop from a throwaway copy (`ssh tinker-desk
   `runner/src/draw-parity.ts`; a change to what a thread shows (a card's field, a message, the
   done card) needs a scenario in `runner/test/unit/scenarios.test.ts`.
 - A change to what the desktop app does gets a spec in `features/`; one to how the
-  transcript folds keeps both golden test sets happy (`desktop/core/tests/golden`).
+  transcript folds keeps the golden tests happy (`desktop/core/tests/golden`).
 - Keep true: `docs/guide.md` (what a user sees or does); `docs/on-your-mac.md` (files
   outside the repo, timers, what it reads, network calls: a stranger's agent checks the
   code against it); `docs/forking.md` (where features live, anything of Mike's in the
@@ -123,12 +121,6 @@ thing on Tinker Desk's desktop from a throwaway copy (`ssh tinker-desk
   <files> --suppress-rule <rule>` adds, `--prune-suppressions` removes.
 - When Mike asks for a button or panel for a project, write a `.threadbear/patches/*.ts`
   patch (docs/protocol/patches.md, "Patches") with Edit or Write, not the shell, so it's trusted.
-
-## The GPUI port
-
-Mike uses the GPUI app every day, so the Swift app (`app/`, `dock/`) is frozen: changes go
-in `desktop/`, never in both. `scripts/swift-freeze.sh` refuses edits there in Mike's
-copy; its comment lists what stays open and how to let a change through when he asks.
 
 ## UI
 
@@ -176,5 +168,5 @@ brings one in. CONTRIBUTING.md, "How my agents take PRs and forks".
   docs/dev-tools.md section 4. `tb` and its commands: section 3.
 - Shipping a runner change, deploys, rollbacks, the launcher app: docs/dev-tools.md, "The
   runner updating itself". Driving the desktop app, real-thread and cursor bugs, freezes:
-  desktop/README.md. The Swift app: app/README.md, "Rules for changing it". The iPhone
+  desktop/README.md. The iPhone
   app: ios/README.md. Real-screen tests: features/README.md. Parity: docs/parity.md, and the nightly screenshot run (Mike's only): docs/parity-run.md.

@@ -13,7 +13,7 @@ Feature: Looking at a picture in the transcript
     And I click picture 2 of the row of 2 pictures
     Then the viewer shows picture 2 of 2 "upload-times.png"
 
-  @transcript.images @swift-pending
+  @transcript.images
   Scenario: The arrows go through the message's pictures and Escape closes
     When I open the thread "Make uploads resume after a crash"
     And I open the line saying "Worked for 21s"

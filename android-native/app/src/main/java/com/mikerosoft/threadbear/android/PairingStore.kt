@@ -35,8 +35,11 @@ class PairingStore(context: Context) {
     /** Whether there's a pairing, without opening the token (the push service asks). */
     fun paired(): Boolean = prefs.contains("url") && prefs.contains("token")
 
+    /** Unpaired: the runner keys go too, as the iPhone's, so a new pairing trusts only the Macs its link names. */
     fun clear() {
-        prefs.edit().remove("url").remove("token").apply()
+        val editor = prefs.edit().remove("url").remove("token")
+        for (name in prefs.all.keys) if (name.startsWith("runnerKey:")) editor.remove(name)
+        editor.apply()
     }
 
     /** The key kept for a runner on a server: secrets are sealed to it (slice 2). */

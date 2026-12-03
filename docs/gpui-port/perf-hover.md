@@ -117,7 +117,8 @@ ms of work), and about 31 ms from there to the glass.
 
 ### Swift app against GPUI (14 Nov, Tinker at 60 Hz)
 
-`features/tools/hover-glass.ts` times both apps the same way from outside: a
+`features/tools/hover-glass.ts` timed both apps the same way from outside (it
+times only the GPUI app since the Swift app was deleted on 2 Dec 2026): a
 real pointer move onto a thread list row, and ScreenCaptureKit for when the
 row's pixels change, to within a refresh. Same mock data (1,400 real-sized
 threads), same 1180 x 800 window, GPUI and Swift turn about, two runs each.
@@ -133,7 +134,7 @@ Load was 7.6 at the start and 3.2 at the end.
 GPUI's 64 to 66 ms from outside agrees with the 63 to 66 ms its own probe
 gave above, so the two ways of timing agree. The Swift reference took about
 twice as long, but it isn't the app Mike runs: it's the debug build the
-specs start (features/support/swift.ts), launched directly rather than by
+specs started (features/support/swift.ts, since deleted), launched directly rather than by
 Launch Services, which leaves it at a lower scheduling priority (37 against
 47). Read it as "GPUI isn't behind the Swift app here", not as a number
 for Swift's release. Two more things to label:

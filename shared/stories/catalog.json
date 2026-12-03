@@ -1,0 +1,322 @@
+{
+  "version": 1,
+  "themes": ["dark", "light"],
+  "platforms": [
+    {
+      "id": "desktop",
+      "label": "Mac",
+      "engine": "GPUI",
+      "kind": "desktop",
+      "defaultSize": "1280x820"
+    },
+    {
+      "id": "ios",
+      "label": "iPhone",
+      "engine": "SwiftUI",
+      "kind": "mobile",
+      "defaultSize": "1320x2868"
+    },
+    {
+      "id": "android",
+      "label": "Android",
+      "engine": "Compose",
+      "kind": "mobile",
+      "defaultSize": "1080x2400"
+    },
+    {
+      "id": "web",
+      "label": "Web",
+      "engine": "React",
+      "kind": "web",
+      "defaultSize": "1280x820"
+    }
+  ],
+  "stories": [
+    {
+      "id": "inbox/default",
+      "group": "Inbox",
+      "title": "Inbox",
+      "description": "Default inbox with threads needing you, running work, and idle threads.",
+      "platforms": {
+        "desktop": {
+          "status": "supported",
+          "session": "mock",
+          "steps": [
+            { "cmd": "mode", "mode": "inbox" },
+            { "cmd": "open", "id": "demo_dark_mode" }
+          ]
+        },
+        "ios": {
+          "status": "supported",
+          "args": []
+        },
+        "android": { "status": "planned" },
+        "web": { "status": "planned" }
+      }
+    },
+    {
+      "id": "inbox/empty",
+      "group": "Inbox",
+      "title": "Empty inbox",
+      "description": "Empty state when nothing needs attention in the inbox.",
+      "platforms": {
+        "desktop": {
+          "status": "supported",
+          "session": "empty",
+          "steps": [
+            { "cmd": "mode", "mode": "inbox" }
+          ]
+        },
+        "ios": {
+          "status": "supported",
+          "args": ["-ThreadbearEmptyInbox"]
+        },
+        "android": { "status": "planned" },
+        "web": { "status": "planned" }
+      }
+    },
+    {
+      "id": "thread/approval",
+      "group": "Thread",
+      "title": "Tool approval",
+      "description": "Agent waiting for permission before running a shell command.",
+      "platforms": {
+        "desktop": {
+          "status": "supported",
+          "session": "mock",
+          "steps": [
+            { "cmd": "mode", "mode": "inbox" },
+            { "cmd": "open", "id": "demo_upload_resume" }
+          ]
+        },
+        "ios": {
+          "status": "supported",
+          "args": ["-ThreadbearOpen", "a1"]
+        },
+        "android": { "status": "planned" },
+        "web": { "status": "planned" }
+      }
+    },
+    {
+      "id": "thread/question",
+      "group": "Thread",
+      "title": "Question card",
+      "description": "Agent asking the user to pick between multiple choices.",
+      "platforms": {
+        "desktop": {
+          "status": "supported",
+          "session": "mock",
+          "steps": [
+            { "cmd": "mode", "mode": "inbox" },
+            { "cmd": "open", "id": "demo_button_colour" }
+          ]
+        },
+        "ios": {
+          "status": "supported",
+          "args": ["-ThreadbearOpen", "a2"]
+        },
+        "android": { "status": "planned" },
+        "web": { "status": "planned" }
+      }
+    },
+    {
+      "id": "thread/secret",
+      "group": "Thread",
+      "title": "Secret request",
+      "description": "Sealed password or token request, kept off the web client.",
+      "platforms": {
+        "desktop": {
+          "status": "supported",
+          "session": "mock",
+          "steps": [
+            { "cmd": "mode", "mode": "inbox" },
+            { "cmd": "open", "id": "demo_keep_awake" }
+          ]
+        },
+        "ios": {
+          "status": "supported",
+          "args": ["-ThreadbearSecret", "-ThreadbearOpen", "secret"]
+        },
+        "android": { "status": "planned" },
+        "web": {
+          "status": "unsupported",
+          "reason": "Secrets are sealed to the runner key on native apps; web declines ask_secret."
+        }
+      }
+    },
+    {
+      "id": "thread/needs-you",
+      "group": "Thread",
+      "title": "Needs you card",
+      "description": "Completed turn with structured follow-up items waiting on the user.",
+      "platforms": {
+        "desktop": {
+          "status": "supported",
+          "session": "mock",
+          "steps": [
+            { "cmd": "mode", "mode": "inbox" },
+            { "cmd": "open", "id": "demo_testflight_beta" }
+          ]
+        },
+        "ios": {
+          "status": "supported",
+          "args": ["-ThreadbearOpen", "a3"]
+        },
+        "android": { "status": "planned" },
+        "web": { "status": "planned" }
+      }
+    },
+    {
+      "id": "thread/running",
+      "group": "Thread",
+      "title": "Working turn",
+      "description": "Active turn showing live agent progress.",
+      "platforms": {
+        "desktop": {
+          "status": "supported",
+          "session": "mock",
+          "steps": [
+            { "cmd": "mode", "mode": "inbox" },
+            { "cmd": "open", "id": "demo_ci_slow" }
+          ]
+        },
+        "ios": {
+          "status": "supported",
+          "args": ["-ThreadbearOpen", "a5"]
+        },
+        "android": { "status": "planned" },
+        "web": { "status": "planned" }
+      }
+    },
+    {
+      "id": "thread/review",
+      "group": "Thread",
+      "title": "Design review",
+      "description": "Option comparison review waiting for picks or markup.",
+      "platforms": {
+        "desktop": {
+          "status": "supported",
+          "session": "mock",
+          "steps": [
+            { "cmd": "mode", "mode": "inbox" },
+            { "cmd": "open", "id": "demo_design_review" }
+          ]
+        },
+        "ios": {
+          "status": "supported",
+          "args": ["-ThreadbearOpen", "a3", "-ThreadbearReview"],
+          "waitSeconds": 5.5
+        },
+        "android": { "status": "planned" },
+        "web": { "status": "planned" }
+      }
+    },
+    {
+      "id": "project/home",
+      "group": "Projects",
+      "title": "Project home",
+      "description": "Project overview with goals, current state, tasks, and threads.",
+      "platforms": {
+        "desktop": {
+          "status": "supported",
+          "session": "mock",
+          "steps": [
+            { "cmd": "mode", "mode": "projects" },
+            { "cmd": "project", "title": "Threadbear" }
+          ],
+          "cleanup": [
+            { "cmd": "project", "close": true },
+            { "cmd": "mode", "mode": "inbox" }
+          ]
+        },
+        "ios": {
+          "status": "supported",
+          "args": ["-ThreadbearProject", "p_garden"],
+          "waitSeconds": 5.5
+        },
+        "android": { "status": "planned" },
+        "web": { "status": "planned" }
+      }
+    },
+    {
+      "id": "composer/slash-commands",
+      "group": "Composer",
+      "title": "Slash commands",
+      "description": "Composer command palette filtered by typing /co.",
+      "platforms": {
+        "desktop": {
+          "status": "supported",
+          "session": "mock",
+          "steps": [
+            { "cmd": "mode", "mode": "inbox" },
+            { "cmd": "open", "id": "demo_dark_mode" },
+            { "cmd": "type", "text": "/co", "replace": true }
+          ],
+          "cleanup": [
+            { "cmd": "type", "text": "", "replace": true },
+            { "cmd": "escape" }
+          ]
+        },
+        "ios": {
+          "status": "supported",
+          "args": ["-ThreadbearOpen", "a3", "-ThreadbearDraft", "/co"],
+          "waitSeconds": 5.5
+        },
+        "android": { "status": "planned" },
+        "web": { "status": "planned" }
+      }
+    },
+    {
+      "id": "composer/new-thread",
+      "group": "Composer",
+      "title": "New thread",
+      "description": "Starting a fresh thread with a drafted prompt.",
+      "platforms": {
+        "desktop": {
+          "status": "supported",
+          "session": "mock",
+          "steps": [
+            { "cmd": "mode", "mode": "inbox" },
+            { "cmd": "new" },
+            {
+              "cmd": "type",
+              "text": "Add a dark mode to the garden planner, matching the system setting",
+              "replace": true
+            }
+          ],
+          "cleanup": [
+            { "cmd": "type", "text": "", "replace": true }
+          ]
+        },
+        "ios": {
+          "status": "supported",
+          "args": [
+            "-ThreadbearCompose",
+            "Add a dark mode to the garden planner, matching the system setting"
+          ]
+        },
+        "android": { "status": "planned" },
+        "web": { "status": "planned" }
+      }
+    },
+    {
+      "id": "onboarding/pair",
+      "group": "Onboarding",
+      "title": "Pair a device",
+      "description": "Unpaired screen prompting to pair with a running Mac or cloud runner.",
+      "platforms": {
+        "desktop": {
+          "status": "unsupported",
+          "reason": "Desktop runs its own local runner instead of pairing."
+        },
+        "ios": {
+          "status": "supported",
+          "unpaired": true,
+          "args": []
+        },
+        "android": { "status": "planned" },
+        "web": { "status": "planned" }
+      }
+    }
+  ]
+}

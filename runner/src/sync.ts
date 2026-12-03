@@ -36,7 +36,7 @@ import { extForMediaType, MAX_PHONE_VIDEO_BYTES, readVideoInfo, sniffImage, type
 import { makeFunctionReference } from 'convex/server';
 import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
-import { agentsStillWorking, ARCHIVE_VERDICTS, ErrorCode, isEffortLevel, isProvider, remoteCreateModeOf } from './protocol.ts';
+import { agentsStillWorking, ARCHIVE_VERDICTS, ErrorCode, isEffortLevel, isProvider, remoteCreateModeOf, sentByAgent } from './protocol.ts';
 import type { AskViews } from './rule-cards.ts';
 import type { Account, ArchiveVerdict, ApprovalDecision, ApprovalOption, AskAnswer, DesignReview, EffortLevel, ReviewDraft, ImageRef, LabReviewLedger, OpenAsk, PermissionMode, PersistedEvent, Pool, Project, Provider, Question, ReplyButton, Schedule, ThreadSummary } from './protocol.ts';
 import { REMOTE_ALLOW_REFUSED, remoteAllowRefused, remoteCardShowsAll, summaryField } from './tools.ts';
@@ -61,6 +61,7 @@ import { siteOf } from './convex-admin.ts';
 import { withNetworkCause } from './network-cause.ts';
 import { credentialUrlProblem } from './secure-url.ts';
 import type { FailedRunner, RemoteFailure, UpdateFailure } from './fix-update.ts';
+import { atomicWriteFileSync } from './fsutil.ts';
 // How soon what the backend left out of a closed thread id goes again.
 const CLOSED_RETRY_MS = 30_000;
 // A `call` for files.list answers with at most this many entries (the backend keeps it a day).
@@ -177,7 +178,7 @@ export type SyncConfig = {
 // lower one means its backend hasn't been deployed since this runner was:
 // said in runner.status, tb status and the log rather than stopping, since
 // the runner only adds to what it sends while the number stays the same.
-export const BACKEND_API_VERSION = 123;
+export const BACKEND_API_VERSION = 126;
 // From this one project tasks live in Convex (project-tasks-store.ts).
 export const PROJECT_TASKS_API_VERSION = 122;
 // Schedule saves, deletes, run requests and claims compare execution
@@ -192,6 +193,8 @@ export const APPROVAL_REASON_API_VERSION = 113;
 const ARTIFACTS_API_VERSION = 109;
 // A page's rows for its owner, in pages, with table row counts.
 const ARTIFACT_DATA_API_VERSION = 123;
+// sync:artifactDataWatch: an open Data view follows its page's rows.
+const ARTIFACT_WATCH_API_VERSION = 125;
 export const INDEX_POOL_API_VERSION = 101;
 export const COORDINATORS_API_VERSION = 102;
 export const NEXT_PICK_API_VERSION = 103;
@@ -848,7 +851,7 @@ export type CommandHost = {
   hibernateWhen?(p: { threadId: string; said: string }): unknown;
   // Seen up to the last event it has.
   markSeen(threadId: string): unknown;
-  create(p: { text: string; images?: ImageRef[]; videos?: PhoneVideoInput[]; cwd?: string; accountId?: string; poolId?: string; provider?: Provider; model?: string; effort?: EffortLevel; permissionMode?: PermissionMode; origin?: 'phone' }): { thread: ThreadSummary } | Promise<{ thread: ThreadSummary }>;
+  create(p: { text: string; images?: ImageRef[]; videos?: PhoneVideoInput[]; cwd?: string; accountId?: string; poolId?: string; provider?: Provider; model?: string; effort?: EffortLevel; permissionMode?: PermissionMode; origin?: 'phone'; fromThread?: true }): { thread: ThreadSummary } | Promise<{ thread: ThreadSummary }>;
   // Stops the thread's turn (a command from the main Mac, API 44).
   interrupt?(threadId: string, opts?: { byMike?: boolean }): unknown;
   share(threadId: string, p: { access: 'off' | 'link'; newLink?: boolean }): unknown;
@@ -2524,6 +2527,24 @@ export class ConvexSync {
     return req.op === 'tables' ? { ...res.result, url: this.rewriteArtifactUrl(status.url) } : res.result;
   }
 
+  // The web copy an open Data view follows, while the backend can be
+  // watched (API 125) and the page has tables; otherwise none, and the app
+  // keeps its Refresh.
+  async artifactWatchSlug(source: string): Promise<string | undefined> {
+    const key = this.deps.key;
+    if (this.off || !this.running || !key || !this.ownerKey() || !this.subscriber) return undefined;
+    if ((this.backendApiVersion ?? 0) < ARTIFACT_WATCH_API_VERSION) return undefined;
+    const status = (await this.backend('mutation', 'sync:manageArtifact', { key, source, change: { action: 'status' } })) as { url: string | null; hasTables?: boolean };
+    if (!status.url || !status.hasTables) return undefined;
+    return /\/a\/([a-f0-9]{32})$/.exec(new URL(status.url).pathname)?.[1];
+  }
+
+  subscribeArtifactData(slug: string, onUpdate: (value: unknown) => void, onError: (error: Error) => void): (() => void) | undefined {
+    const key = this.deps.key;
+    if (this.off || !this.running || !this.subscriber || !key) return undefined;
+    return this.subscriber.subscribe('sync:artifactDataWatch', { key, slug }, onUpdate, onError);
+  }
+
   async syncArtifact(
     source: string,
     opts: { title: string; bytes: Buffer; digest: string; visibility?: 'private' | 'public'; expected?: string | null },
@@ -3259,7 +3280,7 @@ export class ConvexSync {
       const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as { bodies?: unknown };
       if (raw.bodies === undefined) return;
       delete raw.bodies;
-      fs.writeFileSync(file, JSON.stringify(raw));
+      atomicWriteFileSync(file, JSON.stringify(raw));
     } catch {
       // No file, or not one it can read, which is no note either.
     }
@@ -3453,6 +3474,9 @@ export class ConvexSync {
     if (!this.running) throw new Error("The sync isn't running, so the thread's changes can't go up before its save.");
     const end = Date.now() + timeoutMs;
     for (;;) {
+      // Stopped meanwhile (its key refused, a handover): flush() then
+      // returns at once without a run, and waiting for one spun for good.
+      if (!this.running) throw new Error("The sync stopped, so the thread's changes didn't all go up before its save.");
       while (this.flushing) {
         if (Date.now() > end) throw new Error("The sync was still busy, so the thread's changes didn't all go up before its save.");
         await new Promise((r) => setTimeout(r, 20));
@@ -5279,7 +5303,7 @@ export class ConvexSync {
       // Only threads that still exist, so the file doesn't grow for ever.
       const live = new Set(this.allIds());
       const histories = { ...(state.histories ?? {}), [this.deps.config.url ?? '']: [...filled].filter((id) => live.has(id)) };
-      fs.writeFileSync(this.deps.statePath, JSON.stringify({ histories }, null, 2) + '\n');
+      atomicWriteFileSync(this.deps.statePath, JSON.stringify({ histories }, null, 2) + '\n');
     } catch (e) {
       this.deps.log.warn('could not record which histories are up', { error: String(e) });
     }
@@ -6260,6 +6284,11 @@ export class ConvexSync {
           ...(typeof a.model === 'string' ? { model: a.model } : {}),
           ...(isEffortLevel(a.effort) ? { effort: a.effort } : {}),
           ...(mode ? { permissionMode: mode } : {}),
+          // Asked for by a thread on the main Mac (its runner puts the line
+          // first: cross-runner.ts startedHeader and askedHeader, rpc.ts): that thread's
+          // words, held to the new thread's own mode (new-threads.ts,
+          // startCeiling; Codex's review of Daybreak finding 224).
+          ...(sentByAgent(text) || /^\[(?:Started|Asked for) by thread [A-Za-z0-9_-]+ on /.test(text) ? { fromThread: true as const } : {}),
           ...origin,
         }));
         return { threadId: thread.id };

@@ -8,7 +8,7 @@
 #                                 [--appearance dark|light] [--no-build]
 #   desktop/scripts/film.sh do '<json>'...        (dev-app.sh's commands)
 #   desktop/scripts/film.sh dump | shot <file.png> | log [--mock]
-#   desktop/scripts/film.sh record <out.mov> [--seconds N]
+#   desktop/scripts/film.sh record <out.mov> [--seconds N] [--window ID]
 #   desktop/scripts/film.sh cut                   (ends a recording)
 #   desktop/scripts/film.sh stop
 #
@@ -208,6 +208,11 @@ case "$cmd" in
     [ -z "$live_page" ] || rsync -c -e "${SSH[*]}" "$live_page" "$host:$base/live-page.html"
     for f in "${fix_src[@]+"${fix_src[@]}"}"; do rsync -rlpc --delete -e "${SSH[*]}" "${f%/}/" "$host:$base/fixtures/$(basename "$f")/"; done
     if [ -n "$turns" ]; then scp -q "$turns" "$host:$base/turns.json"; else "${SSH[@]}" "$host" "rm -f $base/turns.json"; fi
+    # The pictures a turns file's threads name (a review's options, paths
+    # relative to the file), from a mockups folder beside it.
+    if [ -n "$turns" ] && [ -d "$(dirname "$turns")/mockups" ]; then
+      rsync -rlpc --delete -e "${SSH[*]}" "$(dirname "$turns")/mockups/" "$host:$base/mockups/"
+    fi
     there "[ -d mock-runner/node_modules ] || (. runner/scripts/find-node.sh && n=\"\$(threadbear_find_node)\" && PATH=\"\${n%/*}:\$PATH\" npm ci --silent --prefix mock-runner)
       clang -fobjc-arc -O -framework AppKit -framework ApplicationServices -framework CoreGraphics -framework IOKit desktop/scripts/film/stage.m -o $base/stage"
     # The host's build-and-measurement lock first (film/hold.pl), so the app's
@@ -256,6 +261,11 @@ $why.}
 The whole log: $host:$base/stage.log"
     fi
     devapp do '{"cmd":"focus"}' >/dev/null
+    # The real pointer to the stage's bottom right corner, off the window: left
+    # where it was, it hovered a thread's row in every take (2 Dec). Scripted
+    # clicks don't move it.
+    there "printf 'import CoreGraphics\nCGWarpMouseCursorPosition(CGPoint(x: %s, y: %s))\n' $(( ${stage_size%x*} - 4 )) $(( ${stage_size#*x} - 4 )) > $base/park.swift"
+    desk "swift $base/park.swift" || echo "film: couldn't move the pointer off the window; a row under it shows as hovered" >&2
     echo "Filming on $host: the app's up at $size $appearance on a 2x stage. Drive it with film.sh do, record with film.sh record."
     ;;
   do) devapp do "$@" ;;
@@ -269,12 +279,21 @@ The whole log: $host:$base/stage.log"
     ;;
   record)
     out="${1:?record needs a file, like take1.mov}"; shift
-    seconds=120
-    [ "${1:-}" != --seconds ] || seconds="$2"
-    win="$(there "cat $base/stage.json" | sed -E 's/.*"window":([0-9]+).*/\1/')"
+    seconds=120 win="" only=()
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --seconds) seconds="$2"; shift 2 ;;
+        # Another of the app's windows (a review's: its number from
+        # `do '{"cmd":"window","review":"<id>"}'`), alone, so the main
+        # window doesn't cover it.
+        --window) win="$2"; only=(--window-only); shift 2 ;;
+        *) die "unknown record option $1" ;;
+      esac
+    done
+    [ -n "$win" ] || win="$(there "cat $base/stage.json" | sed -E 's/.*"window":([0-9]+).*/\1/')"
     [[ "$win" =~ ^[0-9]+$ ]] || die "nothing to record: film.sh start first"
     there "rm -f $base/rec/take.mov $base/rec/take.mov.stop"
-    desk "swift site/scripts/record-window.swift $win $base/rec/take.mov $(q "$seconds")"
+    desk "swift site/scripts/record-window.swift $win $base/rec/take.mov $(q "$seconds") ${only[*]+${only[*]}}"
     scp -q "$host:$base/rec/take.mov" "$out"
     echo "$out"
     ;;

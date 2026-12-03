@@ -25,7 +25,7 @@ Feature: Threads named in a reply
     Then the open thread is "Tidy the imports in the uploader"
 
   # The GPUI app's dump says whether a row is in view; the Swift one's doesn't.
-  @rich.threadchips @sidebar.keys @swift-pending
+  @rich.threadchips @sidebar.keys
   Scenario: A thread chip brings that thread's row into view
     Given the window is short
     When I click the first row in the sidebar
@@ -38,7 +38,7 @@ Feature: Threads named in a reply
   # A link to another thread has a mark before it saying how that thread's
   # getting on, which changes as it does (Mike, 17 Nov, after Capy's marks).
   # The Swift app is frozen and draws only the link.
-  @rich.threadlinkmarks @transcript.reply @swift-pending
+  @rich.threadlinkmarks @transcript.reply
   Scenario: A link to another thread shows that thread's state as it changes
     When I open the thread "Morning brief"
     And a reply linking "the uploads thread" to the thread "demo_upload_resume" streams in

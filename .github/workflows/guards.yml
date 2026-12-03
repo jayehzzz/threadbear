@@ -5,12 +5,11 @@
 # - workflow-pins.test.ts: every workflow in .github/workflows/ (and the
 #   Gradle wrapper in android-native/)
 # - desktop-ci-paths.test.ts: desktop/'s code and desktop.yml's paths
-# - swift-app-paths.test.ts: every file in the repo, against app/ and dock/
 # - shared-copies.test.ts: shared/'s files and their copies in ios/ and
 #   android-native/
 #
 # Adding those paths to runner.yml instead would run its six jobs (an hour
-# on Windows) for nearly every change, as swift-app-paths reads everything.
+# on Windows) for nearly every change.
 # These take seconds. They're in runner.yml's unit tests and check.sh's too;
 # a new test that reads files outside runner.yml's paths belongs here as well.
 #
@@ -69,5 +68,4 @@ jobs:
           node --import=./test/helpers/clean-env.ts --test --test-reporter=spec
           test/unit/workflow-pins.test.ts
           test/unit/desktop-ci-paths.test.ts
-          test/unit/swift-app-paths.test.ts
           test/unit/shared-copies.test.ts

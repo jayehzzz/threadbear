@@ -123,6 +123,20 @@ class ModelPickerTest {
         return Fixture(pools, accounts, defaults)
     }
 
+    @Test fun pickerRowsHaveOneRowPerId() {
+        // R19 (2 Dec): rows were one per full model only, and the sheet keys
+        // them by id, so two choices sharing an id crashed it.
+        val choices = listOf(
+            PhoneModelChoice("opus", "Opus", model = "claude-opus-4-6"),
+            PhoneModelChoice("opus", "Opus (older)", model = "claude-opus-4-5"),
+            PhoneModelChoice("sonnet", "Sonnet"),
+        )
+        for (query in listOf("", "o")) {
+            val ids = ModelPicker.pickerRows(choices, defaultId = "opus", selected = null, query = query, provider = "claude").map { it.id }
+            assertEquals(ids.distinct(), ids, "query \"$query\"")
+        }
+    }
+
     @Test fun pickerRowsSplitsClaudeOlderAndFlattensOnSearch() {
         val now = utc(2026, 11, 11, 9)
         val (_, accounts, _) = fixture(now)

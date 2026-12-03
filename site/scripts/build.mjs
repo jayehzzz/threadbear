@@ -60,8 +60,8 @@ const firstDay = (CHECK ? new Date("2026-10-01T12:00:00Z") : new Date(git("log",
   .toLocaleDateString("en-AU", { day: "numeric", month: "long", year: "numeric", timeZone: "Australia/Perth" });
 
 /**
- * The screenshots. Mac ones are the app's design screenshots (app/Tools/screenshots.sh, the mock
- * runner's demo threads), iPhone ones the FakeBackend's sample threads (ios/scripts/sim-shots.sh).
+ * The screenshots. Mac ones are the app's design screenshots (the mock runner's demo threads,
+ * taken with the Swift app's screenshots.sh before it was deleted), iPhone ones the FakeBackend's sample threads (ios/scripts/sim-shots.sh).
  * scripts/images.mjs makes the WebPs. Nothing here is from a real thread.
  */
 const MAC = {
@@ -102,7 +102,7 @@ const SLIDES = [
     "A Threadbear thread whose last turn ended with three asks: accept an agreement in App Store Connect, who gets the beta and whether to send the release notes. Each is answered with a click, then the thread goes off to work and its reply streams in."],
   ["options", "columns", "Options",
     "When the agent isn't sure how something should look, it shows you a few side by side.",
-    "Threadbear's options window stepping through three designs for a walking app's walk done screen, map first, stats first and secret first, then showing them side by side with the second picked and a note added."],
+    "Threadbear's options window stepping through three designs for a walking app's walk done screen, map first, stats first and secret first, then showing them side by side with the second picked and a reply typed."],
   ["inbox", "check", "Inbox zero",
     "Working threads drop into Running and done ones archive with a click, so your inbox is only what needs you.",
     "Three finished threads archived one after another in Threadbear, each flying off into the archive and leaving the inbox shorter."],

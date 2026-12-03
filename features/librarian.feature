@@ -36,7 +36,7 @@ Feature: The Librarian
     Then the librarian says "Looking at “Rebuild the three landing pages”"
 
   # Swift's scripted form switch waits for an actual mouse-up.
-  @librarian.page @swift-pending
+  @librarian.page
   Scenario: The page switch pauses and resumes the librarian
     When I click "Librarian" in the activity bar
     And I scroll to the Librarian settings

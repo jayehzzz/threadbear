@@ -445,7 +445,10 @@ export class PlanTracker {
     this.tasks.clear();
     this.order = [];
     const entries: PlanEntry[] = [];
-    (input.todos as Record<string, unknown>[]).forEach((t, i) => {
+    (input.todos as unknown[]).forEach((raw, i) => {
+      // The model's input as written, before the CLI checks it: an entry
+      // may be null or a string.
+      const t = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
       const e: PlanEntry = { text: str(t.content) || str(t.activeForm), status: normStatus(t.status) };
       this.tasks.set(String(i), e);
       this.order.push(String(i));
@@ -485,7 +488,9 @@ export class PlanTracker {
     this.use('tasks');
     this.tasks.clear();
     this.order = [];
-    for (const t of tasks as Record<string, unknown>[]) {
+    for (const raw of tasks as unknown[]) {
+      if (!raw || typeof raw !== 'object') continue;
+      const t = raw as Record<string, unknown>;
       const id = str(t.id);
       this.order.push(id);
       this.tasks.set(id, { text: str(t.subject), status: normStatus(t.status) });

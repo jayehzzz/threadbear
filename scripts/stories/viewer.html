@@ -1,0 +1,1019 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Threadbear Stories</title>
+<style>
+  :root {
+    --bg: #0f1012;
+    --surface: #17181c;
+    --surface-2: #1f2127;
+    --border: rgba(255, 255, 255, 0.09);
+    --border-strong: rgba(255, 255, 255, 0.16);
+    --text: #eceef2;
+    --muted: #8b909c;
+    --accent: #6ea8fe;
+    --ok: #46c98b;
+    --warn: #f0b44c;
+    --bad: #f26d6d;
+    --stage: #121317;
+    --radius: 10px;
+    --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text); font: 13px/1.45 var(--font); -webkit-font-smoothing: antialiased; }
+  button, input { font: inherit; color: inherit; }
+  button { cursor: pointer; background: none; border: none; padding: 0; }
+
+  .shell {
+    display: grid;
+    grid-template-columns: 256px minmax(0, 1fr);
+    grid-template-rows: 48px minmax(0, 1fr);
+    height: 100vh;
+    max-width: 1920px;
+    margin: 0 auto;
+  }
+
+  .topbar {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 14px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    overflow-x: auto;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 600;
+    font-size: 13px;
+    white-space: nowrap;
+    margin-right: 4px;
+  }
+  .brand-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+
+  .seg {
+    display: inline-flex;
+    align-items: center;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 2px;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+  .seg button {
+    padding: 4px 9px;
+    border-radius: 5px;
+    font-size: 12px;
+    color: var(--muted);
+    transition: background 120ms, color 120ms;
+    white-space: nowrap;
+  }
+  .seg button:hover { color: var(--text); }
+  .seg button.active {
+    background: var(--surface-2);
+    color: var(--text);
+    box-shadow: inset 0 0 0 1px var(--border-strong);
+  }
+
+  .platforms {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .plat-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--muted);
+    background: transparent;
+    transition: background 120ms, color 120ms, border-color 120ms;
+    white-space: nowrap;
+  }
+  .plat-pill:hover { color: var(--text); border-color: var(--border-strong); }
+  .plat-pill.on { background: var(--surface-2); color: var(--text); border-color: var(--border-strong); }
+  .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--muted);
+    flex-shrink: 0;
+  }
+  .dot.ok { background: var(--ok); }
+  .dot.planned { background: rgba(255,255,255,0.22); }
+  .dot.warn { background: var(--warn); }
+  .dot.bad { background: var(--bad); }
+
+  .spacer { flex: 1; }
+
+  .coverage {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .info-tip {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    border: 1px solid var(--border-strong);
+    font-size: 10px;
+    color: var(--muted);
+    cursor: help;
+  }
+
+  .sidebar {
+    background: var(--surface);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .search-wrap {
+    padding: 10px;
+    border-bottom: 1px solid var(--border);
+  }
+  .search {
+    width: 100%;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 6px 9px;
+    font-size: 12px;
+    outline: none;
+  }
+  .search:focus { border-color: var(--accent); }
+  .search::placeholder { color: var(--muted); }
+
+  .nav {
+    overflow-y: auto;
+    padding: 6px 8px 16px;
+    flex: 1;
+  }
+  .group-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--muted);
+    padding: 10px 8px 4px;
+  }
+  .story-btn {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 8px;
+    border-radius: 7px;
+    text-align: left;
+    color: var(--text);
+    transition: background 100ms;
+  }
+  .story-btn:hover { background: rgba(255,255,255,0.04); }
+  .story-btn.active {
+    background: var(--surface-2);
+    box-shadow: inset 0 0 0 1px var(--border-strong);
+  }
+  .story-btn-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 13px;
+  }
+  .mini-dots {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .mini-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+  }
+  .mini-dot.captured { background: var(--ok); }
+  .mini-dot.changed { background: var(--warn); }
+  .mini-dot.new { background: var(--accent); }
+  .mini-dot.planned { background: rgba(255,255,255,0.16); }
+  .mini-dot.unsupported { background: transparent; border: 1px solid rgba(255,255,255,0.22); }
+  .mini-dot.error { background: var(--bad); }
+
+  .main {
+    overflow-y: auto;
+    padding: 18px 22px 36px;
+    background: var(--bg);
+    min-width: 0;
+  }
+
+  .story-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 14px;
+    flex-wrap: wrap;
+  }
+  .story-head h1 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+  }
+  .story-id {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    padding: 2px 6px;
+    border-radius: 5px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+  }
+
+  .cards-single {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 14px;
+    align-items: start;
+  }
+  .cards-single.has-desktop {
+    grid-template-columns: minmax(420px, 2.1fr) repeat(auto-fit, minmax(220px, 1fr));
+  }
+
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .card-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 11px;
+    border-bottom: 1px solid var(--border);
+  }
+  .card-title {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-weight: 500;
+    font-size: 12px;
+  }
+  .card-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+  .badge {
+    font-family: var(--font);
+    font-size: 11px;
+    font-weight: 500;
+    padding: 1px 6px;
+    border-radius: 4px;
+    border: 1px solid transparent;
+  }
+  .badge.changed { color: var(--warn); background: rgba(240,180,76,0.12); border-color: rgba(240,180,76,0.3); }
+  .badge.new { color: var(--accent); background: rgba(110,168,254,0.12); border-color: rgba(110,168,254,0.3); }
+  .badge.planned { color: var(--muted); background: rgba(255,255,255,0.05); border-color: var(--border); }
+  .badge.unsupported { color: var(--muted); background: transparent; border-color: var(--border); }
+  .badge.error { color: var(--bad); background: rgba(242,109,109,0.12); border-color: rgba(242,109,109,0.3); }
+
+  .stage {
+    position: relative;
+    background: var(--stage);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 12px;
+    min-height: 220px;
+  }
+  .stage.light-stage { background: #e8eaef; }
+  .stage.mobile { padding: 14px 20px; }
+
+  .shot-wrap {
+    position: relative;
+    display: inline-block;
+    max-width: 100%;
+    cursor: zoom-in;
+    border-radius: 7px;
+    overflow: hidden;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    line-height: 0;
+  }
+  .stage.mobile .shot-wrap {
+    max-height: 540px;
+    border-radius: 20px;
+  }
+  .shot-wrap img {
+    display: block;
+    max-width: 100%;
+    height: auto;
+  }
+  .stage.mobile .shot-wrap img {
+    max-height: 540px;
+    width: auto;
+  }
+
+  /* Split before/after curtain */
+  .split-box {
+    position: relative;
+    display: inline-block;
+    max-width: 100%;
+    border-radius: 7px;
+    overflow: hidden;
+    user-select: none;
+    touch-action: none;
+    cursor: ew-resize;
+    line-height: 0;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  }
+  .split-box img { display: block; max-width: 100%; height: auto; pointer-events: none; }
+  .stage.mobile .split-box img { max-height: 540px; width: auto; }
+  .split-before {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    clip-path: inset(0 calc(100% - var(--pos, 50%)) 0 0);
+  }
+  .split-line {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: var(--pos, 50%);
+    width: 2px;
+    background: var(--accent);
+    pointer-events: none;
+  }
+  .split-tag {
+    position: absolute;
+    top: 8px;
+    font: 11px var(--font);
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: rgba(15, 16, 18, 0.78);
+    color: #fff;
+    pointer-events: none;
+  }
+  .split-tag.left { left: 8px; }
+  .split-tag.right { right: 8px; }
+
+  /* Pixel diff overlay */
+  .diff-box {
+    position: relative;
+    display: inline-block;
+    max-width: 100%;
+    border-radius: 7px;
+    overflow: hidden;
+    background: #000;
+    cursor: zoom-in;
+    line-height: 0;
+  }
+  .diff-box img { display: block; max-width: 100%; height: auto; }
+  .stage.mobile .diff-box img { max-height: 540px; width: auto; }
+  .diff-box img.overlay {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    mix-blend-mode: difference;
+  }
+
+  .placeholder {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 32px 18px;
+    text-align: center;
+    color: var(--muted);
+    min-height: 220px;
+  }
+  .placeholder-label { font-size: 12px; color: var(--muted); }
+  .placeholder-error { font-family: var(--mono); font-size: 11px; color: var(--bad); max-width: 100%; overflow-wrap: anywhere; }
+
+  /* Matrix view */
+  .matrix-row {
+    margin-bottom: 24px;
+  }
+  .matrix-row-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+  .matrix-row-head button {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .matrix-row-head button:hover { color: var(--accent); }
+  .matrix-grid {
+    display: grid;
+    gap: 12px;
+    align-items: start;
+  }
+  .matrix-grid .stage { min-height: 160px; padding: 8px; }
+  .matrix-grid .stage.mobile .shot-wrap,
+  .matrix-grid .stage.mobile .shot-wrap img { max-height: 300px; border-radius: 12px; }
+
+  /* Lightbox */
+  .lightbox {
+    position: fixed;
+    inset: 0;
+    background: rgba(8, 9, 12, 0.9);
+    display: none;
+    flex-direction: column;
+    z-index: 100;
+  }
+  .lightbox.open { display: flex; }
+  .lb-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 16px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+  }
+  .lb-title { font-weight: 600; font-size: 13px; }
+  .lb-sub { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+  .lb-body {
+    flex: 1;
+    overflow: auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+  .lb-body img {
+    display: block;
+    border-radius: 8px;
+    box-shadow: 0 12px 40px rgba(0,0,0,0.6);
+    transition: width 120ms;
+  }
+  .lb-body.fit img { max-width: 100%; max-height: 100%; width: auto; height: auto; }
+  .lb-close {
+    padding: 4px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border-strong);
+    font-size: 12px;
+  }
+  .lb-close:hover { background: var(--surface-2); }
+
+  .empty-state {
+    max-width: 460px;
+    margin: 72px auto;
+    padding: 20px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+  }
+  .empty-state pre {
+    margin: 12px 0 0;
+    padding: 10px 12px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    font: 12px/1.5 var(--mono);
+    overflow-x: auto;
+  }
+
+  @media (max-width: 820px) {
+    .shell { grid-template-columns: 1fr; grid-template-rows: 48px auto minmax(0, 1fr); }
+    .sidebar { border-right: none; border-bottom: 1px solid var(--border); max-height: 180px; }
+    .cards-single.has-desktop { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <div class="brand"><span class="brand-dot"></span>Threadbear Stories</div>
+
+    <div class="seg" id="view-seg" role="group" aria-label="View mode">
+      <button data-view="single" class="active">Story</button>
+      <button data-view="matrix">Matrix</button>
+    </div>
+
+    <div class="seg" id="theme-seg" role="group" aria-label="Appearance">
+      <button data-theme="dark" class="active">Dark</button>
+      <button data-theme="light">Light</button>
+    </div>
+
+    <div class="seg" id="diff-seg" role="group" aria-label="Baseline compare" style="display:none">
+      <button data-diff="current" class="active">Current</button>
+      <button data-diff="split">Split</button>
+      <button data-diff="diff">Diff</button>
+    </div>
+
+    <div class="platforms" id="platform-toggles"></div>
+
+    <div class="spacer"></div>
+    <div class="coverage" id="coverage"></div>
+  </header>
+
+  <aside class="sidebar">
+    <div class="search-wrap">
+      <input class="search" id="search" type="search" placeholder="Filter stories..." autocomplete="off">
+    </div>
+    <nav class="nav" id="story-nav"></nav>
+  </aside>
+
+  <main class="main" id="main"></main>
+</div>
+
+<div class="lightbox" id="lightbox">
+  <div class="lb-bar">
+    <span class="lb-title" id="lb-title"></span>
+    <span class="lb-sub" id="lb-sub"></span>
+    <div class="spacer"></div>
+    <div class="seg" id="zoom-seg">
+      <button data-zoom="fit" class="active">Fit</button>
+      <button data-zoom="100">100%</button>
+      <button data-zoom="150">150%</button>
+    </div>
+    <button class="lb-close" id="lb-close">Close</button>
+  </div>
+  <div class="lb-body fit" id="lb-body">
+    <img id="lb-img" alt="">
+  </div>
+</div>
+
+<script>
+(() => {
+  const state = {
+    manifest: null,
+    view: 'single',
+    theme: 'dark',
+    diffMode: 'current',
+    selectedId: null,
+    filter: '',
+    visiblePlatforms: new Set(['desktop', 'ios', 'android', 'web']),
+    zoom: 'fit',
+    lbShot: null,
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function shotKey(platform, theme, storyId) {
+    return `${platform}:${theme}:${storyId}`;
+  }
+
+  function assetUrl(relPath) {
+    if (!relPath) return '';
+    const bundle = window.__STORIES_BUNDLE__;
+    if (bundle) {
+      const target = bundle.aliases?.[relPath] ?? relPath;
+      if (bundle.assets?.[target]) return bundle.assets[target];
+    }
+    return `./${relPath}`;
+  }
+
+  function esc(str) {
+    return String(str ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+  }
+
+  function filteredStories() {
+    if (!state.manifest) return [];
+    const q = state.filter.trim().toLowerCase();
+    if (!q) return state.manifest.stories;
+    return state.manifest.stories.filter(
+      (s) =>
+        s.id.toLowerCase().includes(q) ||
+        s.title.toLowerCase().includes(q) ||
+        s.group.toLowerCase().includes(q),
+    );
+  }
+
+  function errorFor(platform, theme, storyId) {
+    return (state.manifest?.errors ?? []).find(
+      (e) => e.platform === platform && e.theme === theme && e.storyId === storyId,
+    );
+  }
+
+  function cellState(story, platformId) {
+    const ps = story.platformStatus[platformId] ?? { status: 'planned' };
+    const shot = state.manifest.shots[shotKey(platformId, state.theme, story.id)] ?? null;
+    const err = errorFor(platformId, state.theme, story.id) ?? null;
+    return { ps, shot, err };
+  }
+
+  function renderTopbar() {
+    const m = state.manifest;
+    const hasBaseline = Boolean(m.baselineSavedAt);
+    $('diff-seg').style.display = hasBaseline ? 'inline-flex' : 'none';
+    if (!hasBaseline) state.diffMode = 'current';
+
+    // Platform toggle pills
+    const pills = m.platforms.map((p) => {
+      const on = state.visiblePlatforms.has(p.id);
+      let captured = 0;
+      let supported = 0;
+      let changed = 0;
+      for (const s of m.stories) {
+        const { ps, shot } = cellState(s, p.id);
+        if (ps.status === 'supported') supported++;
+        if (shot) {
+          captured++;
+          if (shot.baselineDiff === 'changed') changed++;
+        }
+      }
+      const dotClass = changed > 0 ? 'warn' : captured > 0 ? 'ok' : 'planned';
+      const title = `${p.label} (${p.engine}): ${captured} captured${supported ? ` of ${supported} supported` : ''}`;
+      return `<button class="plat-pill ${on ? 'on' : ''}" data-plat="${esc(p.id)}" title="${esc(title)}"><span class="dot ${dotClass}"></span>${esc(p.label)}</button>`;
+    }).join('');
+    $('platform-toggles').innerHTML = pills;
+
+    // Coverage pill
+    let totalCells = 0;
+    let capturedCells = 0;
+    let changedCells = 0;
+    for (const s of m.stories) {
+      for (const p of m.platforms) {
+        const { ps, shot } = cellState(s, p.id);
+        if (ps.status === 'unsupported') continue;
+        totalCells++;
+        if (shot) {
+          capturedCells++;
+          if (shot.baselineDiff === 'changed') changedCells++;
+        }
+      }
+    }
+    const runInfo = Object.entries(m.runs ?? {})
+      .map(([pid, r]) => `${pid}: ${new Date(r.capturedAt).toLocaleString()} on ${r.host}`)
+      .join('\n');
+    const tip = [
+      `Captured ${capturedCells} of ${totalCells} applicable ${state.theme} slots.`,
+      m.baselineSavedAt ? `Baseline: ${new Date(m.baselineSavedAt).toLocaleString()}` : 'No baseline saved yet (--save-baseline).',
+      runInfo,
+    ].filter(Boolean).join('\n');
+
+    $('coverage').innerHTML =
+      `${changedCells ? `<span class="badge changed">${changedCells} changed</span>` : ''}` +
+      `<span>${capturedCells}/${totalCells}</span>` +
+      `<span class="info-tip" title="${esc(tip)}">i</span>`;
+  }
+
+  function renderSidebar() {
+    const m = state.manifest;
+    const stories = filteredStories();
+    const groups = new Map();
+    for (const s of stories) {
+      if (!groups.has(s.group)) groups.set(s.group, []);
+      groups.get(s.group).push(s);
+    }
+
+    if (!stories.some((s) => s.id === state.selectedId)) {
+      state.selectedId = stories[0]?.id ?? null;
+    }
+
+    let html = '';
+    for (const [group, items] of groups.entries()) {
+      html += `<div class="group-label">${esc(group)}</div>`;
+      for (const s of items) {
+        const active = state.view === 'single' && s.id === state.selectedId ? 'active' : '';
+        const dots = m.platforms
+          .filter((p) => state.visiblePlatforms.has(p.id))
+          .map((p) => {
+            const { ps, shot, err } = cellState(s, p.id);
+            let cls = 'planned';
+            let label = `${p.label}: not captured`;
+            if (err) {
+              cls = 'error';
+              label = `${p.label}: capture error`;
+            } else if (shot) {
+              cls = shot.baselineDiff === 'changed' ? 'changed' : shot.baselineDiff === 'new' ? 'new' : 'captured';
+              label = `${p.label}: captured${shot.baselineDiff !== 'no-baseline' && shot.baselineDiff !== 'unchanged' ? ` (${shot.baselineDiff})` : ''}`;
+            } else if (ps.status === 'unsupported') {
+              cls = 'unsupported';
+              label = `${p.label}: N/A (${ps.reason ?? ''})`;
+            }
+            return `<span class="mini-dot ${cls}" title="${esc(label)}"></span>`;
+          })
+          .join('');
+        html += `<button class="story-btn ${active}" data-story="${esc(s.id)}" title="${esc(s.description)}">` +
+          `<span class="story-btn-title">${esc(s.title)}</span>` +
+          `<span class="mini-dots">${dots}</span>` +
+          `</button>`;
+      }
+    }
+    $('story-nav').innerHTML = html || '<div class="group-label">No matches</div>';
+  }
+
+  function renderCard(story, platform) {
+    const { ps, shot, err } = cellState(story, platform.id);
+    const isMobile = platform.kind === 'mobile';
+    const stageCls = `stage ${isMobile ? 'mobile' : ''} ${state.theme === 'light' ? 'light-stage' : ''}`;
+
+    let badge = '';
+    let meta = '';
+    if (err) {
+      badge = `<span class="badge error">Failed</span>`;
+    } else if (shot) {
+      if (shot.width && shot.height) meta = `${shot.width}×${shot.height}`;
+      if (shot.baselineDiff === 'changed') badge = `<span class="badge changed">Changed</span>`;
+      else if (shot.baselineDiff === 'new') badge = `<span class="badge new">New</span>`;
+    } else if (ps.status === 'unsupported') {
+      badge = `<span class="badge unsupported" title="${esc(ps.reason ?? '')}">N/A</span>`;
+    } else {
+      badge = `<span class="badge planned">Not captured yet</span>`;
+    }
+
+    let body = '';
+    if (err) {
+      body = `<div class="placeholder"><div class="placeholder-error">${esc(err.error)}</div></div>`;
+    } else if (shot) {
+      const curSrc = assetUrl(shot.file);
+      const baseSrc = shot.baselineFile ? assetUrl(shot.baselineFile) : '';
+      const key = shotKey(platform.id, state.theme, story.id);
+
+      if (state.diffMode === 'split' && baseSrc) {
+        body = `<div class="${stageCls}">` +
+          `<div class="split-box" data-split="1" style="--pos:50%">` +
+          `<img src="${esc(curSrc)}" alt="${esc(story.title)} current">` +
+          `<div class="split-before"><img src="${esc(baseSrc)}" alt="${esc(story.title)} baseline"></div>` +
+          `<div class="split-line"></div>` +
+          `<span class="split-tag left">Baseline</span>` +
+          `<span class="split-tag right">Current</span>` +
+          `</div></div>`;
+      } else if (state.diffMode === 'diff' && baseSrc) {
+        body = `<div class="${stageCls}">` +
+          `<div class="diff-box" data-open-shot="${esc(key)}">` +
+          `<img src="${esc(baseSrc)}" alt="${esc(story.title)} baseline">` +
+          `<img class="overlay" src="${esc(curSrc)}" alt="${esc(story.title)} diff">` +
+          `</div></div>`;
+      } else {
+        body = `<div class="${stageCls}">` +
+          `<div class="shot-wrap" data-open-shot="${esc(key)}">` +
+          `<img src="${esc(curSrc)}" loading="lazy" alt="${esc(`${story.title} on ${platform.label}`)}">` +
+          `</div></div>`;
+      }
+    } else if (ps.status === 'unsupported') {
+      body = `<div class="placeholder"><span class="placeholder-label" title="${esc(ps.reason ?? '')}">Not on ${esc(platform.label)}</span></div>`;
+    } else {
+      body = `<div class="placeholder"><span class="placeholder-label">${esc(platform.engine)} capture pending</span></div>`;
+    }
+
+    return `<article class="card">` +
+      `<div class="card-bar">` +
+      `<div class="card-title"><span>${esc(platform.label)}</span>${badge}</div>` +
+      `<div class="card-meta">${meta ? `<span>${esc(meta)}</span>` : ''}</div>` +
+      `</div>${body}</article>`;
+  }
+
+  function renderMain() {
+    const m = state.manifest;
+    const platforms = m.platforms.filter((p) => state.visiblePlatforms.has(p.id));
+    if (platforms.length === 0) {
+      $('main').innerHTML = '<div class="empty-state">Select at least one platform above.</div>';
+      return;
+    }
+
+    if (state.view === 'single') {
+      const story = m.stories.find((s) => s.id === state.selectedId) ?? filteredStories()[0];
+      if (!story) {
+        $('main').innerHTML = '<div class="empty-state">No matching stories.</div>';
+        return;
+      }
+      const hasDesktop = platforms.some((p) => p.id === 'desktop' || p.id === 'web');
+      $('main').innerHTML =
+        `<div class="story-head">` +
+        `<h1>${esc(story.title)}</h1>` +
+        `<span class="story-id">${esc(story.id)}</span>` +
+        `<span class="info-tip" title="${esc(story.description)}">i</span>` +
+        `</div>` +
+        `<div class="cards-single ${hasDesktop ? 'has-desktop' : ''}">` +
+        platforms.map((p) => renderCard(story, p)).join('') +
+        `</div>`;
+    } else {
+      const stories = filteredStories();
+      const cols = platforms.map((p) => (p.kind === 'mobile' ? 'minmax(170px, 0.85fr)' : 'minmax(280px, 1.5fr)')).join(' ');
+      $('main').innerHTML = stories.map((story) =>
+        `<section class="matrix-row">` +
+        `<div class="matrix-row-head">` +
+        `<button data-jump-story="${esc(story.id)}">${esc(story.title)}</button>` +
+        `<span class="story-id">${esc(story.id)}</span>` +
+        `</div>` +
+        `<div class="matrix-grid" style="grid-template-columns:${cols}">` +
+        platforms.map((p) => renderCard(story, p)).join('') +
+        `</div></section>`,
+      ).join('') || '<div class="empty-state">No matching stories.</div>';
+    }
+  }
+
+  function renderAll() {
+    if (!state.manifest) return;
+    renderTopbar();
+    renderSidebar();
+    renderMain();
+  }
+
+  function openLightbox(key) {
+    const shot = state.manifest?.shots?.[key];
+    if (!shot) return;
+    state.lbShot = shot;
+    const story = state.manifest.stories.find((s) => s.id === shot.storyId);
+    const plat = state.manifest.platforms.find((p) => p.id === shot.platform);
+    $('lb-title').textContent = `${story?.title ?? shot.storyId} · ${plat?.label ?? shot.platform} (${shot.theme})`;
+    $('lb-sub').textContent = shot.width && shot.height ? `${shot.width}×${shot.height}` : '';
+    $('lb-img').src = assetUrl(shot.file);
+    applyZoom();
+    $('lightbox').classList.add('open');
+  }
+
+  function closeLightbox() {
+    $('lightbox').classList.remove('open');
+    state.lbShot = null;
+  }
+
+  function applyZoom() {
+    const body = $('lb-body');
+    const img = $('lb-img');
+    for (const b of $('zoom-seg').querySelectorAll('button')) {
+      b.classList.toggle('active', b.dataset.zoom === state.zoom);
+    }
+    if (state.zoom === 'fit') {
+      body.classList.add('fit');
+      img.style.width = '';
+    } else {
+      body.classList.remove('fit');
+      const pct = Number(state.zoom) / 100;
+      const w = state.lbShot?.width ? Math.round((state.lbShot.width / 2) * pct) : null;
+      img.style.width = w ? `${w}px` : `${pct * 100}%`;
+    }
+  }
+
+  // Wire controls
+  $('view-seg').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-view]');
+    if (!btn) return;
+    state.view = btn.dataset.view;
+    for (const b of $('view-seg').querySelectorAll('button')) b.classList.toggle('active', b === btn);
+    renderAll();
+  });
+
+  $('theme-seg').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-theme]');
+    if (!btn) return;
+    state.theme = btn.dataset.theme;
+    for (const b of $('theme-seg').querySelectorAll('button')) b.classList.toggle('active', b === btn);
+    renderAll();
+  });
+
+  $('diff-seg').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-diff]');
+    if (!btn) return;
+    state.diffMode = btn.dataset.diff;
+    for (const b of $('diff-seg').querySelectorAll('button')) b.classList.toggle('active', b === btn);
+    renderMain();
+  });
+
+  $('platform-toggles').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-plat]');
+    if (!btn) return;
+    const pid = btn.dataset.plat;
+    if (state.visiblePlatforms.has(pid) && state.visiblePlatforms.size > 1) {
+      state.visiblePlatforms.delete(pid);
+    } else {
+      state.visiblePlatforms.add(pid);
+    }
+    renderAll();
+  });
+
+  $('search').addEventListener('input', (e) => {
+    state.filter = e.target.value;
+    renderSidebar();
+    renderMain();
+  });
+
+  $('story-nav').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-story]');
+    if (!btn) return;
+    state.selectedId = btn.dataset.story;
+    if (state.view === 'matrix') {
+      state.view = 'single';
+      for (const b of $('view-seg').querySelectorAll('button')) b.classList.toggle('active', b.dataset.view === 'single');
+    }
+    renderAll();
+  });
+
+  $('main').addEventListener('click', (e) => {
+    const jump = e.target.closest('button[data-jump-story]');
+    if (jump) {
+      state.selectedId = jump.dataset.jumpStory;
+      state.view = 'single';
+      for (const b of $('view-seg').querySelectorAll('button')) b.classList.toggle('active', b.dataset.view === 'single');
+      renderAll();
+      return;
+    }
+    const shotEl = e.target.closest('[data-open-shot]');
+    if (shotEl) openLightbox(shotEl.dataset.openShot);
+  });
+
+  // Direct-manipulation split curtain drag
+  let activeSplit = null;
+  function updateSplit(el, clientX) {
+    const rect = el.getBoundingClientRect();
+    const pct = Math.max(0, Math.min(100, ((clientX - rect.left) / rect.width) * 100));
+    el.style.setProperty('--pos', `${pct.toFixed(1)}%`);
+  }
+  $('main').addEventListener('pointerdown', (e) => {
+    const box = e.target.closest('[data-split]');
+    if (!box) return;
+    activeSplit = box;
+    box.setPointerCapture(e.pointerId);
+    updateSplit(box, e.clientX);
+  });
+  window.addEventListener('pointermove', (e) => {
+    if (activeSplit) updateSplit(activeSplit, e.clientX);
+  });
+  window.addEventListener('pointerup', () => {
+    activeSplit = null;
+  });
+
+  $('zoom-seg').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-zoom]');
+    if (!btn) return;
+    state.zoom = btn.dataset.zoom;
+    applyZoom();
+  });
+  $('lb-close').addEventListener('click', closeLightbox);
+  $('lightbox').addEventListener('click', (e) => {
+    if (e.target === $('lb-body')) closeLightbox();
+  });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.target.tagName === 'INPUT') return;
+    if (e.key === 'Escape' && state.lbShot) {
+      closeLightbox();
+      return;
+    }
+    if (e.key === 'd' || e.key === 'D') {
+      state.theme = state.theme === 'dark' ? 'light' : 'dark';
+      for (const b of $('theme-seg').querySelectorAll('button')) b.classList.toggle('active', b.dataset.theme === state.theme);
+      renderAll();
+      return;
+    }
+    if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && !state.lbShot && state.view === 'single') {
+      const list = filteredStories();
+      const idx = list.findIndex((s) => s.id === state.selectedId);
+      if (idx >= 0) {
+        const next = e.key === 'ArrowDown' ? (idx + 1) % list.length : (idx - 1 + list.length) % list.length;
+        state.selectedId = list[next].id;
+        renderAll();
+        e.preventDefault();
+      }
+    }
+  });
+
+  async function init() {
+    try {
+      if (window.__STORIES_BUNDLE__?.manifest) {
+        state.manifest = window.__STORIES_BUNDLE__.manifest;
+      } else {
+        const res = await fetch('./manifest.json', { cache: 'no-store' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        state.manifest = await res.json();
+      }
+      state.selectedId = state.manifest.stories[0]?.id ?? null;
+      renderAll();
+    } catch {
+      $('main').innerHTML =
+        `<div class="empty-state">` +
+        `<strong>No screenshots captured yet</strong>` +
+        `<pre>node scripts/stories/capture.mjs\nnode scripts/stories/serve.mjs</pre>` +
+        `</div>`;
+    }
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>

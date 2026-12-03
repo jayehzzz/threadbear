@@ -174,3 +174,37 @@ test('a summary says working as soon as a message of Mike\'s is queued for an id
   st.rec.queue[0]!.waitForRoom = 'reset';
   assert.equal(h.runner.get(thread.id).waitState, 'needsYou');
 });
+
+test('entering waitOn (waitFor or lab review) moves straight to onThreads without a hibernating -> onThreads warning', () => {
+  const badMoves: { from: unknown; to: unknown }[] = [];
+  const log = {
+    debug() {},
+    info(msg: string, data?: Record<string, unknown>) {
+      if (msg === 'wait state moved where the table has no move' && data) badMoves.push({ from: data.from, to: data.to });
+    },
+    warn() {},
+    error() {},
+  };
+  const h = makeHarness(tmpDir(), {}, { log });
+  h.runner.schedulesFor = () => [];
+  const target = h.runner.create({ text: 'Helper work', accountId: 'claude-main' }).thread.id;
+  const waiter = h.runner.create({ text: 'Wait for helper', accountId: 'claude-main' }).thread.id;
+  const ws = h.adapter.sessions.find((s) => s.opts.threadId === waiter)!;
+  ws.init();
+  assert.equal(h.runner.get(waiter).waitState, 'working');
+  ws.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e1', name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'nothing', waitFor: [target] } } });
+  ws.text('m1', 'Waiting.');
+  ws.result('completed');
+  assert.equal(h.runner.get(waiter).waitState, 'onThreads');
+  // Lab review wait from an idle (done) thread (like startOwedReview or settlePendingFinish) also moves cleanly.
+  const idle = h.runner.create({ text: 'Idle thread', accountId: 'claude-main' }).thread.id;
+  const is = h.adapter.sessions.find((s) => s.opts.threadId === idle)!;
+  is.init();
+  is.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e2', name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'nothing' } } });
+  is.text('m2', 'Done.');
+  is.result('completed');
+  assert.equal(h.runner.get(idle).waitState, 'done');
+  h.runner.waitOnReview(h.runner.threads.get(idle)!, [target]);
+  assert.equal(h.runner.get(idle).waitState, 'onThreads');
+  assert.deepEqual(badMoves, []);
+});

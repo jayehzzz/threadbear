@@ -7,8 +7,8 @@ Feature: The tour, the pages' intros and Finish setting up
     Given the app is connected to a runner with the demo threads
 
   # The whole tour, sent thread and all, is played against a real dev runner
-  # by app/Tools/tour-e2e.mjs (Swift) and desktop/scripts/tour-e2e.mjs (GPUI):
-  # the mock fakes samples and trust. These are the parts a mock shows true.
+  # by desktop/scripts/tour-e2e.mjs: the mock fakes samples and trust. These
+  # are the parts a mock shows true.
   @tour.firstrun
   Scenario: Help's tour starts with a welcome, makes samples and lights each part in turn
     When I choose "Take the Tour" from the menu bar
@@ -39,7 +39,7 @@ Feature: The tour, the pages' intros and Finish setting up
     Then no tour card shows
 
   # The Swift dump has no `setup` and its app is frozen.
-  @tour.setup @swift-pending
+  @tour.setup
   Scenario: Help > Finish Setting Up opens the list, ticked off from what the app knows
     When I choose "Finish Setting Up" from the menu bar
     # The mock's threads have run and it has a phone and a browser paired.
@@ -50,19 +50,19 @@ Feature: The tour, the pages' intros and Finish setting up
   # it, so these are the GPUI app's: it reads the Swift app's on first launch.
   # Since 17 Nov a new install gets the setup cards (hello.feature) rather
   # than the tour, which Help still has.
-  @tour.hello @swift-pending
+  @tour.hello
   Scenario: A new install gets the setup cards by itself, not the tour
     Given the app opens as a new install would, with no Swift app before it
     Then the setup cards show "Hi, I'm Threadbear"
     And no tour card shows
 
-  @tour.firstrun @swift-pending
+  @tour.firstrun
   Scenario: Someone who finished the Swift app's tour doesn't get it again
     Given the app opens as a new install would, after a Swift app whose tour was finished
     Then no tour card shows
     And no setup card shows
 
-  @tour.hello @swift-pending
+  @tour.hello
   Scenario: Someone who never finished the Swift app's tour gets the setup cards
     Given the app opens as a new install would, after a Swift app whose tour was never finished
     Then the setup cards show "Hi, I'm Threadbear"

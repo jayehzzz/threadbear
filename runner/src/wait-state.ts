@@ -65,7 +65,7 @@ export const WAIT_MOVES: Move[] = [
   { from: ['working', 'card'], to: 'job', on: 'the turn ends (or is stopped at its card) with a background job or a coordinator\'s helper still going' },
   { from: ['done', 'scheduled', 'needsYou', 'review'], to: 'job', on: 'a coordinator\'s helper starts while it\'s idle, or the user reads it or answers its review while its helper works' },
   { from: ['working', 'job'], to: 'limit', on: 'the turn hits its login\'s usage limit (or a coordinator out of usage stops waiting on its helper)' },
-  { from: ['working', 'job'], to: 'onThreads', on: 'end_turn waits for other threads' },
+  { from: ['working', 'job', 'done', 'scheduled'], to: 'onThreads', on: 'end_turn waits for other threads, or a lab review starts' },
   { from: ['working', 'job'], to: 'landing', on: 'end_turn hibernates until something it watches for, with commits not on main' },
   { from: ['working', 'job'], to: 'appRestart', on: 'end_turn waits for the app to restart onto what it landed' },
   { from: ['working', 'job', 'card', 'needsYou', 'done', 'review', 'limit', 'scheduled'], to: 'hibernating', on: 'the user or its agent hibernates it, or a quiet coordinator finishes with nothing for the user' },

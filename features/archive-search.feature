@@ -12,7 +12,7 @@ Feature: Searching Agent Archive from the sidebar
   Background:
     Given the app is connected to a runner with the demo threads
 
-  @sidebar.search.archive @archive @swift-pending
+  @sidebar.search.archive @archive
   Scenario: The archive's sessions come after the threads, the words marked
     When I search the threads for "sqlite"
     Then the sidebar lists "Compare SQLite and plain files for the runner"
@@ -21,7 +21,7 @@ Feature: Searching Agent Archive from the sidebar
     And the archive marks "SQLite" in "Keep the upload queue in SQLite"
     And the archive doesn't list "Compare SQLite and plain files for the runner"
 
-  @sidebar.search.archive @archive @swift-pending
+  @sidebar.search.archive @archive
   Scenario: A session opens read-only, at the message that matched
     When I search the threads for "sqlite"
     And I open "Keep the upload queue in SQLite" from the archive
@@ -30,31 +30,31 @@ Feature: Searching Agent Archive from the sidebar
     And its messages mark "SQLite"
     And the archived session has "Open in the archive" and "New thread from this"
 
-  @sidebar.search.archive @archive @swift-pending
+  @sidebar.search.archive @archive
   Scenario: New thread from this starts a thread that names the session
     When I search the threads for "sqlite"
     And I open "Keep the upload queue in SQLite" from the archive
     And I click "New thread from this" under the archived session
     Then the new thread's box says "Pick up from this archived session: \"Keep the upload queue in SQLite\" (Agent Archive thread k57a2mq9x4rd8vbn3hcw6tzy1pejf0su)"
 
-  @sidebar.search.archive @archive @swift-pending
+  @sidebar.search.archive @archive
   Scenario: A session that belongs to a thread opens the thread
     When I search the threads for "resume point"
     And I open "Make uploads resume after a crash" from the archive
     Then the thread "Make uploads resume after a crash" opens in place of a read-only session
 
-  @sidebar.search.archive @archive @slow-archive @swift-pending
+  @sidebar.search.archive @archive @slow-archive
   Scenario: A row says the archive is being searched until it answers
     When I search the threads for "sqlite"
     Then the archive says it's searching
     And the archive lists "Keep the upload queue in SQLite" under "Claude · photo-sync"
 
-  @sidebar.search.archive @archive @swift-pending
+  @sidebar.search.archive @archive
   Scenario: A search the archive can't answer says why
     When I search the threads for "offline"
     Then the archive says "Couldn't reach Agent Archive: its server didn't answer in 20 seconds."
 
-  @sidebar.search.archive @swift-pending
+  @sidebar.search.archive
   Scenario: With the archive off, the search is the threads alone
     When I search the threads for "sqlite"
     Then the sidebar lists "Compare SQLite and plain files for the runner"

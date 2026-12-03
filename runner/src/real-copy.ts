@@ -40,7 +40,7 @@ export function neutraliseCopied(rec: ThreadRecord, work: string): ThreadRecord 
     'nativeSessionId', 'sessionUsed', 'sessionCostTotal', 'contextUsage', 'turnId',
     'stoppedMidTurn', 'restartCarryOn', 'stoppedWork', 'stoppedWorkWakes',
     'waitingForRoom', 'limitHitTurn', 'limitHitKind', 'autoCarryOn', 'waitingForNetwork', 'netCarryOn',
-    'wakeWhen', 'lateChecks', 'wakeNews', 'waitingOn', 'hibernatedForApp', 'waitingOnRuns', 'ciRuns', 'labReviewOwed', 'handoff', 'moved', 'resumeAt',
+    'wakeWhen', 'lateChecks', 'wakeNews', 'waitingOn', 'pendingReview', 'reviewHeldForMike', 'hibernatedForApp', 'waitingOnRuns', 'ciRuns', 'labReviewOwed', 'handoff', 'moved', 'resumeAt',
     'worktree', 'worktreePending', 'schedule', 'share', 'panelRequest', 'snoozedUntilRestart', 'untilRelease',
   ]) delete r[k];
   rec.queue = [];
@@ -61,7 +61,7 @@ function isUnder(p: string, dir: string): boolean {
 // projects they're in. Nothing else in the data dir: runner.json (accounts,
 // relay), secrets, schedules, backend keys, sync state, patch trust, the
 // restart file and releases all act on the real world.
-const COPIED = ['threads', 'projects.json', 'project-notes', 'project-icons', 'project-tasks.json'];
+const COPIED = ['threads', 'projects.json', 'project-notes', 'project-icons'];
 
 export function cloneRealHome(from: string, to: string, work: string, now = new Date()): { threads: number } {
   if (!fs.existsSync(path.join(from, 'threads'))) throw new Error(`${from} has no threads folder to copy.`);

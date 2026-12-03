@@ -1,15 +1,14 @@
-// What one thread's rows are in either app, for writing scenarios against them.
+// What one thread's rows are in the GPUI app, for writing scenarios against them.
 //
-//   TB_APP=swift node features/tools/rows.ts <thread title> ['<steps json>']
+//   node features/tools/rows.ts <thread title> ['<steps json>']
 import { GpuiDriver } from '../support/gpui.ts';
-import { SwiftDriver } from '../support/swift.ts';
 import { sleep, type Driver } from '../support/driver.ts';
 import { ensurePerfLock } from './perf-lock.ts';
 
 await ensurePerfLock();
 
 const [title, stepsJson] = process.argv.slice(2);
-const app: Driver = (process.env.TB_APP ?? 'gpui') === 'swift' ? new SwiftDriver() : new GpuiDriver();
+const app: Driver = new GpuiDriver();
 await app.start();
 try {
   let id = '';

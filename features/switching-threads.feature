@@ -21,14 +21,14 @@ Feature: Switching threads
   # Something on the error line (a picture that couldn't be added, a send that
   # failed) used to take the spinner away, leaving an empty pane until the read
   # answered (21 Nov). The picture step only runs on a Mac.
-  @thread.loading @swift-pending @windows-pending @linux-pending
+  @thread.loading @windows-pending @linux-pending
   Scenario: Something going wrong while a thread's read keeps its spinner
     When I start opening the thread "Make uploads resume after a crash"
     And I paste an unavailable image file beside a TIFF icon
     Then the picture import reports an error
     And the transcript is still a spinner with no rows
 
-  @thread.loading @transcript.reply @swift-pending
+  @thread.loading @transcript.reply
   Scenario: A reply that's streaming as its thread is read stays in its turn
     When I start opening the thread "Morning brief"
     And a reply starts streaming in it, slowly enough to outlast the read

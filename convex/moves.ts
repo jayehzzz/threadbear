@@ -361,7 +361,9 @@ export const movePacked = mutation({
       actualBytes += stored.size;
       if (actualBytes > 100 * 1024 * 1024) throw bad('the sealed move is over 100 MB');
       const owners = await ctx.db.query('storageOwners').withIndex('by_storageId', (q) => q.eq('storageId', id)).collect();
-      if (!caller.owner && !owners.some((o) => o.runnerId === caller.runnerId)) throw forbidden("use a stored file its runner didn't upload");
+      // A runner key's chunk is one it uploaded for this move: a picture or a
+      // box's save named as one was deleted with the move's chunks (R15).
+      if (!caller.owner && !owners.some((o) => o.runnerId === caller.runnerId && o.moveId === m.moveId)) throw forbidden("use a stored file its runner didn't upload for this move");
       // The main key's own chunks have no record: one with a keyed runner's is that runner's upload (Gemini's review of Daybreak 178).
       for (const o of owners) if (caller.owner && (await hasLiveKey(ctx, o.runnerId))) throw forbidden("use a stored file its runner didn't upload");
     }

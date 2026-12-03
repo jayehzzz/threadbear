@@ -247,11 +247,18 @@ private class RichSnapshotFrame(
     private fun begin(source: String, dark: Boolean) {
         if (phase != Phase.QUEUED) return
         transition(Phase.PREPARING)
-        val view = RichSandbox.webView(context, kind, fullScreen, height) { finishedView, success ->
-            if (renderer === finishedView && phase == Phase.RENDERING) {
-                if (success) { removeCallbacks(capture); postDelayed(capture, 250) }
-                else fail()
+        // A phone whose WebView is missing, turned off or mid-update throws
+        // here, out of a frame being drawn: the block's source shows instead.
+        val view = try {
+            RichSandbox.webView(context, kind, fullScreen, height) { finishedView, success ->
+                if (renderer === finishedView && phase == Phase.RENDERING) {
+                    if (success) { removeCallbacks(capture); postDelayed(capture, 250) }
+                    else fail()
+                }
             }
+        } catch (_: RuntimeException) {
+            fail()
+            return
         }
         renderer = view
         addView(view, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))

@@ -1,4 +1,4 @@
-// The email watcher's hands on threads (experiment mailWatch, mail-watch.ts):
+// The email watcher's hands on threads (mail-watch.ts):
 // which threads an email might be for, waking one that waits on it, and
 // passing one along quietly for the agent's next turn. Each method's `this`
 // is the Runner; runner.ts puts them on its prototype.
@@ -6,6 +6,7 @@ import type { Runner, ThreadState } from '../runner.ts';
 import type { RunnerPart } from './part.ts';
 import type { MailThread } from '../mail-watch.ts';
 import { cutSafely } from '../safe-cut.ts';
+import type { HeldMail } from '../store.ts';
 
 // Threads worked in this recently are offered to the model as ones an email
 // might be about, as well as every one hibernating.
@@ -50,6 +51,8 @@ export const mailPart = {
     const st = this.threads.get(threadId);
     if (!st || st.rt.deleted || st.rec.archivedAt || this.bucket(st.rec) !== 'snoozed') return false;
     const said = st.rec.wakeWhen?.said?.replace(/\s+/g, ' ').trim();
+    // Read before the wake clears it (Gemini's fifth review).
+    const ceiling = this.snoozeCeiling(st, st.rec.wakeWhen);
     this.wake(st, { why: 'an email came in that looks like what it was waiting for' });
     this.armSnoozeTimer();
     const back = said ? `call end_turn with needs "nothing" and snooze "${said.replace(/"/g, "'")}" to go back to sleep` : 'call end_turn with needs "nothing" and a snooze to go back to sleep';
@@ -59,7 +62,7 @@ export const mailPart = {
       [],
       // Its agent's own snooze words come back with it: held to the access
       // it had as it wrote them (runner/ceiling.ts).
-      { origin: 'runner', queue: true, wakeReason: 'An email it was waiting for came in', ...(said && this.snoozeCeiling(st, st.rec.wakeWhen) ? { ceiling: this.snoozeCeiling(st, st.rec.wakeWhen) } : {}) },
+      { origin: 'runner', queue: true, wakeReason: 'An email it was waiting for came in', ...(said && ceiling ? { ceiling } : {}) },
     );
     this.log.info('woke for an email', { threadId });
     return true;
@@ -79,14 +82,32 @@ export const mailPart = {
     return true;
   },
 
-  // The held emails, taken off the record, to go before the next message
-  // the agent reads (deliver).
-  takeHeldMail(this: Runner, st: ThreadState): string | undefined {
-    const held = st.rec.heldMail;
-    if (!held?.length) return undefined;
-    delete st.rec.heldMail;
-    this.markDirty(st);
-    return `${HELD_MAIL_HEAD}\n\n${held.map((h) => h.text).join('\n\n')}`;
+  // The held emails, to go before the next message the agent reads
+  // (deliver), never before a slash command, which reaches the CLI as typed
+  // or it doesn't run. They come off the record once told (the message went
+  // to a CLI), so a turn that fails before then keeps them for the next; the
+  // turn keeps what it told, for a fresh session put in for one that
+  // couldn't be found (onExited), as a move's notice is (noticeFor).
+  // `carrier`: the input it went in front of, so that input going unread
+  // (a Stop the CLI never read it before, a handover) puts it back on the
+  // record (saveInterruptedMessages), as the notice's does.
+  heldMailFor(this: Runner, st: ThreadState, command: boolean, again?: HeldMail[]): { mail?: string; told: (carrier: string) => void } {
+    const held = command ? [] : [...(st.rec.heldMail ?? [])];
+    const all = command ? [] : [...(again ?? []), ...held];
+    const told = (carrier: string) => {
+      if (!all.length) return;
+      if (st.rt.turn) {
+        st.rt.turn.mail = all;
+        st.rt.turn.mailCarrier = carrier;
+      }
+      if (!held.length) return;
+      const left = st.rec.heldMail?.filter((h) => !held.includes(h));
+      if (left?.length) st.rec.heldMail = left;
+      else delete st.rec.heldMail;
+      this.markDirty(st);
+    };
+    if (!all.length) return { told };
+    return { mail: `${HELD_MAIL_HEAD}\n\n${all.map((h) => h.text).join('\n\n')}`, told };
   },
 };
 

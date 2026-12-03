@@ -32,8 +32,10 @@ import type { Scheduler } from './schedules.ts';
 import { copyVideoInto, placeVideoPaths } from './media.ts';
 import type { CommandHost } from './sync.ts';
 import type { DrainProjectOp, MembershipChange, Projects } from './projects.ts';
+import type { DrainTaskOp, ProjectTaskStore, TaskControl } from './project-tasks-store.ts';
 import { processInfo, type Entry } from './proc.ts';
 import { IS_WINDOWS } from './platform.ts';
+import { movingFreezes } from './moves.ts';
 
 // `auth: 'challenge'`: this runner answers the RPC's auth challenge
 // Older primary runners read this marker to choose the challenge.
@@ -164,7 +166,7 @@ export function scheduledSendMethods(runner: Pick<Runner, 'sendScheduled' | 'fin
     const { rt, rec } = runner.mustGet(p.threadId);
     // A queued message on an old runner is discarded on crash recovery.
     // Leave it due on the primary until this runner can start it now.
-    if (rt.turn || rt.editing || rt.moving || rt.cleaning || rt.preparing || rt.closing || rt.approvals.size || rec.queue.length || rec.wakeWhen?.pending || !rt.tasks.length) throw new RpcError(ErrorCode.busy, 'That thread cannot start its scheduled turn yet; try again in a moment.');
+    if (rt.turn || rt.editing || movingFreezes(rt.moving) || rt.cleaning || rt.preparing || rt.closing || rt.approvals.size || rec.queue.length || rec.wakeWhen?.pending || !rt.tasks.length) throw new RpcError(ErrorCode.busy, 'That thread cannot start its scheduled turn yet; try again in a moment.');
     // Recurring check-ins must eventually leave a quiet spell for the
     // old runner to hand over, even if its background shell never ends.
     if (runner.draining && runner.clock.now() - runner.draining.since >= DRAIN_MAX_OLD_MS) throw new RpcError(ErrorCode.busy, 'That old runner is waiting to hand this thread over; try again in a moment.');
@@ -934,7 +936,7 @@ export class PrimaryLink {
       // big first call can't be cut off. Refuse the link if hello fails:
       // its mutation capability must be acknowledged before forwarding.
       const c = RunnerClient.connect(this.url, this.token).then(async (cl) => {
-        try { await cl.call('hello', { client: 'threadbear-drain', version: RUNNER_VERSION, pid: process.pid, threadMutationGuard: 1, scheduleMutationGuard: 1 }); }
+        try { await cl.call('hello', { client: 'threadbear-drain', version: RUNNER_VERSION, pid: process.pid, threadMutationGuard: 1, scheduleMutationGuard: 1, creationGuard: 1 }); }
         catch (e) { cl.close(); throw e; }
         return cl;
       });
@@ -1372,9 +1374,9 @@ export function projectRouter(
       const l = primary();
       return l ? there(l, 'editNotes', [projectId, edits, o]) : local.editNotes(projectId, edits, o);
     },
-    appendNote: async (projectId, text) => {
+    appendNote: async (projectId, text, by) => {
       const l = primary();
-      return l ? there(l, 'appendNote', [projectId, text]) : local.appendNote(projectId, text);
+      return l ? there(l, 'appendNote', [projectId, text, by]) : local.appendNote(projectId, text, by);
     },
     addLinks: async (projectId, links) => {
       const l = primary();
@@ -1393,5 +1395,40 @@ export function projectRouter(
       const l = primary();
       return l ? there(l, 'chooseIcon', [projectId, choice, by]) : local.chooseIcon(projectId, choice, by);
     },
+  };
+}
+
+// What the task tools drive. Tasks belong to the primary too (it follows
+// Convex and owns tasks.json), so once this runner is draining its tools
+// read and change them there (drain.tasks), like projectRouter.
+export function taskRouter(local: ProjectTaskStore, link: () => Link | undefined, opts: { draining: () => boolean }): TaskControl {
+  const via = async <K extends DrainTaskOp>(op: K, args: Parameters<ProjectTaskStore[K]>): Promise<ReturnType<ProjectTaskStore[K]>> => {
+    const here = () => (local[op] as (...a: unknown[]) => ReturnType<ProjectTaskStore[K]>).apply(local, args);
+    const read = op === 'list' || op === 'find';
+    const l = link();
+    // Reads use this runner's last copy until the new one answers; changes
+    // wait for it.
+    if (!l) {
+      if (opts.draining() && !read) throw new Error('Threadbear is starting its new runner; try the task tool again in a few seconds.');
+      return here();
+    }
+    try {
+      return (await l.call<{ result: ReturnType<ProjectTaskStore[K]> }>('drain.tasks', { op, args })).result;
+    } catch (e) {
+      // The new runner still starting, or an older release (a rollback).
+      if (read) return here();
+      if (e instanceof RpcError && e.code === ErrorCode.methodNotFound) {
+        throw new Error("The new runner is an older release that can't change tasks for a thread finishing its turn on this one. Make the change in your next turn.");
+      }
+      throw e;
+    }
+  };
+  return {
+    on: () => local.on(),
+    list: (o) => via('list', [o ?? {}]),
+    // No such task comes back as null.
+    find: async (ref, projectId) => (await via('find', projectId === undefined ? [ref] : [ref, projectId])) ?? undefined,
+    create: (p) => via('create', [p]),
+    update: (id, e) => via('update', [id, e]),
   };
 }

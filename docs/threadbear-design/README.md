@@ -165,7 +165,8 @@ all of them.)
    called Threadbear, the working line is "Bear with me · 12s" with the
    waving sprite, Snooze is Hibernate (Wake to undo), Archive is Den,
    the effort menu has the porridge under each level, and the icon is
-   `mascot-a` (`app/icons/make-icon.swift` cuts it out of the tile).
+   `mascot-a` (`app/icons/make-icon.swift` cut it out of the tile; now
+   `ios/scripts/make-icon.swift`).
 2. **Panels from a manifest.** The panel bar, web view panels, built-in
    Convex (dashboard URL) and xcode (Simulator screenshot) patches. The
    Convex dashboard alone pays for it. A day or two. Landed 2026-10-27:

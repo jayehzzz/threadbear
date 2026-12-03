@@ -30,6 +30,19 @@ use threadbear_core::sidebar::RowLook;
 /// Archived threads shown at a time.
 const ARCHIVED_STEP: usize = 5;
 
+/// The groups' keys, once any project has a coordinator.
+pub(crate) const COORDINATED: &str = "projects-coordinated";
+pub(crate) const OTHER: &str = "projects-other";
+
+/// A group's heading and symbol, on the sidebar and the Projects page.
+pub(crate) fn group_look(key: &str) -> (&'static str, &'static str) {
+    if key == COORDINATED {
+        ("Coordinated", "scope")
+    } else {
+        ("Other projects", "square.stack.3d.up")
+    }
+}
+
 /// Data for one project row in the sidebar.
 struct HeadingRow {
     project: Project,
@@ -66,6 +79,13 @@ enum Item {
     /// Breathing room below an expanded project's threads so every heading
     /// keeps a uniform height for `FarRows`.
     SectionGap(String),
+    /// The Coordinated or Other projects heading, as the inbox's sections
+    /// have theirs, while any project has a coordinator.
+    Group {
+        key: &'static str,
+        count: usize,
+        folded: bool,
+    },
     Empty,
 }
 
@@ -80,6 +100,7 @@ impl Item {
             Item::ArchivedFold { project, .. } => format!("archived:{project}"),
             Item::ShowMore { project, .. } => format!("more:{project}"),
             Item::SectionGap(project) => format!("gap:{project}"),
+            Item::Group { key, .. } => format!("group:{key}"),
             Item::Empty => "empty".into(),
         }
     }
@@ -103,12 +124,26 @@ impl Threadbear {
     fn projects_list_items(
         &self,
         sections: &Sections,
+        coordinated: usize,
         nesting: Option<&Nesting>,
         now: i64,
     ) -> Vec<Item> {
         let mut items = Vec::new();
-        for section in &sections.sections {
-            self.push_project_section(&mut items, section, nesting, now);
+        let total = sections.sections.len();
+        let mut folded = false;
+        for (n, section) in sections.sections.iter().enumerate() {
+            let group = match n {
+                0 if coordinated > 0 => Some((COORDINATED, coordinated)),
+                n if n > 0 && n == coordinated => Some((OTHER, total - coordinated)),
+                _ => None,
+            };
+            if let Some((key, count)) = group {
+                folded = self.projects.folded_groups.contains(key);
+                items.push(Item::Group { key, count, folded });
+            }
+            if !folded {
+                self.push_project_section(&mut items, section, nesting, now);
+            }
         }
         if !sections.unfiled.is_empty() {
             let expanded = self.projects.expanded.contains(UNFILED_ID);
@@ -281,11 +316,7 @@ impl Threadbear {
         // Worked out once for the count and the rows: it sorts every
         // project's threads.
         let items = {
-            let sections = Sections::build(
-                &self.projects.list,
-                self.threads.values().map(|t| &**t),
-                now,
-            );
+            let (sections, coordinated) = self.project_sections(now);
             let nesting = self.nested_threads_on().then(|| {
                 Nesting::build(
                     self.threads.values(),
@@ -295,7 +326,7 @@ impl Threadbear {
             });
             (
                 sections.sections.len(),
-                self.projects_list_items(&sections, nesting.as_ref(), now),
+                self.projects_list_items(&sections, coordinated, nesting.as_ref(), now),
             )
         };
         let (top_count, items) = items;
@@ -364,6 +395,26 @@ impl Threadbear {
                         self.render_archived_more(&project, more, &p, cx)
                     }
                     Item::SectionGap(_) => div().h(px(8.)).into_any_element(),
+                    Item::Group { key, count, folded } => {
+                        let (title, symbol) = group_look(key);
+                        self.section_heading(
+                            key,
+                            title,
+                            symbol,
+                            count,
+                            folded,
+                            true,
+                            None,
+                            &p,
+                            move |this, cx| {
+                                if !this.projects.folded_groups.remove(key) {
+                                    this.projects.folded_groups.insert(key);
+                                }
+                                cx.notify();
+                            },
+                            cx,
+                        )
+                    }
                     Item::Empty => div()
                         .pl(px(LEADING))
                         .pt(px(10.))
@@ -764,11 +815,7 @@ impl Threadbear {
     /// per project (parts too) in the sidebar's order, then Not in a project.
     #[cfg(feature = "automation")]
     pub(crate) fn projects_sidebar_dump(&self) -> Value {
-        let sections = Sections::build(
-            &self.projects.list,
-            self.threads.values().map(|t| &**t),
-            now_ms(),
-        );
+        let (sections, _) = self.project_sections(now_ms());
         let thread = |t: &ThreadSummary| {
             let look = RowLook::of(t, None);
             json!({

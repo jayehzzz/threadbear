@@ -647,7 +647,7 @@ everything else under 31 MB each. Calls: `sync:appendMessages` 31K,
 4.5K, `sync:setProjects` 1.6K, the rest under 1.5K each. Storage is 93%
 `messages` (55K rows; every message is kept). Push relay, schedule
 lease polling (`sync:schedules`, `sync:claimSchedule`) and project task
-reads are all small: Notion reads never touch Convex.
+reads are all small.
 
 What each cost comes from:
 

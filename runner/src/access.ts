@@ -29,6 +29,11 @@ export const above = (t: Authority, caller: Authority): boolean => (caller === L
 // its ceiling there (handover.ts, drain.sendScheduled; schedules.ts).
 export const CEILING_REFUSED = 'Not sent: this thread has more access now than the thread that set the schedule up had.';
 
+// What a change says when the thread that asked for it has been lowered
+// while it waited (threadbear-mcp.ts sameCaller, and the commits that check
+// again: schedules.ts checkCreator, runner/new-threads.ts create).
+export const LOWERED_SINCE = 'This thread has less access now. Ask again before making this change.';
+
 // A ceiling as saved: one that isn't a mode (a record from before, a moved
 // thread's record from another Mac) counts as the least, Ask.
 export function ceilingMode(v: unknown): PermissionMode {

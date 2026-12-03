@@ -93,6 +93,8 @@ function droppedNestedNullHint(raw: Record<string, unknown>, issues: readonly z.
 export type AcpMcpDeps = ToolGateDeps & {
   log: Logger;
   label: string;
+  onCallStart?: () => void;
+  onCallEnd?: () => void;
   onToolStart?: (name: string, args: Record<string, unknown>) => string | undefined;
   onToolResult?: (itemId: string, ok: boolean, text: string) => void;
   // Each handler's outcome, with its raw and parsed arguments, for an adapter
@@ -285,24 +287,29 @@ export class AcpMcpServer {
       return this.text(msg, true);
     }
     const args = parsed.data as Record<string, unknown>;
-    const gate = await gateThreadbearTool(this.deps, { fullName: `mcp__${NAMESPACE}__${name}`, readOnlyHint: tool.annotations?.readOnlyHint, args, signal });
-    if (!gate.allowed) {
-      this.deps.onResult?.(name, { ok: false, text: gate.message }, raw, args);
-      return this.text(gate.message, true);
-    }
-    if (signal.aborted) return this.text('Cancelled.', true);
-    const trace = this.deps.onToolStart?.(name, args);
+    this.deps.onCallStart?.();
     try {
-      const result = await tool.handler(args, { signal });
-      const text = contentText(result.content);
-      if (trace !== undefined) this.deps.onToolResult?.(trace, !result.isError, text);
-      this.deps.onResult?.(name, { ok: !result.isError, text }, raw, args);
-      return { content: result.content ?? [], ...(result.isError ? { isError: true } : {}) };
-    } catch (e) {
-      const msg = (e as Error)?.message ?? String(e);
-      if (trace !== undefined) this.deps.onToolResult?.(trace, false, msg);
-      this.deps.onResult?.(name, { ok: false, text: msg }, raw, args);
-      return this.text(msg, true);
+      const gate = await gateThreadbearTool(this.deps, { fullName: `mcp__${NAMESPACE}__${name}`, readOnlyHint: tool.annotations?.readOnlyHint, args, signal });
+      if (!gate.allowed) {
+        this.deps.onResult?.(name, { ok: false, text: gate.message }, raw, args);
+        return this.text(gate.message, true);
+      }
+      if (signal.aborted) return this.text('Cancelled.', true);
+      const trace = this.deps.onToolStart?.(name, args);
+      try {
+        const result = await tool.handler(args, { signal });
+        const text = contentText(result.content);
+        if (trace !== undefined) this.deps.onToolResult?.(trace, !result.isError, text);
+        this.deps.onResult?.(name, { ok: !result.isError, text }, raw, args);
+        return { content: result.content ?? [], ...(result.isError ? { isError: true } : {}) };
+      } catch (e) {
+        const msg = (e as Error)?.message ?? String(e);
+        if (trace !== undefined) this.deps.onToolResult?.(trace, false, msg);
+        this.deps.onResult?.(name, { ok: false, text: msg }, raw, args);
+        return this.text(msg, true);
+      }
+    } finally {
+      this.deps.onCallEnd?.();
     }
   }
 }

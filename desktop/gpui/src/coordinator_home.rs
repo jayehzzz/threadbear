@@ -49,6 +49,18 @@ impl Threadbear {
                 |pane| div().size_full().child(pane.clone()).into_any_element(),
             ),
             Tab::Activity => self.render_coordinator_activity(coordinator, cx),
+            // The board has moved into the project's tasks (runner
+            // coordinator-board-move.ts), so the tab shows those.
+            Tab::Tasks if self.project_tasks_on() => {
+                let list = self.render_project_tasks_section(&project.id, window, cx);
+                div()
+                    .id("coordinator-project-tasks")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .p(px(28.))
+                    .child(list)
+                    .into_any_element()
+            }
             Tab::Tasks => self.render_coordinator_tasks(coordinator, window, cx),
             Tab::Threads => {
                 let threads = threadbear_core::projects::threads_in(
@@ -191,10 +203,7 @@ impl Threadbear {
             .rounded(px(7.))
             .bg(style::primary_opacity(cx, 0.075))
             .role(Role::TabList);
-        let tasks_count = coordinator
-            .task_board
-            .as_deref()
-            .map_or(0, |board| board.open_count());
+        let tasks_count = self.coordinator_tasks_count(coordinator);
         for tab in Tab::ALL {
             let active = self.coordinators.tab == tab;
             let mut label = h_flex().gap(px(6.)).items_center().child(tab.title());
@@ -244,6 +253,22 @@ impl Threadbear {
 
     /// The number beside Conversation: open loops to act on, else the
     /// decisions on its card.
+    /// The count on the Tasks tab: the project's open tasks once its board
+    /// has moved into them, else the board's.
+    fn coordinator_tasks_count(&self, coordinator: &Coordinator) -> usize {
+        if self.project_tasks_on() {
+            return self
+                .tasks_for(&coordinator.project_id)
+                .iter()
+                .filter(|t| !t.state.closed())
+                .count();
+        }
+        coordinator
+            .task_board
+            .as_deref()
+            .map_or(0, |board| board.open_count())
+    }
+
     fn conversation_count(&self, coordinator: &Coordinator) -> usize {
         if coordinator.task_board.is_some() {
             return self
@@ -272,10 +297,7 @@ impl Threadbear {
             .gap(px(23.))
             .border_b_1()
             .border_color(cx.theme().border);
-        let tasks_count = coordinator
-            .task_board
-            .as_deref()
-            .map_or(0, |board| board.open_count());
+        let tasks_count = self.coordinator_tasks_count(coordinator);
         for tab in Tab::ALL {
             let active = self.coordinators.tab == tab;
             let ink = if active {

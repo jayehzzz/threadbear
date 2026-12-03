@@ -1,5 +1,5 @@
 // Real mouse events for a drag test on Tinker Desk's desktop (never Mike's, as
-// it takes the pointer: app/README.md, "A real drag"):
+// it takes the pointer: features/README.md, "Real screen"):
 //   realdrag <fromX> <fromY> <toX> <toY> <holdSeconds> <shotPath>
 // Screen points, from the top left. With a path, and a window number in
 // RD_WINDOW, takes a picture of that window mid-drag before letting go.

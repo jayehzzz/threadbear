@@ -287,10 +287,6 @@ pub struct ProjectInfo {
     pub archived: bool,
     #[serde(default, deserialize_with = "crate::wire::list")]
     pub links: Vec<ProjectLink>,
-    /// The Notion board, as it came (`ProjectTasks`). The heading reads its
-    /// open count; the board decodes its columns and cards through projects.
-    #[serde(default, deserialize_with = "crate::wire::field")]
-    pub tasks: Option<Value>,
     /// A picture or a symbol, as it came (`ProjectIcon`).
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub icon: Option<Value>,
@@ -1594,6 +1590,8 @@ pub struct PatchInfo {
 pub struct PatchChanges {
     pub since: Option<String>,
     pub recheck: Option<bool>,
+    /// Why a trusted repo's patch folder waits for you again, in words.
+    pub note: Option<String>,
     pub files: Option<Vec<ChangedFile>>,
 }
 
@@ -1835,9 +1833,9 @@ pub mod patches {
                 "Hooks, commands and environment settings skipped until you trust them"
             }
         } else if changed {
-            "Changed since you trusted it"
+            "Changed since you trusted this repo's patches"
         } else {
-            "Not run yet"
+            "Not run until you trust this repo's patches"
         }
     }
 
@@ -1856,10 +1854,13 @@ pub mod patches {
         if changes.recheck == Some(true) {
             return vec!["This folder's trust is from before Threadbear changed how it checks patches on 6 Nov, so it can't say whether this patch was trusted before or what changed. Read the file before you trust it.".to_owned()];
         }
+        let note = changes
+            .note
+            .as_deref()
+            .map(|n| format!("{}. Read its files before you trust it again.", plain(n)));
         let files = changes.files.as_deref().unwrap_or_default();
-        files
-            .iter()
-            .map(|f| {
+        note.into_iter()
+            .chain(files.iter().map(|f| {
                 let what = match f.was.as_str() {
                     "added" => format!("{} now runs too", plain(&f.path)),
                     "removed" => format!("{} no longer runs", plain(&f.path)),
@@ -1898,7 +1899,7 @@ pub mod patches {
                 } else {
                     format!("{what}, {}", where_.join(", and "))
                 }
-            })
+            }))
             .collect()
     }
 
@@ -1935,6 +1936,9 @@ pub mod patches {
         if changes.recheck == Some(true) {
             return Some(format!("The {id} patch{place} is waiting. Its folder's trust is from before Threadbear changed how it checks patches on 6 Nov, so it can't say whether this patch was trusted before or what changed. A patch is code that runs on your Mac. Open Patches to read and trust it"));
         }
+        if let Some(note) = changes.note.as_deref() {
+            return Some(format!("The {id} patch{place} is waiting: {}. A patch is code that runs on your Mac. Open Patches to read it and trust the repo again", plain(note)));
+        }
         let files = changes.files.as_deref().unwrap_or_default();
         if files.is_empty() {
             return None;
@@ -1945,7 +1949,7 @@ pub mod patches {
         } else {
             String::new()
         };
-        Some(format!("The {id} patch{place} changed since you trusted it: {}{more}. A patch is code that runs on your Mac. Open Patches to see what changed and trust it", names.join(", ")))
+        Some(format!("A file the {id} patch{place} runs changed since you trusted it: {}{more}. It runs as you, so it waits for you. Open Patches to see what changed and trust it", names.join(", ")))
     }
 
     /// Repo text as one plain line: control, line-breaking and
@@ -2121,8 +2125,21 @@ mod tests {
         );
         assert_eq!(
             words::changed_tip(&patch).unwrap(),
-            "The cannvas patch in cannvas changed since you trusted it: package.json, go.sh, old.sh. A patch is code that runs on your Mac. Open Patches to see what changed and trust it"
+            "A file the cannvas patch in cannvas runs changed since you trusted it: package.json, go.sh, old.sh. It runs as you, so it waits for you. Open Patches to see what changed and trust it"
         );
+        let held: PatchInfo = serde_json::from_value(serde_json::json!({
+            "id": "pool", "source": "project", "untrusted": "changed", "hash": "h",
+            "file": "/Users/m/dev/pool/.threadbear/patches/pool.ts",
+            "changes": { "note": "Changed while a thread without Full access could have written it (patches/pool.ts)" }
+        }))
+        .unwrap();
+        assert_eq!(
+            words::change_lines(&held),
+            vec!["Changed while a thread without Full access could have written it (patches/pool.ts). Read its files before you trust it again."]
+        );
+        assert!(words::changed_tip(&held)
+            .unwrap()
+            .starts_with("The pool patch in pool is waiting: Changed while"));
         let recheck: PatchInfo = serde_json::from_value(serde_json::json!({
             "id": "pool", "source": "project", "untrusted": "changed", "hash": "h",
             "file": "/Users/m/dev/pool/.threadbear/patches/pool.ts", "changes": { "recheck": true }
@@ -2793,7 +2810,10 @@ mod tests {
             untrusted: Some("new".into()),
             ..Default::default()
         };
-        assert_eq!(patches::waiting_text(&waiting), "Not run yet");
+        assert_eq!(
+            patches::waiting_text(&waiting),
+            "Not run until you trust this repo's patches"
+        );
         let changed = PatchInfo {
             source: "claude".into(),
             untrusted: Some("changed".into()),

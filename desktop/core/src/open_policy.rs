@@ -530,14 +530,196 @@ pub fn local_open(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// Open the checked file object for a text edit, without another path lookup.
-pub fn local_open_for_write(path: &Path) -> std::io::Result<std::fs::File> {
+/// `read_from` is where `path` led when the text was read (`local_real`), and
+/// `read_id` the file read (`file_id`): a path that leads anywhere else now (a
+/// link swapped in for the file, or for a folder on the way, by an agent that
+/// can only write in the folder) is refused rather than written through, and
+/// so is one never read. A file put back whole at the same place (an
+/// editor's save, `git checkout`) is still the same place, unless it's a
+/// hard link to a file somewhere else too.
+pub fn local_open_for_write(
+    path: &Path,
+    read_from: Option<&Path>,
+    read_id: Option<(u64, u64)>,
+) -> std::io::Result<std::fs::File> {
     #[cfg(windows)]
     {
+        let _ = (read_from, read_id);
         crate::local_path::LocalPath::for_read(path)?.writable()
     }
     #[cfg(not(windows))]
     {
-        std::fs::OpenOptions::new().write(true).open(path)
+        use std::os::unix::fs::MetadataExt;
+        let Some(read_from) = read_from else {
+            return Err(std::io::Error::other(
+                "it couldn't be read, so it isn't written",
+            ));
+        };
+        let real = std::fs::canonicalize(path)?;
+        if read_from != real {
+            return Err(moved_on());
+        }
+        let file = open_real(&real, true)?;
+        let opened = file.metadata()?;
+        if !opened.is_file() {
+            return Err(std::io::Error::other("Not a file"));
+        }
+        if read_id.is_some_and(|id| id != (opened.dev(), opened.ino())) && opened.nlink() > 1 {
+            return Err(moved_on());
+        }
+        // A file now: writes wait again, so a network or FUSE volume can't
+        // say "would block" after the truncate and leave it empty.
+        use std::os::fd::AsRawFd as _;
+        let fd = file.as_raw_fd();
+        // SAFETY: `file` owns `fd`, open for both calls; F_GETFL and F_SETFL
+        // only read and set its status flags.
+        let set = unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) >= 0
+        };
+        if !set {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(file)
+    }
+}
+
+#[cfg(not(windows))]
+fn moved_on() -> std::io::Error {
+    std::io::Error::other("it leads to another file now")
+}
+
+/// `real`, a path with no links in it (`local_real`), opened to write, or to
+/// read: each folder from the root down and the file itself opened without
+/// following a link, so one swapped in anywhere since the look refuses the
+/// open rather than leading somewhere else. Nothing that waits (a pipe).
+#[cfg(not(windows))]
+fn open_real(real: &Path, write: bool) -> std::io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut names = Vec::new();
+    for part in real.components() {
+        match part {
+            std::path::Component::RootDir => {}
+            std::path::Component::Normal(name) => {
+                names.push(std::ffi::CString::new(name.as_bytes()).map_err(std::io::Error::other)?)
+            }
+            _ => return Err(moved_on()),
+        }
+    }
+    let Some((name, folders)) = names.split_last().filter(|_| real.has_root()) else {
+        return Err(moved_on());
+    };
+    // Folders only searched, not listed: one he can pass through but not
+    // read (0711) still leads to his file.
+    #[cfg(target_os = "macos")]
+    let search = libc::O_SEARCH;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let search = libc::O_PATH | libc::O_DIRECTORY;
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+    let search = libc::O_RDONLY | libc::O_DIRECTORY;
+    // A link where a folder or the file was: ELOOP, or ENOTDIR for a
+    // folder's, said as what it means.
+    let failed = || {
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::ELOOP | libc::ENOTDIR) => moved_on(),
+            _ => error,
+        }
+    };
+    // SAFETY: a NUL-terminated literal, alive for the whole call.
+    let root = unsafe { libc::open(c"/".as_ptr(), search | libc::O_CLOEXEC) };
+    if root < 0 {
+        return Err(failed());
+    }
+    // SAFETY: open just returned this fd (checked non-negative above) and
+    // nothing else holds it.
+    let mut dir = unsafe { OwnedFd::from_raw_fd(root) };
+    for folder in folders {
+        // SAFETY: `dir` is an open fd owned here for the whole call, and
+        // `folder` is a NUL-terminated CString that outlives it.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                folder.as_ptr(),
+                search | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(failed());
+        }
+        // SAFETY: openat just returned this fd (checked non-negative above)
+        // and nothing else holds it.
+        dir = unsafe { OwnedFd::from_raw_fd(fd) };
+    }
+    // SAFETY: `dir` is an open fd owned here for the whole call, and `name`
+    // is a NUL-terminated CString that outlives it.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            if write {
+                libc::O_WRONLY
+            } else {
+                libc::O_RDONLY
+            } | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK
+                | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(failed());
+    }
+    // SAFETY: openat just returned this fd (checked non-negative above) and
+    // nothing else holds it, so the File can own it.
+    Ok(std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+/// The file an open handle is, (device, inode), for `local_open_for_write`
+/// to know it again. None where a save isn't checked that way (Windows).
+pub fn file_id(file: &std::fs::File) -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        let _ = file;
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata().ok().map(|m| (m.dev(), m.ino()))
+    }
+}
+
+/// `local_open`, of the place `local_real` gave for `path` rather than a new
+/// look up: what's read is the file a save is checked against, so a link
+/// flipped in and out while it loads can't show one file and save to another.
+pub fn local_open_at(path: &Path, real: Option<&Path>) -> std::io::Result<std::fs::File> {
+    #[cfg(windows)]
+    {
+        let _ = real;
+        local_open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        match real {
+            Some(real) => open_real(real, false),
+            None => local_open(path),
+        }
+    }
+}
+
+/// Where `path` leads, links and all, for `local_open_for_write` to check a
+/// save against. None where that isn't how a save is checked (Windows holds
+/// the path's folders instead).
+pub fn local_real(path: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let _ = path;
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::canonicalize(path).ok()
     }
 }
 
@@ -1789,6 +1971,24 @@ pub fn link_question(url: &str, app: &str) -> Question {
         yes: format!("Open in {app}"),
         always: None,
     }
+}
+
+/// `link_question`, for the app the system would start: one that isn't
+/// installed where apps go (a bundle in a project folder that claimed the
+/// link's scheme, which Launch Services registers on sight) is named with
+/// its folder, and that opening the link runs it, as a file opening in one
+/// is (`open_kind`). It only said the app's name.
+pub fn link_question_for(url: &str, app: &OpeningApp) -> Question {
+    let mut question = link_question(url, &app.name);
+    if !installed_where_apps_are(&app.path) {
+        let folder = app
+            .path
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        question.detail = format!("It isn't a web page: it starts {}, an app in {folder}, not one installed where apps go, so opening it would run that app. It's from a thread, so Threadbear asks first.\n\n{url}", app.name);
+    }
+    question
 }
 
 /// Threadbear's own scheme, never handed back to the system.
@@ -3241,6 +3441,25 @@ mod tests {
             link_kind("mailto:mike@example.com?subject=Hi%20there&body=Line%0Atwo"),
             LinkKind::Ask(_)
         ));
+    }
+
+    /// A scheme claimed by an app sitting in a project folder: the question
+    /// says where that app is and that it would run, as a file's does.
+    #[test]
+    fn a_link_question_names_an_app_outside_where_apps_go() {
+        let app = |path: &str| OpeningApp {
+            path: PathBuf::from(path),
+            bundle_id: None,
+            name: "Preview".to_owned(),
+        };
+        let stray = link_question_for("docview:show", &app("/Users/x/dev/repo/build/Preview.app"));
+        assert!(stray
+            .detail
+            .contains("an app in /Users/x/dev/repo/build, not one installed where apps go"));
+        assert!(stray.detail.ends_with("\n\ndocview:show"));
+        assert_eq!(stray.title, "Open this link in Preview?");
+        let installed = link_question_for("docview:show", &app("/System/Applications/Preview.app"));
+        assert_eq!(installed, link_question("docview:show", "Preview"));
     }
 
     #[test]

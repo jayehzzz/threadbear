@@ -49,7 +49,7 @@ Feature: Drafts in a reply
   # A scripted Swift app's ⌘C goes to the Mac's own clipboard, not the
   # instance's own that `clipboard` reads (selected-words.feature), so it's
   # only read back here from the GPUI app.
-  @rich.draft.select @swift-pending
+  @rich.draft.select
   Scenario: ⌘C copies words selected in a draft
     When I open the thread "Morning brief"
     And a reply with a Slack draft streams in
@@ -59,7 +59,7 @@ Feature: Drafts in a reply
 
   # Mike, 18 Nov: change the agent's draft in its box, and Post and close
   # uses his words. The Swift app is frozen, so it's the GPUI app's alone.
-  @rich.draft.edit @swift-pending
+  @rich.draft.edit
   Scenario: A draft changed in its box goes with my next message, for the agent to use
     When I open the thread "Morning brief"
     And a reply with a Slack draft streams in
@@ -71,7 +71,7 @@ Feature: Drafts in a reply
   # Mike, 20 Nov: nothing in the box said the changed draft goes with the
   # message, and his bubble showed the line to the agent and the raw fence.
   # He picked a chip, like an attachment, in both places.
-  @rich.draft.edit @swift-pending
+  @rich.draft.edit
   Scenario: A changed draft shows as a chip over the box, and under my words once sent
     When I open the thread "Morning brief"
     And a reply with a Slack draft streams in
@@ -81,7 +81,7 @@ Feature: Drafts in a reply
     Then my message shows "Post it" with the draft chip "Your edited Slack message"
     And the box shows no draft chips
 
-  @rich.draft.edit @swift-pending
+  @rich.draft.edit
   Scenario: Undo puts the agent's draft back, and nothing extra is sent
     When I open the thread "Morning brief"
     And a reply with a Slack draft streams in

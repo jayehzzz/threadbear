@@ -1073,6 +1073,13 @@ impl ReviewSession {
         }
         let advanced = latest.revision > self.review.revision;
         self.review = latest;
+        // Fewer options than the one on the stage (the runner drops one whose
+        // picture is gone): back to all of them rather than a blank stage.
+        if self.focused >= self.review.options.len() {
+            self.focused = 0;
+            self.shot = 0;
+            self.show_all();
+        }
         if !self.dirty {
             // The runner keeps the draft trimmed, so our own save comes back
             // without the space Voice Type leaves after the words. Taking that
@@ -1266,7 +1273,16 @@ impl ReviewSession {
             }
             return;
         }
-        let shots = self.review.options[self.focused].shot_count();
+        // A newer copy can have fewer options than the one it was on.
+        let Some(shots) = self
+            .review
+            .options
+            .get(self.focused)
+            .map(ReviewOption::shot_count)
+        else {
+            self.show_all();
+            return;
+        };
         if direction > 0 {
             if self.shot + 1 < shots {
                 self.enlarge(self.focused, self.shot + 1);
@@ -2267,6 +2283,32 @@ mod tests {
         review.revision += 1;
         review.draft = draft.normalized();
         review
+    }
+
+    /// A newer copy with fewer options (the runner drops one whose picture
+    /// is gone) leaves the stage on an option that isn't there: the arrows
+    /// indexed past the end.
+    #[test]
+    fn the_arrows_survive_a_copy_with_fewer_options() {
+        let mut s = session(rail());
+        s.enlarge(3, 1);
+        let mut fewer = rail();
+        fewer.options.truncate(1);
+        fewer.revision = 2;
+        s.receive(fewer);
+        assert_eq!(s.visible_indices(), vec![0], "all of them: the one");
+        s.browse(1);
+        s.enlarge(0, 0);
+        s.receive({
+            let mut none = rail();
+            none.options.truncate(1);
+            none.revision = 3;
+            none
+        });
+        s.browse(-1);
+        s.browse(0);
+        s.jump(1);
+        assert_eq!(s.focused_option().map(|o| o.id.as_str()), Some("A"));
     }
 
     // The draft.

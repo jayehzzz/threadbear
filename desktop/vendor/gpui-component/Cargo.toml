@@ -366,12 +366,13 @@ version = "1"
 version = "=0.3.11"
 package = "gpui-pre-sum-tree"
 
+# Threadbear: Oniguruma rather than fancy-regex (desktop/Cargo.toml says why).
 [dependencies.syntect]
 version = "5.3.0"
 features = [
     "parsing",
     "default-syntaxes",
-    "regex-fancy",
+    "regex-onig",
 ]
 optional = true
 default-features = false
@@ -381,7 +382,7 @@ version = "0.1.41"
 
 [dependencies.two-face]
 version = "0.4.5"
-features = ["syntect-fancy"]
+features = ["syntect-onig"]
 optional = true
 default-features = false
 

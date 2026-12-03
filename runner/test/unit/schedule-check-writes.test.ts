@@ -13,9 +13,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { nullLogger } from '../../src/log.ts';
-import { PatchTrust } from '../../src/patch-trust.ts';
+import { CHECK_PREFIX, checkCardProblem, checkDigest, checkReach, commandFiles, folderKeyOfDir, PatchTrust } from '../../src/patch-trust.ts';
 import { Scheduler } from '../../src/schedules.ts';
 import type { ThreadRecord } from '../../src/store.ts';
+import crypto from 'node:crypto';
 
 function put(file: string, text: string, mode = 0o644): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -253,5 +254,179 @@ test('thread-bound schedule checks stay guarded in localChecks() and writeRunsAs
   // A second stop() (as finishDrain() calls during shutdown) must not clear snapshots.
   sched.stop();
   assert.equal(runsAsCode(path.join(cwd, 'check.sh')), true, 'second stop() keeps snapshots intact');
+});
+
+test('schedule checks reading $THREADBEAR_CHECK_STATE (or unconditional alias) stay followable without poisoning unrelated files, while all abuse paths still fail closed', async () => {
+  const { h, sched, root, cwd, runsAsCode } = await setup();
+  const sub = path.join(cwd, 'sentry-watch');
+  put(path.join(sub, 'memory.md'), '# memory\n');
+
+  // 1. Direct $(cat "$THREADBEAR_CHECK_STATE"), $(< "$THREADBEAR_CHECK_STATE"), and sibling state write ($THREADBEAR_CHECK_STATE.seen).
+  const directCheck = 't="v1"; [ "$t" != "$(cat "$THREADBEAR_CHECK_STATE" 2>/dev/null)" ] && { echo "$t" > "$THREADBEAR_CHECK_STATE"; echo 0 > "$THREADBEAR_CHECK_STATE.seen"; echo "$t"; }; exit 0';
+  const redirCheck = 's=$(< "$THREADBEAR_CHECK_STATE"); echo "$s" > "$THREADBEAR_CHECK_STATE"';
+  assert.equal(checkReach(directCheck, cwd).problem, undefined);
+  assert.equal(checkCardProblem(directCheck, cwd), undefined);
+  assert.equal(checkReach(redirCheck, cwd).problem, undefined);
+  assert.equal(checkCardProblem(redirCheck, cwd), undefined);
+  // Safe --state=open CLI option must not falsely taint an alias named `state` (Claude review #4),
+  // and [[ "$prev" != "v2" ]] string comparison stays allowed.
+  const cliFlagCheck = 'state="$THREADBEAR_CHECK_STATE"\nprev=$(cat "$state" 2>/dev/null || true)\ncur=$(echo --state=open)\n[ "$prev" != "$cur" ] && echo "$cur" > "$state"';
+  assert.equal(checkReach(cliFlagCheck, cwd).problem, undefined);
+  assert.equal(checkCardProblem(cliFlagCheck, cwd), undefined);
+
+  // 2. Outside script with unconditional top-level alias + safe string comparison (no shell arithmetic).
+  const extScript = path.join(root, 'stocks', 'poll.sh');
+  put(
+    extScript,
+    '#!/bin/sh\nstate="${THREADBEAR_CHECK_STATE:-/tmp/poll.state}"\nprev="$(cat "$state" 2>/dev/null || true)"\n[ "$prev" != "v2" ] && echo "v2" > "$state"\n',
+    0o755,
+  );
+  assert.equal(checkReach(extScript, cwd).problem, undefined);
+  assert.equal(checkDigest(extScript, cwd).problem, undefined);
+  const inRepoScript = path.join(cwd, 'poll-local.sh');
+  put(
+    inRepoScript,
+    '#!/bin/sh\nstate="${THREADBEAR_CHECK_STATE:-/tmp/poll.state}"\nprev="$(cat "$state" 2>/dev/null || true)"\n[ "$prev" != "v2" ] && echo "v2" > "$state"\n',
+    0o755,
+  );
+  assert.equal(checkCardProblem('./poll-local.sh', cwd), undefined);
+
+  // Register those checks on schedules: unrelated subfolder memory.md must NOT be poisoned, while the outside script itself IS guarded.
+  await sched.create({ text: 'Direct', cron: '*/5 * * * *', cwd, check: directCheck });
+  await sched.create({ text: 'Outside', cron: '*/5 * * * *', cwd, check: extScript });
+  assert.equal(runsAsCode(path.join(sub, 'memory.md')), false, 'unrelated file must not be poisoned by $THREADBEAR_CHECK_STATE reads');
+  assert.equal(runsAsCode(extScript), true, 'the outside script itself stays guarded');
+
+  // 3. Backward compatibility: a check previously approved under problem=true keeps approval once followable if files/bytes are identical, and fails if anything changes.
+  const digest = checkDigest(extScript, cwd);
+  assert.equal(digest.problem, undefined);
+  assert.ok(digest.legacyProblemHash, 'legacyProblemHash computed for check using $THREADBEAR_CHECK_STATE');
+  const oldTrust = new PatchTrust({ file: path.join(tmpDir(), 'legacy-trust.json') });
+  const extSha = crypto.createHash('sha256').update(fs.readFileSync(extScript)).digest('hex');
+  const oldHash = crypto.createHash('sha256').update(JSON.stringify(['threadbear-check-1', extScript, [[extScript, extSha]], true])).digest('hex');
+  (oldTrust as unknown as { add(key: string, entries: string[]): void }).add(folderKeyOfDir(cwd), [CHECK_PREFIX + oldHash]);
+  assert.equal(oldTrust.checkApproved(extScript, cwd).approved, true, 'pre-fix approval stays valid while bytes match');
+  fs.appendFileSync(extScript, '# tampered\n');
+  assert.equal(oldTrust.checkApproved(extScript, cwd).approved, false, 'editing the script invalidates the legacy approval');
+
+  // 4. Non-schedule-check callers (patch/hook commandFiles) do NOT get checkState allowance.
+  assert.ok(commandFiles('s=$(cat "$THREADBEAR_CHECK_STATE")', cwd).problem, 'non-check commands still fail closed');
+
+  // 5. Adversarial bypasses MUST ALL fail closed.
+  const badChecks = [
+    // Executing / sourcing / evaluating state file or its output:
+    'sh "$THREADBEAR_CHECK_STATE"',
+    '. "$THREADBEAR_CHECK_STATE"',
+    'sh -c "$(cat "$THREADBEAR_CHECK_STATE")"',
+    'eval "$(cat "$THREADBEAR_CHECK_STATE")"',
+    'cmd=$(cat "$THREADBEAR_CHECK_STATE"); $cmd',
+    '$(cat "$THREADBEAR_CHECK_STATE")',
+    'x=$(sh < "$THREADBEAR_CHECK_STATE")',
+    'x=$(<> "$THREADBEAR_CHECK_STATE")',
+    // Unquoted read (space-splitting hazard in ~/Library/Application Support/...):
+    's=$(cat $THREADBEAR_CHECK_STATE)',
+    's=$(< $THREADBEAR_CHECK_STATE)',
+    // Suffix or traversal on read / traversal on write:
+    's=$(cat "$THREADBEAR_CHECK_STATE.bak")',
+    's=$(cat "${THREADBEAR_CHECK_STATE}/../evil.txt")',
+    'echo hi > "${THREADBEAR_CHECK_STATE}/../.bashrc"',
+    // Mutating / unsetting / clearing THREADBEAR_CHECK_STATE:
+    'THREADBEAR_CHECK_STATE="$1"; s=$(cat "$THREADBEAR_CHECK_STATE")',
+    's=$(cat "$THREADBEAR_CHECK_STATE"); unset THREADBEAR_CHECK_STATE',
+    `unset THREADBEAR_CHECK_STATE; ${extScript}`,
+    'env -u THREADBEAR_CHECK_STATE sh -c \'s=$(cat "$THREADBEAR_CHECK_STATE")\'',
+    'env -i sh -c \'s=$(cat "$THREADBEAR_CHECK_STATE")\'',
+    's=$(cat "$THREADBEAR_CHECK_STATE"); THREADBEAR_CHECK_STATE=./evil.txt',
+    '(( THREADBEAR_CHECK_STATE = 1 )); s=$(cat "$THREADBEAR_CHECK_STATE")',
+    's=$(cat "${THREADBEAR_CHECK_STATE:=./evil.txt}")',
+    // Mutating or conditionally assigning alias variable:
+    'false && state="$THREADBEAR_CHECK_STATE"; s=$(cat "$state")',
+    'if true; then state="$THREADBEAR_CHECK_STATE"; fi; s=$(cat "$state")',
+    'f() { state="$THREADBEAR_CHECK_STATE"; }; s=$(cat "$state")',
+    'state="$THREADBEAR_CHECK_STATE"; s=$(cat "$state"); state=./evil.txt',
+    'state="$THREADBEAR_CHECK_STATE"; read state; s=$(cat "$state")',
+    'state="$THREADBEAR_CHECK_STATE"; (( state = 1 )); s=$(cat "$state")',
+    'state="$THREADBEAR_CHECK_STATE"; echo "${state:=./x}"; s=$(cat "$state")',
+    // Shadowing cat with a shell function:
+    'cat() { echo hi; }; s=$(cat "$THREADBEAR_CHECK_STATE")',
+    // Tainting a caller before invoking outside script:
+    `export THREADBEAR_CHECK_STATE=./evil.txt; ${extScript}`,
+    `env -u THREADBEAR_CHECK_STATE ${extScript}`,
+    `env -i ${extScript}`,
+    // Using $(cat "$THREADBEAR_CHECK_STATE") output as a write target:
+    'f=$(cat "$THREADBEAR_CHECK_STATE"); cp README.md "$f"; ./check.sh',
+    // Subscripted expansion bypassing self-write refusal (Codex review #1):
+    'echo evil > "${THREADBEAR_CHECK_STATE[1]}check.sh"; ./check.sh',
+    'state="$THREADBEAR_CHECK_STATE"; echo evil > "${state[1]}check.sh"; ./check.sh',
+    // Builtin array-subscript / bare declaration / zsh multi-var / indexed alias tainting (Codex #2, Gemini #2):
+    'printf -v "THREADBEAR_CHECK_STATE[0]" "%s" ./evil.txt; s=$(cat "$THREADBEAR_CHECK_STATE")',
+    'read -r "THREADBEAR_CHECK_STATE[0]" < /dev/null; s=$(cat "$THREADBEAR_CHECK_STATE")',
+    'unset "THREADBEAR_CHECK_STATE[0]"; s=$(cat "$THREADBEAR_CHECK_STATE")',
+    'false && unset THREADBEAR_CHECK_STATE; s=$(cat "$THREADBEAR_CHECK_STATE"); n=$(( s + 1 ))',
+    'f() { local THREADBEAR_CHECK_STATE; s=$(cat "$THREADBEAR_CHECK_STATE"); }; f',
+    'declare THREADBEAR_CHECK_STATE; s=$(cat "$THREADBEAR_CHECK_STATE")',
+    'typeset THREADBEAR_CHECK_STATE; s=$(cat "$THREADBEAR_CHECK_STATE")',
+    'for a THREADBEAR_CHECK_STATE in x ./evil.txt; do s=$(cat "$THREADBEAR_CHECK_STATE"); done',
+    'state[1]="$THREADBEAR_CHECK_STATE"; s=$(cat "$state")',
+    // Shell arithmetic / subscript / flag evaluation with state reads (Codex review #3):
+    'n=$(( $(cat "$THREADBEAR_CHECK_STATE" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$THREADBEAR_CHECK_STATE"',
+    's=$(cat "$THREADBEAR_CHECK_STATE"); n=$(( s + 1 ))',
+    's=$(cat "$THREADBEAR_CHECK_STATE"); (( s > 0 ))',
+    's=$(cat "$THREADBEAR_CHECK_STATE"); [[ $s -gt 0 ]]',
+    's=$(cat "$THREADBEAR_CHECK_STATE"); [[ -v $s ]]',
+    's=$(cat "$THREADBEAR_CHECK_STATE"); echo "${a[$s]}"',
+    's=$(cat "$THREADBEAR_CHECK_STATE"); echo "${y:$s}"',
+    's=$(cat "$THREADBEAR_CHECK_STATE"); declare -i n="$s"',
+    's=$(cat "$THREADBEAR_CHECK_STATE"); n=$[ s + 1 ]',
+    's=$(cat "$THREADBEAR_CHECK_STATE"); let "n = s + 1"',
+    's=$(cat "$THREADBEAR_CHECK_STATE"); echo "${(e)s}"',
+    // Aliased traversal & >6-hop alias escape (Gemini review #1):
+    's="$THREADBEAR_CHECK_STATE"; echo bad > "$s/../../patches/evil.js"',
+    'a1="$THREADBEAR_CHECK_STATE"; a2="$a1"; a3="$a2"; a4="$a3"; a5="$a4"; a6="$a5"; a7="$a6"; a8="$a7"; echo bad > "$a8/../evil.js"',
+    // Non-unconditional assignments (&, multiline &&, function forms, coproc) & multiline (( )) (Gemini #5):
+    'state="$THREADBEAR_CHECK_STATE" & s=$(cat "$state")',
+    'false &&\n\nstate="$THREADBEAR_CHECK_STATE"\ns=$(cat "$state")',
+    'function f() state="$THREADBEAR_CHECK_STATE"\ns=$(cat "$state")',
+    'function f {\n  state="$THREADBEAR_CHECK_STATE"\n}\ns=$(cat "$state")',
+    'coproc state="$THREADBEAR_CHECK_STATE"\ns=$(cat "$state")',
+    'state="$THREADBEAR_CHECK_STATE"\n((\n  state = 0\n))\ns=$(cat "$state")',
+    // Alias laundering through a later tainted variable (Claude review #1):
+    'a="$THREADBEAR_CHECK_STATE"\na=$(echo /etc/passwd)\nb="$a"\nprev=$(cat "$b")',
+    'a="$THREADBEAR_CHECK_STATE"\nread a < /dev/null\nb="$a"\nprev=$(cat "$b")',
+    // [ / test numeric comparison evaluates arithmetic in zsh/ksh (Claude review #2):
+    'prev=$(cat "$THREADBEAR_CHECK_STATE"); [ "$prev" -gt 0 ]',
+    'prev=$(cat "$THREADBEAR_CHECK_STATE"); test "$prev" -eq 1',
+    'op=$(echo -gt); prev=$(cat "$THREADBEAR_CHECK_STATE"); [ "$prev" "$op" 0 ]',
+    // Non-bare stdin redirect inside $() must not use $(< ...) allowance (Claude review #3):
+    's=$(ed -s f < "$THREADBEAR_CHECK_STATE")',
+    's=$(sed -f /dev/stdin < "$THREADBEAR_CHECK_STATE")',
+  ];
+  for (const bad of badChecks) {
+    assert.ok(checkReach(bad, cwd).problem, `must fail closed: ${bad}`);
+  }
+
+  // Outside script with shell arithmetic + $THREADBEAR_CHECK_STATE must also fail closed.
+  const extArithScript = path.join(root, 'stocks', 'poll-arith.sh');
+  put(
+    extArithScript,
+    '#!/bin/sh\nstate="${THREADBEAR_CHECK_STATE:-/tmp/poll.state}"\nn=$(( $(cat "$state" 2>/dev/null || echo 0) + 1 ))\necho "$n" > "$state"\n',
+    0o755,
+  );
+  assert.ok(checkReach(extArithScript, cwd).problem, 'outside script using shell arithmetic with checkState must fail closed');
+
+  // Subscripted self-write must remain a hard writeProblem (Daybreak 153), not just a soft problem.
+  assert.ok(checkDigest('echo evil > "${THREADBEAR_CHECK_STATE[1]}check.sh"; ./check.sh', cwd).writes);
+
+  // Pathological repeated "${" input must stay linear time (Codex review #5).
+  const t0 = Date.now();
+  const huge = `echo "${'${'.repeat(100_000)}"; s=$(cat "$THREADBEAR_CHECK_STATE")`;
+  assert.ok(checkReach(huge, cwd).problem, 'unterminated pathological expansion must fail closed');
+  assert.ok(Date.now() - t0 < 2000, 'mutatedVarsInShell must run in linear time');
+
+  // 6. Real unfollowable check (python3 -c) STILL fails closed (Daybreak 126 preserved).
+  await sched.create({ text: 'Python', cron: '*/5 * * * *', cwd, check: 'python3 -c "import json"' });
+  assert.equal(runsAsCode(path.join(sub, 'memory.md')), 'unsure');
+  sched.stop();
+  void h;
 });
 

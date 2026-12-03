@@ -96,6 +96,9 @@ export type ProjectTaskDeps = {
   projectExists: (projectId: string) => boolean;
 };
 
+// What putProjectTasks answers for each task.
+type PutResult = { id: string; rev?: number; conflict?: ProjectTask };
+
 export class ProjectTaskStore {
   private file: string;
   private items = new Map<string, ProjectTask>();
@@ -103,6 +106,12 @@ export class ProjectTaskStore {
   // began (undefined for a task Convex hasn't seen).
   private pending = new Map<string, number | undefined>();
   private adopted = false;
+  private adopting?: Promise<void>;
+  // Put up already by a first upload that failed part way, kept in
+  // tasks.json until it's done: adopted again, one changed since would come
+  // back as a row Convex had, and its change go. A change to one goes by
+  // flush, from Convex's rev.
+  private uploaded = new Set<string>();
   private unsubscribe?: () => void;
   private timer?: NodeJS.Timeout;
   private flushing?: Promise<void>;
@@ -112,10 +121,11 @@ export class ProjectTaskStore {
   constructor(deps: ProjectTaskDeps) {
     this.deps = deps;
     this.file = path.join(deps.home, 'tasks.json');
-    const saved = readJsonSync<{ tasks?: ProjectTask[]; pending?: [string, number | null][]; adopted?: boolean }>(this.file);
+    const saved = readJsonSync<{ tasks?: ProjectTask[]; pending?: [string, number | null][]; adopted?: boolean; uploaded?: string[] }>(this.file);
     for (const t of saved?.tasks ?? []) if (t && typeof t.id === 'string') this.items.set(t.id, { ...t, threadIds: t.threadIds ?? [] });
     for (const [id, base] of saved?.pending ?? []) if (this.items.has(id)) this.pending.set(id, base ?? undefined);
     this.adopted = saved?.adopted === true;
+    if (!this.adopted) for (const id of saved?.uploaded ?? []) if (typeof id === 'string' && this.items.has(id)) this.uploaded.add(id);
   }
 
   // Follows Convex once it can, and checks again every 30 seconds (sync can
@@ -264,17 +274,58 @@ export class ProjectTaskStore {
 
   // The first time this runner reaches a backend that keeps tasks, what it
   // has in tasks.json goes up, without overwriting anything already there.
-  private async adopt(src: TasksSource): Promise<void> {
-    if (this.adopted) return;
-    const all = [...this.items.values()];
+  private adopt(src: TasksSource): Promise<void> {
+    if (this.adopted) return Promise.resolve();
+    // One at a time: the 30-second tick can come round while one is still
+    // on its way.
+    this.adopting ??= this.adoptNow(src).finally(() => (this.adopting = undefined));
+    return this.adopting;
+  }
+
+  private async adoptNow(src: TasksSource): Promise<void> {
+    const all = [...this.items.values()].filter((t) => !this.uploaded.has(t.id));
     try {
       for (let i = 0; i < all.length; i += MAX_TASKS_PER_CALL) {
         const chunk = all.slice(i, i + MAX_TASKS_PER_CALL);
-        await src.post('mutation', 'sync:putProjectTasks', { key: src.key, runnerId: src.runnerId, adopt: true, tasks: chunk.map((task) => ({ task })) });
+        const res = (await src.post('mutation', 'sync:putProjectTasks', { key: src.key, runnerId: src.runnerId, adopt: true, tasks: chunk.map((task) => ({ task })) })) as PutResult[];
+        // A runner handing over writes nothing more (freeze).
+        if (this.frozen) return;
+        const projects = new Set<string>();
+        for (const r of res ?? []) {
+          const sent = chunk.find((t) => t.id === r.id);
+          if (!sent) continue;
+          this.uploaded.add(r.id);
+          const now = this.items.get(r.id);
+          if (r.conflict) {
+            // One Convex had: adopting never overwrites it, even with a
+            // change made here while this was on its way (that change's
+            // base, a rev of this copy, could match Convex's and overwrite
+            // it), as a flush's conflict takes Convex's copy too.
+            this.pending.delete(r.id);
+            this.items.set(r.id, r.conflict);
+            projects.add(r.conflict.projectId);
+          } else if (now === sent) {
+            // As Convex has it now, at the rev it took it at, so the next
+            // change starts from that rev.
+            this.pending.delete(r.id);
+            if (r.rev !== undefined) {
+              this.items.set(r.id, { ...sent, rev: r.rev });
+              projects.add(sent.projectId);
+            }
+          } else if (now && r.rev !== undefined && this.pending.has(r.id)) {
+            // Changed again meanwhile: that goes next, from the rev Convex
+            // has now, or it would be refused and lost.
+            this.pending.set(r.id, r.rev);
+          }
+        }
+        // Each part as it lands, so a restart before the rest knows what's up.
+        this.save();
+        if (projects.size) this.publish([...projects]);
       }
-      for (const t of all) this.pending.delete(t.id);
       this.adopted = true;
+      this.uploaded.clear();
       this.save();
+      if (this.pending.size) void this.flush();
     } catch (e) {
       this.deps.log.warn('project tasks: first upload failed, trying again later', { error: String(e) });
       throw e;
@@ -311,13 +362,19 @@ export class ProjectTaskStore {
       try {
         const ids = [...this.pending.keys()].slice(0, MAX_TASKS_PER_CALL);
         const sent = ids.map((id) => ({ task: this.items.get(id)!, baseRev: this.pending.get(id) }));
-        const res = (await src.post('mutation', 'sync:putProjectTasks', { key: src.key, runnerId: src.runnerId, tasks: sent.map((s) => (s.baseRev === undefined ? { task: s.task } : s)) })) as { id: string; rev?: number; conflict?: ProjectTask }[];
+        const res = (await src.post('mutation', 'sync:putProjectTasks', { key: src.key, runnerId: src.runnerId, tasks: sent.map((s) => (s.baseRev === undefined ? { task: s.task } : s)) })) as PutResult[];
         const projects = new Set<string>();
         for (const r of res ?? []) {
           const now = this.items.get(r.id);
           const was = sent.find((s) => s.task.id === r.id)?.task;
-          // Changed again while this was on its way: send that next time.
-          if (now !== was) continue;
+          // Changed again while this was on its way: send that next time,
+          // from the rev Convex has now. With the old one it would be
+          // refused as a change made elsewhere and the newer change here
+          // lost to Convex's copy.
+          if (now !== was) {
+            if (!r.conflict && r.rev !== undefined) this.pending.set(r.id, r.rev);
+            continue;
+          }
           this.pending.delete(r.id);
           if (r.conflict) {
             this.deps.log.warn('project tasks: changed elsewhere meanwhile; kept that change', { id: r.id });
@@ -353,6 +410,13 @@ export class ProjectTaskStore {
   private check(t: ProjectTask): void {
     const problem = badProjectTask(t);
     if (problem) throw bad(problem.charAt(0).toUpperCase() + problem.slice(1) + '.');
+    // Convex refuses anything else, and one it refuses holds up every later write.
+    oneOf(t.type ?? null, TASK_TYPES, 'type');
+    oneOf(t.state ?? null, TASK_STATES, 'state');
+    oneOf(t.by ?? null, ['you', 'agent', 'librarian'] as const, 'by');
+    if (t.owner) oneOf(t.owner.kind ?? null, ['you', 'agent', 'person'] as const, 'owner');
+    if (t.owner?.kind === 'person' && typeof t.owner.name !== 'string') throw bad('A person owner needs a name.');
+    if (t.due !== undefined && typeof t.due !== 'string') throw bad('due must be an ISO date or time.');
     if (t.due !== undefined && Number.isNaN(Date.parse(t.due))) throw bad('due must be an ISO date or time.');
     if (t.owner?.kind === 'person' && !t.owner.name.trim()) throw bad("A person owner needs a name.");
   }
@@ -408,7 +472,7 @@ export class ProjectTaskStore {
 
   private save(): void {
     try {
-      atomicWriteFileSync(this.file, JSON.stringify({ adopted: this.adopted, pending: [...this.pending].map(([id, base]) => [id, base ?? null]), tasks: [...this.items.values()] }, null, 2));
+      atomicWriteFileSync(this.file, JSON.stringify({ adopted: this.adopted, pending: [...this.pending].map(([id, base]) => [id, base ?? null]), ...(this.uploaded.size ? { uploaded: [...this.uploaded] } : {}), tasks: [...this.items.values()] }, null, 2));
     } catch (e) {
       this.deps.log.error('tasks.json not saved', { error: String(e) });
     }
@@ -442,7 +506,7 @@ function setOrClear<K extends 'owner' | 'details' | 'answer' | 'options' | 'due'
 }
 
 function applyOptional(task: ProjectTask, p: Pick<TaskEdit, 'owner' | 'details' | 'options' | 'due'>): void {
-  if (p.owner !== undefined) setOrClear(task, 'owner', p.owner === null ? undefined : p.owner.kind === 'person' ? { kind: 'person', name: p.owner.name.trim() } : { kind: p.owner.kind });
+  if (p.owner !== undefined) setOrClear(task, 'owner', p.owner === null ? undefined : p.owner.kind === 'person' ? { kind: 'person', name: typeof p.owner.name === 'string' ? p.owner.name.trim() : '' } : { kind: p.owner.kind });
   if (p.details !== undefined) setOrClear(task, 'details', p.details === null || !p.details.trim() ? undefined : clip(p.details));
   if (p.options !== undefined) {
     if ((p.options?.length ?? 0) > TASK_OPTIONS_MAX) throw bad(`At most ${TASK_OPTIONS_MAX} options.`);
@@ -525,6 +589,66 @@ export function taskMethods(store: ProjectTaskStore): Record<string, (p: Record<
       const taskId = str(p.taskId, 'taskId');
       if (!taskId) throw bad('taskId is needed.');
       return { task: store.update(taskId, taskEdit(p)) };
+    },
+  };
+}
+
+// What the task tools drive: this runner's store, or once it is handing
+// over, the new runner's (taskRouter in handover.ts), as this store stops
+// at the handover and a kept turn can last an hour.
+export type TaskControl = {
+  on(): boolean;
+  list(opts?: { projectId?: string; all?: boolean }): Promise<ProjectTask[]>;
+  find(ref: string, projectId?: string): Promise<ProjectTask | undefined>;
+  create(p: NewTask): Promise<ProjectTask>;
+  update(id: string, e: TaskEdit): Promise<ProjectTask>;
+};
+
+export const DRAIN_TASK_OPS = ['list', 'find', 'create', 'update'] as const;
+export type DrainTaskOp = (typeof DRAIN_TASK_OPS)[number];
+
+// drain.tasks (docs/protocol/updates.md, "Handovers"): a kept thread's task
+// tool call, made here as the tasks are this runner's now. The arguments
+// are the ones the tool built on the draining runner, maker included.
+export function drainTaskMethods(store: ProjectTaskStore): Record<string, (p: Record<string, unknown>) => unknown> {
+  return {
+    'drain.tasks': (p) => {
+      const op = str(p.op, 'op') ?? '';
+      if (!(DRAIN_TASK_OPS as readonly string[]).includes(op)) throw bad(`drain.tasks has no ${op}`);
+      if (!Array.isArray(p.args)) throw bad('args must be a list');
+      const arg = (i: number): Record<string, unknown> => {
+        const v = (p.args as unknown[])[i] ?? {};
+        if (typeof v !== 'object' || v === null || Array.isArray(v)) throw bad('args must be objects');
+        return v as Record<string, unknown>;
+      };
+      // Each read again as the tools would build it: only an agent's tool
+      // call comes this way, so the maker is always the agent.
+      switch (op as DrainTaskOp) {
+        case 'list': {
+          const o = arg(0);
+          if (!store.on()) return { result: [] };
+          return { result: store.list({ projectId: str(o.projectId, 'projectId'), all: o.all === true }) };
+        }
+        case 'find': {
+          const ref = str((p.args as unknown[])[0], 'ref');
+          if (!ref) throw bad('ref is needed.');
+          if (!store.on()) return { result: null };
+          return { result: store.find(ref, str((p.args as unknown[])[1], 'projectId')) ?? null };
+        }
+        case 'create': {
+          const o = arg(0);
+          const projectId = str(o.projectId, 'projectId');
+          const title = str(o.title, 'title');
+          if (!projectId || title === undefined) throw bad('projectId and title are needed.');
+          const e = taskEdit(o);
+          return { result: store.create({ projectId, title, type: e.type, state: e.state, owner: e.owner, parentId: e.parentId, details: e.details, options: e.options, due: e.due, threadId: str(o.threadId, 'threadId'), by: 'agent' }) };
+        }
+        case 'update': {
+          const id = str((p.args as unknown[])[0], 'id');
+          if (!id) throw bad('id is needed.');
+          return { result: store.update(id, taskEdit(arg(1))) };
+        }
+      }
     },
   };
 }

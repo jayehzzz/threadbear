@@ -35,7 +35,11 @@ large_enum_variant = "allow" # Boxing to even out variants costs an allocation f
 # top: its popup menus drawn as macOS draws its own (the tick column beside
 # the icon, the metrics, the highlight), which nothing outside the crate can
 # reach (Mike, 12 Nov: the Inbox's sort menu "not spaced properly", and no
-# tick). `git log -p desktop/vendor` shows what's ours: the first commit
+# tick). And syntect on Oniguruma's regexes, not fancy-regex's: those took
+# about 100 MB to colour TypeScript and a dozen more for every thread that
+# coloured it, so five replies streaming TypeScript fences had the app at 300
+# MB where it was under 100 with plain fences (ADEMark's A7, 1 Dec; 70 MB on
+# Oniguruma, memory-perf.ts). `git log -p desktop/vendor` shows what's ours: the first commit
 # there is the crate as published. On a gpui-kit bump, copy the new version
 # in from ~/.cargo/registry/src and put those changes back on it.
 #
@@ -61,10 +65,11 @@ large_enum_variant = "allow" # Boxing to even out variants costs an allocation f
 # And a press on a link in text sends a sheen across its words, which Mike
 # picked from four mockups (19 Nov; `text/link_glint.rs`).
 # And ScrollBounce::smooth_wheel, easing each mouse wheel scroll over a few
-# frames: Mike's Razer sends a notch as pixel scrolls 30 times a second, the
-# first 20 to 90 px, and each landed whole in one frame (27 Nov). With
-# ScrollbarHandle::jumps and note_jump, so a jump to the end, a track click,
-# a thumb drag or a selection stops what's left of it.
+# frames: Mike's wheel, smoothed by his Mikey Mouse tool, sent a notch as
+# pixel scrolls 30 times a second, the first 20 to 90 px, and each landed
+# whole in one frame (27 Nov). With ScrollbarHandle::jumps and note_jump, so
+# a jump to the end, a track click, a thumb drag or a selection stops what's
+# left of it.
 # And an input keeps a right-click to itself (`input/input.rs`): the press
 # went on to a dock panel's menu, which opened with the input's own and took
 # its focus, so nothing picked from the Mac's menu reached the box (Wayne,
@@ -136,11 +141,21 @@ gpui-pre = { path = "vendor/gpui-pre" }
 # And scroll events preserve NSEventPhase::Cancelled as TouchPhase::Cancelled,
 # report coasting momentumPhase as ScrollSource::Momentum { ended }, and mark a
 # scroll with neither phase nor momentum as ScrollSource::Wheel (events.rs):
-# Mike's Razer wheel reports pixels, so it looked like a trackpad.
+# Mike's wheel, smoothed into pixels by his Mikey Mouse tool, looked like a
+# trackpad.
 # And unknown macOS appearances (e.g. Increase Contrast high-contrast Aqua)
 # write with non-panicking writeln!(stderr) instead of println!
 # (window_appearance.rs): println! panics on a broken stdout pipe on the main
 # thread inside an AppKit callback.
+# And every window's frames come from the CVDisplayLink registry, drawn into
+# the layer's next drawable and presented as soon as they're done, not (on
+# macOS 14+) from gpui-pre-apple's CAMetalDisplayLink, whose drawables are for
+# two refreshes ahead; a window with nothing to draw pauses its ticks, and a
+# display with no window wanting ticks stops its link, so idle stays idle; and
+# a key that changed something after a tick that drew nothing draws its frame
+# at once rather than at the next tick (display_link.rs's `Ticks`, window.rs's
+# `draw_after_key`). Typed letters reached the glass 10 to 24 ms sooner
+# (docs/gpui-port/perf-typing.md).
 gpui-pre-macos = { path = "vendor/gpui-pre-macos" }
 # gpui-pre-windows 0.3.11 as published (its first commit under vendor/), except
 # that the pointer leaving the window (or a file drag leaving it) sends

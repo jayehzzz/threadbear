@@ -1,9 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ClaudeNormalizer, wroteFromResult, type NormalizerContext } from '../../src/adapters/claude/normalize.ts';
+import { fileContext } from '../../src/adapters/context.ts';
 import type { AdapterOutput } from '../../src/adapters/types.ts';
 import { saveBase64Image } from '../../src/media.ts';
 import { checkEvent } from '../helpers/protocol-check.ts';
@@ -307,6 +309,10 @@ test('TodoWrite and Task tools become plan.updated', () => {
     parent_tool_use_id: null,
   });
   assert.deepEqual(events(outs)[1], { type: 'plan.updated', entries: [{ text: 'Read code', status: 'completed' }, { text: 'Fix bug', status: 'in_progress' }] });
+  // The model's input as written, before the CLI checks it (R15): a null
+  // or string entry reads as an empty one, not a throw that ends the CLI.
+  outs = n.handle({ type: 'assistant', message: { id: 'm1b', content: [{ type: 'tool_use', id: 'td2', name: 'TodoWrite', input: { todos: [null, 'x', { content: 'Fix bug', status: 'pending' }] } }] }, parent_tool_use_id: null });
+  assert.deepEqual(events(outs).find((e) => e.type === 'plan.updated')?.entries.at(-1), { text: 'Fix bug', status: 'pending' });
 
   n.handle({ type: 'assistant', message: { id: 'm2', content: [{ type: 'tool_use', id: 'tc', name: 'TaskCreate', input: { subject: 'Write tests', description: 'd' } }] }, parent_tool_use_id: null });
   outs = n.handle({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tc', content: 'Task #1 created' }] }, tool_use_result: { task: { id: '1', subject: 'Write tests' } }, parent_tool_use_id: null });
@@ -527,12 +533,47 @@ test('output the CLI saved to a file is copied into the thread and pointed at', 
   let r = events(outs)[0];
   assert.deepEqual([r.text, r.truncated, r.blobPath], [preview, true, '/blobs/tu1.txt']);
   assert.equal(c.copied.tu1, '/acct/projects/x/tool-results/b1.txt');
-  // Without the structured field, the path in the preview is used.
+  // Without the structured field, a path in the text is only what the tool
+  // printed (an agent can print one naming the runner's secrets, R15): the
+  // preview stays as the result and nothing is copied.
   n.handle({ type: 'assistant', message: { id: 'm2', content: [{ type: 'tool_use', id: 'tu2', name: 'Bash', input: { command: 'cat big' } }] }, parent_tool_use_id: null });
-  outs = n.handle({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu2', content: preview }] }, parent_tool_use_id: null });
+  outs = n.handle({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu2', content: preview }] }, tool_use_result: { stdout: preview, stderr: '' }, parent_tool_use_id: null });
   r = events(outs)[0];
-  assert.equal(r.blobPath, '/blobs/tu2.txt');
-  assert.equal(c.copied.tu2, '/acct/projects/x/tool-results/b1.txt');
+  assert.deepEqual([r.text, r.truncated, r.blobPath], [preview, false, undefined]);
+  assert.equal(c.copied.tu2, undefined);
+});
+
+test("copyBlob copies only the CLI's own saved output from the login's projects folder", () => {
+  const root = tmpDir('tb-copyblob-');
+  const config = path.join(root, 'claude-1');
+  const saved = path.join(config, 'projects', '-x', 'sess', 'tool-results');
+  const secrets = path.join(root, 'home', 'secrets');
+  fs.mkdirSync(saved, { recursive: true });
+  fs.mkdirSync(secrets, { recursive: true });
+  fs.writeFileSync(path.join(saved, 'b1.txt'), 'full output');
+  fs.writeFileSync(path.join(secrets, 'runner-token'), 'tbk_secret');
+  const blobs = path.join(root, 'blobs');
+  const c = fileContext(root, path.join(root, 'media'), blobs, undefined, config);
+  // The CLI's own file is copied.
+  const copy = c.copyBlob('tu1', path.join(saved, 'b1.txt'));
+  assert.equal(copy && fs.readFileSync(copy, 'utf8'), 'full output');
+  // Anything else isn't: a file outside projects/, one not in a
+  // tool-results folder, a link or a hard link from there to a secret.
+  assert.equal(c.copyBlob('tu2', path.join(secrets, 'runner-token')), null);
+  fs.writeFileSync(path.join(config, 'projects', '-x', 'sess', 'loose.txt'), 'x');
+  assert.equal(c.copyBlob('tu3', path.join(config, 'projects', '-x', 'sess', 'loose.txt')), null);
+  fs.symlinkSync(path.join(secrets, 'runner-token'), path.join(saved, 'link.txt'));
+  assert.equal(c.copyBlob('tu4', path.join(saved, 'link.txt')), null);
+  fs.linkSync(path.join(secrets, 'runner-token'), path.join(saved, 'hard.txt'));
+  assert.equal(c.copyBlob('tu5', path.join(saved, 'hard.txt')), null);
+  // A fifo would block the runner: refused, not opened blocking.
+  if (process.platform !== 'win32') {
+    execFileSync('mkfifo', [path.join(saved, 'pipe.txt')]);
+    assert.equal(c.copyBlob('tu6', path.join(saved, 'pipe.txt')), null);
+  }
+  // Without the login's folder nothing is copied.
+  assert.equal(fileContext(root, path.join(root, 'media'), blobs).copyBlob('tu7', path.join(saved, 'b1.txt')), null);
+  assert.deepEqual(fs.readdirSync(blobs), ['tu1.txt']);
 });
 
 test('sub-agents: started, progress and finish become subagent updates (recorded run)', () => {

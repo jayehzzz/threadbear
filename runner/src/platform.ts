@@ -4,7 +4,8 @@
 // from Keith's (platima) Windows port, with the data folder moved out of
 // Roaming.
 
-import fs from 'node:fs';
+import fs from './trusted-fs.ts';
+import { startupEnv } from './startup-env.ts';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -118,7 +119,8 @@ export function realPath(p: string, q: RealProbe = {}): string {
 // safe-git.ts turns those off by name.
 export function noHooksPath(p: Probe = {}): string {
   if ((p.platform ?? process.platform) !== 'win32') return '/dev/null';
-  const env = p.env ?? process.env;
+  // From before any patch ran (startup-env.ts): git is told this path.
+  const env = p.env ?? startupEnv();
   return path.win32.join(env.SystemRoot || env.windir || 'C:\\Windows', 'System32', 'ntdll.dll');
 }
 

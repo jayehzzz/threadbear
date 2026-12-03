@@ -34,6 +34,11 @@ export function settleDeclined(p: PendingApproval, decision: 'deny' | 'expired',
   else p.resolve({ status: decision === 'deny' ? 'declined' : 'expired', message });
 }
 
+// The mode a thread goes back to when its plan is approved: the one it had before plan mode.
+function planExit(rec: ThreadState['rec']): PermissionMode {
+  return rec.modeBeforePlan && rec.modeBeforePlan !== 'plan' ? rec.modeBeforePlan : 'full';
+}
+
 // The answers for calls that were queued on the card, or nothing.
 function listedAnswers(listed: Set<string> | undefined, answers: QueuedAnswers | undefined): QueuedAnswers | undefined {
   if (!listed || !answers) return undefined;
@@ -136,8 +141,8 @@ export const approvalsPart = {
   // Returns that mode; the caller tells the CLI.
   leavePlan(this: Runner, st: ThreadState): PermissionMode {
     const { rec, rt } = st;
-    const mode = rec.modeBeforePlan && rec.modeBeforePlan !== 'plan' ? rec.modeBeforePlan : 'full';
-    if (rec.permissionMode === 'plan') this.checkHelperPermissionChange(st, mode);
+    const mode = planExit(rec);
+    if (rec.permissionMode === 'plan') this.checkRaiseOverCeiling(st, mode);
     if (rec.openPlan) this.emit(st, { type: 'plan.resolved', itemId: rec.openPlan, decision: 'go' }, rt.turn?.turnId);
     delete rec.openPlan;
     delete rec.modeBeforePlan;
@@ -415,6 +420,12 @@ export const approvalsPart = {
   resolveApproval(this: Runner, st: ThreadState, approvalId: string, decision: ApprovalDecision, message?: string): void {
     const { rec, rt } = st;
     const pending = rt.approvals.get(approvalId);
+    // A plan approved while its mode would go above a message its agent
+    // hasn't started on (leavePlan): refused before the card is touched,
+    // so it stays up to approve again.
+    if (pending?.kind === 'tool' && pending.plan && pending.plan === rec.openPlan && (decision === 'allow' || decision === 'allowAlways') && rec.permissionMode === 'plan') {
+      this.checkRaiseOverCeiling(st, planExit(rec));
+    }
     rt.approvals.delete(approvalId);
     rec.pendingApprovals = rec.pendingApprovals.filter((x) => x !== approvalId);
     if (pending?.kind === 'request' && pending.start.phase === 'authorized' && (decision === 'deny' || decision === 'expired')) {

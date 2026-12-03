@@ -196,17 +196,18 @@ test('settings: experiments lists each with its switch, and update saves only kn
   assert.ok(listed.length > 0);
   // Every experiment file shows, so a new one needs nothing in the app.
   assert.deepEqual(listed.map((x) => x.id), EXPERIMENTS.map((x) => x.id));
+  const other = EXPERIMENTS.find((x) => x.id !== 'nestedThreads')!.id;
   assert.equal(listed.find((x) => x.id === 'nestedThreads')?.on, true);
-  assert.equal(listed.find((x) => x.id === 'mailWatch')?.on, false);
+  assert.equal(listed.find((x) => x.id === other)?.on, false);
   assert.ok(listed.every((x) => x.name && x.does), 'each has a name and what it does');
-  const r = s.methods['settings.update']({ experiments: { mailWatch: true } }) as { settings: any };
-  assert.equal(r.settings.experiments.find((x: any) => x.id === 'mailWatch').on, true);
-  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).experiments, { nestedThreads: true, mailWatch: true }, 'the others are kept');
+  const r = s.methods['settings.update']({ experiments: { [other]: true } }) as { settings: any };
+  assert.equal(r.settings.experiments.find((x: any) => x.id === other).on, true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).experiments, { nestedThreads: true, [other]: true }, 'the others are kept');
   assert.equal(s.published.at(-1)?.method, 'settings.updated');
-  for (const bad of [{ experiments: { nope: true } }, { experiments: { mailWatch: 'yes' } }, { experiments: [] }, { experiments: null }]) {
+  for (const bad of [{ experiments: { nope: true } }, { experiments: { [other]: 'yes' } }, { experiments: [] }, { experiments: null }]) {
     assert.throws(() => s.methods['settings.update'](bad), (e: RpcError) => e.code === ErrorCode.badParams, JSON.stringify(bad));
   }
-  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).experiments, { nestedThreads: true, mailWatch: true }, 'a refused update changed nothing');
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).experiments, { nestedThreads: true, [other]: true }, 'a refused update changed nothing');
 });
 
 test('settings: keeping the Mac awake is on until turned off, and only a Mac shows it', () => {

@@ -9,7 +9,7 @@ import { internal } from './_generated/api';
 import { AUTH_SECRET, P256DH, endpointProblem } from './webPushEndpoint';
 import type { Doc, Id } from './_generated/dataModel';
 import { command as commandMachine, queued } from './machines';
-import { messageButton, runnerDefaults, threadFields, usagePool, userPrefsPatch, userPrefsSnapshot, views } from './schema';
+import { messageButton, projectTask, runnerDefaults, threadFields, usagePool, userPrefsPatch, userPrefsSnapshot, views } from './schema';
 import { checkPhoneToken, hasLiveKey, pageLimit, readRunnerOrder, readStarredModels, readUserPrefs, runnerStatsRows, saveRunnerOrder, saveStarredModels, saveUserPrefs, sha256, watchRunnersFor } from './lib';
 import { API_VERSION } from './version';
 import { pushOff } from './pushHealth';
@@ -17,6 +17,7 @@ import { imagesFrom, phoneImage, replyImagesFrom, siteUrl } from './share';
 import { commandStorageIds, deleteIfUnused, endCommandFiles, eventBodyAnswer, finishedArgs, MAX_FILES_PER_COMMAND, readEventBody } from './sync';
 import { webLinksOnly, docBytes, holdReviewNumbers, holdThreadTimes, isReadableTime } from './runnerAccess';
 import { HEADS_MARK } from './projectHeads';
+import { badProjectTask, TASK_TITLE_MAX } from '../runner/src/project-task-limits';
 import { notesOf } from './projectNotes';
 import { UPLOAD_CLAIM_MS, newClaim } from './uploads';
 
@@ -731,6 +732,98 @@ export const projectThreads = query({
       if (t && t.runnerId === runnerId) out.push(await stripThread(t, owners));
     }
     return out.sort((a, b) => b.lastActivityMs - a.lastActivityMs);
+  },
+});
+
+// A project's tasks and open questions (API 124; docs/protocol/projects.md,
+// "Tasks"), for the iPhone's project sheet and the website's project page:
+// open ones, and closed ones from the last 30 days, as the Mac shows them.
+const TASKS_CLOSED_SHOWN_MS = 30 * 24 * 3600_000;
+const PROJECT_TASKS_MAX = 500;
+export const projectTasks = query({
+  args: { token: v.string(), runnerId: v.string(), projectId: v.string() },
+  returns: v.array(projectTask),
+  handler: async (ctx, { token, runnerId, projectId }) => {
+    await checkPhoneToken(ctx, token);
+    const rows = await ctx.db
+      .query('projectTasks')
+      .withIndex('by_runner_project', (q) => q.eq('runnerId', runnerId).eq('projectId', projectId))
+      .take(PROJECT_TASKS_MAX);
+    const since = Date.now() - TASKS_CLOSED_SHOWN_MS;
+    return rows
+      .filter((t) => !t.closedAt || Date.parse(t.closedAt) >= since)
+      .map(({ _id, _creationTime, runnerId: _r, ...task }) => task)
+      .sort((a, b) => a.order - b.order || a.number - b.number);
+  },
+});
+
+// Ticks a task or question off, or opens it again (API 124). Written here
+// rather than through the runner, so it lands while the Mac sleeps; the
+// runner follows the table and takes the change (project-tasks-store.ts).
+// `rev` is the one the phone showed: a task changed elsewhere since answers
+// null, and the phone shows the newer one.
+export const setTaskState = mutation({
+  args: { token: v.string(), runnerId: v.string(), taskId: v.string(), rev: v.number(), state: v.union(v.literal('todo'), v.literal('done')) },
+  returns: v.union(v.object({ rev: v.number() }), v.null()),
+  handler: async (ctx, { token, runnerId, taskId, rev, state }) => {
+    await checkPhoneToken(ctx, token);
+    const row = await ctx.db.query('projectTasks').withIndex('by_runner_id', (q) => q.eq('runnerId', runnerId).eq('id', taskId)).unique();
+    if (!row) throw new ConvexError({ kind: 'notFound', message: 'That task is gone.' });
+    if (row.rev !== rev) return null;
+    if (row.state === state) return { rev };
+    const now = new Date().toISOString();
+    const { _id, _creationTime, closedAt: _c, ...rest } = row;
+    await ctx.db.replace('projectTasks', _id, {
+      ...rest,
+      state,
+      updatedAt: now,
+      ...(state === 'done' ? { closedAt: now } : {}),
+      rev: rev + 1,
+    });
+    return { rev: rev + 1 };
+  },
+});
+
+// Adds a task or question to a project from the website or the phone (API 125),
+// at the end of its list (or its parent's), as Mike's. Written here like
+// setTaskState; the runner follows the table and takes it. A runner adding
+// one at the same moment could give the same #number; each keeps its own id.
+export const createTask = mutation({
+  args: { token: v.string(), runnerId: v.string(), projectId: v.string(), title: v.string(), type: v.optional(v.union(v.literal('task'), v.literal('question'))), parentId: v.optional(v.string()) },
+  returns: projectTask,
+  handler: async (ctx, { token, runnerId, projectId, title, type, parentId }) => {
+    await checkPhoneToken(ctx, token);
+    const clean = title.replace(/\s+/g, ' ').trim().replace(/\.$/, '');
+    if (!clean) throw new ConvexError({ kind: 'badArgs', message: 'A task needs a title.' });
+    if (clean.length > TASK_TITLE_MAX) throw new ConvexError({ kind: 'badArgs', message: `Keep the title to ${TASK_TITLE_MAX} characters or fewer.` });
+    const project = await ctx.db.query('projects').withIndex('by_runner_id', (q) => q.eq('runnerId', runnerId).eq('id', projectId)).unique();
+    if (!project) throw new ConvexError({ kind: 'notFound', message: 'That project is gone.' });
+    const rows = await ctx.db
+      .query('projectTasks')
+      .withIndex('by_runner_project', (q) => q.eq('runnerId', runnerId).eq('projectId', projectId))
+      .take(PROJECT_TASKS_MAX * 8);
+    if (parentId && !rows.some((t) => t.id === parentId)) throw new ConvexError({ kind: 'badArgs', message: 'That parent task is gone.' });
+    const siblings = rows.filter((t) => (t.parentId ?? null) === (parentId ?? null));
+    const now = new Date().toISOString();
+    const task = {
+      id: `t_${Math.random().toString(36).slice(2, 12).padEnd(10, '0')}`,
+      number: Math.max(0, ...rows.map((t) => t.number)) + 1,
+      projectId,
+      type: type ?? ('task' as const),
+      title: clean,
+      state: 'todo' as const,
+      ...(parentId ? { parentId } : {}),
+      threadIds: [],
+      order: Math.max(0, ...siblings.map((t) => t.order)) + 1,
+      by: 'you' as const,
+      rev: 1,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const problem = badProjectTask(task);
+    if (problem) throw new ConvexError({ kind: 'badArgs', message: problem });
+    await ctx.db.insert('projectTasks', { runnerId, ...task });
+    return task;
   },
 });
 

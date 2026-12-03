@@ -10,12 +10,12 @@ Feature: A thread comes in as it opens
   Background:
     Given the app is connected to a runner with the demo threads
 
-  @juice.opening @swift-pending
+  @juice.opening
   Scenario: A clicked thread rises into place
     When I click the row "Morning brief"
     Then the open thread eases in as clicked
 
-  @juice.opening @swift-pending
+  @juice.opening
   Scenario: The arrow keys bring the next thread in from the way they went
     When I click the row "Morning brief"
     And I press the down arrow
@@ -23,14 +23,14 @@ Feature: A thread comes in as it opens
     When I press the up arrow
     Then the open thread eases in from above
 
-  @juice.opening @swift-pending
+  @juice.opening
   Scenario: The thread after an archived one fades in under the flight, with no motion of its own
     Given I open the thread "Morning brief"
     When I archive the open thread
     Then another thread opens in its place
     And the open thread has no motion of its own
 
-  @juice.opening @swift-pending
+  @juice.opening
   Scenario: A new thread's box drops from the page to its place under the transcript
     When I start a new thread
     And I send "Check the landing copy"

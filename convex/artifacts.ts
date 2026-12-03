@@ -712,6 +712,14 @@ export async function readPublished(ctx: QueryCtx, slug: string) {
   };
 }
 
+// What the owner's open Data view follows (sync:artifactDataWatch): any
+// change to the page's tables or their rows changes the answer.
+export async function watchArtifactTables(ctx: QueryCtx, slug: string): Promise<Array<{ id: string; rows: number; version: number; specAt: number }>> {
+  const current = await bySlug(ctx, slug);
+  if (!current || !current.hasTables) return [];
+  return ctx.runQuery(components.artifactData.lib.watchTables, { slug });
+}
+
 export async function readArtifactTables(ctx: QueryCtx, slug: string): Promise<ArtifactTableSpec[]> {
   const current = await bySlug(ctx, slug);
   if (!current || !current.hasTables) return [];

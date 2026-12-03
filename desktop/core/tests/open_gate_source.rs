@@ -270,7 +270,8 @@ fn reply_link_probes_use_the_local_file_gate() {
     let production = text.split("#[cfg(test)]").next().unwrap();
     assert!(!production.contains("fs::File::open("));
     assert!(!production.contains("fs::OpenOptions::new("));
-    assert!(production.contains("open_policy::local_open("));
+    // The place read at load, or local_open where there's none (open_policy.rs).
+    assert!(production.contains("open_policy::local_open_at("));
     assert!(production.contains("open_policy::local_open_for_write("));
     let gate = Path::new(env!("CARGO_MANIFEST_DIR")).join("../gpui/src/open_gate.rs");
     let text = std::fs::read_to_string(gate).unwrap();

@@ -203,7 +203,7 @@ pub fn transcript_list(
                 .child(
                     base::ScrollBounce::new("transcript-bounce", &list_state, rows)
                         // A wheel's notch eases over a few frames rather
-                        // than jumping (Mike's Razer, 27 Nov).
+                        // than jumping (Mike's wheel via Mikey Mouse, 27 Nov).
                         .smooth_wheel(true)
                         .on_scroll(move |_, cx| {
                             let _ = weak.update(cx, |_, cx| cx.notify());

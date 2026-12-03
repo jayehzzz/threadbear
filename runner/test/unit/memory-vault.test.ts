@@ -1029,6 +1029,78 @@ test('Librarian Dreamer loop extracts lessons, proposes Tier-1 rules, prunes sta
   }
 });
 
+test("the Dreamer adds to an index longer than it was shown, rather than cutting the lines it never saw", async () => {
+  const root = tmp();
+  const home = path.join(root, 'Users', 'alex');
+  const repo = path.join(home, 'dev', 'me', 'app');
+  fs.mkdirSync(repo, { recursive: true });
+  const dataDir = path.join(root, 'data');
+  const vault = new MemoryVault({ dataDir, token: 'tok', git: true });
+  const folder = repoFolderForCwd(repo, home)!;
+  const old = Array.from({ length: 40 }, (_, i) => `- \`topics/old-${i}.md\` — an older memory about part ${i} of the app, kept for later`);
+  vault.write(`repos/${folder}/MEMORY.md`, `${old.join('\n')}\n- \`topics/newest.md\` — the newest memory, past what the Dreamer is shown\n`);
+  for (let i = 0; i < 5; i++) vault.write(`repos/${folder}/topics/old-${i}.md`, '# Old\n- stale\n');
+  assert.ok(vault.read(`repos/${folder}/MEMORY.md`)!.length > 2500);
+  const clock = new FakeClock(Date.parse('2026-11-30T10:00:00Z'));
+  const log = { info() {}, warn() {}, error() {}, debug() {} };
+  const nowIso = new Date(clock.now()).toISOString();
+  const librarian = new Librarian({
+    host: {
+      threadRecords: () => [{ id: 't_app_1111', title: 'Fix deploy gotcha', cwd: repo, lastSeq: 4, lastActivityAt: nowIso, createdAt: nowIso, status: 'idle', projects: [] }] as never,
+      threadGist: () => ({ first: 'Deploy failed', recent: [{ who: 'assistant', text: 'Fixed the staging flag' }] }),
+      resolveThread: (id) => id,
+      onThreadActivity: () => () => {},
+      onNotification: () => () => {},
+      publish: () => {},
+    },
+    projects: new Projects({ home: dataDir, clock, log }),
+    models: {
+      isPrivateFolder: () => false,
+      generate: async () => ({
+        ok: true as const,
+        // What it saw of the index, with its new line, and five pruned, past
+        // the four a pass may prune.
+        value: JSON.stringify({
+          writes: {
+            [`repos/${folder}/topics/staging-flag.md`]: '- Always pass `--prod=false` on staging.\n',
+            [`repos/${folder}/MEMORY.md`]: `${old.slice(1, 10).join('\n')}\n- \`topics/staging-flag.md\` — staging deploy flag\n`,
+          },
+          prune: [0, 1, 2, 3, 4].map((i) => `repos/${folder}/topics/old-${i}.md`),
+          summary: 'Staging flag',
+        }),
+        model: 'haiku',
+        tokens: 120,
+        notionalUsd: 0.001,
+      }),
+    },
+    clock,
+    log,
+    home: dataDir,
+    userHome: home,
+    vault: {
+      on: () => true,
+      read: (rel) => vault.read(rel),
+      listTopicFiles: (scope) => vault.listTopicFiles(scope),
+      applyInWorktree: (updates, opts) => vault.applyInWorktree(updates, opts),
+      proposeRule: (rel, content, opts) => vault.write(rel, content, opts),
+      pruneTopic: (rel, author) => vault.pruneTopic(rel, author),
+      repoFolder: (cwd, h) => repoFolderForCwd(cwd, h),
+      onChange: () => {},
+    },
+  });
+  await librarian.dreamSweep({ force: true });
+  const index = vault.read(`repos/${folder}/MEMORY.md`)!;
+  assert.match(index, /topics\/newest\.md/, 'the line past the cut is still there');
+  assert.match(index, /topics\/old-39\.md/);
+  assert.match(index, /topics\/staging-flag\.md/, 'its new line was added');
+  for (const i of [0, 1, 2, 3]) {
+    assert.doesNotMatch(index, new RegExp(`topics/old-${i}\\.md`), `old-${i} was pruned, so its line went, though the write still had it`);
+    assert.equal(vault.read(`repos/${folder}/topics/old-${i}.md`), undefined);
+  }
+  assert.match(index, /topics\/old-4\.md/, 'past the four prunes, old-4 stays, so its line does');
+  assert.ok(vault.read(`repos/${folder}/topics/old-4.md`));
+});
+
 test('MemorySync backfills vault rows once when an existing sharedMemory follower enables memoryVault', async () => {
   const sha = (s: string) => crypto.createHash('sha256').update(s, 'utf8').digest('hex');
   const ruleText = '- Backfilled vault rule\n';

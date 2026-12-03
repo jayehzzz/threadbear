@@ -101,6 +101,29 @@ test('a thread moves whole: its log, its queue and its Claude session carry on i
   assert.ok(s.notes.some((n) => n.method === 'thread.deleted' && (n.params as { threadId: string }).threadId === id));
 });
 
+test("a move that failed or was cancelled unfreezes the thread at once, while its note still shows", async () => {
+  const s = machine([{ id: 'claude-main', provider: 'claude', title: 'S login', email: 'alex@example.com', configDir: tmpDir() }]);
+  const id = s.runner.create({ text: 'Fix the tests', accountId: 'claude-main' }).thread.id;
+  const cli = s.adapter.last;
+  cli.init();
+  cli.text('m1:0', 'On it.');
+  cli.result('completed');
+  await tick();
+  s.runner.setMoving(id, { moveId: 'ab12cd34ef56', to: 'T1', toName: 'cloud', state: 'packing' });
+  s.runner.send(id, 'and the docs too');
+  await tick();
+  assert.equal(s.runner.threads.get(id)!.rec.queue.length, 1, 'held while it moves');
+  // Mike pressed Cancel: the note stays a minute, the thread is his again now.
+  s.runner.setMoving(id, { moveId: 'ab12cd34ef56', to: 'T1', toName: 'cloud', state: 'cancelled', note: 'Cancelled.' });
+  await tick();
+  assert.equal(s.runner.get(id).moving?.state, 'cancelled', 'the note shows');
+  assert.equal(s.runner.threads.get(id)!.rec.queue.length, 0, 'the queued message went');
+  assert.ok(s.adapter.last.sent.some((m) => m.text.includes('and the docs too')));
+  s.runner.send(id, 'and one more');
+  await tick();
+  assert.ok(s.adapter.last.sent.some((m) => m.text.includes('and one more')), 'a new message goes too');
+});
+
 test("with no transcript to carry, the next turn starts afresh with the handoff note", async () => {
   const work = tmpDir('tb-move-work-');
   const s = machine([{ id: 'claude-main', provider: 'claude', title: 'S', configDir: tmpDir() }]);

@@ -41,15 +41,62 @@ export const ceilingPart = {
     return !above(this.authorityNow(st.rec.id), { mode: ceilingMode(ceiling) });
   },
 
-  // A restricted helper update may be with the adapter while it prepares
-  // the prompt. Keep that turn within its ceiling until it settles, since
-  // the runner cannot tell when every provider has read the input.
-  checkHelperPermissionChange(this: Runner, st: ThreadState, mode: PermissionMode): void {
+  // A restricted helper brief or update may be with the adapter while it
+  // prepares the prompt, and the run goes on past its turn by itself (a
+  // background job waking the CLI, the network or a login coming back).
+  // Keep the helper within the run's ceiling until the run ends, since the
+  // runner cannot tell when every provider has read the input.
+  checkRaiseOverCeiling(this: Runner, st: ThreadState, mode: PermissionMode): void {
+    // Lowering it, or setting what it has, gives no words more access.
+    if (!raises(mode, st.rec.permissionMode)) return;
     const turn = st.rt.turn;
     const ceiling = turn?.helperRunId ? turn.ceilings?.get(turn.turnId) : undefined;
-    if (ceiling && raises(mode, ceiling)) {
-      throw new RpcError(ErrorCode.busy, 'This helper is reading an update from its coordinator. Try raising its permissions after the turn finishes.');
+    const run = st.rec.coordinatorHelperFor ? this.coordinators?.helperCarryOn(st.rec.id)?.ceiling : undefined;
+    if ((ceiling && raises(mode, ceiling)) || (run && raises(mode, run))) {
+      throw new RpcError(ErrorCode.busy, 'This helper is working on words from its coordinator, which has less access. Try raising its permissions after its task is done.');
     }
+    // A message its CLI holds to start a turn with later, at the mode it
+    // has then (Session.unstarted): not raised above that message's ceiling
+    // till its agent has it, as the runner's own queue is checked
+    // (Codex's review of Daybreak finding 224, 2 Dec 2026).
+    for (const id of st.rt.session?.unstarted?.() ?? []) {
+      const own = turn?.ceilings?.get(id);
+      const merged = turn?.mergedCeilings?.get(id);
+      const held = own !== undefined && merged !== undefined ? lowerMode(ceilingMode(own), merged) : own ?? merged;
+      if (held !== undefined && raises(mode, ceilingMode(held))) {
+        throw new RpcError(ErrorCode.busy, "This thread's agent hasn't started on a message from a thread with less access yet. Try raising its permissions in a moment.");
+      }
+    }
+  },
+
+  // What a carry-on the runner sends by itself (the network or a login
+  // back, a restart, a nudge) holds to: a helper's run ceiling, and the
+  // lowest ceiling of words since its last completed turn, which its agent
+  // may never have read (Gemini's third review of Daybreak finding 224).
+  // A helper goes by its run (raising it is refused until the run ends),
+  // so a carry-on it withholds always reaches the run's end.
+  carryOnCeiling(this: Runner, st: ThreadState): { ceiling?: PermissionMode; helperRunId?: string } {
+    if (st.rec.coordinatorHelperFor) return this.coordinators?.helperCarryOn(st.rec.id) ?? {};
+    return st.rec.carryCeiling !== undefined ? { ceiling: ceilingMode(st.rec.carryCeiling) } : {};
+  },
+
+  // A message with a ceiling below Full is in a turn: kept on the record
+  // until a turn completes (carryCeiling), and for a saved stopped message
+  // by its seq (interruptedCeilings).
+  noteTurnCeiling(this: Runner, st: ThreadState, ceiling: PermissionMode | undefined): void {
+    if (ceiling === undefined || ceilingMode(ceiling) === 'full') return;
+    if (st.rt.turn) {
+      st.rt.turn.freshWork = false;
+      st.rt.turn.clearsCarry = false;
+    }
+    const rec = st.rec;
+    rec.carryCeiling = rec.carryCeiling !== undefined ? lowerMode(ceilingMode(rec.carryCeiling), ceilingMode(ceiling)) : ceilingMode(ceiling);
+    this.markDirty(st);
+  },
+
+  noteInterruptedCeiling(this: Runner, st: ThreadState, seq: number, ceiling: PermissionMode | undefined): void {
+    if (ceiling === undefined || ceilingMode(ceiling) === 'full') return;
+    (st.rec.interruptedCeilings ??= {})[String(seq)] = ceilingMode(ceiling);
   },
 
   // The ceiling of another thread's message as it's accepted for `st`: what
@@ -82,7 +129,7 @@ export const ceilingPart = {
   // sent, as a command the runner answers itself does. True if so.
   heldAtDispatch(this: Runner, st: ThreadState, msg: Pick<QueuedSend, 'turnId' | 'text' | 'origin' | 'scheduleId' | 'ceiling' | 'helperRunId'>): boolean {
     const turn = st.rt.turn;
-    const ceilings = [msg.ceiling, ...(turn?.ceilings ? [...turn.ceilings.values()] : [])].filter((c) => c !== undefined);
+    const ceilings = [msg.ceiling, ...(turn?.ceilings ? [...turn.ceilings.values()] : []), ...(turn?.mergedCeilings ? [...turn.mergedCeilings.values()] : [])].filter((c) => c !== undefined);
     if (!turn || ceilings.every((c) => this.underCeiling(st, c))) return false;
     // Its row is in the transcript already: kept out of what a fresh
     // session is told the thread said (a handoff's history), and the rest.

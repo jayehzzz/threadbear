@@ -14,7 +14,8 @@ import { wrapStdioWithCwd, type RunnerMcpServer } from '../../agent-plugins.ts';
 import type { Logger } from '../../log.ts';
 import type { ProcessRegistry } from '../../proc.ts';
 import { cardInput, displayPath, tooLongForCard, truncateInput } from '../../tools.ts';
-import { codeWriteNote, runsAsCodeByName, type CodeWrite } from '../../code-writes.ts';
+import { agentPaths, codeWriteNote, inPatchFolder, PATCH_FOLDER_REFUSED, runsAsCodeByName, type CodeWrite } from '../../code-writes.ts';
+import { exposure } from '../../patch-exposure.ts';
 import { ACP_END_TURN_NUDGE, END_TURN_FULL_NAME, END_TURN_TOOL, endTurnRefusedUnreadNextPrompt, endTurnTaken, endTurnWantsReply } from '../../needs.ts';
 import { placePictures } from '../../pictures.ts';
 import { providerInfo, providerName } from '../../providers.ts';
@@ -31,7 +32,7 @@ import { SessionNotFoundError, SessionUsageLimitError } from '../types.ts';
 import { antigravityMcpSchemaDir, type AcpAgent } from './agents.ts';
 import { AcpExitedError, AcpProcess, AcpRpcError, AUTH_REQUIRED, DEFAULT_ACP_TIMINGS, failureNote, genericRpcMessage, isFatalExecutionError, laterFailure, outOfUsage, textFromUpdate, USAGE_LIMIT_REPLY_MAX, usageLimitReply, type AcpTimings, type InitializeResult, type RequestId } from './connection.ts';
 import { AcpMcpServer } from './mcp-http.ts';
-import { AcpNormalizer, absolutePath, childSessionOf, diffsAgreeWithInput, hasEditContent, hasOddPatchHeader, isPlainEdit, isPlainObject, requestPaths, writesFiles, type AcpBackgroundShell, type AcpOutput, type AcpSubagent, type AcpToolCall, type OpencodeChildSession } from './normalize.ts';
+import { AcpNormalizer, absolutePath, canonicalToolName, childSessionOf, diffsAgreeWithInput, hasEditContent, hasOddPatchHeader, isPlainEdit, isPlainObject, requestPaths, writesFiles, type AcpBackgroundShell, type AcpOutput, type AcpSubagent, type AcpToolCall, type OpenAcpTool, type OpencodeChildSession } from './normalize.ts';
 import { defaultOpencodeDb, isOpencodeSubagentIdle, probeOpencodeSubagents, subagentStatusFromOutcome, type IdleGate, type OpencodeSubagentProbe } from './opencode-subagents.ts';
 
 // Where an execute call can say it runs (OpenCode's bash tool: workdir).
@@ -150,6 +151,7 @@ export type AcpAdapterDeps = {
   opencodeDbPath?: string;
   backgroundShellPollMs?: number;
   unsolicitedSettleMs?: { endTurn?: number; endTurnWaitText?: number; text?: number; idle?: number; toolStall?: number };
+  turnStallMs?: { localTool?: number; idle?: number };
 };
 
 // How often a login whose turns don't report its limits is read (an agent
@@ -532,7 +534,28 @@ export const UNSOLICITED_END_TURN_WAIT_TEXT_MS = 15_000;
 export const UNSOLICITED_TEXT_SETTLE_MS = 30_000;
 export const UNSOLICITED_IDLE_SETTLE_MS = 60_000;
 export const UNSOLICITED_TOOL_STALL_MS = 10 * 60_000;
+// Conservative stall watchdogs for a live session/prompt turn with no RPC
+// activity. Paused while waiting on user approvals/questions, any Threadbear
+// HTTP MCP call, Antigravity's quota deadline, or any open shell, MCP,
+// network, sub-agent, or unclassified tool (on parent or active OpenCode
+// sub-agents). Active OpenCode sub-agents reset the timer on child frames or
+// SQLite progress, and catch deadlocked local child tools at local-tool speed.
+export const ACP_LOCAL_TOOL_STALL_MS = 5 * 60_000;
+export const ACP_TURN_SILENCE_MS = 20 * 60_000;
+const LOCAL_FAST_TOOL_KINDS = new Set(['read', 'edit', 'delete', 'move', 'search']);
+const LOCAL_FAST_TOOL_NAMES = new Set(['read', 'edit', 'write', 'delete', 'move', 'glob', 'grep', 'search', 'list', 'ls']);
+const SUBAGENT_WRAPPER_TOOL_NAME = /^(?:task|subagent|agent)$/i;
+const NON_LOCAL_TOOL_NAME = /^(?:mcp__|threadbear[_:.\-\s]|call_mcp_tool$|use_tool$|task$|subagent$|agent$|delegate$|invoke_subagent$|execute$|bash$|shell$|terminal$|run_command$)/i;
 const TURN_UPDATES = new Set(['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan']);
+
+function formatStallDuration(ms: number): string {
+  if (ms >= 60_000) {
+    const minutes = Math.round(ms / 60_000);
+    return `${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`;
+  }
+  const seconds = Math.max(1, Math.round(ms / 1000));
+  return `${seconds} ${seconds === 1 ? 'second' : 'seconds'}`;
+}
 
 // The executor can send its banner in one chunk and its HTTP error in the next.
 export const EXECUTOR_DIAGNOSTIC_GRACE_MS = 5_000;
@@ -569,6 +592,7 @@ type Turn = {
   executorDiagnosticTimer?: NodeJS.Timeout;
   dispatched?: boolean;
   quota?: { message: string; earlierTools: ReadonlySet<string>; deadline?: { kind: 'idle' | 'tools'; timer: NodeJS.Timeout } };
+  stall?: { mode: 'local_tool' | 'idle'; timer: NodeJS.Timeout };
   // Opened for an agent-initiated turn (OpenCode waking for a background shell)
   // that has no session/prompt request in flight.
   unsolicited?: boolean;
@@ -609,6 +633,7 @@ type TrackedSubagent = {
   agentType?: string;
   model?: string;
   activity?: string;
+  activeTools?: string[];
   toolUses: number;
   seenTools: Set<string>;
   startedAt: number;
@@ -701,6 +726,7 @@ export class AcpSession implements AgentSession {
   // sees each call once, with its parsed input and exact handler result.
   private mcpOwnsEndTurn = false;
   private openMcpCalls = new Map<string, Turn>();
+  private activeOwnMcpCalls = 0;
   private suppressedToolIds = new Set<string>();
   // Live background shells and sub-agents reported by OpenCode, polled until
   // they exit so the thread stays Running, survives handovers and lists
@@ -798,6 +824,14 @@ export class AcpSession implements AgentSession {
         mode: () => this.mode,
         rules: () => this.rules,
         addRules: (rules) => this.addRules(rules),
+        onCallStart: () => {
+          this.activeOwnMcpCalls++;
+          this.syncTurnStallWatchdog();
+        },
+        onCallEnd: () => {
+          this.activeOwnMcpCalls = Math.max(0, this.activeOwnMcpCalls - 1);
+          this.syncTurnStallWatchdog({ reset: true });
+        },
         onToolStart: (toolName, args) => this.mcpToolStart(toolName, args),
         onToolResult: (itemId, ok, text) => this.mcpToolResult(itemId, ok, text),
         onResult: (name, r, rawArgs, parsedArgs) => {
@@ -868,6 +902,9 @@ export class AcpSession implements AgentSession {
       throw e;
     }
     if (this.state !== 'starting') return;
+    // JSON-RPC lets an answer be null (an agent whose session/load returns
+    // nothing): read as {} like every other ACP answer here.
+    res ??= {} as SessionResult;
     this.sessionId = this.sessionId ?? res.sessionId;
     if (typeof this.sessionId !== 'string' || !this.sessionId) throw new Error(`${name} started a session without an id`);
     this.noteOptions(res);
@@ -1018,10 +1055,25 @@ export class AcpSession implements AgentSession {
 
   // ---- From the agent
 
+  private isTurnProgressNotification(method: string, params: unknown): boolean {
+    if (!isPlainObject(params)) return method === 'opencode/retry' || method === 'opencode/compaction' || method === 'opencode/session/child_update';
+    if (this.sessionId && params.sessionId !== undefined && params.sessionId !== this.sessionId) return false;
+    if (method === 'opencode/retry' || method === 'opencode/compaction' || method === 'opencode/session/child_update') return true;
+    if (method.startsWith('_') && isPlainObject(params.update)) {
+      const su = params.update.sessionUpdate;
+      if (su === 'retry_state') return params.update.type !== 'failed';
+      if (su === 'hook_execution' || su === 'compaction') return true;
+    }
+    return false;
+  }
+
   private notification(method: string, params: unknown): void {
     if (this.guard && !this.replaying && this.checkGuard(method, params)) return;
     if (!this.replaying) this.noteFailure(method, params);
-    if (method !== 'session/update' || !isPlainObject(params)) return;
+    if (method !== 'session/update' || !isPlainObject(params)) {
+      if (!this.replaying && this.isTurnProgressNotification(method, params)) this.syncTurnStallWatchdog({ reset: true });
+      return;
+    }
     if (this.sessionId && params.sessionId !== undefined && params.sessionId !== this.sessionId) return;
     if (this.replaying) {
       if (this.deps.agent.provider === 'opencode') this.noteReplayedSubagentId(params.update);
@@ -1034,7 +1086,7 @@ export class AcpSession implements AgentSession {
       let nestedShell: AcpBackgroundShell | undefined;
       let nestedSubagent: AcpSubagent | undefined;
       if (isPlainObject(update) && (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')) {
-        const seen = this.normalizer.noteChildCall(update as AcpToolCall);
+        const seen = this.normalizer.noteChildCall(child.id, update as AcpToolCall);
         nestedShell = seen.backgroundShell;
         nestedSubagent = seen.subagent;
       }
@@ -1043,6 +1095,8 @@ export class AcpSession implements AgentSession {
       if (nestedSubagent && nestedSubagent.id !== this.sessionId) {
         this.noteSubagent({ ...nestedSubagent, ...(child.id !== this.sessionId && child.id !== nestedSubagent.id ? { parentId: child.id } : {}) });
       }
+      const childUpdateKind = isPlainObject(update) && typeof update.sessionUpdate === 'string' ? update.sessionUpdate : undefined;
+      if (childUpdateKind && TURN_UPDATES.has(childUpdateKind)) this.syncTurnStallWatchdog({ reset: true });
       return;
     }
     if (isPlainObject(update)) {
@@ -1097,6 +1151,7 @@ export class AcpSession implements AgentSession {
     }
     if (this.turn && this.deps.agent.provider === 'antigravity' && this.antigravityUpdate(this.turn, update, outputs)) {
       this.chunkBuffer = '';
+      this.syncTurnStallWatchdog();
       return;
     }
     if (isPlainObject(params.update)) {
@@ -1121,6 +1176,7 @@ export class AcpSession implements AgentSession {
         this.chunkBuffer = '';
       }
     }
+    if (updateKind && TURN_UPDATES.has(updateKind)) this.syncTurnStallWatchdog({ reset: true });
   }
 
   // Antigravity can send the error text and the failed status in separate
@@ -1183,16 +1239,150 @@ export class AcpSession implements AgentSession {
     quota.deadline = undefined;
     if (!kind) return;
     const timer = setTimeout(() => {
-      if (this.turn === turn && turn.quota === quota && this.state === 'turn') this.failFatal(quota.message, true);
+      if (this.turn === turn && turn.quota === quota && this.state === 'turn') this.failFatal(quota.message, 'quota');
     }, kind === 'tools' ? ANTIGRAVITY_QUOTA_TOOL_GRACE_MS : ANTIGRAVITY_QUOTA_GRACE_MS);
     timer.unref();
     quota.deadline = { kind, timer };
   }
 
-  // A fatal harness crash or agent execution termination leaves the agent's
-  // background process unresponsive to session/prompt. Terminate the session
-  // at once so the turn ends in error rather than hanging forever.
-  private failFatal(detail: string, quotaTimedOut = false): void {
+  private isLocalFastTool(tool: OpenAcpTool, childTitle?: string): boolean {
+    if (!tool.acpKind || !LOCAL_FAST_TOOL_KINDS.has(tool.acpKind)) return false;
+    if (tool.wrapped || tool.unwrapped) return false;
+    const stripChild = (s: string): string => {
+      const trimmed = s.trim();
+      return childTitle && trimmed.startsWith(`${childTitle}: `) ? trimmed.slice(childTitle.length + 2).trim() : trimmed;
+    };
+    const frames = this.callFrames.get(tool.id);
+    if (frames) {
+      if (frames.mcp || frames.grokUseTool || frames.ids.size > 0 || (frames.confirmedMcp?.size ?? 0) > 0) return false;
+      for (const k of frames.kinds) {
+        if (!LOCAL_FAST_TOOL_KINDS.has(k)) return false;
+      }
+      for (const name of frames.names) {
+        const trimmed = stripChild(name);
+        if (NON_LOCAL_TOOL_NAME.test(trimmed) || canonicalToolName(trimmed).startsWith('mcp__')) return false;
+      }
+    }
+    if (tool.name) {
+      const trimmed = stripChild(tool.name);
+      if (NON_LOCAL_TOOL_NAME.test(trimmed) || canonicalToolName(trimmed).startsWith('mcp__')) return false;
+    }
+    if (tool.title) {
+      const trimmed = stripChild(tool.title);
+      if (NON_LOCAL_TOOL_NAME.test(trimmed) || canonicalToolName(trimmed).startsWith('mcp__')) return false;
+    }
+    return true;
+  }
+
+  private isSubagentWrapperTool(tool: OpenAcpTool, childTitle?: string): boolean {
+    if (tool.wrapped || tool.unwrapped) return false;
+    const stripChild = (s: string): string => {
+      const trimmed = s.trim();
+      return childTitle && trimmed.startsWith(`${childTitle}: `) ? trimmed.slice(childTitle.length + 2).trim() : trimmed;
+    };
+    const frames = this.callFrames.get(tool.id);
+    if (frames && (frames.mcp || frames.grokUseTool || frames.ids.size > 0 || (frames.confirmedMcp?.size ?? 0) > 0)) return false;
+    const names = [tool.name, tool.title, ...(frames ? frames.names : [])];
+    return names.some((n) => typeof n === 'string' && SUBAGENT_WRAPPER_TOOL_NAME.test(stripChild(n)));
+  }
+
+  private clearTurnStallWatchdog(turn: Turn | undefined = this.turn): void {
+    if (!turn?.stall) return;
+    clearTimeout(turn.stall.timer);
+    turn.stall = undefined;
+  }
+
+  private stallWatchdogMode(): { mode: 'local_tool' | 'idle'; label?: string } | undefined {
+    const turn = this.turn;
+    if (!turn || turn.unsolicited || !turn.dispatched || turn.interrupted || this.state !== 'turn') return undefined;
+    if (turn.quota) return undefined;
+    if (this.pending.size > 0 || this.openMcpCalls.size > 0 || this.activeOwnMcpCalls > 0) return undefined;
+    const open = this.normalizer.openTools();
+    if (!this.backgroundSubagents.size) {
+      if (!open.length) return { mode: 'idle' };
+      if (!open.every((t) => this.isLocalFastTool(t))) return undefined;
+      const first = open[0]!;
+      const label = firstLineSafely(first.name || first.title || first.acpKind || 'a local tool', 60, '…');
+      return { mode: 'local_tool', label };
+    }
+    if (!open.every((t) => this.isLocalFastTool(t) || this.isSubagentWrapperTool(t))) return undefined;
+    const parentsWithTrackedChild = new Set<string>();
+    for (const e of this.backgroundSubagents.values()) {
+      if (e.parentId && this.backgroundSubagents.has(e.parentId)) parentsWithTrackedChild.add(e.parentId);
+    }
+    let allChildrenBlockedLocally = true;
+    let hasAnyLocalTool = open.some((t) => this.isLocalFastTool(t));
+    let childLocalLabel: string | undefined;
+    for (const [childId, entry] of this.backgroundSubagents) {
+      const hasTrackedChild = parentsWithTrackedChild.has(childId);
+      for (const name of entry.activeTools ?? []) {
+        const lower = name.trim().toLowerCase();
+        if (LOCAL_FAST_TOOL_NAMES.has(lower)) continue;
+        if (hasTrackedChild && SUBAGENT_WRAPPER_TOOL_NAME.test(lower)) continue;
+        return undefined;
+      }
+      const childOpen = this.normalizer.openChildTools(childId);
+      if (!childOpen.every((t) => this.isLocalFastTool(t, entry.description) || (hasTrackedChild && this.isSubagentWrapperTool(t, entry.description)))) {
+        return undefined;
+      }
+      const childLocal = childOpen.filter((t) => this.isLocalFastTool(t, entry.description));
+      if (childLocal.length > 0) {
+        hasAnyLocalTool = true;
+        if (!childLocalLabel) {
+          const first = childLocal[0]!;
+          const raw = first.name || first.title || first.acpKind || 'a local tool';
+          const prefixed = entry.description && !raw.startsWith(`${entry.description}: `) ? `${entry.description}: ${raw}` : raw;
+          childLocalLabel = firstLineSafely(prefixed, 60, '…');
+        }
+      } else if (!hasTrackedChild) {
+        allChildrenBlockedLocally = false;
+      }
+    }
+    if (allChildrenBlockedLocally && hasAnyLocalTool) {
+      const firstParentLocal = open.find((t) => this.isLocalFastTool(t));
+      const label = firstParentLocal
+        ? firstLineSafely(firstParentLocal.name || firstParentLocal.title || firstParentLocal.acpKind || 'a local tool', 60, '…')
+        : childLocalLabel;
+      return { mode: 'local_tool', label };
+    }
+    return { mode: 'idle' };
+  }
+
+  private syncTurnStallWatchdog(opts: { reset?: boolean } = {}): void {
+    const turn = this.turn;
+    if (!turn) return;
+    const next = this.stallWatchdogMode();
+    if (!next) {
+      this.clearTurnStallWatchdog(turn);
+      return;
+    }
+    if (!opts.reset && turn.stall?.mode === next.mode) return;
+    this.clearTurnStallWatchdog(turn);
+    const ms = next.mode === 'local_tool'
+      ? (this.deps.turnStallMs?.localTool ?? ACP_LOCAL_TOOL_STALL_MS)
+      : (this.deps.turnStallMs?.idle ?? ACP_TURN_SILENCE_MS);
+    const timer = setTimeout(() => {
+      if (this.turn !== turn || this.state !== 'turn' || turn.interrupted) return;
+      const current = this.stallWatchdogMode();
+      if (current?.mode !== next.mode) {
+        this.syncTurnStallWatchdog();
+        return;
+      }
+      const name = providerName(this.deps.agent.provider);
+      const wait = formatStallDuration(ms);
+      const detail = current.mode === 'local_tool'
+        ? `${name} stopped responding while running ${current.label ?? 'a local tool'} (${wait} with no update), so the session was stopped. Send a message to continue.`
+        : `${name} stopped responding (${wait} with no update), so the session was stopped. Send a message to continue.`;
+      this.failFatal(detail, 'stall');
+    }, ms);
+    timer.unref();
+    turn.stall = { mode: next.mode, timer };
+  }
+
+  // A fatal harness crash, agent execution termination, or unresponsive stall
+  // leaves the agent's process hanging without answering session/prompt.
+  // Terminate the session so the turn ends in error rather than hanging forever.
+  private failFatal(detail: string, reason: 'fatal' | 'quota' | 'stall' = 'fatal'): void {
     if (this.state === 'closed' || this.state === 'closing') return;
     this.state = 'closing';
     this.stopShellPoll();
@@ -1201,10 +1391,11 @@ export class AcpSession implements AgentSession {
     const fail = this.turn ? this.failureFor(this.turn, new Error(detail)) : { error: detail };
     const errorText = fail.error ?? detail;
     const err = fail.errorKind === 'usageLimit' ? new SessionUsageLimitError(errorText) : new Error(errorText);
-    if (quotaTimedOut) this.deps.log.info('antigravity did not finish the prompt after reaching its quota', { threadId: this.opts.threadId });
+    if (reason === 'quota') this.deps.log.info('antigravity did not finish the prompt after reaching its quota', { threadId: this.opts.threadId });
+    else if (reason === 'stall') this.deps.log.warn('acp turn stalled without activity; terminating session', { threadId: this.opts.threadId, error: errorText });
     else this.deps.log.error('acp fatal execution error; terminating session', { threadId: this.opts.threadId, error: errorText, errorKind: fail.errorKind });
     this.proc.kill(new AcpExitedError(errorText));
-    this.exited(err);
+    this.exited(err, reason === 'stall' ? 'Timed out' : 'Interrupted');
   }
 
   // Grok says why a turn failed in its own notes, not only in the prompt's
@@ -1513,6 +1704,7 @@ export class AcpSession implements AgentSession {
         this.proc.respond(id, { outcome: { outcome: 'cancelled' } });
         this.syncQuotaDeadline();
         this.syncUnsolicitedSettle();
+        this.syncTurnStallWatchdog({ reset: true });
       });
       return;
     }
@@ -1528,6 +1720,7 @@ export class AcpSession implements AgentSession {
         this.proc.respond(id, { action: 'cancel' });
         this.syncQuotaDeadline();
         this.syncUnsolicitedSettle();
+        this.syncTurnStallWatchdog({ reset: true });
       });
       return;
     }
@@ -1542,13 +1735,35 @@ export class AcpSession implements AgentSession {
   // allow" is kept by the runner instead (EDIT_RULE and commandRule).
   // `call`: the request's tool call id in the normalizer (noteCall), which
   // learns whether it went ahead.
-  private answer(id: RequestId, options: PermissionOption[], allow: boolean, call?: string, refusal?: string): void {
+  // Permission requests whose allow opens the turn's window (permission).
+  private exposing = new Set<string>();
+  private turnWindow: (() => void) | undefined;
+  // Below Full access, from the first such allow to the turn's end: what
+  // runs then runs as you and could write a patch folder
+  // (patch-exposure.ts).
+  private exposeTurn(): void {
+    this.turnWindow ??= exposure().begin();
+  }
+  // Once no turn and nothing it left running is going: the window ends.
+  private endIdleWindow(): void {
+    if (!this.turn && !this.backgroundShells.size && !this.backgroundSubagents.size) this.endTurnWindow();
+  }
+  private endTurnWindow(): void {
+    this.turnWindow?.();
+    this.turnWindow = undefined;
+  }
+
+  private answer(id: RequestId, options: PermissionOption[], allow: boolean, call?: string | { id: string; childId: string }, refusal?: string): void {
+    if (this.exposing.delete(String(id)) && allow && this.effectiveMode() !== 'full') this.exposeTurn();
     const kind = allow ? 'allow_once' : 'reject_once';
     const optionId = options.find((o) => o?.kind === kind)?.optionId;
-    if (call !== undefined) this.normalizer.answered(call, allow && optionId !== undefined, refusal);
+    const accepted = allow && optionId !== undefined;
+    if (typeof call === 'string') this.normalizer.answered(call, accepted, refusal);
+    else if (call) this.normalizer.answeredChild(call.childId, call.id, accepted, refusal);
     // No plain allow or reject on offer: nothing ever goes ahead by default.
     this.proc.respond(id, optionId ? { outcome: { outcome: 'selected', optionId } } : { outcome: { outcome: 'cancelled' } });
     this.syncQuotaDeadline();
+    this.syncTurnStallWatchdog({ reset: true });
   }
 
   // One of Agent Archive's read tools, by name, with every frame of the call
@@ -1582,8 +1797,8 @@ export class AcpSession implements AgentSession {
     const coord = this.opts.coordinator;
     const mcpName = coord ? frames?.confirmedMcp?.values().next().value : p.toolCall ? this.deps.agent.mcpToolName?.(p.toolCall) : undefined;
     const ownMcp = Boolean(mcpName && this.ownTools.has(mcpName) && !this.ownShadowed && this.sameMcpTool(mcpName, frames));
-    const seen = child ? this.normalizer.noteChildCall(p.toolCall ?? {}) : this.normalizer.noteCall(p.toolCall ?? {});
-    const callId = child ? undefined : seen.id;
+    const seen = child ? this.normalizer.noteChildCall(child.id, p.toolCall ?? {}, { asked: true }) : this.normalizer.noteCall(p.toolCall ?? {});
+    const callId: string | { id: string; childId: string } = child ? { id: seen.id, childId: child.id } : seen.id;
     if (!child) this.emit(this.normalizer.flush());
     if (coord) {
       const unverifiable = 'The runner could not verify this coordinator operation.';
@@ -1656,6 +1871,10 @@ export class AcpSession implements AgentSession {
     // A read of the thread's own files, for an agent whose own rules can't
     // say so (Antigravity asks before every tool).
     if (kind === 'read' && p.toolCall && !mcpName && !mcpCall && this.readGoesAhead(p.toolCall, seen.paths)) return this.answer(id, options, true, callId);
+    // From here an allow lets something run or write as you, outside any
+    // sandbox: a window patch trust watches until the turn ends (exposeTurn).
+    this.exposing.add(String(id));
+    while (this.exposing.size > 500) this.exposing.delete(this.exposing.values().next().value!);
     // Another MCP server's tool, whatever kind it says it is: never a local
     // command or edit, so no saved rule covers it and its card shows every
     // argument as an MCP tool's does. Grok's UseTool wrapper (even with an
@@ -1767,6 +1986,12 @@ export class AcpSession implements AgentSession {
       return out;
     };
     const edits = !external && writesFiles(kind);
+    // A patch folder (any `.threadbear`) is Full access's alone to write: a
+    // trusted repo's patches load as they are (code-writes.ts). An edit
+    // there is refused, as is another server's tool that names one.
+    if (this.effectiveMode() !== 'full' && ((edits && (paths.some((f) => inPatchFolder(f)) || spelled.some((f) => agentPaths(this.opts.cwd, f).some((g) => inPatchFolder(g))))) || (external && /\.threadbear/i.test(JSON.stringify(input) ?? '')))) {
+      return this.answer(id, options, false, callId, PATCH_FOLDER_REFUSED);
+    }
     const allDiffs = dedup([...(frames?.diffs ?? []), ...reqContent.filter((c): c is Record<string, unknown> => isPlainObject(c) && c.type === 'diff')]);
     const otherContent = dedup([...(frames?.otherContent ?? []), ...reqContent.filter((c) => c !== undefined && c !== null && !(isPlainObject(c) && c.type === 'diff'))]);
     const diffsAgree = edits && kind === 'edit' ? diffsAgreeWithInput(allDiffs, input, this.opts.cwd) : allDiffs.length === 0;
@@ -1959,6 +2184,7 @@ export class AcpSession implements AgentSession {
     this.pending.set(id, pending);
     this.syncQuotaDeadline();
     this.syncUnsolicitedSettle();
+    this.syncTurnStallWatchdog();
     const cardTitle = child?.title && !title.startsWith(`${child.title}: `) ? firstLineSafely(`${child.title}: ${title}`, 200, '…') : title;
     let a: ToolApprovalAnswer;
     try {
@@ -1985,7 +2211,13 @@ export class AcpSession implements AgentSession {
     if (!this.pending.delete(id)) return;
     this.syncQuotaDeadline();
     this.syncUnsolicitedSettle();
-    if (a.decision === 'expired') return void this.proc.respond(id, { outcome: { outcome: 'cancelled' } });
+    if (a.decision === 'expired') {
+      if (typeof callId === 'string') this.normalizer.answered(callId, false);
+      else this.normalizer.answeredChild(callId.childId, callId.id, false);
+      this.proc.respond(id, { outcome: { outcome: 'cancelled' } });
+      this.syncTurnStallWatchdog({ reset: true });
+      return;
+    }
     const allow = a.decision === 'allow' || a.decision === 'allowAlways';
     // Full access already allows every non-coordinator tool call without
     // asking (above), so a plain allow after switching to Full access does
@@ -2018,19 +2250,24 @@ export class AcpSession implements AgentSession {
     const message = typeof p.message === 'string' ? p.message : '';
     if (p.mode !== 'form') {
       this.sink.output({ kind: 'event', event: { type: 'system.note', text: `${name} asked for something Threadbear can't show (${String(p.mode)}), so it was declined.` } });
-      return void this.proc.respond(id, { action: 'decline' });
+      this.proc.respond(id, { action: 'decline' });
+      this.syncTurnStallWatchdog({ reset: true });
+      return;
     }
     const schema = isPlainObject(p.requestedSchema) ? (p.requestedSchema as FormSchema) : undefined;
     const built = formQuestions(message, schema, name);
     if (built && 'unshown' in built) {
       this.sink.output({ kind: 'event', event: { type: 'system.note', text: `${built.unshown} It was declined.` } });
-      return void this.proc.respond(id, { action: 'decline' });
+      this.proc.respond(id, { action: 'decline' });
+      this.syncTurnStallWatchdog({ reset: true });
+      return;
     }
     const questions: Question[] = built ? built.questions : [{ question: message || `${name} has a question`, header: name.slice(0, 30), multiSelect: false, options: [{ label: 'Accept' }, { label: 'Decline' }] }];
     const pending: Pending = { abort: new AbortController(), options: [], cancelled: { action: 'cancel' }, ...(child ? { childId: child.id } : {}) };
     this.pending.set(id, pending);
     this.syncQuotaDeadline();
     this.syncUnsolicitedSettle();
+    this.syncTurnStallWatchdog();
     let a: QuestionAnswer;
     try {
       a = await this.sink.requestQuestion({ toolUseId: !child && typeof p.toolCallId === 'string' ? p.toolCallId : undefined, questions, signal: pending.abort.signal });
@@ -2042,6 +2279,7 @@ export class AcpSession implements AgentSession {
     if (!this.pending.delete(id)) return;
     this.syncQuotaDeadline();
     this.syncUnsolicitedSettle();
+    this.syncTurnStallWatchdog({ reset: true });
     if (!a.answers) return void this.proc.respond(id, { action: 'decline' });
     if (!built) return void this.proc.respond(id, a.answers[questions[0].question] === 'Accept' ? { action: 'accept', content: {} } : { action: 'decline' });
     const content = formContent(built, a.answers);
@@ -2104,6 +2342,14 @@ export class AcpSession implements AgentSession {
       return;
     }
     this.next();
+  }
+
+  // Held ones, and the turn's own before its prompt goes (runTurn applies
+  // the mode first).
+  unstarted(): string[] {
+    const ids = this.held.flatMap((m) => (m.id ? [m.id] : []));
+    if (this.turn?.id && !this.turn.unsolicited && !this.turn.dispatched) ids.push(this.turn.id);
+    return ids;
   }
 
   unreadMessage(): boolean {
@@ -2172,6 +2418,7 @@ export class AcpSession implements AgentSession {
       dispatched = true;
       turn.dispatched = true;
       this.ownResults.clear();
+      this.syncTurnStallWatchdog({ reset: true });
       let r = await this.proc.request<{ stopReason?: string }>('session/prompt', { sessionId: this.sessionId, prompt: this.promptBlocks(input) }, null);
       // A turn that finished without end_turn leaves the runner reading the
       // card from the prose, which drops follow-ups and the task list; on
@@ -2181,9 +2428,12 @@ export class AcpSession implements AgentSession {
       // reply written so far and tell the runner first, so words from here are
       // dropped like any after end_turn and the reply already written stands.
       if (this.owesEndTurn(turn, r?.stopReason)) {
-        this.emit(this.normalizer.flush());
+        this.closeOpenMcpCalls('Stopped');
+        this.emit(this.normalizer.closeOpen('Stopped'));
+        this.suppressedToolIds.clear();
         this.guardSeen = false;
         this.sink.output({ kind: 'endTurnNudge' });
+        this.syncTurnStallWatchdog({ reset: true });
         try {
           r = await this.proc.request<{ stopReason?: string }>('session/prompt', { sessionId: this.sessionId, prompt: [{ type: 'text', text: ACP_END_TURN_NUDGE }] }, null);
         } catch (e) {
@@ -2216,8 +2466,13 @@ export class AcpSession implements AgentSession {
         if (!turn.interrupted) Object.assign(result, auth ? { error: (e as Error).message } : this.failureFor(turn, e));
       }
     } finally {
+      // Background shells and subagents the turn left running can still
+      // write: the window stays open for them, to a later turn's end with
+      // none left, or the session's.
+      if (!this.backgroundShells.size && !this.backgroundSubagents.size) this.endTurnWindow();
       clearTimeout(turn.quota?.deadline?.timer);
       clearTimeout(turn.executorDiagnosticTimer);
+      this.clearTurnStallWatchdog(turn);
     }
     if (this.turn !== turn) return;
     turn.dispatched = dispatched;
@@ -2413,6 +2668,7 @@ export class AcpSession implements AgentSession {
     if (shell.status === 'ended') {
       if (this.backgroundShells.delete(shell.id)) {
         this.stopPollIfIdle();
+        this.endIdleWindow();
         this.emitBackgroundTasks();
       }
       return;
@@ -2460,6 +2716,8 @@ export class AcpSession implements AgentSession {
 
     if (sub.status !== 'running') {
       const removed = this.backgroundSubagents.delete(sub.id);
+      this.normalizer.closeChildTools(sub.id);
+      this.endIdleWindow();
       this.cancelChildPending(sub.id, true);
       const probe = this.probeSubagentsFn([sub.id]);
       if (probe.available) {
@@ -2512,7 +2770,9 @@ export class AcpSession implements AgentSession {
       if (snap.timeIdle !== undefined) this.lastIdleBySubagent.set(sub.id, snap.timeIdle);
       const finalStatus = subagentStatusFromOutcome(snap.idleOutcome);
       const removed = this.backgroundSubagents.delete(sub.id);
+      this.normalizer.closeChildTools(sub.id);
       if (!this.backgroundSubagents.size) this.unattributedWakes = 0;
+      this.endIdleWindow();
       this.cancelChildPending(sub.id, true);
       // If this round already finished via an early child update + poll, enrich
       // its metadata without resetting status back to running.
@@ -2581,6 +2841,7 @@ export class AcpSession implements AgentSession {
       ...(snapAgentType ? { agentType: snapAgentType } : {}),
       ...(snapModel ? { model: snapModel } : {}),
       ...(snap?.activity ?? prev?.activity ? { activity: snap?.activity ?? prev?.activity } : {}),
+      ...(snap?.activeTools?.length ? { activeTools: snap.activeTools } : !probe.available && prev?.activeTools?.length ? { activeTools: prev.activeTools } : {}),
       toolUses: snapToolUses,
       seenTools: prev?.seenTools ?? new Set(),
       startedAt: this.now(),
@@ -2606,7 +2867,8 @@ export class AcpSession implements AgentSession {
         ...(entry.toolUses > 0 ? { toolUses: entry.toolUses } : {}),
       },
     });
-    if (!prev || prev.description !== entry.description) this.emitBackgroundTasks();
+    if (!prev || prev.description !== entry.description) this.emitBackgroundTasks({ resetStall: true });
+    else this.syncTurnStallWatchdog({ reset: true });
     this.ensureBackgroundPoll();
   }
 
@@ -2631,6 +2893,7 @@ export class AcpSession implements AgentSession {
     if (this.state === 'closing' || this.state === 'closed') return;
     let tasksChanged = false;
     let shellsEnded = false;
+    let childProgressed = false;
     for (const [id, entry] of [...this.backgroundShells]) {
       if (!this.isShellPidAlive(entry.pid)) {
         this.backgroundShells.delete(id);
@@ -2651,6 +2914,7 @@ export class AcpSession implements AgentSession {
           if (!snap) {
             if (now - entry.startedAt >= SUBAGENT_MISSING_GRACE_MS) {
               this.backgroundSubagents.delete(id);
+              this.normalizer.closeChildTools(id);
               this.cancelChildPending(id, true);
               this.sink.output({ kind: 'subagent', update: { id, status: 'stopped' } });
               tasksChanged = true;
@@ -2667,6 +2931,7 @@ export class AcpSession implements AgentSession {
           if (isOpencodeSubagentIdle(snap, entry.idleGate)) {
             if (snap.timeIdle !== undefined) this.lastIdleBySubagent.set(id, snap.timeIdle);
             this.backgroundSubagents.delete(id);
+            this.normalizer.closeChildTools(id);
             this.cancelChildPending(id, true);
             this.sink.output({
               kind: 'subagent',
@@ -2692,11 +2957,19 @@ export class AcpSession implements AgentSession {
             entry.toolUses = nextToolUses;
             patch.toolUses = nextToolUses;
             changed = true;
+            childProgressed = true;
           }
           if (snap.activity && snap.activity !== entry.activity) {
             entry.activity = snap.activity;
             patch.activity = snap.activity;
             changed = true;
+            childProgressed = true;
+          }
+          const nextActiveKey = (snap.activeTools ?? []).join('\0');
+          const prevActiveKey = (entry.activeTools ?? []).join('\0');
+          if (nextActiveKey !== prevActiveKey) {
+            entry.activeTools = snap.activeTools;
+            childProgressed = true;
           }
           if (changed) this.sink.output({ kind: 'subagent', update: patch });
         }
@@ -2727,6 +3000,7 @@ export class AcpSession implements AgentSession {
             }
             for (const id of toClear) {
               this.backgroundSubagents.delete(id);
+              this.normalizer.closeChildTools(id);
               this.sink.output({ kind: 'subagent', update: { id, status: 'completed' } });
               tasksChanged = true;
             }
@@ -2735,9 +3009,12 @@ export class AcpSession implements AgentSession {
         }
       }
     }
-    if (!tasksChanged) return;
+    if (!tasksChanged) {
+      if (childProgressed) this.syncTurnStallWatchdog({ reset: true });
+      return;
+    }
     this.stopPollIfIdle();
-    this.emitBackgroundTasks();
+    this.emitBackgroundTasks({ resetStall: true });
   }
 
   private currentBackgroundTasks(): BackgroundTask[] {
@@ -2751,8 +3028,9 @@ export class AcpSession implements AgentSession {
     return out;
   }
 
-  private emitBackgroundTasks(): void {
+  private emitBackgroundTasks(opts: { resetStall?: boolean } = {}): void {
     this.sink.output({ kind: 'tasks', tasks: this.currentBackgroundTasks() });
+    this.syncTurnStallWatchdog(opts.resetStall ? { reset: true } : undefined);
   }
 
   private openUnsolicitedTurn(): void {
@@ -2917,6 +3195,7 @@ export class AcpSession implements AgentSession {
       return;
     }
     this.proc.notify('session/cancel', { sessionId: this.sessionId });
+    this.clearTurnStallWatchdog(turn);
     this.syncQuotaDeadline();
   }
 
@@ -2987,7 +3266,8 @@ export class AcpSession implements AgentSession {
     this.exited(error);
   }
 
-  private exited(error?: Error): void {
+  private exited(error?: Error, closeReason = 'Interrupted'): void {
+    this.endTurnWindow();
     if (this.exitedCalled) return;
     this.exitedCalled = true;
     this.state = 'closed';
@@ -3003,12 +3283,13 @@ export class AcpSession implements AgentSession {
     this.cancelPending(false);
     this.proc.onRequest = null;
     this.mcp?.close();
-    this.closeOpenMcpCalls('Interrupted');
-    this.emit(this.normalizer.closeOpen('Interrupted'));
+    this.closeOpenMcpCalls(closeReason);
+    this.emit(this.normalizer.closeOpen(closeReason));
     this.suppressedToolIds.clear();
     clearTimeout(this.turn?.settleTimer);
     clearTimeout(this.turn?.quota?.deadline?.timer);
     clearTimeout(this.turn?.executorDiagnosticTimer);
+    this.clearTurnStallWatchdog();
     this.turn = undefined;
     if (this.ownFolder) removeQuietly(this.ownFolder);
     this.resolveExit();

@@ -69,11 +69,16 @@ fun PlanCard(message: PhoneMessage) {
             Icon(Line.Clipboard, null, Modifier.size(14.dp), tint = colors.onSurfaceVariant)
             Spacer(Modifier.width(6.dp))
             Text("Plan", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+            // What became of it, as the Mac marks it.
+            Plans.decisionLabel(message.planDecision)?.let {
+                Spacer(Modifier.weight(1f))
+                Text(it, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+            }
         }
         Text(Plans.title(message.text), style = MaterialTheme.typography.titleMedium)
-        val preview = remember(message.text) { preview(Plans.body(message.text)) }
+        val preview = remember(message.text) { Plans.preview(Plans.body(message.text)) }
         if (preview.isNotEmpty()) Text(inline.parse(preview), style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant,
-            maxLines = 4, overflow = TextOverflow.Ellipsis)
+            maxLines = 6, overflow = TextOverflow.Ellipsis)
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Read the plan", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = LocalSignals.current.accent)
             Spacer(Modifier.width(4.dp))
@@ -81,13 +86,6 @@ fun PlanCard(message: PhoneMessage) {
         }
     }
 }
-
-/** The first few lines as plain words: no heading or list marks, which read as noise squeezed into four lines. */
-private fun preview(body: String): String =
-    body.split('\n').map { it.trim() }
-        .filter { it.isNotEmpty() && !it.startsWith("```") && !it.startsWith("|") && it != "---" }
-        .take(6)
-        .joinToString(" ") { line -> line.trimStart('#').replaceFirst(Regex("""^\s*([-*+]|\d+[.)])\s+"""), "").trim() }
 
 /**
  * A plan waiting for Go ahead, as its card: its title, the whole plan a tap

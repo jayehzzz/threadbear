@@ -390,9 +390,9 @@ brief, and his words. It answers with a time, a topic, or both:
   `snoozedUntil`; with one, whichever comes first wakes it.
 
 The thread's own agent can ask the same in end_turn's snooze ("until the
-GPUI app replaces the Swift app"). Then the model is told it's an agent
+new release ships"). Then the model is told it's an agent
 waiting for something to happen, and a topic is that thing said as done
-("the GPUI app has replaced the Swift app"). The runner keeps who asked
+("the new release has shipped"). The runner keeps who asked
 (`by: 'agent'`, never in a `ThreadSummary`), the librarian's look lists
 those separately and wakes one only when the looked-at thread shows it has
 happened, not when it's planned or talked about, and the thread wakes

@@ -46,7 +46,7 @@ Feature: The Updates panel
   # (protocol "Mike's releases", changelog), which Mike picked over the
   # notes as text on 17 Nov 2026. A release the page has no entry for yet
   # keeps its notes.
-  @updates.panel @swift-pending
+  @updates.panel
   Scenario: Mike's releases show the What's new page's cards, counts and important fixes
     When Mike has releases of 14 to 16 Nov with cards on the What's new page
     And I open the Updates panel
@@ -59,7 +59,7 @@ Feature: The Updates panel
 
   # Someone's fork with changes of their own to the old Swift app (protocol
   # "Your changes to the old app"). The Swift app has nothing to rebuild.
-  @updates.swiftchanges @swift-pending
+  @updates.swiftchanges
   Scenario: My own changes to the old app are listed, and Port this starts a thread for one
     When my copy has 2 changes of its own to the old app
     And I open the Updates panel
@@ -77,7 +77,7 @@ Feature: The Updates panel
   # app never follows main, as only the installed one does.
   # Exercised by core's BuildDebounce tests and remote lease tests. An
   # installed updater is required to observe this over real landings.
-  @system.selfupdate @swift-pending @manual
+  @system.selfupdate @manual
   Scenario: Automatic update builds leave queued screen tests and timings ahead
     When several changes to the desktop app land on main within ten minutes
     Then the updater waits until the latest desktop tree has settled for ten minutes
@@ -96,7 +96,7 @@ Feature: The Updates panel
   # back in the box". In front, it counts down from 5 s and starts again at
   # any input (core's restart_wait tests that, as a scripted app is kept
   # behind).
-  @system.selfupdate @swift-pending
+  @system.selfupdate
   Scenario: A message typed and not sent doesn't hold the next version
     When I open the thread "Morning brief"
     And I type "half a thought" in the composer
@@ -108,7 +108,7 @@ Feature: The Updates panel
   # The Swift app's menu bar didn't show the made-up update's item within 5 s
   # of a script making it up (its SwiftUI commands, read by `menus`), so this
   # is only checked on the GPUI app for now.
-  @system.selfupdate @swift-pending
+  @system.selfupdate
   Scenario: Restart to Update is in the app menu once the next version is ready
     When the app's next version, def5678, is ready
     Then the app menu has "Restart to Update to def5678"
@@ -116,7 +116,7 @@ Feature: The Updates panel
   # A failed build isn't tried again until main moves, so it wants whoever
   # runs the app: on 20 Nov 2026 Ville's failed every build for a day on a
   # missing cargo, with only a grey dot and a log to say so.
-  @system.selfupdate @swift-pending
+  @system.selfupdate
   Scenario: A failed app build says why, and Try Again builds it again at once
     When the app's last build from main failed
     Then the activity bar's "Updates" button has the accent dot
@@ -127,7 +127,7 @@ Feature: The Updates panel
     And the activity bar's "Updates" button has no accent dot
 
   # The Swift app builds where it is, so it never waits for a Mac.
-  @system.selfupdate @swift-pending
+  @system.selfupdate
   Scenario: A new version with no Mac to build it on says it's waiting for one
     When the app's next version is waiting for a Mac to build it on
     And I open the Updates panel
@@ -136,7 +136,7 @@ Feature: The Updates panel
   # On 20 Nov the ring turned for over an hour while the build sat behind
   # other threads' runs on Tinker Desk, and the panel only said it was
   # building, so Mike kept opening it to see.
-  @system.selfupdate @swift-pending
+  @system.selfupdate
   Scenario: A build queued behind other work on its Mac says so, and how long it's waited
     When the app's next version is queued behind other work on its Mac
     And I open the Updates panel
@@ -145,7 +145,7 @@ Feature: The Updates panel
   # Mike opened Updates before hibernating a thread waiting on its fix, and
   # the panel couldn't say whether the fix was in yet. He picked a list of
   # the waiting threads there (review 0a7d18e2, 21 Nov).
-  @system.selfupdate @swift-pending
+  @system.selfupdate
   Scenario: The threads waiting on the app say which build has their fix
     When the app's next version is building
     And "Make uploads resume after a crash" is waiting on the app, its fix "building"
@@ -154,7 +154,7 @@ Feature: The Updates panel
     Then the Updates panel lists "  Make uploads resume after a crash: In this build"
     And the Updates panel lists "  Ship the beta to TestFlight: Landed after it, in the next one"
 
-  @system.selfupdate @swift-pending
+  @system.selfupdate
   Scenario: A new version waits for nearby changes to settle before building
     When the app's next version is waiting for main to settle
     And I open the Updates panel
@@ -163,7 +163,7 @@ Feature: The Updates panel
   # Check hosts only run tests: what an update's build host sends back runs
   # here, so it's only one named in updateBuildHosts (Daybreak 108). With
   # check hosts and none of those it builds nowhere and asks for one.
-  @system.selfupdate @swift-pending
+  @system.selfupdate
   Scenario: With check hosts but no update build host it asks for one
     When no Mac is trusted to build the app's next version
     And I open the Updates panel
@@ -176,7 +176,7 @@ Feature: The Updates panel
   # says what its once-a-second look sees (`updates` with `restartCheck`), as
   # a scripted app never restarts. The Swift app restarts in front only when
   # its handover would go unseen, and has no such check.
-  @system.selfupdate @swift-pending
+  @system.selfupdate
   Scenario: The next version waits to go in while a menu is open, not for words typed
     When the app's next version, def5678, is ready
     And I open the thread "Morning brief"
@@ -193,7 +193,7 @@ Feature: The Updates panel
   # A card's own answer goes across a restart in the drafts file, so it
   # doesn't hold one off: Mike, 19 Nov, "just reboot and then just put the
   # text back in the box".
-  @system.selfupdate @swift-pending
+  @system.selfupdate
   Scenario: My own answer to a card doesn't hold the next version, and comes back after it
     When the app's next version, def5678, is ready
     And I open the thread "Ship the beta to TestFlight"
@@ -209,7 +209,7 @@ Feature: The Updates panel
   # Which field, not just "a field": a hold on words typed somewhere sat for
   # hours on 13 Nov with nobody able to find the box. And which thread, with
   # a way there: on 19 Nov one held it and he couldn't tell whose.
-  @system.selfupdate @swift-pending
+  @system.selfupdate
   Scenario: The next version names the field it's waiting for, and its thread
     When the app's next version, def5678, is ready
     And I open the thread "Ship the beta to TestFlight"
@@ -224,7 +224,7 @@ Feature: The Updates panel
 
   # Windows has no foreground-process check for ConPTY yet. Every live shell
   # holds a restart, as it could be running a command the app cannot see.
-  @system.selfupdate @swift-pending @windows-pending
+  @system.selfupdate @windows-pending
   Scenario: The next version waits while a shell is typed in or running something
     Given the thread "Rename the Settings tabs" works in a folder of its own
     When the app's next version, def5678, is ready
@@ -238,7 +238,7 @@ Feature: The Updates panel
     When I type "sleep 30" and press Return in the Terminal
     Then a restart onto it waits for the Terminal
 
-  @system.selfupdate @swift-pending
+  @system.selfupdate
   Scenario: Back from restarting onto the next version, the list and the thread are as they were
     When the app comes back from restarting onto its next version on the Scheduled list with "Morning brief" open
     Then the sidebar shows the Scheduled list with "Morning brief" open
@@ -247,7 +247,7 @@ Feature: The Updates panel
   # (the Swift app keeps only that one's): the spec reads what a restart
   # would save, then puts it back as a new launch would, with nothing
   # remembered or kept loaded.
-  @system.selfupdate @swift-pending @long-thread
+  @system.selfupdate @long-thread
   Scenario: Back from restarting onto the next version, a thread I'd scrolled up in is where I left it
     When I open the thread "A very long thread"
     And I scroll up to the first row and read the rows on screen
@@ -272,7 +272,7 @@ Feature: The Updates panel
     And I right-click the Updates icon
     Then the update popover says "A new version of the app is ready."
 
-  @updates.popover @swift-pending
+  @updates.popover
   Scenario: Right-clicking Updates after a failed build offers Try Again
     When the app's last build from main failed
     And I right-click the Updates icon
@@ -285,13 +285,13 @@ Feature: The Updates panel
     When I right-click the Updates icon
     Then the update popover says "The app is up to date."
 
-  @updates.panel @swift-pending
+  @updates.panel
   Scenario: An old web runtime says so in Updates
     When the web runtime needs a security update
     And I open the Updates panel
     Then the Updates panel lists "Web runtime: CEF is over two weeks behind stable. Chromium's sandbox is off."
 
-  @updates.panel @swift-pending
+  @updates.panel
   Scenario: A web runtime waiting on cef-rs is a quiet line in Updates
     When the web runtime is behind but waiting on cef-rs
     And I open the Updates panel

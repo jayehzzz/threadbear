@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import { okValue, sleep } from '../support/driver.ts';
 import { SHOTS_REVIEW, shotsReview } from '../support/review-demo.ts';
+import { clickInTranscript } from './cards.steps.ts';
 import type { ThreadbearWorld } from '../support/world.ts';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -86,9 +87,10 @@ async function press(world: ThreadbearWorld, tip: string): Promise<void> {
   await world.app.do({ cmd: 'click', tip, review: reviewId(world) });
 }
 
-// An option's small picture on the card in the thread, by its tooltip.
+// An option's small picture on the card in the thread, by its tooltip,
+// scrolled to if a narrow window has it out of view.
 When('I press the picture of {string} on the review\'s card', async function (this: ThreadbearWorld, label: string) {
-  await this.app.do({ cmd: 'click', tip: `Open the review on ${label}` });
+  await clickInTranscript(this, { tip: `Open the review on ${label}` });
 });
 
 When('I open the review', async function (this: ThreadbearWorld) {

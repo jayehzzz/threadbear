@@ -82,7 +82,27 @@ When('I open the project {string}', async function (this: ThreadbearWorld, title
   await this.app.do({ cmd: 'project', title });
 });
 
+When('I scroll the project page down {int} points', async function (this: ThreadbearWorld, points: number) {
+  await this.app.do({ cmd: 'project', scrollBy: points });
+});
+
 Then('the project card {string} says {string}', async function (this: ThreadbearWorld, title: string, words: string) {
   await this.until(`the "${title}" card saying "${words}"`, (d) =>
     ((d as WithProjects).projectCards ?? []).some((line) => line.startsWith(`${title}: `) && line.includes(words)));
+});
+
+Then('the first project card is {string}', async function (this: ThreadbearWorld, title: string) {
+  await this.until(`"${title}" first on the Projects page`, (d) =>
+    ((d as WithProjects).projectCards ?? [])[0]?.startsWith(`${title}: `) === true);
+});
+
+Then('the sidebar\'s first project is {string}', async function (this: ThreadbearWorld, title: string) {
+  await this.until(`"${title}" first in the sidebar`, (d) => d.sidebar.sections[0]?.name === title);
+});
+
+// The projects under the Coordinated heading (`coordinatedProjects`), by title.
+Then('the Coordinated heading lists {string}', async function (this: ThreadbearWorld, list: string) {
+  const want = list ? list.split(', ') : [];
+  await this.until(`Coordinated listing "${list}"`, (d) =>
+    JSON.stringify((d as Dump & { coordinatedProjects?: string[] }).coordinatedProjects ?? []) === JSON.stringify(want));
 });

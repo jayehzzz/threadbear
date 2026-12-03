@@ -18,7 +18,6 @@ import { needsFromText, replyWithoutRepeat, splitReplySection } from '../../src/
 import { linkItem, linksIn, pushedBranches } from '../../src/highlights.ts';
 import { mainCheckout } from '../../src/librarian.ts';
 import { markdownImages } from '../../src/share-images.ts';
-import { cleanTitle as notionTitle, findSource, pickView, readSchema } from '../../src/notion-tasks.ts';
 import { hasScriptMarks, pageHasScripts } from '../../src/runner/highlights.ts';
 import { namedFiles } from '../../src/review-media.ts';
 import { cssUrlCaptures, cutQueryAndHash } from '../../src/linear-text.ts';
@@ -389,18 +388,8 @@ test('markdown images in a long run of "![" are found in linear time', () => {
   fast('markdownImages', () => markdownImages(`${'![](a'.repeat(3000)}${' '.repeat(3000)}x`, '/Users/x', (() => undefined) as never));
 });
 
-test('Notion and thread titles lose their wrappers as before', () => {
-  assert.equal(notionTitle('<p> WIN TV Book in TVC </p>'), 'WIN TV Book in TVC');
-  assert.equal(notionTitle('<P class="x">Hi</P>  '), 'Hi');
-  assert.equal(notionTitle('<pre>x</p>'), '<pre>x</p>');
-  assert.equal(notionTitle('About <div>s'), 'About <div>s');
-  assert.equal(notionTitle('<p </p>'), '<p </p>');
-  assert.equal(notionTitle('<p>a</p> b'), '<p>a</p> b');
+test('thread titles lose their wrappers as before', () => {
   assert.equal(cleanTitle('**Fix the build**'), 'Fix the build');
-});
-
-test('Notion titles with long runs lose their wrappers in linear time', () => {
-  assert.equal(fast('notion title', () => notionTitle(`<p>${' '.repeat(1600)}x`)), `<p>${' '.repeat(1600)}x`);
 });
 
 test('titleFrom and askedLine unwrap mentions and media markers in linear time', () => {
@@ -434,49 +423,6 @@ test('a pinned page of a long run of "<" is checked in linear time', () => {
   assert.equal(fast('pageHasScripts', () => pageHasScripts(file)), false);
   fs.writeFileSync(file, `${'<'.repeat(50_000)} onx=1`);
   assert.equal(fast('pageHasScripts', () => pageHasScripts(file)), true);
-});
-
-test('a Notion database reads as before', () => {
-  const view = (id: string, json: string) => `<view url="{{view://${id}}}">${json}</view>`;
-  assert.equal(pickView(view('a1', ' {"filter": {"x": 1}} ') + view('b2', '\n{"sorts": [], "q": "{{collection://c3}}"}\n')), 'view://b2');
-  // Junk after a view's JSON runs it on to the next view's end, which
-  // isn't JSON, and takes the next view with it.
-  assert.equal(pickView(view('a1', '{"x": 1} junk') + view('b2', '{}')), undefined);
-  assert.equal(pickView(view('a1', '{"x": 1} junk') + view('b2', '{}') + view('c3', '{}')), 'view://c3');
-  assert.equal(pickView(`<view url="{{view://a1}}">{"x": </view>"}</view>`), undefined, 'the JSON runs to a "}" before </view>');
-  assert.equal(pickView(view('a1', 'no json')), undefined);
-  const schema = (text: string) => readSchema(JSON.stringify({ text }));
-  assert.equal(schema('<data-source-state> {"schema": {"Name": {"name": "Name", "type": "title"}}} </data-source-state>').title, 'Name');
-  assert.throws(() => schema('<data-source-state>   </data-source-state>'), /columns/);
-});
-
-const notionPage = (text: string) => async (_tool: string, args: Record<string, unknown>) =>
-  JSON.stringify(String(args.id).startsWith('page') ? { text, metadata: { type: 'page' } } : { text: '', url: String(args.id) });
-
-test('a Notion page names its task database as before', async () => {
-  const db = (url: string, title: string) => `<database url="${url}" data-source-url="collection://ab-12" x="1">  ${title}\n</database>`;
-  const source = await findSource(notionPage(`intro ${db('https://n.so/1', 'Notes')} ${db('https://n.so/2', ' Tasks ')}`) as never, 'page-1');
-  assert.equal(source.databaseUrl, 'https://n.so/2');
-  assert.equal(source.dataSource, 'collection://ab-12');
-  await assert.rejects(findSource(notionPage('<database url="x" data-source-url="collection://a">t</database x>') as never, 'page-1'), /No database/);
-});
-
-test('a Notion page of unclosed database tags is read in linear time', async () => {
-  const text = '<database url="x" data-source-url="collection://a"'.repeat(6000);
-  let best = Infinity;
-  for (let i = 0; i < 5 && best >= 100; i++) {
-    const t0 = performance.now();
-    await assert.rejects(findSource(notionPage(text) as never, 'page-1'), /No database/);
-    best = Math.min(best, performance.now() - t0);
-  }
-  assert.ok(best < 100, `findSource took ${Math.round(best)} ms`);
-});
-
-test('a Notion database with long runs reads in linear time', () => {
-  const open = '<view url="{{view://a1}}">{';
-  assert.equal(fast('pickView', () => pickView(open.repeat(17_000))), undefined);
-  assert.equal(fast('pickView', () => pickView(`<view url="{{view://a1}}">{"a": "${'{{x://'.repeat(18_000)}"}</view>`)), 'view://a1');
-  assert.throws(() => fast('readSchema', () => readSchema(JSON.stringify({ text: `<data-source-state>${' '.repeat(2000)}x` }))), /columns/);
 });
 
 // The helpers against the regexes they stand for, on short random text made

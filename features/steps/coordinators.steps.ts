@@ -102,6 +102,14 @@ Then('the coordinator is listed once under Hibernating when idle', async functio
   assert.equal(sections[0].name, 'Hibernating');
 });
 
+// The ring round the coordinator's own row tile (sidebar.rs `render_tile`).
+Then(/^the coordinator's sidebar tile has an? "(active|paused)" ring$/, async function (this: ThreadbearWorld, ring: string) {
+  await this.until(`the coordinator's tile with a ${ring} ring`, (d) => {
+    const id = coordinator(d)?.thread;
+    return id && d.sidebar.sections.some((s) => s.threads.some((t) => t.id === id && (t as { ring?: string }).ring === ring));
+  });
+});
+
 Then("the coordinator's document contains {string}", async function (this: ThreadbearWorld, text: string) {
   await this.until(`shared project state containing ${text}`, (d) => coordinator(d)?.documentShown && coordinator(d)?.document?.state.includes(text));
 });

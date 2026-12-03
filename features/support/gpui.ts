@@ -11,6 +11,12 @@ import { sleep, type Driver, type Dump } from './driver.ts';
 import { ownFolder } from '../../desktop/scripts/own-folder.ts';
 import { runtimeParent } from './web-runtime.ts';
 
+// The specs and tools drive only the GPUI app now: the Swift app TB_APP=swift
+// picked was deleted on 2 Dec 2026.
+if (process.env.TB_APP && process.env.TB_APP !== 'gpui') {
+  throw new Error(`TB_APP=${process.env.TB_APP}: only the GPUI app can be driven now (TB_APP=gpui, or leave it out). The Swift app was deleted on 2 Dec 2026.`);
+}
+
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const exe = process.platform === 'win32' ? 'threadbear-gpui.exe' : 'threadbear-gpui';
 // TB_GPUI_PROFILE=release for a release build (the perf tools).

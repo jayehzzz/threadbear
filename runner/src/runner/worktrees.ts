@@ -8,7 +8,7 @@ import type { Action, EventBody } from '../protocol.ts';
 import type { ThreadRecord } from '../store.ts';
 import { threadBinDir, threadEnv } from '../restart.ts';
 import { cleanUpWorktree, clearBuildCaches, git, mainCheckoutOf, makeWorktree, readPlainFile, realpath, sameSubfolder, stillCheckedOut, worktreeFolderNow, worktreeGone, type WorktreeRecord } from '../worktrees.ts';
-import { isDirectory } from '../fsutil.ts';
+import { atomicWriteFileSync, isDirectory } from '../fsutil.ts';
 import { CLICKS_ONLY_NOTE } from '../platform.ts';
 import { sweepBorrows } from '../borrows.ts';
 import { openThreadFolders, runnerHomes } from '../lived-in.ts';
@@ -17,7 +17,7 @@ import { worktreeOpOf, worktreeRuntime, type WorktreeOpEvent, type WorktreeOpMov
 import type { Logger } from '../log.ts';
 import { automaticTrust, findWorktreePatch, isInside, readWorktreePatch, runCommand, type PatchSet, type WorktreePatch, worktreePatchFiles } from '../patches.ts';
 import { repoTop } from '../module-scan.ts';
-import { sanitizeExecutionEnv } from '../script-trust.ts';
+import { trustBoundEnv } from '../script-trust.ts';
 import { plainShell } from '../system-tools.ts';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -182,13 +182,14 @@ export const worktreesPart = {
     // still hash to the version that approved it, read afresh just now.
     if (setup.run) {
       const by = automaticTrust(setup.run);
-      if (!by || !this.patchTrust.verify(by.file, by.hash)) {
+      if (!by || !this.patchTrust.verify(by.file, by.hash) || this.patchTrust.outsideProblem?.(setup.run, path.dirname(path.dirname(path.dirname(by.file))))) {
         this.emit(st, { type: 'system.note', text: `Didn't run the worktree's setup (${patch.setup}): its patch or a script it runs changed since it was checked.` }, turnId);
         return;
       }
     }
-    const rawEnv = { ...process.env, ...threadEnv(rec.id, this.cfg.home) };
-    const env = setup.run ? sanitizeExecutionEnv(rawEnv, { home: os.homedir(), top: repoTop(realpath(made.worktree.path)) }) : rawEnv;
+    const env = setup.run
+      ? trustBoundEnv((runnerPath) => threadEnv(rec.id, this.cfg.home, runnerPath), { home: os.homedir(), top: repoTop(realpath(made.worktree.path)) })
+      : { ...process.env, ...threadEnv(rec.id, this.cfg.home) };
     const outcome = await runCommand(setup.run ?? setup.command, {
       cwd: made.worktree.path,
       env,
@@ -315,7 +316,7 @@ export const worktreesPart = {
     // still hash to the version that approved it, read afresh just now.
     if (found.run) {
       const by = automaticTrust(found.run);
-      if (!by || !this.patchTrust.verify(by.file, by.hash)) {
+      if (!by || !this.patchTrust.verify(by.file, by.hash) || this.patchTrust.outsideProblem?.(found.run, path.dirname(path.dirname(path.dirname(by.file))))) {
         say(deleted ? `its worktree's teardown (${found.command}) didn't run: its patch or a script it runs changed since it was checked.` : `Didn't run the worktree's teardown (${found.command}): its patch or a script it runs changed since it was checked.`);
         return;
       }
@@ -328,8 +329,9 @@ export const worktreesPart = {
       this.log.warn("didn't run a worktree's teardown: its folder changed", { threadId: rec.id, path: w.path });
       return;
     }
-    const rawEnv = { ...process.env, ...threadEnv(rec.id, this.cfg.home) };
-    const env = found.run ? sanitizeExecutionEnv(rawEnv, { home: os.homedir(), top: repoTop(realpath(cwd)) }) : rawEnv;
+    const env = found.run
+      ? trustBoundEnv((runnerPath) => threadEnv(rec.id, this.cfg.home, runnerPath), { home: os.homedir(), top: repoTop(realpath(cwd)) })
+      : { ...process.env, ...threadEnv(rec.id, this.cfg.home) };
     const outcome = await runCommand(found.run ?? found.command, {
       cwd,
       env,
@@ -453,14 +455,28 @@ export const worktreesPart = {
       return times.length ? Math.max(...times) : undefined;
     };
     let went: string;
+    // A borrow detached from its branch (a rebase stopped on a conflict, or
+    // its own tb land's group check) reads as loose, but its record says
+    // whose it is still: giving it back removes the record. Taken for a
+    // spare, the thread was moved out of its own slot mid-rebase.
+    const borrower = is.kind === 'loose' ? found.snapshot.borrower : is.kind === 'borrowed' ? is.borrower : undefined;
     switch (is.kind) {
-      case 'spare':
       case 'loose':
+        // One whose record says who (an empty or half-written one is judged
+        // as before, a spare).
+        if (borrower?.thread) {
+          if (borrower.thread === rec.id || !since(borrower.at)) return undefined;
+          went = 'was lent to another borrower';
+          break;
+        }
+        went = 'went back to the spares other threads take';
+        break;
+      case 'spare':
         went = 'went back to the spares other threads take';
         break;
       case 'borrowed':
         // Borrows from before 17 Nov say nobody: left as they were.
-        if (!is.borrower || is.borrower.thread === rec.id || !since(is.borrower.at)) return undefined;
+        if (!borrower || borrower.thread === rec.id || !since(borrower.at)) return undefined;
         went = 'was lent to another borrower';
         break;
       case 'held':
@@ -801,8 +817,7 @@ export const worktreesPart = {
       worktree: false,
       startedBy: { kind: 'runner', label: 'Threadbear', why: "archived threads' worktrees that the daily cleanup can't remove by git alone" },
     }).thread.id;
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify({ threadId, asked: [...asked, ...fresh.map((x) => x.key)] }, null, 2) + '\n');
+    atomicWriteFileSync(file, JSON.stringify({ threadId, asked: [...asked, ...fresh.map((x) => x.key)] }, null, 2) + '\n');
     this.log.info("started a thread to clean up archived threads' worktrees", { threadId, worktrees: fresh.map((x) => x.w.path) });
     return threadId;
   },

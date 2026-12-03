@@ -57,6 +57,32 @@ object Plans {
         return lines.joinToString("\n").trim()
     }
 
+    /**
+     * The card's few lines under the title: up to six, a line each, with
+     * steps kept as a numbered list and bullets as dots, as the Mac and the
+     * website draw them; headings lose their marks, tables and rules go, and
+     * a code block ends it (Plans.swift).
+     */
+    fun preview(body: String): String {
+        val out = mutableListOf<String>()
+        for (raw in body.split('\n')) {
+            val line = raw.trim()
+            if (line.startsWith("```")) break
+            if (line.isEmpty() || line.startsWith("|") || line == "---") continue
+            val l = if (line.startsWith("#")) line.trimStart('#') else line.replaceFirst(Regex("""^[-*+]\s+"""), "• ")
+            out.add(l.trim())
+            if (out.size == 6) break
+        }
+        return out.joinToString("\n")
+    }
+
+    /** What became of a plan (`planDecision`, backend API 76), as its card marks it on the Mac: null while it waits. */
+    fun decisionLabel(decision: String?): String? = when (decision) {
+        "go" -> "Approved"
+        "revise" -> "Sent back"
+        else -> null
+    }
+
     /** A file name for sharing: the title in lowercase words, `plan.md` if there are none. */
     fun fileName(text: String): String {
         val words = title(text).lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotEmpty() }

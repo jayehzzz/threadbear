@@ -432,3 +432,33 @@ test('a runner stopped mid-pass writes nothing after its backend answers', async
   assert.equal(read(path.join(there(), 'a.md')), undefined);
   assert.equal(fs.existsSync(path.join(bruce.data, 'memory-sync.json')), false);
 });
+
+test("a heartbeat during a pass doesn't start a second chain of passes", async () => {
+  const backend = new FakeBackend();
+  const m = mac('m5mike');
+  const timers: (() => void)[] = [];
+  const sync = new MemorySync({
+    home: m.home,
+    dataDir: m.data,
+    on: () => true,
+    claudeDirs: () => m.claude,
+    codexDirs: () => m.codex,
+    scrub: (t) => t,
+    log: quiet,
+    setTimer: (run) => (timers.push(run), {}),
+  });
+  const as = backend.as(true, 'm5');
+  sync.attach(as);
+  assert.equal(timers.length, 1);
+  let release!: () => void;
+  backend.hold = new Promise((r) => (release = r));
+  timers[0]!();
+  assert.equal(sync.busy, true, 'the first pass is waiting on the backend');
+  // The heartbeat comes round again (every minute) while it waits.
+  sync.attach(as);
+  release();
+  for (let i = 0; i < 200 && sync.busy; i++) await new Promise((r) => setTimeout(r, 5));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(timers.length, 2, 'one next pass, not two');
+  sync.stop();
+});

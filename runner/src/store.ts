@@ -61,10 +61,10 @@ export function cleanPresses(raw: unknown): PressNote[] | undefined {
 // summary and the start loop walk these for every thread: `presses: {}`,
 // then `queue: {}`, stopped the runner at every start (security review and
 // Muse's review of the fix, 11 Nov 2026, finding 96). True if it changed.
-const OBJECT_LISTS = ['heldReports', 'heldMail', 'waitingOn', 'reviews', 'buttons', 'subagents', 'projects', 'rewinds', 'queue', 'messageRecoveries'];
+const OBJECT_LISTS = ['heldReports', 'heldMail', 'waitingOn', 'pendingReview', 'reviews', 'buttons', 'subagents', 'projects', 'rewinds', 'queue', 'messageRecoveries'];
 const STRING_LISTS = ['reviewDeliveries', 'allowRules', 'pendingApprovals', 'projectsLeft', 'projectsTold', 'vaultTold', 'vaultViews', 'ruleNews'];
 const NUMBER_LISTS = ['interruptedMessages', 'withheldSeqs'];
-const OBJECTS = ['wakeCeiling', 'needs', 'looseEnds', 'stoppedWork', 'stoppedMidTurn', 'highlights', 'worktree', 'handoff', 'moved', 'startedBy', 'labReview', 'labReviewOwed', 'reviewVerdict', 'finished', 'lateChecks', 'wakeNews', 'ruleAsks'];
+const OBJECTS = ['wakeCeiling', 'interruptedCeilings', 'needs', 'looseEnds', 'stoppedWork', 'stoppedMidTurn', 'highlights', 'worktree', 'handoff', 'moved', 'startedBy', 'labReview', 'labReviewOwed', 'reviewVerdict', 'finished', 'lateChecks', 'wakeNews', 'ruleAsks'];
 const NESTED: [string, string, 'object' | 'string' | 'number'][] = [
   ['needs', 'asks', 'object'],
   ['needs', 'ticked', 'number'],
@@ -135,14 +135,20 @@ export function normaliseRecord(rec: Record<string, unknown>, trackChanged = tru
   }
   // A lab review's ledger is read as its rounds and findings.
   if (isObject(rec.labReview) && !(typeof rec.labReview.rounds === 'number' && Array.isArray(rec.labReview.findings))) delete rec.labReview;
+  if (rec.reviewHeldForMike !== undefined && rec.reviewHeldForMike !== true) delete rec.reviewHeldForMike;
   if (isObject(rec.highlights) && !(Array.isArray(rec.highlights.items) && Array.isArray(rec.highlights.edited))) delete rec.highlights;
-  // A wait is on a thread, by its id.
-  if (Array.isArray(rec.waitingOn)) {
-    const waits = rec.waitingOn.filter((w) => typeof w.threadId === 'string' && typeof (w.title ?? '') === 'string' && (w.done === undefined || (isObject(w.done) && typeof (w.done.reply ?? '') === 'string' && typeof (w.done.why ?? '') === 'string')));
-    rec.waitingOn = waits;
+  // A wait is on a thread, by its id (both sleep waitingOn and in-flight pendingReview).
+  for (const field of ['waitingOn', 'pendingReview'] as const) {
+    if (!Array.isArray(rec[field])) continue;
+    const waits = rec[field].filter((w) => typeof w.threadId === 'string' && typeof (w.title ?? '') === 'string' && (w.done === undefined || (isObject(w.done) && typeof (w.done.reply ?? '') === 'string' && typeof (w.done.why ?? '') === 'string')));
     // A `by` that isn't one is dropped, and the wait counts as from the least (hibernation.ts, mayHear).
     // One saved by a thread in the old sandbox (`confined: true`) counts as the least too.
-    for (const w of waits) if (w.by !== undefined && !(isObject(w.by) && ['ask', 'plan', 'auto', 'full'].includes(w.by.mode) && (w.by as { confined?: unknown }).confined !== true)) delete w.by;
+    for (const w of waits) {
+      if (w.by !== undefined && !(isObject(w.by) && ['ask', 'plan', 'auto', 'full'].includes(w.by.mode) && (w.by as { confined?: unknown }).confined !== true)) delete w.by;
+      if (field === 'pendingReview') w.review = true;
+    }
+    if (field === 'pendingReview' && !waits.length) delete rec.pendingReview;
+    else rec[field] = waits;
   }
   // What it said last, which a wait on it carries.
   if (isObject(rec.finished) && rec.finished.reply !== undefined && typeof rec.finished.reply !== 'string') delete rec.finished.reply;
@@ -221,8 +227,16 @@ export type ThreadRecord = {
   explicitModel?: 'pickerId' | 'modelId' | 'unresolved';
   // The schedule accepts other models in its pool, including after a switch.
   modelFallback?: true;
-  // Authority the new-thread schedule had when it queued its first prompt.
+  // The most access it may have when its first message reaches its agent:
+  // what the thread or schedule that started it had (new-threads.ts,
+  // startCeiling). The name is from when only a schedule's had one.
   scheduleStartCeiling?: PermissionMode;
+  // The lowest ceiling of the messages in turns since its last completed
+  // one: words its agent may not have read (a turn that failed on a limit,
+  // the network or a restart before the model got to them). The runner's
+  // own carry-ons hold to it (runner/ceiling.ts, carryOnCeiling). Cleared
+  // when a turn completes.
+  carryCeiling?: PermissionMode;
   effort?: EffortLevel;
   modelInUse?: string; // full id the CLI ran the last turn on
   effortInUse?: EffortLevel; // the level the CLI reported for the last turn
@@ -234,6 +248,9 @@ export type ThreadRecord = {
   // "Plan first": the mode approving the plan goes back to, and the plan
   // waiting for Mike (its plan.proposed itemId).
   modeBeforePlan?: PermissionMode;
+  // The least access it has been raised from (threads.update), if ever: its
+  // earlier words are still that thread's (librarian.ts look).
+  lowestMode?: PermissionMode;
   openPlan?: string;
   status: ThreadStatus;
   createdAt: string;
@@ -307,6 +324,16 @@ export type ThreadRecord = {
   // On a review thread: the verdict its end_turn gave (findings), for the
   // thread it reviewed.
   reviewVerdict?: ReviewVerdict;
+  // On a review thread: Mike stepped in (stopped it) or an authority/control-
+  // ceiling check held it for him, so automatic review cleanup must never
+  // archive it behind his back.
+  reviewHeldForMike?: true;
+  // In-flight automatic lab review waits (single reviewer or panel). Kept
+  // outside place.ts's SLEEP_FIELDS so waking the thread (an FYI message from
+  // another thread, a schedule, or a wake) never orphans the reviewer thread(s)
+  // or loses collected panel verdicts. Cleared when delivered, or abandoned
+  // when Mike writes, or when the thread is archived or deleted.
+  pendingReview?: ThreadRecord['waitingOn'];
   // A review a draining, restarting or stopping runner couldn't start (it
   // makes no threads), for the runner that adopts or loads this one to start.
   // `seq`: where that turn's events end, which its diff is read back from.
@@ -393,6 +420,10 @@ export type ThreadRecord = {
   queue: QueuedSend[];
   // User message seqs in the event log, saved by an early Stop for the next send.
   interruptedMessages?: number[];
+  // The ceilings of those saved messages that had one below Full (by seq):
+  // another thread's words, merged into Mike's next message only while the
+  // thread is still within them (withInterruptedMessages).
+  interruptedCeilings?: Record<string, PermissionMode>;
   // Which ordinary message carried saved rows, so an edit can undo delivery.
   messageRecoveries?: { seq: number; messages: number[] }[];
   pendingApprovals: string[];

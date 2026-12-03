@@ -163,6 +163,26 @@ pub(crate) fn install(main: &mut Window, cx: &mut App) {
         with_front_window(cx, |window| window.zoom_window());
     });
     cx.on_action(|_: &crate::shell::BringAllToFront, cx| bring_all_to_front(cx));
+    // Quit and Hide too: with Settings (or another window with no handlers of
+    // its own) in front, nothing took them, so ⌘Q did nothing and Quit was
+    // greyed out. Asked first, as from the main window (quit_prompt.rs).
+    cx.on_action(|_: &crate::shell::QuitApp, cx| {
+        match cx
+            .try_global::<crate::open_gate::GateNotices>()
+            .map(|g| g.0.clone())
+        {
+            Some(app) => {
+                let asks = app
+                    .upgrade()
+                    .is_none_or(|a| a.read(cx).settings.asks_before_quitting());
+                crate::quit_prompt::quit(asks, app, cx);
+            }
+            None => cx.quit(),
+        }
+    });
+    cx.on_action(|_: &crate::shell::HideApp, cx| cx.hide());
+    cx.on_action(|_: &crate::shell::HideOtherApps, cx| cx.hide_other_apps());
+    cx.on_action(|_: &crate::shell::ShowAllApps, cx| cx.unhide_other_apps());
     let paste_plain = if cfg!(target_os = "macos") {
         "alt-shift-cmd-v"
     } else {

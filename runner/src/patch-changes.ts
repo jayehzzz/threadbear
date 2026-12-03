@@ -1,5 +1,5 @@
 // What changed in a patch since the version last trusted in its folder
-// (docs/protocol/trust.md, "Trusting a folder's patches", "What changed").
+// (docs/protocol/trust.md, "Trusting a repo's patches", "What changed").
 //
 // A patch whose hash moved on is asked about again, but a hash alone can't
 // say why: the patch file, a helper, a script it runs, the package.json a
@@ -15,8 +15,7 @@
 // diff comes from git only when its bytes hash to what was trusted, and the
 // new side only when the file still hashes to what the ask is for, so the
 // lines shown are the lines that Trust would let run.
-import crypto from 'node:crypto';
-import fs from 'node:fs';
+import fs, { digestOf } from './trusted-fs.ts';
 import path from 'node:path';
 import { atomicWriteFileSync } from './fsutil.ts';
 import { untrustedGit } from './safe-git.ts';
@@ -320,7 +319,7 @@ async function blob(git: Git, rev: string, rel: string): Promise<Buffer | undefi
 }
 
 function sha(b: Buffer): string {
-  return crypto.createHash('sha256').update(b).digest('hex');
+  return digestOf('sha256', b);
 }
 
 // A short line diff: changed lines with `-`/`+`, a line of context either
@@ -381,10 +380,11 @@ export function lineDiff(a: string, b: string, max = MAX_DIFF_LINES): string | u
 // Why a waiting patch waits, in words for the thread's note: "package.json
 // changed since you trusted it (in commit 2952b9c)".
 export function waitingWhy(p: { untrusted?: 'new' | 'changed'; changes?: PatchChanges }): string {
-  if (p.untrusted !== 'changed') return 'nothing from its folder is trusted yet';
+  if (p.untrusted !== 'changed') return "its repo's patches aren't trusted yet";
   const c = p.changes;
   if (c?.recheck) return "its folder's trust is from before Threadbear changed how it checks patches on 6 Nov, so it can't say whether this patch was trusted before or what changed";
   const files = c?.files ?? [];
+  if (!files.length && c?.note) return `${plainLine(c.note, 200).replace(/^./, (x) => x.toLowerCase())}`;
   if (!files.length) return 'it changed since you trusted it';
   const names = (list: ChangedFile[]) => {
     const shown = list.slice(0, 3).map((f) => plainLine(f.path, 80));

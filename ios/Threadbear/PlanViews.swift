@@ -17,20 +17,27 @@ struct PlanCard: View {
     var body: some View {
         Button { openPlan(message) } label: {
             VStack(alignment: .leading, spacing: 8) {
-                Label("Plan", systemImage: "list.bullet.clipboard")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                HStack {
+                    Label("Plan", systemImage: "list.bullet.clipboard")
+                    Spacer()
+                    // What became of it, as the Mac marks it.
+                    if let decided = Plans.decisionLabel(message.planDecision) {
+                        Text(decided)
+                    }
+                }
+                .font(.footnote)
+                .foregroundStyle(.secondary)
                 Text(Plans.title(of: message.text))
                     .font(.headline)
                     .foregroundStyle(.primary)
                     .multilineTextAlignment(.leading)
-                let preview = Self.preview(Plans.body(of: message.text))
+                let preview = Plans.preview(of: Plans.body(of: message.text))
                 if !preview.isEmpty {
                     Text(MarkdownText.inline(preview))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.leading)
-                        .lineLimit(4)
+                        .lineLimit(6)
                 }
                 Label("Read the plan", systemImage: "chevron.right")
                     .labelStyle(TrailingIcon())
@@ -44,22 +51,6 @@ struct PlanCard: View {
         }
         .buttonStyle(.plain)
         .accessibilityHint("Opens the whole plan")
-    }
-
-    /// The first few lines as plain words: no heading or list marks, which
-    /// read as noise squeezed into four lines.
-    static func preview(_ body: String) -> String {
-        body.components(separatedBy: "\n")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty && !$0.hasPrefix("```") && !$0.hasPrefix("|") && $0 != "---" }
-            .prefix(6)
-            .map { line in
-                var l = Substring(line)
-                while l.first == "#" { l = l.dropFirst() }
-                if let marker = l.firstMatch(of: /^\s*([-*+]|\d+[.)])\s+/) { l = l[marker.range.upperBound...] }
-                return l.trimmingCharacters(in: .whitespaces)
-            }
-            .joined(separator: " ")
     }
 }
 

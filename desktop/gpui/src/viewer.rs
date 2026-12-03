@@ -48,6 +48,10 @@ pub(crate) struct ViewerState {
     runner: Option<String>,
     /// Holds the keys while it's up: Escape and the arrows.
     focus: FocusHandle,
+    /// What had the keys before it opened (the message box), given them
+    /// back when it closes: typing and Voice Type's ⌘V went nowhere after
+    /// Esc until the box was clicked.
+    before: Option<FocusHandle>,
 }
 
 impl ViewerState {
@@ -59,6 +63,7 @@ impl ViewerState {
             opening: 0,
             runner: None,
             focus: cx.focus_handle(),
+            before: None,
         }
     }
 }
@@ -274,6 +279,9 @@ fn open_on<T: HostsViewer>(
         return;
     };
     let viewer = host.viewer_state();
+    if !viewer.open {
+        viewer.before = window.focused(cx).filter(|f| *f != viewer.focus);
+    }
     viewer.pictures = paths
         .into_iter()
         .map(|path| Shown {
@@ -293,6 +301,15 @@ fn open_on<T: HostsViewer>(
     crate::web_panels::keyboard_to_app(window);
     read_picture(host, index, cx);
     cx.notify();
+}
+
+/// `close`, from a key or a click in the window: the keyboard goes back to
+/// what had it before the viewer opened.
+fn close_in<T: HostsViewer>(host: &mut T, window: &mut Window, cx: &mut Context<T>) {
+    let viewer = host.viewer_state();
+    let (focus, before) = (viewer.focus.clone(), viewer.before.take());
+    close(host, cx);
+    crate::sidebar::give_back_focus(&focus, before.as_ref(), window, cx);
 }
 
 pub(crate) fn close<T: HostsViewer>(host: &mut T, cx: &mut Context<T>) {
@@ -496,7 +513,7 @@ pub(crate) fn overlay<T: HostsViewer>(
             .child(icon("xmark", 14., fg)),
         "Close",
     )
-    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| close(this, cx)));
+    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| close_in(this, window, cx)));
     let caption = if total > 1 {
         format!("{name}  ·  {} of {total}", index + 1)
     } else {
@@ -513,9 +530,9 @@ pub(crate) fn overlay<T: HostsViewer>(
         .items_center()
         .justify_center()
         .occlude()
-        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
             match ev.keystroke.key.as_str() {
-                "escape" => close(this, cx),
+                "escape" => close_in(this, window, cx),
                 "left" => step(this, -1, cx),
                 "right" => step(this, 1, cx),
                 _ => return,
@@ -524,7 +541,7 @@ pub(crate) fn overlay<T: HostsViewer>(
             // its stage with the arrows).
             cx.stop_propagation();
         }))
-        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| close(this, cx)))
+        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| close_in(this, window, cx)))
         .child(
             h_flex()
                 .size_full()

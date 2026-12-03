@@ -588,6 +588,22 @@ test('a thread brought back to a slot it moved into, lent to another borrower si
   assert.equal(sh(other, 'git rev-parse --abbrev-ref HEAD'), theirs, "the borrower's branch untouched");
 });
 
+test('a thread in its own borrow stays there while the slot is detached (a rebase stopped on a conflict)', async () => {
+  const { root, main } = makeRepo(KEEP);
+  addBorrowScript(main);
+  const h = harness();
+  const t = await threadInItsBorrow(h, root, main);
+  // Mid-rebase, or its own tb land's group check: HEAD detached, the borrow
+  // record still there.
+  sh(t.wt, 'git checkout -q --detach');
+  await letGo(h, t.id);
+  const before = h.adapter.sessions.length;
+  h.runner.send(t.id, 'Carry on with the rebase');
+  await until(() => h.adapter.sessions.length === before + 1, 'its next CLI');
+  assert.equal(h.adapter.last.opts.cwd, t.wt, 'still in its own borrow');
+  assert.ok(!notes(h, t.id).some((n) => n.includes('went back to the spares')), notes(h, t.id).join('\n'));
+});
+
 test('a spare an open thread still works in is passed over for a new thread, and that thread takes it back as its own', async () => {
   const { root, main } = makeRepo(KEEP);
   addBorrowScript(main);

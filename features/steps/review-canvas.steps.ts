@@ -322,7 +322,7 @@ async function stillCamera(world: ThreadbearWorld): Promise<number[]> {
   return camera;
 }
 type WheelAt = 'middle' | 'beside';
-async function wheelOverBoard(world: ThreadbearWorld, withCommand: boolean, start: WheelAt = 'middle', carryOnBeside = false, besideNotches = 4): Promise<void> {
+async function wheelOverBoard(world: ThreadbearWorld, withCommand: boolean, start: WheelAt = 'middle', carryOn = false): Promise<void> {
   assert.equal(process.platform, 'darwin');
   assert.equal(process.env.TB_REAL_SCREEN, '1', 'Real wheel events run only on a check host desktop');
   const { guardInput, screenWindows, swiftTool } = await import('../tools/real-screen.ts');
@@ -339,7 +339,7 @@ async function wheelOverBoard(world: ThreadbearWorld, withCommand: boolean, star
   // the scenario checks, so a card there fails rather than passes).
   const point = (where: WheelAt): [number, number] => [Math.round(where === 'middle' ? x + w / 2 : x + 60), Math.round(y + h * 0.45)];
   const at = point(start);
-  const then = point('beside');
+  const then = point(start === 'middle' ? 'beside' : 'middle');
   // The pointer in place first, and only then where the board sits: the
   // pointer coming into the window can settle the board a little (16 points,
   // 1 Dec), which isn't the wheel's doing.
@@ -348,10 +348,13 @@ async function wheelOverBoard(world: ThreadbearWorld, withCommand: boolean, star
   await sleep(600);
   wheelFrom.set(world, await stillCamera(world));
   pageFrom.set(world, await cardScrolls(world).catch(() => []));
-  guardInput(pid, carryOnBeside ? [at, then] : [at]);
+  guardInput(pid, carryOn ? [at, then] : [at]);
   // Down, away from the top a page opens at: up there it has nowhere to go.
-  const args = [String(at[0]), String(at[1]), '-3', ...(withCommand ? ['cmd'] : [])];
-  if (carryOnBeside) args.push('then', String(then[0]), String(then[1]), String(-besideNotches));
+  // One notch on the board before carrying on over the card, so the zoom
+  // (anchored beside it) leaves the card under the middle.
+  const first = carryOn && start === 'beside' ? '-1' : '-3';
+  const args = [String(at[0]), String(at[1]), first, ...(withCommand ? ['cmd'] : [])];
+  if (carryOn) args.push('then', String(then[0]), String(then[1]), '-4');
   execFileSync(swiftTool('post-wheel'), args);
   await sleep(500);
 }
@@ -364,12 +367,59 @@ When('I turn the mouse wheel with Command over the middle of the board', async f
 When('I spin the mouse wheel over the middle of the board and carry on beside it', async function (this: ThreadbearWorld) {
   await wheelOverBoard(this, false, 'middle', true);
 });
-// 15 notches, 60 ms apart: well past the moment a spin carried off a page lets go.
-When('I spin the mouse wheel over the middle of the board and keep turning it beside it', async function (this: ThreadbearWorld) {
-  await wheelOverBoard(this, false, 'middle', true, 15);
+When('I spin the mouse wheel beside the middle of the board and carry on over it', async function (this: ThreadbearWorld) {
+  await wheelOverBoard(this, false, 'beside', true);
 });
 When('I turn the mouse wheel beside the middle of the board', async function (this: ThreadbearWorld) {
   await wheelOverBoard(this, false, 'beside');
+});
+
+// Mike's own flick, replayed (features/tools/wheel-flick.tsv): his wheel,
+// smoothed by his Mikey Mouse tool, sends a big first step, then a tail that
+// coasts down to nothing over 0.8 s, with no phase to tell them apart. Even
+// notches never showed what he hit on 2 Dec.
+// A real flick zooms the board a long way, which slides the card under the
+// window's middle, so this aims at the card's left edge: just outside it
+// (the board) and just inside it (the page), which stay either side of it
+// while the board zooms out round the outside point.
+type FlickAt = 'outside' | 'inside';
+async function flickBesideCard(world: ThreadbearWorld, start: FlickAt, moveAtMs?: number, againAtMs?: number): Promise<void> {
+  assert.equal(process.platform, 'darwin');
+  assert.equal(process.env.TB_REAL_SCREEN, '1', 'Real wheel events run only on a check host desktop');
+  const { guardInput, screenWindows, swiftTool } = await import('../tools/real-screen.ts');
+  await world.app.do({ cmd: 'front', review: reviewId(world) });
+  await sleep(400);
+  const pid = (world.app as unknown as { pid?: number }).pid;
+  assert.ok(pid, 'the app is running');
+  const win = screenWindows().find((w) => w.pid === pid && w.layer === 0 && w.alpha > 0 && w.frame[2]! >= 600 && w.frame[3]! >= 400);
+  assert.ok(win, 'the review window is on screen');
+  const card = ((await board(world)).canvas as { stopInWindow?: number[] } | undefined)?.stopInWindow;
+  assert.ok(card?.length === 4, 'the board says where its card sits');
+  const [cx, cy, , ch] = card as [number, number, number, number];
+  const rowY = Math.round(win.frame[1]! + cy + ch * 0.45);
+  const point = (at: FlickAt): [number, number] => [Math.round(win.frame[0]! + cx + (at === 'outside' ? -30 : 40)), rowY];
+  const from = point(start);
+  const to = point(start === 'outside' ? 'inside' : 'outside');
+  guardInput(pid, moveAtMs === undefined ? [from] : [from, to]);
+  execFileSync(swiftTool('post-wheel'), [String(from[0]), String(from[1]), '0']);
+  await sleep(600);
+  wheelFrom.set(world, await stillCamera(world));
+  pageFrom.set(world, await cardScrolls(world).catch(() => []));
+  const args = ['flick', path.join(import.meta.dirname, '../tools/wheel-flick.tsv'), String(from[0]), String(from[1])];
+  if (moveAtMs !== undefined) args.push('move', String(moveAtMs), String(to[0]), String(to[1]));
+  if (againAtMs !== undefined) args.push('again', String(againAtMs));
+  execFileSync(swiftTool('post-wheel'), args);
+  await sleep(800);
+}
+// 120 ms in: past the finger's steps, the tail still coasting.
+When('I flick the wheel on the board beside the card and move onto the card as it coasts', async function (this: ThreadbearWorld) {
+  await flickBesideCard(this, 'outside', 120);
+});
+When('I flick the wheel on the board beside the card, move onto the card and flick again', async function (this: ThreadbearWorld) {
+  await flickBesideCard(this, 'outside', 150, 300);
+});
+When('I flick the wheel on the card and move off it as it coasts', async function (this: ThreadbearWorld) {
+  await flickBesideCard(this, 'inside', 120);
 });
 // The wheel handed to the board window's own event dispatch (the automation
 // build's canvasWheel), the pointer left where it is, so no real screen is
@@ -400,6 +450,13 @@ Then('HTML option {string}, shot {int} scrolled its own page', async function (t
   const before = at(pageFrom.get(this) ?? []);
   assert.notEqual(before, undefined, `HTML ${id} shot ${shot} never said how far it had scrolled`);
   await untilBoard(this, `HTML ${id} shot ${shot}'s page scrolled from ${before}`, (s) => (at(s.canvas?.cardScrolls ?? []) ?? 0) > before!);
+});
+Then('HTML option {string}, shot {int} kept its own page where it was', async function (this: ThreadbearWorld, id: string, shot: number) {
+  const opt = id.charCodeAt(0) - 65;
+  const at = (list: [number, number, number][]) => list.find(([o, sh]) => o === opt && sh === shot - 1)?.[2];
+  const before = at(pageFrom.get(this) ?? []);
+  assert.notEqual(before, undefined, `HTML ${id} shot ${shot} never said how far it had scrolled`);
+  assert.equal(at(await cardScrolls(this)), before, `HTML ${id} shot ${shot}'s page scrolled under a flick that began on the board`);
 });
 Then('the board kept its zoom', async function (this: ThreadbearWorld) {
   const before = wheelFrom.get(this);

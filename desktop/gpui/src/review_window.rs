@@ -1757,7 +1757,14 @@ impl Render for ReviewWindow {
                 }
             }))
             // The app's own keys, which the main window handles for itself.
-            .on_action(|_: &crate::shell::QuitApp, _, cx| cx.quit())
+            // ⌘Q asks first, as it does from the main window: it quit at once.
+            .on_action(cx.listener(|this, _: &crate::shell::QuitApp, _, cx| {
+                let asks = this
+                    .app
+                    .upgrade()
+                    .is_none_or(|app| app.read(cx).settings.asks_before_quitting());
+                crate::quit_prompt::quit(asks, this.app.clone(), cx);
+            }))
             .on_action(|_: &crate::shell::HideApp, _, cx| cx.hide())
             .on_action(|_: &crate::shell::HideOtherApps, _, cx| cx.hide_other_apps())
             .on_action(|_: &crate::shell::MinimizeWindow, window, _| window.minimize_window())

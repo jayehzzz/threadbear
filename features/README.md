@@ -1,10 +1,9 @@
 # Behaviour specs
 
-Gherkin `.feature` files for what Threadbear's desktop apps do, run with
-[Cucumber.js](https://github.com/cucumber/cucumber-js) against both the Swift
-Mac app and the GPUI app (`desktop/`). The Swift app is the definition of right
-until it's retired: a scenario is written against it first, then the GPUI app
-has to pass the same file. See `docs/gpui-port.md`.
+Gherkin `.feature` files for what Threadbear's desktop app does, run with
+[Cucumber.js](https://github.com/cucumber/cucumber-js) against the GPUI app
+(`desktop/`) on the Mac, Windows and Linux. They were first written against
+the Swift Mac app, deleted on 2 Dec 2026 (`docs/gpui-port.md`).
 
 ## What a scenario is for
 
@@ -31,7 +30,7 @@ code, and make it fail first when you can.
   `docs/gpui-port/features.md`, such as `@sidebar.search`. `verify-pairing.mjs`
   checks both of these, and `parity.mjs` builds the table in
   `docs/gpui-port/PARITY.md` from them.
-- `@gpui-pending` or `@swift-pending` means that app doesn't pass it yet.
+- `@gpui-pending` means the GPUI app doesn't pass it anywhere yet.
   `@mac-pending`, `@windows-pending` and `@linux-pending` mean the GPUI app
   doesn't pass it on that system yet (HTML on Linux's clipboard, say): say why
   in a comment above it. `@manual` means nobody's found a way to automate it (a
@@ -46,9 +45,8 @@ code, and make it fail first when you can.
 - `@browserbear` gives the app a stand-in BrowserBear (`support/browserbear.ts`):
   its folder through `BROWSERBEAR_HOME`, with `agent/tabs.json` and its socket.
   Without it the GPUI app has none, so a run never reaches the real one.
-- `support/` holds the drivers. Both apps take the same JSON commands and give
-  the same `dump` (`app/README.md`, "Seeing and driving it from a script"), so
-  a step never asks which app it's driving.
+- `support/` holds the driver (`support/gpui.ts`): the app's scripted JSON
+  commands and its `dump`, from its `automation` feature (desktop/README.md).
 
 ## Running them
 
@@ -60,7 +58,7 @@ npm run check                           # steps line up, no apps needed
 npm run typecheck                       # the steps, support and tools (tsconfig.json)
 
 # Build the app first, then:
-TB_APP=gpui  node_modules/.bin/cucumber-js        # or swift
+node_modules/.bin/cucumber-js                     # TB_APP=gpui is the default and the only app
 TB_TAGS='@sidebar.search' ...                     # just these
 TB_INCLUDE_PENDING=1 ...                          # to see what's left
 TB_SHARD=2/2 ...                                  # half the files, as CI's second Linux job does
@@ -70,13 +68,11 @@ TB_REDUCE_MOTION=on ...                           # GPUI with Reduce Motion (off
 Never `npx cucumber-js`: if the package isn't installed it goes and fetches
 one with that name, and it isn't this one.
 
-The GPUI app needs `cargo build -p threadbear-gpui --features automation`, and
-the Swift app needs `swift build --product Threadbear` in `app/`. Whole runs
-go on another machine (AGENTS.md):
+The app needs `cargo build -p threadbear-gpui --features automation`. Whole
+runs go on another machine (AGENTS.md):
 
 ```bash
-desktop/scripts/remote.sh cloud -- bash -c 'cd features && TB_APP=gpui node_modules/.bin/cucumber-js'
-desktop/scripts/remote.sh tinker-desk --desk -- bash -c 'cd features && TB_APP=swift node_modules/.bin/cucumber-js'
+desktop/scripts/remote.sh cloud -- bash -c 'cd features && node_modules/.bin/cucumber-js'
 ```
 
 A failed scenario leaves a screenshot in `reports/failures/`.
@@ -104,7 +100,7 @@ Anything needing the real pointer, keys or a window in front (AGENTS.md,
 "Tests that need the real screen") runs on Tinker Desk's desktop from a
 throwaway copy, through `ssh tinker-desk '~/.local/bin/desk "<cmd>"'`, and the
 copy is removed after. Debug apps on Mike's Mac are kept behind everything, so
-there stick to `dev-app.sh`'s automation commands.
+there stick to `desktop/scripts/dev-app.sh`'s automation commands.
 
 - Trackpad gestures: made-up events handed to a handler never meet a scroll
   view, and a scroll view that gets any of a gesture takes the rest itself, so
@@ -122,6 +118,24 @@ there stick to `dev-app.sh`'s automation commands.
   temp folder is on Tinker Desk's external SSD, and Chromium's helpers run from
   there asked macOS for that disk on every new build, with nobody at the screen
   to answer (19 Nov).
+- **Locked screen:** before trusting a `@real-screen` failure on Tinker Desk,
+  check `ioreg -n Root -d1 | grep CGSSessionScreenIsLocked`. If it says `Yes`,
+  real-screen specs can't run and only Mike can unlock the session.
+- **Stuck Command key:** Tinker Desk's session can be left with Command held
+  (`CGEventSource.flagsState(.combinedSessionState)` includes `0x100000`).
+  CGEvents built with a `nil` source inherit it, turning plain wheel notches
+  into zooms. Clear it with a Command `keyUp` (virtual key `0x37`/`0x36`)
+  posted via `desk`; `tools/post-wheel.swift` and `tb_canvas_debug_wheel` set
+  flags explicitly, though other tools (`realdrag`, typing) may not.
+- **Stale BetterDisplay overlays:** after a display mode change, BetterDisplay
+  can leave overlays sized for the old display (e.g. 1600x1000 on a 1920x1080
+  screen). `tools/window-at.swift` lets a BetterDisplay overlay inside a
+  display through only with AX proof that input reaches the window beneath it.
+- **Synthetic NSEvents vs real HID wheel events:** synthetic `NSEvent`s handed
+  straight to a `WKWebView` can scroll fine in a harness even when the real bug
+  exists. Exercise the real path with `tools/post-wheel.swift` (HID events) or
+  the real app's `canvasWheel`, and spin the wheel *down* (negative notches)
+  since pages open at the top.
 
 `tools/idle-perf.ts` measures the app process's CPU time and wakeups on Tinker
 Desk, without polling the app during the interval. GPUI builds with the thread
@@ -170,20 +184,12 @@ is visible alongside CPU savings. Compare CPU within each load condition:
 different CPU cores can take different amounts of CPU time for the same work.
 Release builds use the same locks and run at
 background priority.
-`TB_APP=swift TB_IDLE_ONLY=background` runs the same quiet working fixture with
-the already-built Swift debug app. Before measuring, it activates only the
-existing private PID and verifies its canonical executable path; the external
-watcher still requires foreground activation throughout the interval.
-`TB_IDLE_SWIFT_UUIDS` can pin the comma-separated, lowercase Mach-O build UUIDs
-from the cached source. The frozen launcher re-signs each private bundle, so
-source and private SHA-256 values are recorded separately rather than required
-to match. Supplying a source hash also requires the build UUIDs; a hash alone
-does not pin the private copy. Key-window state and installed/LaunchServices
-equivalence are not established. Swift's dump has no loading-spinner field,
-so it cannot run the loading phase. Its command transport differs, so it omits
-command times. These counters cover each app process, excluding Chromium's
-helpers and Swift's render-server animation work. Swift's debug build and the
-different animation paths limit this comparison to app-process work.
+
+`tools/memory-perf.ts` is ADEMark's weight tests (A7, A10) on a dev build:
+five threads streaming long replies with TypeScript and diff fences at once,
+then twenty such threads opened, printing the app's phys footprint and
+Malloc Small as it goes. `MEMORY_PERF_FENCES=plain` streams the same replies
+with fences that have no language, to see what colouring code costs.
 
 The screen guard also checks Accessibility when the Dock's full-screen,
 layer-20 window covers a point. It accepts the ordinary window directly
@@ -213,7 +219,7 @@ checkouts and landing checks cannot build over a measurement. Plain builds
 (`~/.cache/threadbear-check/builds-at-once` there; `scripts/perf-lock.pl`
 says how), never with a measurement: a measurement started inside one
 refuses, so measure through `remote.sh` without `--build`. Cargo and Swift
-build executables run at background priority; the benchmark keeps normal
+helper builds run at background priority; the benchmark keeps normal
 priority. Cancellation keeps the locks until the remote command has stopped.
 
 A measurement tool that can run directly starts with:
@@ -241,22 +247,9 @@ Queued runs mark their source and target in use before waiting for the host
 locks and renew those markers until they finish.
 
 The performance wrapper registers the workload's process group and the GPUI
-driver's detached app and mock groups before starting them. SwiftDriver uses
-`open` and Node adapters under that lease to register its private app and mock
-before exec too, including a start or rebuild killed before PID recording.
-The adapters stay in the checkout when the registry is retired. Only launch
+driver's detached app and mock groups before starting them. Only launch
 commands get a separate group; dumps and other commands stay in the worker's
-group. The instance path is recorded with the lease for cleanup diagnostics.
-
-The Swift app runs directly from its registered private bundle, preserving
-arguments, requested `--env` values and output files. It inherits the worker's
-environment; LaunchServices normally supplies launchd's environment. The mock
-uses `THREADBEAR_NODE` (or its old alias), else the worker's Node binary.
-Every Swift run under a lease uses this path, local or remote, including specs
-and screenshots;
-ordinary debug launches outside a lease still use LaunchServices. The driver
-prints the direct-launch mode. Settle the app before sampling counters, and
-check LaunchServices/direct QoS and App Nap before treating timings as equivalent.
+group.
 
 After the worker ends, including a crash or KILL, it stops registered groups before
 unlocking. The registry is temporary, under

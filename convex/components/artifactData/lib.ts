@@ -84,7 +84,10 @@ export const syncTables = mutation({
       keep.add(spec.name);
       const prev = byName.get(spec.name);
       if (prev) {
-        await ctx.db.patch('tables', prev._id, { access: spec.access, maxRows: spec.maxRows, fields: spec.fields, updatedAt: now });
+        // Always later than before, so the owner's watch (watchTables'
+        // specAt) changes even when it's redeclared in the same millisecond
+        // (Windows' clock moves in steps of up to 16 ms).
+        await ctx.db.patch('tables', prev._id, { access: spec.access, maxRows: spec.maxRows, fields: spec.fields, updatedAt: Math.max(now, prev.updatedAt + 1) });
       } else {
         await ctx.db.insert('tables', {
           slug,
@@ -163,6 +166,18 @@ export const tableCounts = query({
   },
 });
 
+// What the owner's open Data view watches: it changes whenever a table is
+// added, taken out, put back or redeclared, or any of its rows is added, changed or
+// removed. Only the table documents are read, so it stays cheap to follow.
+export const watchTables = query({
+  args: { slug: v.string() },
+  returns: v.array(v.object({ id: v.string(), rows: v.number(), version: v.number(), specAt: v.number() })),
+  handler: async (ctx, { slug }) => {
+    const tables = await ctx.db.query('tables').withIndex('by_slug_name', (q) => q.eq('slug', slug)).take(TABLE_SCAN_LIMIT);
+    return tables.map((t) => ({ id: t._id, rows: t.rowCount, version: t.rowsVersion ?? 0, specAt: t.updatedAt }));
+  },
+});
+
 export const addRow = mutation({
   args: {
     slug: v.string(),
@@ -202,7 +217,7 @@ export const addRow = mutation({
 
     const rowId = id ?? randomRowId();
     await ctx.db.insert('rows', { tableId: spec._id, rowId, data: validated.data, createdAt: now, updatedAt: now });
-    await ctx.db.patch('tables', spec._id, { rowCount: spec.rowCount + 1 });
+    await ctx.db.patch('tables', spec._id, { rowCount: spec.rowCount + 1, rowsVersion: (spec.rowsVersion ?? 0) + 1 });
     return { ok: true as const, deduplicated: false, row: { id: rowId, data: validated.data, createdAt: now, updatedAt: now } };
   },
 });
@@ -236,6 +251,9 @@ export const updateRow = mutation({
     if (!validated.ok) return { ok: false as const, code: 'invalid' as const, error: validated.error };
     const now = Date.now();
     await ctx.db.patch('rows', existing._id, { data: validated.data, updatedAt: now });
+    // A counter, not the newest timestamp: two edits in one millisecond, or
+    // saved out of order, still each change what the Data view watches.
+    await ctx.db.patch('tables', spec._id, { rowsVersion: (spec.rowsVersion ?? 0) + 1 });
     return { ok: true as const, row: { id: existing.rowId, data: validated.data, createdAt: existing.createdAt, updatedAt: now } };
   },
 });
@@ -266,7 +284,7 @@ export const removeRow = mutation({
     const existing = await rowById(ctx, spec._id, id);
     if (!existing || (createdAt !== undefined && existing.createdAt !== createdAt)) return { ok: true as const, removed: false };
     await ctx.db.delete('rows', existing._id);
-    await ctx.db.patch('tables', spec._id, { rowCount: Math.max(0, spec.rowCount - 1) });
+    await ctx.db.patch('tables', spec._id, { rowCount: Math.max(0, spec.rowCount - 1), rowsVersion: (spec.rowsVersion ?? 0) + 1 });
     return { ok: true as const, removed: true };
   },
 });

@@ -16,6 +16,22 @@ import Testing
         #expect(Plans.body(of: "No heading\nmore") == "No heading\nmore")
     }
 
+    // The card's few lines keep the plan's steps as a numbered list, one a
+    // line, as the Mac and the website draw them (parity run, 3 Dec).
+    @Test func previewKeepsStepsAsAList() {
+        #expect(Plans.preview(of: "1. Add a bots table\n2. Call the webhook on each new message") == "1. Add a bots table\n2. Call the webhook on each new message")
+        #expect(Plans.preview(of: "## Context\nWhy\n\n- one\n* two\n```\ncode") == "Context\nWhy\n• one\n• two")
+    }
+
+    // What became of a plan (planDecision, backend API 76), as the Mac marks it.
+    @Test func decisionIsApprovedOrSentBack() throws {
+        #expect(Plans.decisionLabel("go") == "Approved")
+        #expect(Plans.decisionLabel("revise") == "Sent back")
+        #expect(Plans.decisionLabel(nil) == nil)
+        let row = try JSONDecoder().decode(PhoneMessage.self, from: Data(##"{"seq":3.0,"role":"assistant","text":"# P","plan":true,"planDecision":"go","at":"2026-10-26T12:00:00.000Z"}"##.utf8))
+        #expect(row.planDecision == "go")
+    }
+
     @Test func fileNameIsTheTitleInWords() {
         #expect(Plans.fileName(for: "# Bots & webhook triggers for Threadbear") == "bots-webhook-triggers-for-threadbear.md")
         #expect(Plans.fileName(for: "# !!!") == "plan.md")

@@ -109,4 +109,59 @@ class ReplyButtonsTest {
             }
         }
     }
+
+    private fun cpuSeconds(run: () -> Unit): Double {
+        val bean = java.lang.management.ManagementFactory.getThreadMXBean()
+        val start = bean.currentThreadCpuTime
+        run()
+        return (bean.currentThreadCpuTime - start) / 1e9
+    }
+
+    @Test fun aParagraphWithNoButtonIsQuick() {
+        // R19 (2 Dec), as the iPhone's R10 fix: the button match tried every
+        // start of a paragraph with none in it, seconds for 20 KB of `[` or
+        // `|`, on the main thread for every paragraph drawn; and text made to
+        // end like a button got past a check of its end (cross-lab review).
+        val go = listOf(ReplyButtons.Link("abcd1234", "Go"))
+        val runs = listOf(
+            "[".repeat(20_000) to ReplyButtons.Trailing("[".repeat(20_000), emptyList()),
+            "| ".repeat(10_000) to ReplyButtons.Trailing("| ".repeat(10_000).trim(), emptyList()),
+            "|".repeat(20_000) + "](button:abcdefgh)" to ReplyButtons.Trailing("|".repeat(20_000) + "](button:abcdefgh)", emptyList()),
+            "[".repeat(20_000) + "\n[Go](button:abcd1234)" to ReplyButtons.Trailing("[".repeat(20_000), go),
+        )
+        for ((text, want) in runs) {
+            var split = ReplyButtons.Trailing("", emptyList())
+            val seconds = cpuSeconds { split = ReplyButtons.trailing(text) }
+            assertTrue(seconds < 0.2, "${text.take(4)}…: $seconds s")
+            assertEquals(want, split, text.take(8))
+        }
+        // A button at the end, after the same run, is still found.
+        val ending = "| ".repeat(50) + "Ship it [Go](button:abcd1234). "
+        assertEquals(listOf(ReplyButtons.Link("abcd1234", "Go")), ReplyButtons.trailing(ending).links)
+        // Android's regexes took a no-break space as `\s`, as the iPhone does.
+        assertEquals(ReplyButtons.Trailing("Ship it", go), ReplyButtons.trailing("Ship it\u00A0[Go](button:abcd1234)\u00A0."))
+    }
+
+    /** The regex the scan replaced, as the reference for what it should find. */
+    private val oldLink = Regex("""(?s)(.*?)[\s,;·|]*\[([^\]\n]+)\]\(button:([a-z0-9]{8})\)[\s.,;·|]*""")
+
+    private fun oldTrailing(text: String): ReplyButtons.Trailing {
+        var rest = text
+        val links = mutableListOf<ReplyButtons.Link>()
+        while (true) {
+            val match = oldLink.matchEntire(rest) ?: break
+            links.add(0, ReplyButtons.Link(match.groupValues[3], match.groupValues[2]))
+            rest = match.groupValues[1]
+        }
+        return ReplyButtons.Trailing(rest.trim { it == ' ' || it == '\t' }, links)
+    }
+
+    @Test fun theScanFindsWhatTheRegexDid() {
+        val pieces = listOf("[", "]", "(", ")", "|", ",", ".", ";", "·", " ", "\t", "\n", "a", "Go", "](button:", "abcd1234", "ABCD1234", "[Go](button:abcd1234)", "[x](button:efgh5678)")
+        val random = java.util.Random(19)
+        repeat(20_000) {
+            val text = buildString { repeat(random.nextInt(9)) { append(pieces[random.nextInt(pieces.size)]) } }
+            assertEquals(oldTrailing(text), ReplyButtons.trailing(text), text)
+        }
+    }
 }

@@ -12,10 +12,10 @@
 # The lock is one file per user (~/Library/Caches/Threadbear/build.lock, or
 # ~/.cache/threadbear on Linux), whatever the worktree, held for the command
 # only and let go when it ends, however it ends. The build scripts take it
-# themselves (build-app.sh, dev-app.sh, ios/scripts/sim-shots.sh and
-# install-phone.sh, dock/run.sh), and on Mike's M5 the heavy-compute hook
+# themselves (desktop builds, ios/scripts/sim-shots.sh and
+# install-phone.sh), and on Mike's M5 the heavy-compute hook
 # puts a thread's own `swift build`/`swift test`/`xcodebuild` through it.
-# Inside a command that already holds it (screenshots.sh's build-app.sh, say)
+# Inside a command that already holds it (a build script calling another)
 # it just runs the command, as waiting on itself would never end.
 set -u
 

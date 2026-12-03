@@ -107,7 +107,8 @@ account-picker feature.
 Before code, write meaningful runner and core regression tests for persistence,
 imported assets, review responses, duplicate submission and card reduction.
 Verify the approved UI against the four real account-picker images in a debug
-app behind Mike's window; use `app/Tools/screenshots.sh` for app screenshots.
+app behind Mike's window; use `app/Tools/screenshots.sh` for app screenshots (the Swift app's, deleted
+on 2 Dec 2026; the GPUI app's are `desktop/scripts/dev-app.sh shot`).
 No app code changes are part of this design pass, so these HTML renders use
 Chromium directly.
 
@@ -152,5 +153,5 @@ and the shared MCP tool in `threadbear-mcp.ts`. App files: core review models
 and reduction, `ReviewSession.swift`, `ReviewRowCell.swift` and
 `Views/ReviewWindow.swift`. `app/Tools/screenshots.sh /tmp/review-shots --only 16`
 captures the card, all of them, a pick with a note, enlarged and 100% using the
-four original images. The mock fixture is `demo_design_review`. See the app README for the
+four original images (Swift app files, deleted on 2 Dec 2026). The mock fixture is `demo_design_review`. See the app README for the
 `review` automation command. HTML previews and overlays remain deferred.

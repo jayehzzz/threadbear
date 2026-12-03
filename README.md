@@ -46,7 +46,7 @@ When a thread needs you, it says exactly what, with the choices as buttons.
 
 When the agent isn't sure how something should look, it shows you a few side by side.
 
-<p align="center"><img src="docs/readme/options.gif" width="880" alt="The options window stepping through three designs, then showing them side by side with one picked and a note added"></p>
+<p align="center"><img src="docs/readme/options.gif" width="880" alt="The options window stepping through three designs, then showing them side by side with one picked and a reply typed"></p>
 
 ### Inbox zero
 
@@ -204,7 +204,6 @@ Where things are:
   `claude` and `codex` CLIs, and Grok, Cursor, OpenCode and Gemini
   (Antigravity) over the Agent Client Protocol
 - `desktop/`: the desktop app (Rust and GPUI), for Mac, Windows and Linux
-- `app/`: the old Mac app (SwiftUI and AppKit), frozen now
 - `ios/`: the iPhone app, `android-native/`: the Android app
 - `convex/`: the backend, `web/`: the website
 - `relay/`: the push relay (Mike's, shared by everyone)

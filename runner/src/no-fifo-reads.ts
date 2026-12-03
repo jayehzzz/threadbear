@@ -15,62 +15,34 @@
 // itself, and a FIFO there holds it until its time limit (safe-git.ts, 10 s).
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
+import { guardedOpenSync, guardedReadFileSync, watchFifos, type FifoWatch } from './trusted-fs.ts';
 
-const NONBLOCK = fs.constants.O_NONBLOCK ?? 0;
-
-class SpecialFile extends Error {}
-
-function readOnly(flags: unknown): boolean {
-  return flags === undefined || flags === 'r' || flags === fs.constants.O_RDONLY;
-}
-
+// The trust code reads through trusted-fs.ts's copy of node:fs (Daybreak
+// 220), which watches while this runs; node:fs itself is guarded too, for
+// what reads through it (unhashed-scan.ts).
 export function noFifoReads<T>(fn: () => T): T {
   const readFileSync = fs.readFileSync;
   const openSync = fs.openSync;
-  let special: string | undefined;
-  // Opens `p` to read without waiting, refusing a FIFO or socket.
-  const open = (p: fs.PathLike, mode?: fs.Mode): number => {
-    const fd = openSync(p, fs.constants.O_RDONLY | NONBLOCK, mode);
-    let st: fs.Stats;
-    try {
-      st = fs.fstatSync(fd);
-    } catch (e) {
-      fs.closeSync(fd);
-      throw e;
-    }
-    if (st.isFIFO() || st.isSocket()) {
-      fs.closeSync(fd);
-      special ??= String(p);
-      throw new SpecialFile(`${String(p)} is a FIFO or socket`);
-    }
-    return fd;
-  };
+  const w: FifoWatch = {};
+  const was = watchFifos(w);
   fs.openSync = function guarded(this: unknown, p: fs.PathLike, flags?: fs.OpenMode, mode?: fs.Mode) {
-    if (!readOnly(flags)) return openSync.call(fs, p, flags!, mode);
-    return open(p, mode);
+    return guardedOpenSync(w, p, flags, mode);
   } as typeof fs.openSync;
   fs.readFileSync = function guarded(this: unknown, ...args: Parameters<typeof readFileSync>) {
-    const [p, options] = args;
-    const flag = typeof options === 'object' && options !== null ? options.flag : undefined;
-    if (typeof p === 'number' || !readOnly(flag)) return readFileSync.apply(fs, args);
-    const fd = open(p);
-    try {
-      return readFileSync.call(fs, fd, options as never);
-    } finally {
-      fs.closeSync(fd);
-    }
+    return guardedReadFileSync(w, args);
   } as typeof fs.readFileSync;
   syncBuiltinESMExports();
   try {
     const value = fn();
-    if (special !== undefined) throw new Error(`${special} is a FIFO or socket, not a file, so Threadbear can't tell what it holds.`);
+    if (w.special !== undefined) throw new Error(`${w.special} is a FIFO or socket, not a file, so Threadbear can't tell what it holds.`);
     return value;
   } catch (e) {
-    if (special !== undefined) throw new Error(`${special} is a FIFO or socket, not a file, so Threadbear can't tell what it holds.`);
+    if (w.special !== undefined) throw new Error(`${w.special} is a FIFO or socket, not a file, so Threadbear can't tell what it holds.`);
     throw e;
   } finally {
     fs.readFileSync = readFileSync;
     fs.openSync = openSync;
     syncBuiltinESMExports();
+    watchFifos(was);
   }
 }

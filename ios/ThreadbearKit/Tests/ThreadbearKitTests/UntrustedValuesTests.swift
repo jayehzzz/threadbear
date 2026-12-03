@@ -152,6 +152,29 @@ import Testing
         }
     }
 
+    @Test func aParagraphWithNoButtonIsQuick() {
+        // R10 (2 Dec): the button match tried every start of a paragraph with
+        // none in it, seconds for 10 KB of `[` or `|`, on every render.
+        for text in [String(repeating: "[", count: 10_000), String(repeating: "| ", count: 5_000)] {
+            var split: (text: String, links: [ReplyButtons.Link]) = ("", [])
+            let seconds = cpuSeconds { split = ReplyButtons.trailing(in: text) }
+            #expect(seconds < 0.1, "\(seconds) s")
+            #expect(split.links.isEmpty)
+            #expect(split.text == text.trimmingCharacters(in: .whitespaces))
+        }
+        // A button at the end, after the same run, is still found.
+        let ending = String(repeating: "| ", count: 50) + "Ship it [Go](button:abcd1234). "
+        #expect(ReplyButtons.trailing(in: ending).links == [ReplyButtons.Link(id: "abcd1234", title: "Go")])
+    }
+
+    @Test func aYamlLineOfMarkersIsShallow() {
+        // An anchor, alias or tag each went a call deeper.
+        let code = "a: " + String(repeating: "& ", count: 7_000)
+        let runs = CodeHighlighter.runs(code, language: "yaml") ?? []
+        #expect(runs.map(\.text).joined() == code)
+        #expect(runs.filter { $0.token == .keyword }.count == 7_000)
+    }
+
     // MARK: Card mentions
 
     @Test func cardMentionsAreLinearOnBracketsWithNoLink() {

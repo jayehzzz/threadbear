@@ -96,15 +96,12 @@ field-leak threadbear_core::projects::Project::goals
 field-leak threadbear_core::projects::Project::icon
 field-leak threadbear_core::projects::Project::last_activity_ms
 field-leak threadbear_core::projects::Project::notes
-field-leak threadbear_core::projects::Project::notion
 field-leak threadbear_core::projects::Project::state
 field-leak threadbear_core::projects::Project::state_updated_ms
-field-leak threadbear_core::projects::Project::tasks
 field-leak threadbear_core::projects::Project::thread_count
 field-leak threadbear_core::projects::Project::title
 field-leak threadbear_core::projects::Sections::sections
 field-leak threadbear_core::projects::Sections::unfiled
-field-leak threadbear_core::projects::Tasks::columns
 field-leak threadbear_core::pull_requests::PrView::activity
 field-leak threadbear_core::pull_requests::PrView::body
 field-leak threadbear_core::pull_requests::PrView::checks

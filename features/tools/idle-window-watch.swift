@@ -52,6 +52,13 @@ func problem() -> String? {
     let notificationPIDs = Set(NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.notificationcenterui")
         .filter { $0.bundleURL?.path == "/System/Library/CoreServices/NotificationCenter.app" }
         .map { $0.processIdentifier })
+    // BetterDisplay keeps click-through overlays above the screen saver's
+    // level, for its dimming and colour controls, and leaves old ones behind
+    // at the sizes of displays since removed: on 1 Dec 2026 Tinker Desk had
+    // five, and a shot of its screen showed nothing of them over the desktop.
+    let betterDisplay = Set(NSRunningApplication.runningApplications(withBundleIdentifier: "pro.betterdisplay.BetterDisplay")
+        .filter { $0.bundleURL?.path == "/Applications/BetterDisplay.app" }
+        .map { $0.processIdentifier })
     // macOS can keep an invisible screen-sized Dock sentinel above all apps.
     // It doesn't occlude rendering. Ordinary Dock windows still fail below.
     for row in rows.prefix(index) {
@@ -60,6 +67,8 @@ func problem() -> String? {
         if let dock, row[kCGWindowOwnerPID as String] as? pid_t == dock,
            row[kCGWindowName as String] as? String == "Dock",
            row[kCGWindowLayer as String] as? Int == 20, activeFrames.contains(cover) { continue }
+        if let owner = row[kCGWindowOwnerPID as String] as? pid_t, betterDisplay.contains(owner),
+           (row[kCGWindowLayer as String] as? Int ?? 0) > Int(CGWindowLevelForKey(.screenSaverWindow)) { continue }
         if let owner = row[kCGWindowOwnerPID as String] as? pid_t, notificationPIDs.contains(owner),
            row[kCGWindowName as String] as? String == "Notification Center", activeFrames.contains(cover) { continue }
         return "App window covered by \(row[kCGWindowOwnerName as String] as? String ?? "another window") (pid \(row[kCGWindowOwnerPID as String] as? pid_t ?? 0), window \(row[kCGWindowNumber as String] as? CGWindowID ?? 0), layer \(row[kCGWindowLayer as String] as? Int ?? 0), bounds \(cover), app bounds \(frame))"

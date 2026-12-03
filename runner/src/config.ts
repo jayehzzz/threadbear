@@ -11,7 +11,6 @@ import type { MailWatchSettings } from './mail-watch.ts';
 import type { ArchiveSettings } from './agent-archive.ts';
 import { credentialUrlProblem, websiteUrl } from './secure-url.ts';
 import { reviewerLists, type LabReviewer } from './lab-reviewers.ts';
-import { findGatewayClient } from './notion-tasks.ts';
 import { dataDirFor, exeName, logFileFor, onPath } from './platform.ts';
 import { PROVIDER_INFO } from './providers.ts';
 import { CLI_POLICIES, isEffortLevel, isProvider, type CliPolicy, type EffortLevel, type PermissionMode, type Provider } from './protocol.ts';
@@ -188,10 +187,6 @@ export type Config = {
   // Mike's Connectors gateway's base URL (connectors.ts), for the app's
   // Connectors panel. Unset means there's none to watch.
   connectorsUrl?: string;
-  // The same gateway's MCP endpoint and the command that prints its
-  // Authorization header, for reading projects' Notion boards
-  // (notion-tasks.ts). Only with connectorsUrl.
-  connectorsClient?: { mcpUrl: string; headersHelper: string };
   // Why a configured gateway URL isn't used (plain http off this Mac,
   // secure-url.ts): the Connectors panel's off state and the log say it.
   connectorsRefused?: string;
@@ -290,10 +285,10 @@ export type RunnerJson = {
   experiments?: Record<string, boolean>;
   // The gateway, when it isn't the `connectors` MCP server in
   // ~/.claude.json; url "" or enabled: false turns the panel's polling off.
-  connectors?: { url?: string; enabled?: boolean; headersHelper?: string };
-  // The email watcher (experiment mailWatch, mail-watch.ts): the command
-  // that prints new emails, how often, when the pile comes, and the
-  // decisions it may act on.
+  connectors?: { url?: string; enabled?: boolean };
+  // The email watcher (mail-watch.ts): the command that prints new emails,
+  // whether it's enabled, how often, when the pile comes, and the decisions
+  // it may act on.
   mailWatch?: MailWatchSettings;
   // Agent Archive through Threadbear (agent-archive.ts): its repo and the machines its sync is pushed to.
   archive?: ArchiveSettings;
@@ -558,7 +553,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, opts: { readOnl
 // then runner.json, then the main login's `connectors` MCP server. The
 // gateway's calls carry its token, so a URL that isn't https (or plain
 // http to this Mac) leaves it off rather than falling back on the next.
-function connectorsConfig(raw: RunnerJson['connectors'], env: NodeJS.ProcessEnv, claudeJson: string): Pick<Config, 'connectorsUrl' | 'connectorsClient' | 'connectorsRefused'> {
+function connectorsConfig(raw: RunnerJson['connectors'], env: NodeJS.ProcessEnv, claudeJson: string): Pick<Config, 'connectorsUrl' | 'connectorsRefused'> {
   const fromEnv = env.THREADBEAR_CONNECTORS_URL;
   const found = fromEnv !== undefined ? (fromEnv.trim() && fromEnv.trim() !== 'off' ? { url: fromEnv.trim(), from: 'THREADBEAR_CONNECTORS_URL' } : undefined) : gatewayUrlFrom(raw, claudeJson);
   if (!found) return {};
@@ -566,8 +561,7 @@ function connectorsConfig(raw: RunnerJson['connectors'], env: NodeJS.ProcessEnv,
   if (problem) return { connectorsRefused: `${found.from} ${problem}` };
   const url = gatewayBase(found.url);
   if (!url) return {};
-  const client = fromEnv !== undefined ? undefined : findGatewayClient(raw, claudeJson);
-  return { connectorsUrl: url, ...(client ? { connectorsClient: client } : {}) };
+  return { connectorsUrl: url };
 }
 
 // THREADBEAR_SYNC=off wins over runner.json; THREADBEAR_SYNC_URL points a

@@ -233,6 +233,12 @@ const locked = session.CGSSessionScreenIsLocked === true;
 all.filter((w) => (${IS_DIALOG})(w, locked)).length;
 `;
 
+// The desktop app setup installs (Threadbear GPUI.app), or the old Swift one,
+// in any of these folders. install-runner.sh asks the same of the same two.
+export function hasAppIn(dirs: string[]): boolean {
+  return dirs.some((dir) => ['Threadbear GPUI.app', 'Threadbear.app'].some((app) => fs.existsSync(path.join(dir, app))));
+}
+
 export function realProbe(home: string = os.homedir()): ScreenProbe {
   return {
     dialogs() {
@@ -250,7 +256,7 @@ export function realProbe(home: string = os.homedir()): ScreenProbe {
       return canOpen(path.join(home, 'Library', 'Application Support', 'com.apple.TCC', 'TCC.db'));
     },
     hasApp() {
-      return ['/Applications', path.join(home, 'Applications')].some((dir) => fs.existsSync(path.join(dir, 'Threadbear.app')));
+      return hasAppIn(['/Applications', path.join(home, 'Applications')]);
     },
   };
 }

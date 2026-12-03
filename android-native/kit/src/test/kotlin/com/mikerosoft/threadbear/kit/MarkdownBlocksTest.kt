@@ -371,4 +371,30 @@ class MarkdownBlocksTest {
         assertEquals(MarkdownBlock.Quote(listOf(img("q1", "/q1.png"), img("q2", "/q2.png"), p("[q3]"))), blocks[8])
         assertEquals(p("[picture]"), blocks[9])
     }
+
+    @Test fun aLongListItemGrowsWithItsText() {
+        // One list item of many lines, as a long ask's why or a plan step
+        // could be: grows with the text, not its square (it copied the item
+        // for every wrapped line; the iPhone's fix of 7 Nov, ported in R19).
+        fun item(lines: Int): Double {
+            val bean = java.lang.management.ManagementFactory.getThreadMXBean()
+            val line = "x".repeat(100)
+            val text = "- x\n" + "$line\n".repeat(lines)
+            val start = bean.currentThreadCpuTime
+            val blocks = parse(text)
+            val seconds = (bean.currentThreadCpuTime - start) / 1e9
+            assertEquals(listOf(li("x" + " $line".repeat(lines))), blocks)
+            return seconds
+        }
+        item(5_000) // warm up
+        val small = item(5_000)
+        val big = item(20_000)
+        assertTrue(big < small * 8 + 0.05, "$small s, then $big s")
+        // Wrapped lines, a picture, then a new item: each keeps its own words.
+        val mixed = parse("- a\n  b ![p](/p.png)\n- c\n  d")
+        assertEquals(3, mixed.size, "$mixed")
+        assertEquals("a b", (mixed[0] as MarkdownBlock.ListItem).text.trim())
+        assertEquals(img("p", "/p.png"), mixed[1])
+        assertEquals(li("c d"), mixed[2])
+    }
 }

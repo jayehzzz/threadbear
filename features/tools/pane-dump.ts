@@ -1,15 +1,14 @@
 // Prints what the pane beside the thread draws, for working on panes:
-//   TB_APP=swift node features/tools/pane-dump.ts <thread title> ['<json command>' ...]
+//   node features/tools/pane-dump.ts <thread title> ['<json command>' ...]
 // Commands run in order first, as in shot.ts ({"sleep":500} waits).
 import { GpuiDriver } from '../support/gpui.ts';
-import { SwiftDriver } from '../support/swift.ts';
 import { sleep, type Driver } from '../support/driver.ts';
 import { ensurePerfLock } from './perf-lock.ts';
 
 await ensurePerfLock();
 
 const [title, ...rest] = process.argv.slice(2);
-const app: Driver = (process.env.TB_APP ?? 'gpui') === 'swift' ? new SwiftDriver() : new GpuiDriver();
+const app: Driver = new GpuiDriver();
 await app.start();
 try {
   let id = '';

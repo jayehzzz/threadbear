@@ -107,8 +107,9 @@ type UsageWindow = {
 type AccountUsage = {
   windows: UsageWindow[]
   readAt: string        // when the newest reading in it was taken
-  source: "tokenStats" | "live" // where the newest reading came from: Token
-                        // Stats' limits.json, or the account's own turns
+  source: "tokenStats" | "live" | "shared" // where the newest reading came from: Token
+                        // Stats' limits.json, the account's own turns, or
+                        // another runner's reading of the same login
   stale?: boolean       // Token Stats hasn't written for 15 minutes and
                         // there's no live reading since
   blocked?: boolean     // the provider says this login is at its limit
@@ -160,6 +161,8 @@ type Pool = {
   folders?: string[]    // ~ allowed; a new thread under one starts on this pool
   icon?: string         // an SF Symbol name Mike picked ("leaf"); absent, the app picks one
   builtIn?: boolean     // from the code default, not runner.json
+  backup?: Record<string, boolean> // per login id: true marks it a backup, false a main
+                        // one (Grok and OpenCode logins default to backup); keep it when saving
 }
 
 type ThreadStatus =
@@ -313,6 +316,14 @@ type ThreadSummary = {
                         // Showing panels). Absent when there's none
   share?: ThreadShare   // who else can read it on the website (see
                         // Sharing). Absent until it's first shared
+  waitState?: WaitState // what it's waiting on, worked out by the runner (see
+                        // Wait state in needs-you.md). Absent from older runners
+  pendingReviews?: number // design reviews waiting for an answer
+  moving?: { moveId: string, to: string, toName: string, state: string, note?: string }
+                        // while it moves to another runner, and for a minute
+                        // after that fails (see moves.md)
+  looseEnds?: { seq: number, ends: LooseEnd[], at: string } // what's still open on its
+                        // last done card (see Loose ends in threads.md)
 }
 
 // A thread's own worktree, as its summary shows it (see Worktrees).
@@ -369,7 +380,7 @@ type Hook = {
   command: string       // run in `folder`, as an action's command is
   exec?: string         // for a patch trusted by its hash: what the runner
                         // really runs, `command`'s script by absolute path
-                        // (see "Trusting a folder's patches"); show `command`
+                        // (see "Trusting a repo's patches"); show `command`
   edited?: string       // only after a turn that edited a file matching this glob, relative to `folder` ("**/*.ts")
   tell: "failures" | "always" | "never"  // when its result is sent to the agent as a message (see Patches)
   patch: string
@@ -393,17 +404,18 @@ type PatchInfo = {
                         // built-in's project folder
   projectId?: string
   error?: string        // the file couldn't be loaded, and gives nothing until it's fixed
-  untrusted?: "new" | "changed" // a project's patch file that isn't trusted yet, so
-                        // wasn't loaded and gives nothing: "new" when nothing
-                        // from its folder is trusted, "changed" when an earlier
-                        // version was (see "Trusting a folder's patches")
-  hash?: string         // with untrusted: the version patches.trust would trust
-  helpers?: string[]    // with untrusted: the local files it imports or names
-                        // (absolute), whose text the hash covers too
-  changes?: {          // with untrusted "changed": what differs from the version
-                        // last trusted there (see "What changed"). Says only
-    since?: string      // ISO time that version was trusted
-    recheck?: true      // only hashes from before 6 Nov's version 3 there
+  untrusted?: "new" | "changed" // a project's patch file that isn't trusted, so
+                        // wasn't loaded and gives nothing: "new" when its repo
+                        // isn't trusted, "changed" when it is but this folder
+                        // waits again or a script it runs by itself changed
+                        // (see "Trusting a repo's patches")
+  hash?: string         // with untrusted: the version patches.trust is checked against
+  helpers?: string[]    // with untrusted: the files in its .threadbear folder
+                        // it imports (absolute)
+  changes?: {          // with untrusted "changed": why (see "What changed")
+    note?: string       // the folder waits again, and why
+    since?: string      // ISO time the scripts were last approved
+    recheck?: true      // older runners only
     files?: { path: string; was: "changed" | "added" | "removed";
               commits?: { sha: string; subject: string }[]; moreCommits?: number;
               uncommitted?: true; diff?: string }[] // path from the folder holding
@@ -540,6 +552,7 @@ type LibrarianReason =
   | "moved"             // the thread changed folder
   | "catch-up"          // more turns since its last look (at most hourly)
   | "asked"             // librarian.run, or a backfill
+  | "waited-on"         // another thread is waiting on this one
   | "notes"             // a project's notes went past 12,000 characters and
                         // were rewritten shorter (an entry only: threadId is
                         // "", projectIds has the project; the old notes are
@@ -753,6 +766,9 @@ type Settings = {
                              // no titles or librarian
     privateFolders: string[] // folders (and everything under them) whose
                              // text is never sent; "~/" paths as written
+    providers: Provider[] | null // the providers small jobs may use; null: the default
   }
+  experiments: { id: string, name: string, does: string, on: boolean }[]
+                        // every experiment there is, oldest first (always sent)
 }
 ```

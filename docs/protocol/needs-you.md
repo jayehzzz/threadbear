@@ -46,8 +46,8 @@ sub-agents above. `HELD_NUDGE` keeps the next turn from dropping the asks. No sa
   to three) are where to go to do it or judge it, `{ title, url }`: a web
   page (`http(s)://`), a file or folder on Mike's Mac (`file://`, an
   absolute or `~` path), or `review:<id>`, one of the thread's design
-  reviews (the id `show_options` returned, letters, digits and dashes);
-  anything else is dropped. The app shows a
+  reviews (the id `show_options` returned, letters, digits and dashes), or
+  `thread:<id>` (a whole id); anything else is dropped. The app shows a
   picture, PDF, text file or page in the pane, opens a review's window as
   its card does, and opens anything else (a
   folder, a `.tandem` project) in its own app. A review link has no
@@ -174,15 +174,15 @@ sub-agents above. `HELD_NUDGE` keeps the next turn from dropping the asks. No sa
   left out. Called again, it's taken as it is. Nothing reaches the app. It
   can't tell whether the turn tried, as turns are busy with other work, so it
   asks; and it can't see a hand-over written as plain prose off the card.
-- **A card in plain words.** A card with answers to pick from is refused once
-  a turn too, with an error result that starts `Not ended: read this card as
-  the user will` (`plainCardNudge`), asking the agent to reread its question,
-  labels and `does` lines as someone who hasn't seen its working or the files
-  it links, and reword any name it coined. Called again, it's taken as it is.
-  A card that links a show_options review (`review:`) is left alone, as
-  lettered mockups are fine there. Nothing reaches the app. It's a note, not
-  a line in the description: in replays of cards Mike couldn't follow, the
-  line changed nothing and the note rewrote every one.
+- **A card in plain words.** A card with answers to pick from, or a Done card
+  (`needs: "nothing"`) with `next` rows, is refused once a turn too, starting
+  `Not ended: read this card as the user will` (`plainCardNudge`), asking the
+  agent to reread its question, labels and `does` lines (or its `next` rows,
+  hours later with the thread forgotten: no jargon, coined names, unexplained
+  follow-ups, or filler) and reword them plainly. Called again, it's taken as
+  it is. A card linking `review:` is left alone (lettered mockups are fine).
+  Nothing reaches the app. It's a note, not a description line: in replays of
+  cards Mike couldn't follow, the line changed nothing and the note rewrote them.
 - **Done in a project still going.** A Done card (`needs: "nothing"`) in a
   thread Mike started (no `startedBy`) that's in a project not archived is
   refused once a turn, with an error result that starts `Not ended: this

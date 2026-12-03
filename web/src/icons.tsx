@@ -86,6 +86,11 @@ export const Search = () => (
     <path d="m10.4 10.4 3.8 3.8" />
   </svg>
 );
+export const Plus = () => (
+  <svg {...base}>
+    <path d="M8 3v10M3 8h10" />
+  </svg>
+);
 export const Close = () => (
   <svg {...base}>
     <path d="m4 4 8 8M12 4l-8 8" />

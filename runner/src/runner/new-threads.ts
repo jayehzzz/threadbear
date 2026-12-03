@@ -10,7 +10,7 @@ import { ErrorCode, LIMITS, RpcError } from '../protocol.ts';
 import type { ThreadRecord } from '../store.ts';
 import { expandHome, peekRunnerJson } from '../config.ts';
 import { isDirectory } from '../fsutil.ts';
-import { ceilingMode } from '../access.ts';
+import { ceilingMode, higherMode, LOWERED_SINCE, raises } from '../access.ts';
 import { standInFor } from '../pools.ts';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -26,6 +26,23 @@ import type { Spare } from './warm-start.ts';
 
 // What a box's thread says when it was made again (boxThreadLost).
 export const BOX_THREAD_LOST_NOTE = "This thread's earlier messages are gone: its last cloud machine stopped before it saved them. It carries on here in a fresh copy of the repo.";
+
+// The most access a new thread may have when its first message reaches
+// its agent (runner/ceiling.ts), kept on its record so a queue, a restart
+// or a handover keeps it too (Daybreak finding 224, 2 Dec 2026: an Ask
+// thread's child raised to Full while its worktree was made got the Ask
+// thread's words at Full). Another thread's: what that thread had as it
+// asked (creatorMode), or the child's own mode if Mike allowed more on a
+// card; with no creatorMode (another Mac's thread asked), the child's own
+// mode, as for one another Mac's thread asked for (fromThread). A
+// schedule's: the mode it starts the thread at, as its maker was allowed
+// to set it. Mike's own and the runner's: none.
+export function startCeiling(params: { origin?: MessageOrigin; startedBy?: ThreadStartedBy; creatorMode?: PermissionMode; fromThread?: true }, mode: PermissionMode): { scheduleStartCeiling?: PermissionMode } {
+  const own = ceilingMode(mode);
+  if (params.creatorMode !== undefined) return { scheduleStartCeiling: higherMode(ceilingMode(params.creatorMode), own) };
+  if (params.fromThread || params.origin === 'schedule' || params.startedBy?.kind === 'thread' || params.startedBy?.kind === 'schedule') return { scheduleStartCeiling: own };
+  return {};
+}
 
 export const newThreadsPart = {
   create(this: Runner, params: {
@@ -49,6 +66,11 @@ export const newThreadsPart = {
     // worktree per thread.
     worktree?: boolean;
     startedBy?: ThreadStartedBy;
+    // The saved mode startedBy's thread had when this was allowed (the RPC
+    // gate's, or create_thread's caller): lowered since, while the call
+    // waited, nothing is made (Daybreak finding 222). Left out, nothing is
+    // checked (Mike's, the runner's own).
+    creatorMode?: PermissionMode;
     // Not to sit under the thread in startedBy in the sidebar
     // (docs/protocol/threads.md, "Nested threads").
     detached?: boolean;
@@ -62,10 +84,15 @@ export const newThreadsPart = {
     // The CLI the app had started ahead of it (threads.warm,
     // runner/warm-start.ts): the thread is made under its id.
     warmId?: string;
+    // Its first message is another thread's words though no startedBy says
+    // so: a create relayed from the main Mac for one of its threads
+    // (sync.ts). Held to the new thread's own mode (startCeiling).
+    fromThread?: true;
   }): { thread: ThreadSummary; turnId: string } {
     if (!params.text && !params.images?.length && !params.videos?.length) throw new RpcError(ErrorCode.badParams, 'text or images required');
     checkImages(params.images ?? []);
     checkVideos(params.videos ?? []);
+    this.checkCreator(params.startedBy?.threadId, params.creatorMode);
     const projectIds = params.projectIds ?? [];
     if (projectIds.length) {
       const projects = this.projects;
@@ -89,6 +116,20 @@ export const newThreadsPart = {
     if (loginNote) this.emit(st, { type: 'system.note', text: loginNote, login: true }, st.rt.turn?.turnId ?? turnId);
     if (!st.rec.titleSet && params.text?.trim()) void this.titleFromModel(st, params.text);
     return { thread: this.summary(st), turnId };
+  },
+
+  // A thread a thread starts is allowed at the mode that thread had as it
+  // asked (create's creatorMode). Lowered since, while the call waited on a
+  // folder, a card or the model lists, nothing is made: create runs in one
+  // go from here, so no other call lowers it in between. One a draining
+  // runner has goes by the mode that runner says; one deleted meanwhile, or
+  // not known here at all, counts as Ask (a create relayed from another Mac
+  // carries no creatorMode: it was checked where it asked).
+  checkCreator(this: Runner, threadId: string | undefined, creatorMode: PermissionMode | undefined): void {
+    if (!threadId || creatorMode === undefined) return;
+    const st = this.threads.get(threadId);
+    const now = st && !st.rt.deleted ? (st.rec.permissionMode ?? 'ask') : (this.modeElsewhere?.(threadId) ?? 'ask');
+    if (raises(ceilingMode(creatorMode), ceilingMode(now))) throw new RpcError(ErrorCode.notAllowed, LOWERED_SINCE);
   },
 
   // Box mode: the box's thread never reached it. Its last box stopped
@@ -186,6 +227,8 @@ export const newThreadsPart = {
     scheduleId?: string;
     worktree?: boolean;
     startedBy?: ThreadStartedBy;
+    creatorMode?: PermissionMode;
+    fromThread?: true;
     detached?: boolean;
     coordinatorHelperFor?: string;
     id?: string;
@@ -242,6 +285,8 @@ export const newThreadsPart = {
     scheduleId?: string;
     worktree?: boolean;
     startedBy?: ThreadStartedBy;
+    creatorMode?: PermissionMode;
+    fromThread?: true;
     detached?: boolean;
     coordinatorHelperFor?: string;
     id?: string;
@@ -306,7 +351,7 @@ export const newThreadsPart = {
       accountId,
       ...(poolId ? { poolId } : {}),
       ...(poolId && modelFallback ? { modelFallback: true as const } : {}),
-      ...(poolId && modelFallback ? { scheduleStartCeiling: ceilingMode(permissionMode) } : {}),
+      ...startCeiling(params, permissionMode),
       provider: account.provider,
       // None named: runner.json's default (a new install's is auto), else full.
       permissionMode,

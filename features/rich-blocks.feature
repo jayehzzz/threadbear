@@ -37,7 +37,7 @@ Feature: Diagrams and pages in a reply
     And a reply with an html page streams in
     Then the reply shows its html block drawn
 
-  @rich.html @swift-pending @web-runtime
+  @rich.html @web-runtime
   Scenario: An html block can be zoomed inline and widened past the reading column
     Given the web runtime is installed
     When I open the thread "Morning brief"
@@ -55,7 +55,7 @@ Feature: Diagrams and pages in a reply
   # The Swift app's lockdown is checked by its own tests (the preview egress
   # tests and RichBlockTests); this drives the GPUI app's through the path a
   # reply's page takes.
-  @rich.html @swift-pending @web-runtime
+  @rich.html @web-runtime
   Scenario: An agent's page runs none of its scripts and reaches nothing
     Given the web runtime is installed
     When a page that tries to run scripts and reach the network is drawn
@@ -77,7 +77,7 @@ Feature: Diagrams and pages in a reply
     Then the reply shows no rich blocks
 
   # The Swift app has WebKit built in, so it never asks.
-  @rich.mermaid @foundation.webruntime @swift-pending @web-prompt
+  @rich.mermaid @foundation.webruntime @web-prompt
   Scenario: Without the web runtime a diagram shows its source and asks to install it
     When I open the thread "Morning brief"
     And a reply with a mermaid diagram streams in
@@ -85,7 +85,7 @@ Feature: Diagrams and pages in a reply
     When I choose Not now on the box
     Then the reply shows its mermaid block's source without asking
 
-  @rich.html @swift-pending
+  @rich.html
   Scenario: A reply draws at most four rich blocks and keeps the rest as source
     When I open the thread "Morning brief"
     And a reply with twelve html pages streams in

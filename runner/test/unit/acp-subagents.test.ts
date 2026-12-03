@@ -617,6 +617,7 @@ test('real SQLite opencode.db probe and threads.subagent transcript reading (wit
   assert.equal(childSnap?.effort, 'medium');
   assert.equal(childSnap?.toolUses, 1);
   assert.equal(childSnap?.activity, 'read hello.txt');
+  assert.equal(childSnap?.activeTools, undefined);
   assert.equal(childSnap?.summary, 'Found hello world');
   assert.equal(childSnap?.timeIdle, 1500);
   const grandSnap = probe.sessions.get('ses_grandchild');
@@ -698,6 +699,23 @@ test('real SQLite opencode.db probe and threads.subagent transcript reading (wit
   } finally {
     await rig.close();
   }
+
+  // Running tool parts populate activeTools even when a newer local tool completes in parallel.
+  const dbRun = new DatabaseSync(dbPath);
+  try {
+    dbRun.prepare('INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
+      'm2', 'ses_child', 98, 'tool', 'call_bash_run', 1180, 1185,
+      JSON.stringify({ type: 'tool', id: 'call_bash_run', name: 'bash', state: { status: 'running', input: { command: 'sleep 60' } } }),
+    );
+    dbRun.prepare('INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
+      'm2', 'ses_child', 99, 'tool', 'call_newer_read', 1190, 1195,
+      JSON.stringify({ type: 'tool', id: 'call_newer_read', name: 'read', state: { status: 'completed', input: { path: path.join(root, 'hello.txt') } } }),
+    );
+  } finally {
+    dbRun.close();
+  }
+  const runProbe = probeOpencodeSubagents(['ses_child'], dbPath);
+  assert.deepEqual(runProbe.sessions.get('ses_child')?.activeTools, ['bash']);
 });
 
 test('unavailable opencode.db at spawn still keeps Running/Highlights and recovers when DB returns, and missing row clears after grace', async () => {

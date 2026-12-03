@@ -45,6 +45,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -599,6 +600,13 @@ object PhotoDecoding {
 class PhotoBox(val text: TextFieldState) {
     val photos = mutableStateListOf<PickedPhoto>()
 
+    /**
+     * Where attachments are read and prepared: the box's own, ended by
+     * [dropAll]. The menu's or the field's scope ended mid-read when the mic
+     * took the bar, which lost the photo and left Send waiting on it for good.
+     */
+    private val work = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
     /** Photos or videos being read and prepared, which the strip shows as spinners. */
     var adding by mutableIntStateOf(0)
 
@@ -620,24 +628,31 @@ class PhotoBox(val text: TextFieldState) {
      * it's ready and starts uploading it. All at once, so one slow to read
      * doesn't hold up the rest, but they go in in the order given.
      */
-    fun add(loads: List<suspend () -> PhotoDecoding.Prepared?>, model: AppModel, scope: CoroutineScope) {
+    fun add(loads: List<suspend () -> PhotoDecoding.Prepared?>, model: AppModel) {
         val take = loads.take(room)
         if (take.isEmpty()) return
         val pairingEpoch = model.currentPairingEpoch
         adding += take.size
-        val reading = take.map { load -> scope.async { load() } }
-        scope.launch {
-            for (task in reading) {
-                val prepared = try { task.await() } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
-                adding -= 1
-                if (model.liveBackend(pairingEpoch) == null) continue
-                if (prepared != null) {
-                    val photo = PickedPhoto(prepared.jpeg, prepared.thumbnail)
-                    model.startUpload(photo, expectedEpoch = pairingEpoch)
-                    insert(listOf(photo))
-                } else {
-                    model.note("Couldn't read that photo.")
+        val reading = take.map { load -> work.async { load() } }
+        work.launch {
+            var remaining = reading.size
+            try {
+                for (task in reading) {
+                    val prepared = try { task.await() } catch (e: CancellationException) { throw e } catch (_: Exception) { null }
+                    adding -= 1
+                    remaining -= 1
+                    if (model.liveBackend(pairingEpoch) == null) continue
+                    if (prepared != null) {
+                        val photo = PickedPhoto(prepared.jpeg, prepared.thumbnail)
+                        model.startUpload(photo, expectedEpoch = pairingEpoch)
+                        insert(listOf(photo))
+                    } else {
+                        model.note("Couldn't read that photo.")
+                    }
                 }
+            } finally {
+                // Ended early: the spinners still counted go, as the other adds do.
+                if (remaining > 0) adding = maxOf(0, adding - remaining)
             }
         }
     }
@@ -648,14 +663,14 @@ class PhotoBox(val text: TextFieldState) {
      * never inserted because the screen closed mid-batch is deleted immediately.
      */
     @OptIn(ExperimentalCoroutinesApi::class)
-    fun addPickerUris(context: Context, uris: List<Uri>, model: AppModel, scope: CoroutineScope) {
+    fun addPickerUris(context: Context, uris: List<Uri>, model: AppModel) {
         val take = uris.take(room)
         if (take.isEmpty()) return
         val pairingEpoch = model.currentPairingEpoch
         val allowVideos = model.canSendVideos
         adding += take.size
         val reading = take.map { uri ->
-            scope.async {
+            work.async {
                 val mime = PhotoDecoding.mimeType(context, uri)
                 if (allowVideos && mime?.startsWith("video/") == true) {
                     try {
@@ -690,7 +705,7 @@ class PhotoBox(val text: TextFieldState) {
                 }
             }
         }
-        scope.launch {
+        work.launch {
             var remaining = reading.size
             try {
                 for ((idx, task) in reading.withIndex()) {
@@ -726,14 +741,14 @@ class PhotoBox(val text: TextFieldState) {
 
     /** Compresses and adds a camera-recorded video file. */
     @OptIn(ExperimentalCoroutinesApi::class)
-    fun addVideoFile(context: Context, file: File, name: String?, model: AppModel, scope: CoroutineScope) {
+    fun addVideoFile(context: Context, file: File, name: String?, model: AppModel) {
         if (room <= 0) {
             file.delete()
             return
         }
         val pairingEpoch = model.currentPairingEpoch
         adding += 1
-        val task = scope.async {
+        val task = work.async {
             try {
                 val prepared = VideoExporter.prepareFromFile(context, file, name)
                 if (!isActive) {
@@ -756,7 +771,7 @@ class PhotoBox(val text: TextFieldState) {
                 runCatching { task.getCompleted().getOrNull()?.deleteLocalFile() }
             }
         }
-        scope.launch {
+        work.launch {
             var decremented = false
             try {
                 val result = try { task.await() } catch (e: CancellationException) { throw e } catch (e: Exception) { Result.failure(e) }
@@ -829,8 +844,9 @@ class PhotoBox(val text: TextFieldState) {
         }
     }
 
-    /** The screen's gone: anything not sent is taken back. */
+    /** The screen's gone: anything not sent is taken back, and anything being read stops. */
     fun dropAll() {
+        work.cancel()
         photos.forEach { it.abandon() }
     }
 

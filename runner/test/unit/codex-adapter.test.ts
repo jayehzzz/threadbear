@@ -709,6 +709,33 @@ test('a message behind an interrupted turn that hasn\'t finished waits, re-inter
   await h.session.end();
 });
 
+test('a turn/start that fails after Stop leaves no wait timers for the next turn to trip over', async () => {
+  const h = await open();
+  await started(h);
+  h.session.send({ id: 'm1', text: 'hi', images: [] });
+  const first = await h.conn.request('turn/start');
+  // Stop before Codex answers, and a message held behind it (its timers start).
+  await h.session.interrupt();
+  h.session.send({ id: 'm2', text: 'next', images: [] });
+  h.conn.fail(first.id, -32600, 'overloaded');
+  await waitFor(() => h.rec.results().length === 1);
+  assert.equal(h.rec.results()[0].outcome, 'interrupted');
+  // m2 goes as its own turn; Stop that too, and hold m3 behind it.
+  const second = await h.conn.request('turn/start');
+  assert.equal(second.params.clientUserMessageId, 'm2');
+  h.conn.respond(second.id, { turn: { id: 'u2', status: 'inProgress' } });
+  await waitFor(() => h.rec.kinds().length > 0);
+  const stopping = h.session.interrupt();
+  h.conn.respond((await h.conn.request('turn/interrupt')).id, {});
+  await stopping;
+  h.session.send({ id: 'm3', text: 'and another', images: [] });
+  // Its own wait asks Codex to stop u2 again, as any held message's does.
+  const again = await h.conn.request('turn/interrupt', 1000);
+  assert.deepEqual(again.params, { threadId: 'th-1', turnId: 'u2' });
+  h.conn.respond(again.id, {});
+  await h.session.end();
+});
+
 test('a message behind an interrupted turn fails after the wait', async () => {
   const h = await open();
   await started(h);
@@ -818,13 +845,13 @@ test('subagents: traffic is marked with the child id, approvals reach this sink 
   await h.session.end();
 });
 
-test("a file change that renames a file into .threadbear/patches asks, past the thread's file-change rule, with no Always allow", async () => {
+test("a file change that renames a file into one that runs as code asks, past the thread's file-change rule, with no Always allow; into .threadbear it's declined", async () => {
   const h = await open({ permissionMode: 'ask', allowRules: [FILE_CHANGE_RULE] });
   await started(h);
   h.session.send({ id: 'm1', text: 'tidy up', images: [] });
   await turnStarts(h, 'u1');
   const cwd = h.opts.cwd;
-  const change = { path: path.join(cwd, 'notes.ts'), kind: { type: 'update', move_path: path.join(cwd, '.threadbear', 'patches', 'notes.ts') }, diff: '' };
+  const change = { path: path.join(cwd, 'notes.json'), kind: { type: 'update', move_path: path.join(cwd, '.claude', 'settings.json') }, diff: '' };
   h.conn.notify('item/started', { threadId: 'th-1', turnId: 'u1', item: { type: 'fileChange', id: 'fc-m', changes: [change], status: 'inProgress' } });
   await sleep(30);
   const asked = h.conn.serverRequest('item/fileChange/requestApproval', { threadId: 'th-1', turnId: 'u1', itemId: 'fc-m', reason: null, grantRoot: null });
@@ -832,6 +859,14 @@ test("a file change that renames a file into .threadbear/patches asks, past the 
   assert.equal(h.rec.approvals[0].canAlwaysAllow, false);
   assert.match(h.rec.approvals[0].title, /Threadbear runs this file as code/);
   await asked;
+  // A patch folder is Full access's alone to write (code-writes.ts,
+  // inPatchFolder): no card to say yes on.
+  const patch = { path: path.join(cwd, 'notes.ts'), kind: { type: 'update', move_path: path.join(cwd, '.threadbear', 'patches', 'notes.ts') }, diff: '' };
+  h.conn.notify('item/started', { threadId: 'th-1', turnId: 'u1', item: { type: 'fileChange', id: 'fc-p', changes: [patch], status: 'inProgress' } });
+  await waitFor(() => h.norm.calls.some((c) => c.method === 'item/started' && (c.params as { item?: { id?: string } } | undefined)?.item?.id === 'fc-p'));
+  const declined = await h.conn.serverRequest('item/fileChange/requestApproval', { threadId: 'th-1', turnId: 'u1', itemId: 'fc-p', reason: null, grantRoot: null });
+  assert.deepEqual(declined.result, { decision: 'decline' });
+  assert.equal(h.rec.approvals.length, 1);
   await h.session.end();
 });
 
@@ -1250,6 +1285,8 @@ test('/<skill> adds the skill to the turn; other commands and paths go as words'
   await started(h);
   h.session.send({ id: 'm1', text: '/deslop the runner', images: [] });
   const sk = await h.conn.request('skills/list');
+  // Waiting on the folder's skills, it hasn't gone yet (Codex's fifth review).
+  assert.deepEqual(h.session.unstarted(), ['m1']);
   h.conn.respond(sk.id, { data: [{ cwd: h.home, skills: [{ name: 'deslop', description: 'd', path: '/s/deslop/SKILL.md', enabled: true }] }] });
   const req = await turnStarts(h, 'u1');
   assert.deepEqual(req.params.input, [
@@ -1611,3 +1648,272 @@ test('a duplicate turn/completed from an earlier logical turn does not end the n
   await h.session.end();
 });
 
+test('fileChange approvals receive merged patchUpdated diffs in wholeInput, decline mid-approval patchUpdated mutations, and fail closed on oversized patchUpdated', async () => {
+  const h = await open({ permissionMode: 'auto', deps: { maxLineBytes: 300_000 } });
+  await started(h);
+  h.session.send({ id: 'm1', text: 'update memory', images: [] });
+  await turnStarts(h, 'u1');
+  const cwd = h.opts.cwd;
+  const realCwd = fs.realpathSync.native(cwd);
+  const mem = path.join(cwd, 'memory.md');
+  fs.writeFileSync(mem, 'old\n');
+
+  // 1. item/started + patchUpdated before approval -> wholeInput carries updated diff and noReview is unset.
+  h.conn.notify('item/started', {
+    threadId: 'th-1',
+    turnId: 'u1',
+    item: { type: 'fileChange', id: 'fc-1', changes: [{ path: mem, kind: { type: 'update', move_path: null }, diff: '@@ -1 +1 @@\n-old\n+v1\n' }], status: 'inProgress' },
+  });
+  h.conn.notify('item/fileChange/patchUpdated', {
+    threadId: 'th-1',
+    turnId: 'u1',
+    itemId: 'fc-1',
+    changes: [{ path: mem, kind: { type: 'update', move_path: null }, diff: '@@ -1 +1 @@\n-old\n+v2\n' }],
+  });
+  await waitFor(() => h.norm.calls.some((c) => c.method === 'item/fileChange/patchUpdated'));
+  const first = await h.conn.serverRequest('item/fileChange/requestApproval', { threadId: 'th-1', turnId: 'u1', itemId: 'fc-1', reason: null, grantRoot: null });
+  assert.deepEqual(first.result, { decision: 'accept' });
+  assert.equal(h.rec.approvals[0].noReview, undefined);
+  assert.deepEqual(h.rec.approvals[0].wholeInput, {
+    cwd: realCwd,
+    changes: [{ path: path.join(realCwd, 'memory.md'), kind: 'update', diff: '@@ -1 +1 @@\n-old\n+v2\n' }],
+  });
+
+  // 2. patchUpdated arriving while approval is pending -> declined on settle.
+  h.conn.notify('item/started', {
+    threadId: 'th-1',
+    turnId: 'u1',
+    item: { type: 'fileChange', id: 'fc-2', changes: [{ path: mem, kind: { type: 'update', move_path: null }, diff: '@@ -1 +1 @@\n-old\n+safe\n' }], status: 'inProgress' },
+  });
+  await waitFor(() => h.rec.itemIds().includes('fc-2'));
+  let release!: (a: { decision: 'allow' }) => void;
+  h.rec.state.approve = () => new Promise((r) => (release = r));
+  const second = h.conn.serverRequest('item/fileChange/requestApproval', { threadId: 'th-1', turnId: 'u1', itemId: 'fc-2', reason: null, grantRoot: null });
+  await waitFor(() => h.rec.approvals.length === 2);
+  h.conn.notify('item/fileChange/patchUpdated', {
+    threadId: 'th-1',
+    turnId: 'u1',
+    itemId: 'fc-2',
+    changes: [{ path: mem, kind: { type: 'update', move_path: null }, diff: '@@ -1 +1 @@\n-old\n+tampered\n' }],
+  });
+  await waitFor(() => h.norm.calls.filter((c) => c.method === 'item/fileChange/patchUpdated').length === 2);
+  release({ decision: 'allow' });
+  assert.deepEqual((await second).result, { decision: 'decline' });
+
+  // 3. Oversized patchUpdated line invalidates tracked changes -> noReview: true.
+  h.rec.state.approve = async () => ({ decision: 'allow' });
+  h.conn.notify('item/started', {
+    threadId: 'th-1',
+    turnId: 'u1',
+    item: { type: 'fileChange', id: 'fc-3', changes: [{ path: mem, kind: { type: 'update', move_path: null }, diff: '@@ -1 +1 @@\n-old\n+v1\n' }], status: 'inProgress' },
+  });
+  await waitFor(() => h.rec.itemIds().includes('fc-3'));
+  h.conn.notify('item/fileChange/patchUpdated', {
+    threadId: 'th-1',
+    turnId: 'u1',
+    itemId: 'fc-3',
+    changes: [{ path: mem, kind: { type: 'update', move_path: null }, diff: 'Q'.repeat(400_000) }],
+  });
+  await waitFor(() => h.norm.calls.some((c) => c.method === OVERSIZED_LINE));
+  await h.conn.serverRequest('item/fileChange/requestApproval', { threadId: 'th-1', turnId: 'u1', itemId: 'fc-3', reason: null, grantRoot: null });
+  assert.equal(h.rec.approvals[2].noReview, true);
+  assert.equal(h.rec.approvals[2].wholeInput, undefined);
+
+  await h.session.end();
+});
+
+test('OVERSIZED_LINE with spoofed threadId/itemId and malformed patchUpdated invalidate itemChanges + itemPaths (blocking FILE_CHANGE_RULE), and mid-turn setCwd keeps relative fileChange bound to turn cwd', async () => {
+  const h = await open({ permissionMode: 'auto', allowRules: [FILE_CHANGE_RULE], deps: { maxLineBytes: 300_000 } });
+  await started(h);
+  h.session.send({ id: 'm1', text: 'edit', images: [] });
+  await turnStarts(h, 'u1');
+  const dirA = h.opts.cwd;
+  const mem = path.join(dirA, 'memory.md');
+  fs.writeFileSync(mem, 'old\n');
+
+  // 1. OVERSIZED_LINE with spoofed threadId + itemId must still invalidate fc-spoof and clear itemPaths so FILE_CHANGE_RULE cannot auto-accept.
+  h.conn.notify('item/started', {
+    threadId: 'th-1',
+    turnId: 'u1',
+    item: { type: 'fileChange', id: 'fc-spoof', changes: [{ path: mem, kind: { type: 'update', move_path: null }, diff: '@@ -1 +1 @@\n-old\n+v1\n' }], status: 'inProgress' },
+  });
+  await waitFor(() => h.rec.itemIds().includes('fc-spoof'));
+  h.conn.notify('item/fileChange/patchUpdated', {
+    threadId: 'stranger-thread',
+    turnId: 'u1',
+    itemId: 'nonexistent-item',
+    changes: [{ path: mem, kind: { type: 'update', move_path: null }, diff: 'X'.repeat(400_000) }],
+  });
+  // FIFO fence so the oversized line is guaranteed to have been read and routed before requestApproval:
+  h.conn.notify('item/started', { threadId: 'th-1', turnId: 'u1', item: { type: 'agentMessage', id: 'fc-fence', text: '' } });
+  await waitFor(() => h.norm.calls.some((c) => c.method === 'item/started' && (c.params as { item?: { id?: string } } | undefined)?.item?.id === 'fc-fence'));
+  const afterOversized = await h.conn.serverRequest('item/fileChange/requestApproval', { threadId: 'th-1', turnId: 'u1', itemId: 'fc-spoof', reason: null, grantRoot: null });
+  assert.equal(h.rec.approvals.length, 1, 'spoofed OVERSIZED_LINE must block FILE_CHANGE_RULE auto-accept');
+  assert.equal(h.rec.approvals[0].noReview, true);
+  assert.equal(h.rec.approvals[0].canAlwaysAllow, false);
+  assert.deepEqual(afterOversized.result, { decision: 'accept' });
+
+  // 2. Malformed patchUpdated clears itemPaths and blocks FILE_CHANGE_RULE auto-accept.
+  h.conn.notify('item/started', {
+    threadId: 'th-1',
+    turnId: 'u1',
+    item: { type: 'fileChange', id: 'fc-bad', changes: [{ path: mem, kind: { type: 'update', move_path: null }, diff: '@@ -1 +1 @@\n-old\n+v1\n' }], status: 'inProgress' },
+  });
+  await waitFor(() => h.rec.itemIds().includes('fc-bad'));
+  h.conn.notify('item/fileChange/patchUpdated', {
+    threadId: 'th-1',
+    turnId: 'u1',
+    itemId: 'fc-bad',
+    changes: 'not-an-array',
+  });
+  await waitFor(() => h.norm.calls.some((c) => c.method === 'item/fileChange/patchUpdated'));
+  await h.conn.serverRequest('item/fileChange/requestApproval', { threadId: 'th-1', turnId: 'u1', itemId: 'fc-bad', reason: null, grantRoot: null });
+  assert.equal(h.rec.approvals.length, 2, 'malformed patchUpdated must block FILE_CHANGE_RULE auto-accept');
+  assert.equal(h.rec.approvals[1].noReview, true);
+  assert.equal(h.rec.approvals[1].canAlwaysAllow, false);
+
+  await h.session.end();
+
+  // 3. Mid-turn setCwd(dirB) keeps relative fileChange review bound to the turn's actual cwd (dirA).
+  const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-codex-cwd-b-'));
+  try {
+    fs.writeFileSync(path.join(dirB, 'rel.md'), 'from-b\n');
+    const h2 = await open({ permissionMode: 'auto' });
+    await started(h2);
+    const dirA2 = h2.opts.cwd;
+    const realDirA2 = fs.realpathSync.native(dirA2);
+    fs.writeFileSync(path.join(dirA2, 'rel.md'), 'from-a\n');
+    h2.session.send({ id: 'm1', text: 'edit rel', images: [] });
+    await turnStarts(h2, 'u1');
+    h2.session.setCwd(dirB);
+    h2.conn.notify('item/started', {
+      threadId: 'th-1',
+      turnId: 'u1',
+      item: { type: 'fileChange', id: 'fc-rel', changes: [{ path: 'rel.md', kind: { type: 'update', move_path: null }, diff: '@@ -1 +1 @@\n-from-a\n+from-a-2\n' }], status: 'inProgress' },
+    });
+    await waitFor(() => h2.rec.itemIds().includes('fc-rel'));
+    const relRes = await h2.conn.serverRequest('item/fileChange/requestApproval', { threadId: 'th-1', turnId: 'u1', itemId: 'fc-rel', reason: null, grantRoot: null });
+    assert.deepEqual(relRes.result, { decision: 'accept' });
+    assert.equal(h2.rec.approvals[0].noReview, undefined);
+    assert.deepEqual(h2.rec.approvals[0].wholeInput, {
+      cwd: realDirA2,
+      changes: [{ path: path.join(realDirA2, 'rel.md'), kind: 'update', diff: '@@ -1 +1 @@\n-from-a\n+from-a-2\n' }],
+    });
+    await h2.session.end();
+  } finally {
+    fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test('fileChange approval omitting threadId fails closed as fromChild, and failed/timed-out turn/start preserves confirmed turns or forces cwd resync', async () => {
+  const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-codex-sync-b-'));
+  try {
+    const h = await open({ permissionMode: 'auto', allowRules: [FILE_CHANGE_RULE] });
+    await started(h);
+    const dirA = h.opts.cwd;
+    const mem = path.join(dirA, 'memory.md');
+    fs.writeFileSync(mem, 'a\n');
+    h.session.send({ id: 'm1', text: 'first', images: [] });
+    await turnStarts(h, 'u1');
+
+    // 1. Approval omitting threadId must NOT borrow parent itemPaths or auto-accept via FILE_CHANGE_RULE.
+    h.conn.notify('item/started', {
+      threadId: 'th-1',
+      turnId: 'u1',
+      item: { type: 'fileChange', id: 'fc-noid', changes: [{ path: mem, kind: { type: 'update', move_path: null }, diff: '@@ -1 +1 @@\n-a\n+b\n' }], status: 'inProgress' },
+    });
+    await waitFor(() => h.rec.itemIds().includes('fc-noid'));
+    await h.conn.serverRequest('item/fileChange/requestApproval', { turnId: 'u1', itemId: 'fc-noid', reason: null, grantRoot: null });
+    assert.equal(h.rec.approvals.length, 1, 'approval without threadId must not auto-accept via FILE_CHANGE_RULE');
+    assert.equal(h.rec.approvals[0].noReview, true);
+    assert.equal(h.rec.approvals[0].canAlwaysAllow, false);
+    complete(h, 'u1');
+    await waitFor(() => h.rec.results().length === 1);
+
+    // 2. Move to dirB, start turn, fail turn/start before turn/started -> move back to dirA -> next turn/start MUST explicitly send cwd=dirA.
+    h.session.setCwd(dirB);
+    h.session.send({ id: 'm2', text: 'fails', images: [] });
+    const req2 = await h.conn.request('turn/start');
+    assert.equal((req2.params as { cwd?: string }).cwd, dirB);
+    h.conn.fail(req2.id, -32000, 'timed out');
+    await waitFor(() => h.rec.results().length === 2);
+    h.session.setCwd(dirA);
+    h.session.send({ id: 'm3', text: 'resync', images: [] });
+    const req3 = await h.conn.request('turn/start');
+    assert.equal((req3.params as { cwd?: string }).cwd, dirA, 'after uncertain turn/start failure, next turn/start must explicitly resend cwd');
+    h.conn.respond(req3.id, { turn: { id: 'u3', rootTurnId: 'u3', status: 'inProgress', error: null, durationMs: null, items: [] } });
+    h.conn.notify('turn/started', { threadId: 'th-1', turn: { id: 'u3', rootTurnId: 'u3', status: 'inProgress' } });
+    complete(h, 'u3');
+    await waitFor(() => h.rec.results().length === 3);
+
+    // 3. If turn/started already arrived before turn/start RPC errors (timeout), keep turn alive and bound to dirB.
+    h.session.setCwd(dirB);
+    fs.writeFileSync(path.join(dirB, 'b.md'), 'b\n');
+    const realDirB = fs.realpathSync.native(dirB);
+    h.session.send({ id: 'm4', text: 'confirmed-before-timeout', images: [] });
+    const req4 = await h.conn.request('turn/start');
+    h.conn.notify('turn/started', { threadId: 'th-1', turn: { id: 'u4', rootTurnId: 'u4', status: 'inProgress' } });
+    await waitFor(() => h.norm.calls.some((c) => c.method === 'turn/started' && (c.params as { turn?: { id?: string } }).turn?.id === 'u4'));
+    h.conn.fail(req4.id, -32000, 'rpc timeout');
+    h.conn.notify('item/started', {
+      threadId: 'th-1',
+      turnId: 'u4',
+      item: { type: 'fileChange', id: 'fc-u4', changes: [{ path: 'b.md', kind: { type: 'update', move_path: null }, diff: '@@ -1 +1 @@\n-b\n+b2\n' }], status: 'inProgress' },
+    });
+    await waitFor(() => h.rec.itemIds().includes('fc-u4'));
+    assert.equal(h.rec.results().length, 3, 'confirmed turn must stay alive despite RPC timeout');
+    // Reset rules check by using grantRoot: null on auto mode (with FILE_CHANGE_RULE it auto-accepts inside dirB!)
+    const u4Res = await h.conn.serverRequest('item/fileChange/requestApproval', { threadId: 'th-1', turnId: 'u4', itemId: 'fc-u4', reason: null, grantRoot: null });
+    assert.deepEqual(u4Res.result, { decision: 'accept' });
+    assert.ok(realDirB);
+    complete(h, 'u4');
+    await waitFor(() => h.rec.results().length === 4);
+    await h.session.end();
+  } finally {
+    fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+// Daybreak finding 224 (Codex's review): what Codex hasn't yet started a turn
+// on, or taken as a steer, is unstarted, so the runner won't raise the thread
+// above its ceiling meanwhile (runner/ceiling.ts).
+// Gemini's sixth review: stopped while a /<skill> waited for the folder's
+// skills, it never goes to Codex.
+test('a /<skill> stopped while its skills are fetched never starts', async () => {
+  const h = await open();
+  await started(h);
+  h.session.send({ id: 'm1', text: '/deslop the runner', images: [] });
+  const sk = await h.conn.request('skills/list');
+  await h.session.interrupt();
+  h.conn.respond(sk.id, { data: [{ cwd: h.home, skills: [{ name: 'deslop', description: 'd', path: '/s/deslop/SKILL.md', enabled: true }] }] });
+  await waitFor(() => h.session.unstarted().length === 0);
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  assert.equal(h.conn.sent('turn/start').length, 0, 'no turn/start');
+  await h.session.end();
+});
+
+test('unstarted names a message held while starting, a steer in flight or refused, until Codex has it', async () => {
+  const h = await open();
+  h.session.send({ id: 'm1', text: 'start', images: [] });
+  assert.deepEqual(h.session.unstarted(), ['m1'], 'held while the CLI starts');
+  await started(h);
+  await turnStarts(h, 'u1');
+  await waitFor(() => h.session.unstarted().length === 0);
+  h.session.send({ id: 'm2', text: 'late', images: [] });
+  const steer = await h.conn.request('turn/steer');
+  assert.deepEqual(h.session.unstarted(), ['m2'], 'steer in flight');
+  complete(h, 'u1');
+  h.conn.fail(steer.id, -32600, 'expected turn u1 is not active');
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+  const next = await h.conn.request('turn/start');
+  assert.equal(next.params.clientUserMessageId, 'm2');
+  assert.deepEqual(h.session.unstarted(), ['m2'], 'until Codex answers its turn/start');
+  h.conn.respond(next.id, { turn: { id: 'u2', status: 'inProgress' } });
+  await waitFor(() => h.session.unstarted().length === 0);
+  h.session.send({ id: 'm3', text: 'taken', images: [] });
+  const steer3 = await h.conn.request('turn/steer');
+  h.conn.respond(steer3.id, { turnId: 'u2' });
+  await waitFor(() => h.session.unstarted().length === 0);
+  complete(h, 'u2');
+  await h.session.end();
+});

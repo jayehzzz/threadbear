@@ -2530,3 +2530,31 @@ test('adopt resumes ordinary open CI workflow watches (without waitingOnRuns) af
   const adoptedSt = b.runner.threads.get(t.id)!;
   assert.ok(adoptedSt.rt.ciTimer, 'primary armed ciTimer on adopt for ordinary open CI watches');
 });
+
+// Daybreak finding 224: a new thread's first message, queued when a handover
+// comes, keeps its creator's ceiling on the new runner, so a raise meanwhile
+// holds it there.
+test("a new thread's queued first message keeps its creator's ceiling across a handover", async () => {
+  const h = makeHarness();
+  const maker = create(h, 'Maker').thread;
+  h.adapter.last.init();
+  h.runner.update({ threadId: maker.id, permissionMode: 'ask' });
+  // Its folder's settings looked at first, so the message waits in the queue.
+  const r = h.runner as unknown as { needsPreLook: (st: unknown) => boolean; startPreLook: (st: unknown) => void };
+  r.needsPreLook = () => true;
+  r.startPreLook = () => {};
+  const child = h.runner.create({ text: 'Push the release tag', accountId: 'claude-3', permissionMode: 'ask', startedBy: { kind: 'thread', label: 'Agent', threadId: maker.id }, creatorMode: 'ask' }).thread;
+  await h.runner.beginDrain([], { onHandedOver: () => {}, backgroundMs: 30 * MIN });
+  await tick();
+  const file = JSON.parse(fs.readFileSync(threadFile(h, child.id), 'utf8'));
+  assert.equal(file.scheduleStartCeiling, 'ask');
+  assert.equal(file.queue[0].ceiling, 'ask');
+  // Raised while it went across.
+  file.permissionMode = 'full';
+  fs.writeFileSync(threadFile(h, child.id), JSON.stringify(file));
+  const b = primary(h, [maker.id, child.id]);
+  b.runner.adopt(child.id);
+  await tick();
+  assert.ok(!b.adapter.sessions.flatMap((s) => s.sent).some((m) => m.text.includes('Push the release tag')));
+  assert.equal(b.runner.get(child.id).needsYou, true);
+});

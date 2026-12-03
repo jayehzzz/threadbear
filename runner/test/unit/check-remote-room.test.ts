@@ -72,15 +72,6 @@ test('a run that builds no Swift needs less room than one that does', () => {
   assert.equal(swift.status, 1, swift.stdout + swift.stderr);
   assert.match(swift.stderr, /h1 has 3\.0 GiB free, and it wants 8 GiB/);
 
-  // And touching app/ or dock/ builds the Mac app in release, even with --quick.
-  for (const dir of ['app', 'dock']) {
-    const mac = setup({ h1: { state: 'free', df: room } });
-    fs.mkdirSync(path.join(mac.repo, dir));
-    fs.writeFileSync(path.join(mac.repo, dir, 'x.swift'), '\n');
-    const built = mac.run('h1', 3600);
-    assert.equal(built.status, 1, `${dir}: ${built.stdout}${built.stderr}`);
-    assert.match(built.stderr, /h1 has 3\.0 GiB free, and it wants 8 GiB/, dir);
-  }
 
   const low = setup({ h1: { state: 'free', df: macDf(1.5 * GiB) } });
   changedSomething(low);
@@ -89,55 +80,32 @@ test('a run that builds no Swift needs less room than one that does', () => {
   assert.match(r.stderr, /h1 has 1\.5 GiB free, and it wants 2 GiB/);
 });
 
-test('a --quick run that touches the Mac app goes past a Linux host to a Mac', () => {
-  // check.sh --quick builds the app in release when app/ or dock/ changed,
-  // and swift can't build an AppKit app on Linux.
-  for (const dir of ['app', 'dock']) {
-    const s = setup({ h1: { state: 'free', os: 'Linux' }, h2: { state: 'free' } });
-    fs.mkdirSync(path.join(s.repo, dir));
-    fs.writeFileSync(path.join(s.repo, dir, 'x.swift'), '\n');
-    const r = s.run('h1,h2', 3600);
-    assert.equal(r.status, 0, `${dir}: ${r.stdout}${r.stderr}`);
-    assert.deepEqual(r.copies, ['h2'], dir);
-  }
-  // Anything else still goes to the Linux host first.
+test('a --quick run that touches ios/ goes past a Linux host to a Mac', () => {
+  // ThreadbearKit's Swift tests need a Mac.
   const s = setup({ h1: { state: 'free', os: 'Linux' }, h2: { state: 'free' } });
-  changedSomething(s);
+  fs.mkdirSync(path.join(s.repo, 'ios'));
+  fs.writeFileSync(path.join(s.repo, 'ios', 'x.swift'), '\n');
   const r = s.run('h1,h2', 3600);
   assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.deepEqual(r.copies, ['h1']);
-});
-
-test("a --quick run that only touches what the GPUI app shares with the Swift app can take a Linux host", () => {
-  // The Swift app is frozen, so check.sh doesn't build it for the art and
-  // Pele it shares with the GPUI app (shared/, outside app/ since 21 Nov).
-  const s = setup({ h1: { state: 'free', os: 'Linux' }, h2: { state: 'free' } });
-  fs.mkdirSync(path.join(s.repo, 'shared/art'), { recursive: true });
-  fs.writeFileSync(path.join(s.repo, 'shared/art/x.png'), '\n');
-  const r = s.run('h1,h2', 3600);
-  assert.equal(r.status, 0, r.stdout + r.stderr);
-  assert.deepEqual(r.copies, ['h1']);
-});
-
-test('a --quick run that touches the mock runner or its Swift tests goes to a Mac', () => {
-  // check.sh runs the Swift tests that read the mock when either changes
-  // (swift-freeze.sh --mock-tests), and swift test needs a Mac.
-  for (const file of ['mock-runner/x.mjs', 'app/Tests/ThreadbearCoreTests/MockRunnerTests.swift']) {
+  assert.deepEqual(r.copies, ['h2']);
+  // Anything else still goes to the Linux host first: the mock runner and
+  // shared/ too, since the Swift Mac app that tested them went (2 Dec 2026).
+  for (const file of ['runner/src/x.ts', 'mock-runner/x.mjs', 'shared/art/x.png']) {
     const s = setup({ h1: { state: 'free', os: 'Linux' }, h2: { state: 'free' } });
     fs.mkdirSync(path.dirname(path.join(s.repo, file)), { recursive: true });
     fs.writeFileSync(path.join(s.repo, file), '\n');
     const r = s.run('h1,h2', 3600);
     assert.equal(r.status, 0, `${file}: ${r.stdout}${r.stderr}`);
-    assert.deepEqual(r.copies, ['h2'], file);
+    assert.deepEqual(r.copies, ['h1'], file);
   }
 });
 
-test('a big change to the Mac app still goes to a Mac', () => {
+test('a big change to ios/ still goes to a Mac', () => {
   // Codex's review, 12 Nov: grep -q closing the pipe early failed the grep -v
   // before it under pipefail, so thousands of changed files looked like none.
   const s = setup({ h1: { state: 'free', os: 'Linux' }, h2: { state: 'free' } });
-  fs.mkdirSync(path.join(s.repo, 'app/Sources'), { recursive: true });
-  for (let i = 0; i < 5000; i++) fs.writeFileSync(path.join(s.repo, `app/Sources/F${i}.swift`), '');
+  fs.mkdirSync(path.join(s.repo, 'ios/Sources'), { recursive: true });
+  for (let i = 0; i < 5000; i++) fs.writeFileSync(path.join(s.repo, `ios/Sources/F${i}.swift`), '');
   const r = s.run('h1,h2', 3600);
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.deepEqual(r.copies, ['h2']);
@@ -160,18 +128,18 @@ test('a run of only named steps can take a Linux host when each is one it runs, 
   assert.deepEqual(only('runner unit tests=test/unit/a.test.ts test/unit/b.test.ts'), ['h1']);
   assert.deepEqual(only('runner typecheck;desktop core tests;desktop app check (as installed);site build'), ['h1']);
   // Even for a change that would otherwise need a Mac: the steps named don't.
-  assert.deepEqual(only('web tests', 'app/Sources/X.swift'), ['h1']);
+  assert.deepEqual(only('web tests', 'ios/X.swift'), ['h1']);
   // With --all too, as tb land asks for main's run of what failed: it only
   // forces the steps named (Codex's review, 17 Nov).
   assert.deepEqual(only('runner unit tests=test/unit/a.test.ts', undefined, ['--all']), ['h1']);
-  assert.deepEqual(only('app mock tests', undefined, ['--all']), ['h2']);
+  assert.deepEqual(only('iphone kit tests', undefined, ['--all']), ['h2']);
   // A Swift step, or one it doesn't know, still goes to the Mac.
-  assert.deepEqual(only('runner unit tests;app mock tests'), ['h2']);
+  assert.deepEqual(only('runner unit tests;iphone kit tests'), ['h2']);
   assert.deepEqual(only('iphone kit tests'), ['h2']);
   assert.deepEqual(only('some new step'), ['h2']);
   // And on the Linux host alone, it says why not.
   const s = setup({ h1: { state: 'free', os: 'Linux' } });
-  const r = s.run('h1', 3600, '', {}, ['--only', 'app release build']);
+  const r = s.run('h1', 3600, '', {}, ['--only', 'iphone kit tests']);
   assert.notEqual(r.status, 0);
   assert.match(r.stderr, /it's Linux, and this check needs a Mac \(--only names a step that needs one\)/);
 });

@@ -88,7 +88,7 @@ export function addBorrowScript(main: string): void {
   fs.copyFileSync(path.join(import.meta.dirname, '..', '..', '..', 'borrow-worktree.sh'), path.join(main, 'borrow-worktree.sh'));
   fs.mkdirSync(path.join(main, 'runner', 'src'), { recursive: true });
   fs.copyFileSync(path.join(import.meta.dirname, '..', '..', 'src', 'lived-in.ts'), path.join(main, 'runner', 'src', 'lived-in.ts'));
-  fs.copyFileSync(path.join(import.meta.dirname, '..', '..', 'src', 'platform.ts'), path.join(main, 'runner', 'src', 'platform.ts'));
+  for (const file of ['platform.ts', 'trusted-fs.ts', 'startup-env.ts']) fs.copyFileSync(path.join(import.meta.dirname, '..', '..', 'src', file), path.join(main, 'runner', 'src', file));
   write(main, { 'worktree-setup.sh': '#!/bin/sh\n' });
   sh(main, 'chmod +x borrow-worktree.sh worktree-setup.sh && git add -A && git commit -qm scripts');
 }

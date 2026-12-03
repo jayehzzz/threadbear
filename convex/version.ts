@@ -568,7 +568,13 @@
 //    them in its own tasks.json before 122.
 // 123: a hosted page's rows read in pages (`cursor`), and its owner's table
 //    list carries each table's row count, for the app's Data view.
+// 124: phone:projectTasks and phone:setTaskState, a project's tasks for the
+//    iPhone's project sheet and the website (tick off or open again).
+// 125: sync:artifactDataWatch, which a runner follows while a page's Data view
+//    is open, so new rows show up without a Refresh.
+// 126: phone:createTask adds a task or question to a project from the website
+//    or the phone.
 // Note: Pocket and Quick Ask were removed without bumping API_VERSION;
 // `phone:pocket`, `phone:removePocketCard`, and `phone:quickAsk` remain as
 // legacy stubs for older mobile clients.
-export const API_VERSION = 123;
+export const API_VERSION = 126;

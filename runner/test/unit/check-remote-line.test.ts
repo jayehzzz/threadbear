@@ -150,7 +150,7 @@ test("hosts that answer but can't run this check never send it to this Mac, and 
   fs.writeFileSync(path.join(s.repo, 'ios', 'x.swift'), '\n');
   const r = s.run('h2', 3600, '', ENV);
   assert.equal(r.status, 1, r.stdout + r.stderr);
-  assert.match(r.stderr, /None of h2 can run this check \(h2: it's Linux, and this check needs a Mac \(it changes ios\/, app\/, dock\/ or check\.sh\)\), and it doesn't run on this Mac instead/);
+  assert.match(r.stderr, /None of h2 can run this check \(h2: it's Linux, and this check needs a Mac \(it changes ios\/ or check\.sh\)\), and it doesn't run on this Mac instead/);
   assert.deepEqual(r.copies, []);
   // With one that can't be reached as well, it's still not this Mac's.
   const both = s.run('h2,nope', 3600, '', ENV);

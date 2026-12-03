@@ -82,7 +82,7 @@ Feature: Scheduled messages
   # Mike's Main pool of Claude and OpenCode logins (21 Nov): the editor
   # listed only one kind's models, and a run went on whichever kind the
   # model's name suggested.
-  @schedule.editor @swift-pending
+  @schedule.editor
   Scenario: A schedule on a pool of Codex and Claude logins lists both, and keeps the kind picked under
     Given there's a thread called "Tidy the garden notes" on alex+3 in the Personal pool
     When I open the thread "Tidy the garden notes"
@@ -101,7 +101,7 @@ Feature: Scheduled messages
 
   # Mike's daily brief (25 Nov): each morning's thread should land in
   # Starred, above the Inbox, without starring it by hand.
-  @schedule.editor @swift-pending
+  @schedule.editor
   Scenario: A schedule that starts a new thread each time can star each one
     When I click "Scheduled" in the activity bar
     And I open the schedule "Weekly dependency check" in the editor

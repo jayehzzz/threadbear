@@ -40,6 +40,8 @@ struct ReadText {
     text: String,
     truncated: bool,
     lossy: bool,
+    /// The file read (open_policy's `file_id`).
+    id: Option<(u64, u64)>,
 }
 
 /// The file on disk: what was last read from or written to it, and whether it
@@ -54,6 +56,13 @@ pub struct TextFileDocument {
     /// The bytes weren't UTF-8 (shown with replacement characters), so saving
     /// would change what the file holds: read only.
     lossy: bool,
+    /// Where the path led when it was loaded: a save goes there or nowhere,
+    /// never through a link swapped in since (open_policy's
+    /// `local_open_for_write`).
+    read_from: Option<PathBuf>,
+    /// The file loaded, so a different one swapped in at the same place
+    /// that's also a file somewhere else (a hard link) isn't written.
+    read_id: Option<(u64, u64)>,
 }
 
 impl TextFileDocument {
@@ -63,6 +72,8 @@ impl TextFileDocument {
             saved: String::new(),
             truncated: false,
             lossy: false,
+            read_from: None,
+            read_id: None,
         }
     }
 
@@ -88,7 +99,12 @@ impl TextFileDocument {
     }
 
     fn read(&self) -> io::Result<ReadText> {
-        let file = crate::open_policy::local_open(&self.path)?;
+        let file = crate::open_policy::local_open_at(&self.path, self.read_from.as_deref())?;
+        // Not a pipe or a folder put there since: those read as nothing.
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("Not a file"));
+        }
+        let id = crate::open_policy::file_id(&file);
         let mut data = Vec::new();
         file.take(LIMIT as u64).read_to_end(&mut data)?;
         let truncated = data.len() == LIMIT;
@@ -97,18 +113,29 @@ impl TextFileDocument {
                 text,
                 truncated,
                 lossy: false,
+                id,
             },
             Err(bad) => ReadText {
                 text: String::from_utf8_lossy(bad.as_bytes()).into_owned(),
                 truncated,
                 lossy: true,
+                id,
             },
         })
     }
 
     /// Reads the file. An error if it can't be read at all.
     pub fn load(&mut self) -> io::Result<&str> {
-        let read = self.read()?;
+        self.read_from = crate::open_policy::local_real(&self.path);
+        let read = match self.read() {
+            Ok(read) => read,
+            Err(error) => {
+                // Nothing was read, so nothing says where a save may go.
+                self.read_from = None;
+                return Err(error);
+            }
+        };
+        self.read_id = read.id;
         self.truncated = read.truncated;
         self.lossy = read.lossy;
         self.saved = read.text;
@@ -123,7 +150,11 @@ impl TextFileDocument {
         if !self.is_editable() || text == self.saved {
             return Ok(());
         }
-        let mut file = crate::open_policy::local_open_for_write(&self.path)?;
+        let mut file = crate::open_policy::local_open_for_write(
+            &self.path,
+            self.read_from.as_deref(),
+            self.read_id,
+        )?;
         file.set_len(0)?;
         file.write_all(text.as_bytes())?;
         self.saved = text.to_owned();
@@ -170,9 +201,22 @@ impl TextFileDocument {
     /// Reads the file after the watch saw it change, and says what that means
     /// for `shown`, what the view holds now (`check`).
     pub fn check(&mut self, shown: &str) -> Change {
+        // A file that couldn't be read when it opened (not there yet) gets
+        // its place the first time it is, as a load would: saves were
+        // refused for good otherwise.
+        let first = self.read_from.is_none();
+        if first {
+            self.read_from = crate::open_policy::local_real(&self.path);
+        }
         let Ok(read) = self.read() else {
+            if first {
+                self.read_from = None;
+            }
             return Change::Gone;
         };
+        if first {
+            self.read_id = read.id;
+        }
         // Whether it can be written changed, even with the same text (a binary
         // file put back as UTF-8).
         let flags_changed = read.truncated != self.truncated || read.lossy != self.lossy;
@@ -642,6 +686,109 @@ mod tests {
         fs::remove_file(&path).unwrap();
         assert!(doc.save("b").is_err());
         assert!(!path.exists());
+    }
+
+    /// A link swapped in for the file after it was read (an agent sandboxed
+    /// to the folder pointing it at ~/.zshrc) isn't written through: Keep
+    /// mine would have put Mike's text over the file it points to.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_doesnt_follow_a_link_swapped_in_since_the_read() {
+        let folder = Folder::new("swapped");
+        let path = folder.file("notes.md", b"a");
+        let outside = folder.file("outside.txt", b"keep me");
+        let mut doc = TextFileDocument::new(&path);
+        doc.load().unwrap();
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+        // The file it was read from isn't there: nobody can say a save is safe.
+        assert!(doc.changed_on_disk().is_err());
+        assert_eq!(doc.check("a"), Change::Gone);
+        // As Keep mine on a conflict over the linked file's words would.
+        doc.adopt("keep me");
+        assert!(doc.save("mine").is_err());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "keep me");
+    }
+
+    /// A folder on the way swapped for a link isn't read through (the
+    /// conflict bar would have shown the other file) or written through.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_swapped_for_a_link_isnt_read_or_written_through() {
+        let folder = Folder::new("folderswap");
+        fs::create_dir_all(folder.0.join("sub")).unwrap();
+        fs::create_dir_all(folder.0.join("home")).unwrap();
+        let path = folder.file("sub/notes.md", b"a");
+        let outside = folder.file("home/notes.md", b"keep me");
+        let mut doc = TextFileDocument::new(&path);
+        doc.load().unwrap();
+        fs::rename(folder.0.join("sub"), folder.0.join("was")).unwrap();
+        std::os::unix::fs::symlink(folder.0.join("home"), folder.0.join("sub")).unwrap();
+        assert!(doc.changed_on_disk().is_err());
+        assert!(doc.save("mine").is_err());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "keep me");
+    }
+
+    /// A hard link to a file outside renamed over the one loaded, and a file
+    /// that couldn't be read when the editor opened, aren't written.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_doesnt_write_a_hard_link_swapped_in_or_a_file_never_read() {
+        let folder = Folder::new("hardlink");
+        let path = folder.file("notes.md", b"a");
+        let outside = folder.file("outside.txt", b"keep me");
+        let mut doc = TextFileDocument::new(&path);
+        doc.load().unwrap();
+        let swap = folder.0.join("swap");
+        fs::hard_link(&outside, &swap).unwrap();
+        fs::rename(&swap, &path).unwrap();
+        doc.adopt("keep me");
+        assert!(doc.save("mine").is_err());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "keep me");
+
+        let later = folder.0.join("later.md");
+        let mut doc = TextFileDocument::new(&later);
+        assert!(doc.load().is_err());
+        std::os::unix::fs::symlink(&outside, &later).unwrap();
+        assert!(doc.save("mine").is_err());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "keep me");
+
+        // One that turns up later is read as a load would, and then saves.
+        let fresh = folder.0.join("fresh.md");
+        let mut doc = TextFileDocument::new(&fresh);
+        assert!(doc.load().is_err());
+        assert_eq!(doc.check(""), Change::Gone);
+        fs::write(&fresh, "new").unwrap();
+        assert_eq!(doc.check(""), Change::Reload("new".to_owned()));
+        doc.save("newer").unwrap();
+        assert_eq!(fs::read_to_string(&fresh).unwrap(), "newer");
+    }
+
+    /// A file that was a link when read still saves through it, and one an
+    /// editor replaced (a new file renamed over it) saves to the new one.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_goes_where_the_file_was_read_from() {
+        let folder = Folder::new("linked");
+        let target = folder.file("AGENTS.md", b"a");
+        let link = folder.0.join("CLAUDE.md");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut doc = TextFileDocument::new(&link);
+        doc.load().unwrap();
+        doc.save("b").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "b");
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        let path = folder.file("notes.md", b"a");
+        let mut doc = TextFileDocument::new(&path);
+        doc.load().unwrap();
+        let fresh = folder.file("notes.md.tmp", b"a");
+        fs::rename(&fresh, &path).unwrap();
+        doc.save("c").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "c");
     }
 
     /// Read just before a save: someone else's write the watch hasn't reported

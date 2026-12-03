@@ -39,7 +39,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
-import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -56,7 +56,6 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -75,7 +74,13 @@ import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.createSavedStateHandle
+import androidx.lifecycle.viewmodel.compose.SavedStateHandleSaveableApi
+import androidx.lifecycle.viewmodel.compose.saveable
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.mikerosoft.threadbear.android.AppModel
 import com.mikerosoft.threadbear.android.Dictation
 import com.mikerosoft.threadbear.android.LocalModel
@@ -92,14 +97,26 @@ import com.mikerosoft.threadbear.kit.VideoPrep
 import java.io.File
 import kotlinx.coroutines.delay
 
-/** A composer's words and photos, kept with the screen; anything not sent is taken back when it goes. */
+/**
+ * A composer's words and photos, kept with the screen's page (its nav
+ * entry): through a rotation, a theme or font change, and another page on
+ * top, none of which used to keep the photos. Anything not sent is taken
+ * back once the page goes. The words also outlive the app being ended in
+ * the background, as before.
+ */
 @Composable
-fun rememberPhotoBox(): PhotoBox {
+fun rememberPhotoBox(key: String = "photoBox"): PhotoBox {
     val model = LocalModel.current
-    val text = rememberTextFieldState()
-    val box = remember(text) { PhotoBox(text).apply { pasteRewrite = { model.threadReference(it) } } }
-    DisposableEffect(box) { onDispose { box.dropAll() } }
-    return box
+    val holder = viewModel(key = key) { PhotoBoxHolder(createSavedStateHandle()) }
+    return remember(holder) { holder.box.apply { pasteRewrite = { model.threadReference(it) } } }
+}
+
+class PhotoBoxHolder(handle: SavedStateHandle) : ViewModel() {
+    @OptIn(SavedStateHandleSaveableApi::class)
+    private val text: TextFieldState by handle.saveable(saver = TextFieldState.Saver) { TextFieldState() }
+    val box = PhotoBox(text)
+
+    override fun onCleared() = box.dropAll()
 }
 
 /**
@@ -117,7 +134,19 @@ fun AppModel.threadReference(pasted: String): String? {
 fun rememberDictation(): Dictation {
     val context = LocalContext.current.applicationContext
     val dictation = remember { Dictation(context) }
-    DisposableEffect(dictation) { onDispose { dictation.close() } }
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(dictation, lifecycle) {
+        // Home or the lock screen ends it, keeping what it heard: it opened the
+        // mic again at every pause, behind the lock screen or from the background.
+        val away = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) dictation.finish()
+        }
+        lifecycle.addObserver(away)
+        onDispose {
+            lifecycle.removeObserver(away)
+            dictation.close()
+        }
+    }
     return dictation
 }
 
@@ -225,11 +254,10 @@ fun Composer(
 @Composable
 private fun FieldBox(box: PhotoBox, placeholder: String, photosOn: Boolean, modifier: Modifier) {
     val model = LocalModel.current
-    val scope = rememberCoroutineScope()
     val context = LocalContext.current
     PhotoField(
         box, placeholder, TextFieldLineLimits.MultiLine(1, 6),
-        onPasteImages = if (photosOn) ({ uris -> box.add(uris.map { PhotoDecoding.fromUri(context, it, imagesOnly = true) }, model, scope) }) else null,
+        onPasteImages = if (photosOn) ({ uris -> box.add(uris.map { PhotoDecoding.fromUri(context, it, imagesOnly = true) }, model) }) else null,
         modifier = modifier.clip(RoundedCornerShape(22.dp)).background(MaterialTheme.colorScheme.surfaceContainerHigh)
             .heightIn(min = 44.dp).padding(horizontal = 16.dp, vertical = 11.dp),
     )
@@ -310,11 +338,10 @@ private fun receiver(onImages: (List<Uri>) -> Unit) = object : ReceiveContentLis
 fun PhotoMenu(box: PhotoBox, button: @Composable (open: () -> Unit) -> Unit) {
     val model = LocalModel.current
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     val videosOn = canSendVideos(model)
     var open by remember { mutableStateOf(false) }
     val room = box.room
-    fun add(uris: List<Uri>) = box.addPickerUris(context, uris, model, scope)
+    fun add(uris: List<Uri>) = box.addPickerUris(context, uris, model)
     val one = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> uri?.let { add(listOf(it)) } }
     // As many as there's room for; the picker's own count needs at least two.
     val manyContract = remember(room) { ActivityResultContracts.PickMultipleVisualMedia(maxOf(2, room)) }
@@ -324,13 +351,13 @@ fun PhotoMenu(box: PhotoBox, button: @Composable (open: () -> Unit) -> Unit) {
     val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
         val file = shot?.let(::File)
         shot = null
-        if (ok && file != null) box.add(listOf(PhotoDecoding.fromFile(file)), model, scope) else file?.delete()
+        if (ok && file != null) box.add(listOf(PhotoDecoding.fromFile(file)), model) else file?.delete()
     }
     var clip by rememberSaveable { mutableStateOf<String?>(null) }
     val videoCamera = rememberLauncherForActivityResult(ActivityResultContracts.CaptureVideo()) { ok ->
         val file = clip?.let(::File)
         clip = null
-        if (ok && file != null && file.length() > 0L) box.addVideoFile(context, file, "recording.mp4", model, scope) else file?.delete()
+        if (ok && file != null && file.length() > 0L) box.addVideoFile(context, file, "recording.mp4", model) else file?.delete()
     }
     val hasCamera = remember { context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY) }
     Box {

@@ -9,9 +9,9 @@
 #                                  one, where only that is installed), or
 #                                  runs setup when neither is
 #
-# Until 21 Nov 2026 this was a link to the frozen Swift app's launcher
-# (app/threadbear), whose other commands (restart, mock, perf, stop) are for
-# that app only; they're still handed to it while it's here.
+# Until 21 Nov 2026 this was a link to the Swift app's launcher
+# (app/threadbear). Its other commands (restart, mock, perf, stop, kill,
+# install) were for that app only, and went with it on 2 Dec 2026.
 set -euo pipefail
 
 # THREADBARE_* was the old name for these variables: each stands in for its new name.
@@ -44,10 +44,7 @@ case "${1:-start}" in
     setup
     ;;
   restart|mock|perf|stop|kill|install)
-    if [[ -f "$ROOT/app/threadbear" ]]; then
-      exec bash "$ROOT/app/threadbear" "$@"
-    fi
-    echo "threadbear $1 was for the old Swift app, which this clone no longer has." >&2
+    echo "threadbear $1 was the old Swift app's, which has gone. ./threadbear setup installs or updates the desktop app; desktop/scripts/dev-app.sh runs a dev copy of it (against the mock runner too)." >&2
     exit 2
     ;;
   *)

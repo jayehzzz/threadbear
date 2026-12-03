@@ -9,6 +9,7 @@ import { LIMITS } from '../protocol.ts';
 import { copyImageFileInto, saveBase64Image, saveDataUrl } from '../media.ts';
 import { safeEnd } from '../safe-cut.ts';
 import { ToolImageQuota, type ToolImageLimits } from '../tool-image-quota.ts';
+import { isRunnerSecret, readRegular } from '../fsutil.ts';
 
 export type NormalizerContext = {
   cwd: string;
@@ -34,7 +35,28 @@ export type NormalizerContext = {
 // Biggest CLI output file copied into blobs/.
 const MAX_BLOB_COPY = 64 * 1024 * 1024;
 
-export function fileContext(cwd: string, mediaDir: string, blobsDir: string, imageLimits?: ToolImageLimits): NormalizerContext {
+// Whether src is output the Claude CLI saved for a big tool result: a file
+// in a tool-results folder under the login's projects/ (configDir). The
+// runner has no sandbox, so a copy from anywhere else could put a file the
+// thread's shell may not read (the runner's secrets) where it can (R15).
+export function cliSavedOutput(src: string, configDir: string): string | null {
+  try {
+    const real = fs.realpathSync(src);
+    const projects = fs.realpathSync(path.join(configDir, 'projects')) + path.sep;
+    // The CLI may name it with another case (a drive letter) on a disk that
+    // doesn't care.
+    const fold = (p: string) => (process.platform === 'win32' || process.platform === 'darwin' ? p.toLowerCase() : p);
+    return fold(real).startsWith(fold(projects)) && path.basename(path.dirname(real)) === 'tool-results' ? real : null;
+  } catch {
+    return null;
+  }
+}
+
+// cliConfigDir: the Claude login's folder, the only place copyBlob copies
+// from (cliSavedOutput); without one it copies nothing. Only a live CLI's
+// own results: a sub-agent's transcript there is a file an agent can write,
+// naming any file it likes (Gemini's review).
+export function fileContext(cwd: string, mediaDir: string, blobsDir: string, imageLimits?: ToolImageLimits, cliConfigDir?: string): NormalizerContext {
   const quota = new ToolImageQuota(mediaDir, imageLimits);
   const imageOptions = { maxBytes: quota.limits.imageBytes, reserve: (bytes: number) => quota.reserve(bytes) };
   return {
@@ -44,10 +66,8 @@ export function fileContext(cwd: string, mediaDir: string, blobsDir: string, ima
     beginTurn: () => quota.beginTurn(),
     readFile(p) {
       try {
-        const abs = path.isAbsolute(p) ? p : path.join(cwd, p);
-        const st = fs.statSync(abs);
-        if (!st.isFile() || st.size > 4 * 1024 * 1024) return null;
-        return fs.readFileSync(abs, 'utf8');
+        // The agent's path: not blocking on a named pipe swapped in (R15).
+        return readRegular(path.isAbsolute(p) ? p : path.join(cwd, p), 4 * 1024 * 1024)?.toString('utf8') ?? null;
       } catch {
         return null;
       }
@@ -62,18 +82,43 @@ export function fileContext(cwd: string, mediaDir: string, blobsDir: string, ima
       return file;
     },
     copyBlob(itemId, src) {
+      const real = cliConfigDir ? cliSavedOutput(src, cliConfigDir) : null;
+      if (!real) return null;
+      // Read from what was opened, not the name again: no link at the end,
+      // no named pipe (which would block the runner), and not a hard link
+      // to a file elsewhere.
+      let fd: number | undefined;
       try {
-        const st = fs.statSync(src);
-        if (!st.isFile() || st.size > MAX_BLOB_COPY) return null;
+        fd = fs.openSync(real, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+        const st = fs.fstatSync(fd);
+        if (!st.isFile() || st.nlink !== 1 || st.size > MAX_BLOB_COPY || isRunnerSecret(st)) return null;
         fs.mkdirSync(blobsDir, { recursive: true });
         const file = path.join(blobsDir, `${itemId.replace(/[^a-zA-Z0-9_-]/g, '_')}.txt`);
-        fs.copyFileSync(src, file);
+        copyFd(fd, file, st.size);
         return file;
       } catch {
         return null;
+      } finally {
+        if (fd !== undefined) fs.closeSync(fd);
       }
     },
   };
+}
+
+// Copies at most size bytes (what fstat said) from an open file to dest.
+function copyFd(fd: number, dest: string, size: number): void {
+  const out = fs.openSync(dest, 'w');
+  try {
+    const buf = Buffer.allocUnsafe(Math.min(size, 1024 * 1024) || 1);
+    for (let done = 0; done < size; ) {
+      const n = fs.readSync(fd, buf, 0, Math.min(buf.length, size - done), null);
+      if (n <= 0) break;
+      for (let put = 0; put < n; ) put += fs.writeSync(out, buf, put, n - put);
+      done += n;
+    }
+  } finally {
+    fs.closeSync(out);
+  }
 }
 
 // A tool result's text cut to the protocol's 64 KB, with the whole of it

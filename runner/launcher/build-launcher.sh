@@ -11,7 +11,7 @@
 # install-runner.sh runs --check first and only builds when the sources
 # changed or the app is missing, so the app is rebuilt rarely. Its
 # signature is what macOS ties privacy grants to, so it is signed the way
-# app/build-app.sh signs the Mac app: with the first Apple Development
+# the Swift Mac app's build-app.sh signed it: with the first Apple Development
 # identity (THREADBEAR_SIGN_IDENTITY to pick one), or ad hoc with the
 # designated requirement pinned to the bundle id, so that a rebuild keeps
 # the same identity either way.
@@ -26,7 +26,7 @@ for v in $(compgen -e | grep '^THREADBARE_' || true); do n="THREADBEAR_${v#THREA
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_NAME="Threadbear Runner"
 BUNDLE_ID="com.mikerosoft.threadbear.runner"
-ICON_SOURCE="$HERE/../../app/icons/threadbear.png"
+ICON_SOURCE="$HERE/../../shared/icons/threadbear.png"
 
 # Everything that goes into the app: a change to any of these means a
 # rebuild. The icon isn't in it on purpose (a new icon isn't worth

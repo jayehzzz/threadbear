@@ -2055,9 +2055,11 @@ fn shell_step(
                     .read(cx)
                     .open_thread()
                     .and_then(|t| app.read(cx).refusal_target(t, cx));
-                if let Some((account, _)) = target {
+                if let Some(target) = target {
                     let thread = app.read(cx).selected.clone().unwrap_or_default();
-                    app.update(cx, |t, cx| t.continue_refusal(thread, account, cx));
+                    app.update(cx, |t, cx| {
+                        t.continue_refusal(thread, target.account_id, target.model_id, cx)
+                    });
                 }
             }
             Ok(json!(app.read(cx).refusal_status(cx)))

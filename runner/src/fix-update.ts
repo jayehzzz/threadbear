@@ -37,6 +37,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Logger } from './log.ts';
+import { atomicWriteFileSync } from './fsutil.ts';
 
 export type UpdateFailure = {
   // build: deploy.mjs's checks, snapshot or smoke test; backend: the Convex
@@ -118,8 +119,7 @@ export class UpdateFixer {
   }
 
   private write(s: State): void {
-    fs.mkdirSync(path.dirname(this.file()), { recursive: true });
-    fs.writeFileSync(this.file(), JSON.stringify(s, null, 2) + '\n');
+    atomicWriteFileSync(this.file(), JSON.stringify(s, null, 2) + '\n');
   }
 
   // When an update to main fails. Throws if the thread can't be started or
@@ -339,8 +339,7 @@ export class RemoteUpdateFixer {
   }
 
   private write(s: RemoteState): void {
-    fs.mkdirSync(path.dirname(this.file()), { recursive: true });
-    fs.writeFileSync(this.file(), JSON.stringify(s, null, 2) + '\n');
+    atomicWriteFileSync(this.file(), JSON.stringify(s, null, 2) + '\n');
   }
 
   // A thread here open on that commit for another runner (for this Mac's
@@ -390,7 +389,15 @@ export class RemoteUpdateFixer {
         this.deps.log.warn('could not start a thread for another runner\'s failed update', { runner: r.id, commit: f.short, error: String(err) });
       }
     }
-    if (changed) this.write(state);
+    // A failed save is a warning: thrown from here it would end the
+    // runner's look at failures as an unhandled rejection (a restart).
+    if (changed) {
+      try {
+        this.write(state);
+      } catch (err) {
+        this.deps.log.warn("could not save which runners' failed updates have threads", { error: String(err) });
+      }
+    }
   }
 
   private handle(r: FailedRunner, f: UpdateFailure, e: RemoteEntry | undefined, state: RemoteState, now: number): RemoteEntry {

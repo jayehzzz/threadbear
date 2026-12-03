@@ -22,8 +22,18 @@ export const HELPER_ARCHIVED_NOTE = 'Archived: another thread started this one, 
 export const quietInboxPart = {
   // After a turn that finished for good (completeTurn's `finished`, with no
   // review of it to come). `next`: whether it suggested follow-ups, which
-  // are Mike's to tick or leave.
+  // are Mike's to tick or leave. Its callers don't wait for it, so a throw
+  // (an archive refused, a write that failed) is logged here: uncaught, it
+  // would restart the runner.
   async settleQuietly(this: Runner, st: ThreadState, next: boolean): Promise<void> {
+    try {
+      await this.settleQuietlyNow(st, next);
+    } catch (e) {
+      this.log.warn("couldn't put a finished helper thread away", { threadId: st.rec.id, error: String(e) });
+    }
+  },
+
+  async settleQuietlyNow(this: Runner, st: ThreadState, next: boolean): Promise<void> {
     const { rec, rt } = st;
     // Cheap checks first, so a thread that can't be archived this way
     // never runs git.

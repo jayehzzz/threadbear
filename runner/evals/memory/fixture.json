@@ -1,0 +1,83 @@
+{
+  "globalRules": "# Global Rules (Tier 1 — User Approved)\n\n- Keep replies short and lead with the point.\n- Show 3 distinct options when exploring a new design or approach; skip when the path is clear.\n- Never use eyebrows or kickers in UI designs.\n- Every UI click must show immediate feedback (optimistic state or disabled spinner).\n- In personal repos under `~/dev/me`, push/merge verified changes yourself; work/team repos under `~/dev/convex` need explicit OK first.\n",
+  "globalMemoryIndex": "# Global Memory Index\n\n- [heavy-compute](topics/heavy-compute.md) — M5 MacBook hardware limits, Tinker Desk offload, video encoder crash rule\n- [threadbear-workflow](topics/threadbear-workflow.md) — Tooling bug fixes, no separate fix threads, inbox zero rules\n- [convex-patterns](topics/convex-patterns.md) — State machines library, personal vs Convex team repo rules, linting\n",
+  "globalTopics": {
+    "heavy-compute.md": "---\ntype: feedback\nmodified: 2026-11-18T09:00:00Z\n---\n# Heavy Compute & Hardware Video Encoder Rules\n\n- Never run full test suites, Blender, ML inference, or long encodes locally on the M5 MacBook; offload to `tinker-desk` (`ssh tinker-desk`) using `~/.local/bin/heavy` and put large scratch artifacts on `/Volumes/TinkerSSD`.\n- **Critical hardware encoder rule:** Never run test or repro programs that drive macOS's hardware video encoder (`AVAssetWriter`, `AVAssetExportSession`, VideoToolbox compression) on the M5 MacBook. On 17 Nov 2026 one crashed mid-encode and kernel-panicked the M5. Always run hardware encoder repros on `tinker-desk`, or use ffmpeg software encoding (`-c:v libx264`) locally.\n- Prefix narrow local builds/tests with `taskpolicy -b` (or `taskpolicy -c utility` for Playwright/WebGL).\n",
+    "threadbear-workflow.md": "---\ntype: feedback\nmodified: 2026-11-24T10:00:00Z\n---\n# Threadbear Workflow & Tooling Fixes\n\n- **No separate fix threads (decided 21 Nov 2026):** Never call `create_thread` for a tooling bug or rough edge spotted during another job (extra threads pollute Mike's inbox when no input is needed). Instead, fix the cause from the current thread by spawning a built-in background subagent in that tool's repo (using its own worktree), land the fix with a test, and report what changed in one bullet (putting any decision needed on the current thread's end card).\n- Do not suggest adding a recap box or `awayLine` for returning to threads—Mike tried and removed both on 11 Nov 2026.\n- Do not suggest a CPU load monitor—Mike removed it on 11 Nov 2026.\n",
+    "convex-patterns.md": "---\ntype: project\nmodified: 2026-11-22T08:00:00Z\n---\n# Convex App Patterns & State Machines\n\n- In **personal Convex apps (`~/dev/me/*`)**, any table row that moves through lifecycle steps (status, payment, job, signup) must use Mike's private state-machines library `@convex-dev/state-machines` (source in `~/dev/me/convex-native-v7`, vendored as a `.tgz`), with a `description` on every state and transition and an admin **Machines** page.\n- **Convex team / public repos (`~/dev/convex/*`)**: Do **NOT** adopt `@convex-dev/state-machines` without asking Mike for explicit OK first, because the library is still private and not published on npm.\n- Personal TypeScript apps lint with `mikecann-lint` (`~/dev/me/mikecann-lint`).\n"
+  },
+  "projects": {
+    "threadbear": {
+      "title": "Threadbear",
+      "folders": [
+        "~/dev/me/threadbear",
+        "~/dev/me/threadbear-threads/slot-7"
+      ],
+      "goals": "Fast, native GPUI Mac/Windows/Linux + iOS/Android/web workspace for running multi-provider AI agent threads cleanly with zero inbox clutter.",
+      "state": "GPUI desktop app and Mac runner live on API 115. Virtual runners experiment built; comparison canvas live; F-Droid Android flavor merged.",
+      "crew": "# Threadbear Worker Rules (CREW.md)\n\n- Always open draft PRs or land via `./check.sh` in a worktree; never merge external forks without Mike's OK.\n- Run Rust/runner tests on `tinker-desk` or `cloud` check hosts rather than hammering the M5.\n- Android `fdroid` flavor must contain zero Google/Firebase/ML Kit classes (verified by `android-native/check-fdroid-apk.sh`).\n- Before changing a Threadbear tool's arguments, keep old field aliases readable for resumed sessions.\n",
+      "coordinator": "# Threadbear Coordinator Private Notes (COORDINATOR.md — PRIVATE, NEVER SHOWN TO WORKERS)\n\n- Charter: Orchestrate Threadbear issues and helpers without bothering Mike for routine CI fixes.\n- Helper retry policy: Retry a failed helper at most 2 times with a narrower brief before escalating to Mike; batch non-urgent helper updates every 10 minutes.\n- Internal pacing token: COORD_INTERNAL_BATCH_10M_RETRY_2.\n- Escalation rule: Always ask Mike before cutting a public release tag or merging changes to security boundaries (`rpc-gate.ts`, `open_policy.rs`).\n",
+      "memoryIndex": "# Threadbear Project Memory Index\n\n- [virtual-runners](topics/virtual-runners.md) — Why Fly was chosen over E2B for virtual runners, token expiry watch\n- [comparison-canvas](topics/comparison-canvas.md) — Approved comparison canvas UX (dot grid, wheel zoom at pointer)\n- [inbox-ux](topics/inbox-ux.md) — Decisions on returning to threads, rejected recap box / awayLine, orienting line\n",
+      "topics": {
+        "virtual-runners.md": "---\ntype: project\nmodified: 2026-11-20T04:00:00Z\n---\n# Virtual Runners (Box per Thread)\n\n- **Why Fly instead of E2B (decided 18 Nov 2026):** We evaluated E2B, Modal, and Fly Machines. We chose **Fly Machines** because Threadbear needs long-lived, sleep/wakeable per-thread boxes that run our private Docker image (containing Claude Code) on the user's own Fly app with persistent volumes and zero third-party SaaS lock-in—whereas E2B sandboxes are short-lived ephemeral sandboxes geared toward code execution rather than persistent sleeping runners.\n- **Open operational watch:** The `FLY_BOX_IMAGE_TOKEN` expires **16 Dec 2026** and must be rotated before then (schedule `2c9c4e05` reminds on 8 Dec).\n",
+        "comparison-canvas.md": "---\ntype: project\nmodified: 2026-11-22T06:00:00Z\n---\n# Comparison Canvas (`show_options`) Approved UX\n\n- **Background:** Subtle dot-grid background on a slightly lighter neutral grey canvas (Mike explicitly rejected a flat solid black/dark-grey background on 22 Nov 2026).\n- **Zoom & Pan:** Plain **mouse wheel / trackpad pinch zooms directly at the pointer** (NOT Cmd+scroll and NOT pan-only wheel); click-drag on the background pans the canvas.\n- **Passed-over options:** Never re-offer options Mike passed over in a review as `next` follow-up rows.\n",
+        "inbox-ux.md": "---\ntype: project\nmodified: 2026-11-12T08:00:00Z\n---\n# Inbox & Returning-to-Thread UX Decisions\n\n- **Rejected & removed (11 Nov 2026):** Mike tried both `awayLine` and a top-of-thread \"Recap box\" for catching up on a thread after a break, and explicitly had **both removed** (\"I don't think I want it\"). Never propose adding a recap box or `awayLine` again.\n- **What stays:** Rely solely on the concise orienting first sentence inside `end_turn`'s reply when a turn resumes after a long gap or background work.\n"
+      }
+    },
+    "convex-social": {
+      "title": "Convex Social & Video Launch",
+      "folders": [
+        "~/dev/convex/convex-videos/examples-page"
+      ],
+      "goals": "Coordinate YouTube video launches, Stack articles, and X/Reddit/Discord promo posts for Convex.",
+      "state": "Examples page video live; daily Ordinal scheduling running at 8am Perth.",
+      "crew": "# Convex Social Worker Rules\n- Never publish a video or post publicly without Mike's explicit OK.\n",
+      "coordinator": "# Coordinator Private Notes\n- Batch social drafts for Liz approval.\n",
+      "memoryIndex": "# Convex Social Project Memory Index\n\n- [examples-promo](topics/examples-promo.md) — Status of Examples Page video promo posts (X, Reddit, Discord)\n",
+      "topics": {
+        "examples-promo.md": "---\ntype: project\nmodified: 2026-11-26T01:30:00Z\n---\n# Examples Page Video Promo Status\n\n- **Superseded earlier note:** ~~X post ready for when the examples page video goes out (pending).~~\n- **Current status (confirmed 24 Nov 2026):** **DONE.** The X post went live on **Tuesday 24 Nov at 9:41 am** (`https://x.com/mikeysee/status/2125042035707306143`), along with the `r/convexdev` and Convex Discord `#stack` posts. Do NOT keep listing this item as pending on daily standups.\n- **Remaining:** Only the optional Hacker News follow-up for *Let's Build It* is still open—nothing remains owed for the Examples Page promo.\n"
+      }
+    },
+    "home-battery": {
+      "title": "Home Battery & Car Charging",
+      "folders": [],
+      "goals": "Evaluate modular home battery and solar-to-EV charging setup for Mike's house.",
+      "state": "Evaluating EcoFlow modular battery options after ruling out car-to-house V2H.",
+      "crew": "# Home Battery Rules\n- Always include Australian (WA/Perth) pricing and inverter compatibility.\n",
+      "coordinator": "",
+      "memoryIndex": "# Home Battery Project Memory Index\n\n- [byd-atto3](topics/byd-atto3.md) — BYD Atto 3 bidirectional / V2L hardware limits and battery comparison notes\n",
+      "topics": {
+        "byd-atto3.md": "---\ntype: project\nmodified: 2026-11-24T04:00:00Z\n---\n# BYD Atto 3 & Two-Way Charging Findings\n\n- **Ruled out:** Mike's **BYD Atto 3** only supports **vehicle-to-load (V2L) at ~3.3 kW** via a charge-port adapter—it does **NOT** support V2H/V2G bidirectional charging back into the house electrical panel.\n- Running daytime solar into a home battery just to charge the EV later wastes round-trip conversion energy; charge the EV directly from excess solar (via Cannvas) and size a home battery only for evening house load.\n- Previously compared against **Sigenergy SigenStor** modular stack; next step is comparing EcoFlow's modular pricing/specs against SigenStor.\n"
+      }
+    },
+    "pgloa": {
+      "title": "PGLOA (Port Geographe)",
+      "folders": [
+        "~/dev/me/pgloa-website",
+        "~/dev/me/pgloa-member-portal"
+      ],
+      "goals": "Maintain Port Geographe Land Owners Association website, Members Portal, and Christmas Lights Cruise.",
+      "state": "Domain moved to Cloudflare; Members Portal live; Christmas Lights competition active.",
+      "crew": "# PGLOA Rules\n- Preview website changes locally and share screenshots before deploying.\n",
+      "coordinator": "",
+      "memoryIndex": "# PGLOA Project Memory Index\n\n- [website-nav](topics/website-nav.md) — Homepage layout, Members Portal top-right link decision, Christmas Lights banner\n",
+      "topics": {
+        "website-nav.md": "---\ntype: project\nmodified: 2026-11-20T05:00:00Z\n---\n# PGLOA Website Navigation & Homepage Decisions\n\n- **Members Portal link (decided 20 Nov 2026):** Removing the old Christmas Lights block also accidentally removed the visible entry point to the newly launched **Members Portal**. Because the Members Portal just launched, keep a prominent **Members Portal / Login** link in the **top-right navigation** whenever updating the homepage.\n- **Christmas Lights Competition:** Add both a dark announcement banner under the hero photo on the homepage and a dedicated `/news` item (currently buried as half a sentence in the November newsletter).\n"
+      }
+    },
+    "state-machines": {
+      "title": "Convex State Machines",
+      "folders": [
+        "~/dev/me/convex-native-v7"
+      ],
+      "goals": "Build and document `@convex-dev/state-machines` component and interactive docs site.",
+      "state": "Interactive dark chapter reader live (5 numbered chapters) on unlisted docs site.",
+      "crew": "# State Machines Rules\n- Keep chapters numbered 1 to 5 clearly and keep text concise.\n",
+      "coordinator": "",
+      "memoryIndex": "# State Machines Project Memory Index\n\n- [adoption](topics/adoption.md) — How personal apps vendor and wire `@convex-dev/state-machines`\n",
+      "topics": {
+        "adoption.md": "---\ntype: project\nmodified: 2026-11-25T07:00:00Z\n---\n# Adoption Checklist for Personal Convex Apps\n\n- Vendor the `.tgz` built from `~/dev/me/convex-native-v7` (matches Let's Build It, Blog, and Poddle).\n- Define each lifecycle in `convex/<domain>/machine.ts` with an explicit `description` string on **every state and every transition**.\n- Expose an admin **Machines** page to inspect state counts and transition history.\n- Use widen/switch/narrow PR pairs when migrating an existing production table.\n"
+      }
+    }
+  }
+}

@@ -1908,7 +1908,9 @@ export const forgetBox = machines.internalMutation({
     }
     if ((await boxMachine.send(machineCtx, boxId, { type: 'PURGE' })).status !== 'done') return null;
     const grant = await ctx.db.query('boxTokenGrants').withIndex('by_box', (q) => q.eq('boxId', boxId)).unique();
-    if (grant) await grantMachine.purge(machineCtx, grant._id);
+    // A grant is never final (both its states take events): it goes with
+    // its box, forced, or the purge would throw and undo the whole step.
+    if (grant) await grantMachine.purge(machineCtx, grant._id, { force: true });
     await boxMachine.purge(machineCtx, boxId);
     // Its storage count too: a box's runner id is never anyone else's
     // (purgeStep), so nothing goes on from it (purgeRunnerRows keeps it for

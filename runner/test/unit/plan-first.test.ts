@@ -98,3 +98,27 @@ test('a message to a waiting Codex plan sends it back; a newer plan replaces an 
   );
   assert.equal(h.runner.get(id).permissionMode, 'plan');
 });
+
+// Gemini's second review of Daybreak finding 224: approving a plan that
+// would raise the thread above a message its CLI hasn't started on yet is
+// refused before the card is touched, so it stays up and can be approved
+// once the agent has the message.
+test('a plan approval refused by a held message keeps its card up', async () => {
+  const h = makeHarness();
+  const { id, s } = planThread(h);
+  const answer = propose(s);
+  const st = h.runner.threads.get(id)!;
+  const turn = st.rt.turn!;
+  turn.ceilings = new Map([[turn.turnId, 'ask']]);
+  const session = s as unknown as { unstarted?: () => string[] };
+  session.unstarted = () => [turn.turnId];
+  const req = h.events(id).find((e) => e.type === 'approval.requested');
+  assert.throws(() => h.runner.respondApproval({ threadId: id, approvalId: req.approvalId, decision: 'allow' }), /hasn't started on a message/);
+  assert.ok(st.rt.approvals.has(req.approvalId), 'the card is still pending');
+  assert.ok(!h.events(id).some((e) => e.type === 'approval.resolved'));
+  assert.equal(h.runner.get(id).permissionMode, 'plan');
+  assert.equal(st.rec.openPlan, 'tu-plan');
+  session.unstarted = () => [];
+  h.runner.respondApproval({ threadId: id, approvalId: req.approvalId, decision: 'allow' });
+  assert.equal((await answer).mode, 'full');
+});

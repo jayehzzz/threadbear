@@ -8,8 +8,10 @@ export default async function* failedFiles(source) {
   const files = new Set();
   for await (const event of source) {
     // A file that fails to load reports a test:fail for the file itself,
-    // with the same `file`, so it's caught here too.
-    if (event.type === 'test:fail' && event.data.file) files.add(event.data.file);
+    // with the same `file`, so it's caught here too. A test that a helper
+    // the file imports defines has the helper as its `file`, and the test
+    // file as `entryFile`: the test file is the one to run again.
+    if (event.type === 'test:fail' && event.data.file) files.add(event.data.entryFile ?? event.data.file);
   }
   for (const f of files) yield `${f}\n`;
 }

@@ -252,7 +252,7 @@ string, upstream: UpstreamStatus }`: no `tag` when nothing went out, with
 After each check that finds a release main doesn't have, the runner may
 start a thread to bring it in (`runner/src/bring-in.ts`), as Bring Them In
 would: titled "Bring in Mike's release of 6 Nov", in the release's checkout,
-full access, `startedBy` `{ kind: "runner", label: "Threadbear" }`. It does
+on the install's default mode (not always full access), `startedBy` `{ kind: "runner", label: "Threadbear", why }`. It does
 so once `releases.bringIn` days have passed since the last one started (or
 since it first looked), straight away for a release with an important commit
 it hasn't acted on, and never with `"off"`. While the last thread it
@@ -295,7 +295,7 @@ release waits for the next green commit's.
 ### Your changes to the old app
 
 Someone's fork may have changed the Swift Mac app (`app/`, `dock/`) before
-it froze. The GPUI app is different code, so those changes can only be
+it was deleted on 2 Dec 2026. The GPUI app is different code, so those changes can only be
 rebuilt in `desktop/`, not copied (`runner/src/swift-changes.ts`).
 
 Theirs means a commit on the checkout's `main` that touches `app/` or
@@ -440,12 +440,11 @@ An agent that changed the Mac app lands it; the app restarts onto the new
 build by itself once Mike leaves it idle, or sooner if he picks Restart to
 Update. The agent wants to know when it has, to check the change in the
 running app. The app's `hello` carries its `build` (`commit`, `short`, and
-`tree`: the Swift app's app/ and dock/ trees as `BuildInfo.appTree`, the
-GPUI app's desktop/ tree from its bundle's build.json; a dev build sends
-none). Only `client: "threadbear-mac"` and `"threadbear-desktop"` count,
-each followed on its own, so one reconnecting on the build it had isn't the
-other restarting. The runner keeps the last build it saw of each and the
-threads waiting, in `app-restart.json` in the data dir, so both outlast its
+`tree`: the GPUI app's desktop/ tree from its bundle's build.json; a dev
+build sends none). Only `client: "threadbear-desktop"` and an old Swift
+app's `"threadbear-mac"` count, each followed on its own, so one
+reconnecting on the build it had isn't the other restarting. The runner
+keeps the last build it saw of each and the threads waiting, in `app-restart.json` in the data dir, so both outlast its
 own restarts.
 
 - While a thread is on the list (and asked under a day ago), its summary
@@ -621,6 +620,17 @@ restart wait for busy threads. It hands over instead:
   project, and moves across with the thread. Until the draining runner
   knows the primary's port, a change is refused with a "try again in a
   few seconds" error.
+- Project tasks belong to the primary too (it follows Convex and owns
+  `tasks.json`). A kept thread's `list_tasks`, `update_tasks` and
+  `read_project` go there with `drain.tasks { op, args }`: `op` is
+  `list`, `find`, `create` or `update`, with the arguments the tool built,
+  the agent as the maker, and the answer is `{ result }` (`null` for no
+  such task); the primary reads each argument as the tools would and
+  records the agent as the maker. The draining runner's own copy refuses
+  changes. Until the draining runner knows the primary's port, or when the
+  primary is starting or older (`-32601`), reads use the draining runner's
+  last copy; a change says to try again in a few seconds, or to make it
+  next turn. Threads can't call `drain.*` methods, Full access or not.
 - A `resume` for a kept thread is sent when the thread moves across,
   rather than when the new runner starts, and the 15-minute limit counts
   from then. One that moves across while the primary is still starting
@@ -685,7 +695,7 @@ restart wait for busy threads. It hands over instead:
 
 The methods between runners (`drain.hello`, `drain.openCards`,
 `drain.stop`) and
-`drain.handedOver`, `drain.usage` and `drain.projects` are for runners only.
+`drain.handedOver`, `drain.usage`, `drain.projects` and `drain.tasks` are for runners only.
 
 ### Stopped background work
 

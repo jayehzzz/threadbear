@@ -92,10 +92,12 @@ export class ExtraUpdates {
     this.timer = this.d.clock.setTimeout(() => {
       this.timer = undefined;
       if (this.stopped || this.work) return;
-      this.work = this.runDue().finally(() => {
-        this.work = undefined;
-        if (!this.stopped) this.schedule(this.untilNextDue());
-      });
+      this.work = this.runDue()
+        .catch((e: unknown) => this.d.log.warn('cli updates: an extra update pass failed', { error: String(e) }))
+        .finally(() => {
+          this.work = undefined;
+          if (!this.stopped) this.schedule(this.untilNextDue());
+        });
     }, ms);
   }
 

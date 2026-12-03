@@ -8,6 +8,8 @@ struct InboxView: View {
     /// What Back has popped, for a swipe left on a thread (PageSwipe.swift).
     @State private var forward = ForwardStack()
     @State private var composing = false
+    @State private var projectsShown = false
+    @State private var projectShown: ProjectTarget?
     @State private var composeText = ""
     @State private var hibernateTarget: PhoneThread?
     @State private var renameTarget: PhoneThread?
@@ -106,6 +108,13 @@ struct InboxView: View {
                             Image(systemName: "line.3.horizontal")
                         }
                     }
+                    if model.hasProjectTasks {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button { projectsShown = true } label: { Image(systemName: "square.stack") }
+                                .accessibilityLabel("Projects")
+                                .accessibilityHint("Each project's State and tasks")
+                        }
+                    }
                     ToolbarItem(placement: .topBarTrailing) {
                         Button { composing = true } label: { Image(systemName: "square.and.pencil") }
                             .accessibilityLabel("New thread")
@@ -115,6 +124,19 @@ struct InboxView: View {
                     if model.opensSettingsAtLaunch || model.opensRunnerOrderAtLaunch {
                         model.opensSettingsAtLaunch = false
                         settingsOpen = true
+                    }
+                }
+                .sheet(isPresented: $projectsShown) {
+                    ProjectsList { id in path.append(id) }
+                }
+                // `-ThreadbearProject <projectId>`: start with its sheet open, for screenshots.
+                .sheet(item: $projectShown) { target in
+                    ProjectSheet(target: target) { id in path.append(id) }
+                }
+                .onAppear {
+                    let args = ProcessInfo.processInfo.arguments
+                    if projectShown == nil, let i = args.firstIndex(of: "-ThreadbearProject"), i + 1 < args.count {
+                        projectShown = ProjectTarget(runnerId: "", projectId: args[i + 1])
                     }
                 }
                 .sheet(isPresented: $composing, onDismiss: {

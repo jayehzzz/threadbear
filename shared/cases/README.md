@@ -21,9 +21,8 @@ copies can't drift apart unseen. No app owns this folder (../README.md).
 ```
 
 - `platforms`: the apps whose tests read the file: `desktop`, `ios`, `android`,
-  `web`, and `mac` for the frozen Swift Mac app (`app/`, only for files it already
-  read). `runner/test/unit/shared-cases.test.ts` checks that each named app has a
-  test naming the file's path in a string (`"shared/cases/<file>.json"`), and that no
+  `web`, and `runner`. `runner/test/unit/shared-cases.test.ts` checks that each
+  named app has a test naming the file's path in a string (`"shared/cases/<file>.json"`), and that no
   other app does.
 - `input` and `expect`: whatever the rule takes and gives, in plain JSON, the same
   for every app. `inbox-urgency.json` is older and spells them `thread`, `urgency`

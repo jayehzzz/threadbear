@@ -60,6 +60,9 @@ class LinkGate(private val context: Context) {
             context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         } catch (_: ActivityNotFoundException) {
             say("Nothing on this phone opens that link.")
+        } catch (_: SecurityException) {
+            // An app that takes the link but only from apps it allows.
+            say("Nothing on this phone opens that link.")
         }
     }
 }

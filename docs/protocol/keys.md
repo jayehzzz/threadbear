@@ -189,7 +189,9 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
   write stops sharing); any other is refused, unless the write stops sharing (then the row's own link stops). `/s/<slug>` never shows a
   retired slug. The owner key may use any, which un-retires it, and other
   rows with it lose it. `/s/<slug>` and its card show nothing if two rows
-  have one slug (from before this).
+  have one slug (from before this). A runner key's new link is at most 64 of `A-Z a-z 0-9 _ -`,
+  and a thread with 50 tombstones keeps the link it has (each new link
+  leaves one for good).
 - **Taking a thread over.** Apart from a move (Moving a thread to another runner), threads don't change runner, but if the
   owner key writes a thread id another runner's row has, the thread starts
   clean: everything that runner wrote under the id (messages, pictures,
@@ -247,11 +249,11 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
   heartbeats with the main key and has no runner key (`devices:
   threadForPush` `mac`; a runner with no row goes by its id).
 - **Caps.** What a runner key writes is budgeted in UTF-8 bytes, whole
-  rows not just their text, with at most three live runner keys, so the
+  rows not just their text, with at most four live runner keys, so the
   lists the phone or the main Mac reads whole stay well under Convex's 16
-  MiB a read, and all three at their caps hold at most about 225 MB of the
-  database (3 x 48 MB of messages, 3 x 3,000 threads at 8 KB, a few MB of
-  the rest) and 450 MB of file storage: inside the free plan, with room for
+  MiB a read, and all four at their caps hold at most about 300 MB of the
+  database (4 x 75 MB: 48 MB of messages, 3,000 threads at 8 KB, under 5
+  MB of the rest) and 600 MB of file storage: inside the free plan, with room for
   the main Mac's own (its whole history was about 21 MB of messages on 5
   Nov). A cap never deletes or silently drops a real runner's data:
   - Threads: 3,000 a runner key in all (the M5 had 714, Bruce 7), 8 KB a
@@ -274,14 +276,17 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
   - A waiting question keeps exactly what its answer is matched on (its
     text, header and option labels); only option descriptions are cut, and
     if it still doesn't fit the card says to answer it on the Mac.
-  - Sidebar rows: 800 at 2 KB, tombstones included; a new one past the cap
-    takes a tombstone's place first, a live row's only when there are none;
-    archived threads aren't listed. The owner reads at most 2,000 a runner.
+  - Sidebar rows: 800 at 3 KB, tombstones and archived threads included
+    (archived ones are listed since API 54); a new one past the cap takes a
+    tombstone's place first, then the oldest archived row among the oldest
+    few, and a live row's only when there are neither. The owner reads at
+    most 2,000 a runner.
   - Projects 50 at 32 KB (one row an id; icons only on its own, 1 KB),
     schedules 100 at 16 KB (text 12 KB: the longest real prompt on 5 Nov
     was 2,286 bytes), accounts 20 at 8 KB, pushes 10 a minute.
   - Pictures (reply, share and held): a type the runner sends (PNG, JPEG,
-    GIF, WebP, MP4, QuickTime), whole numbers for seq (0 to 2^49), index (0 to 100) and
+    GIF, WebP, MP4, QuickTime; a reply's also `text/html` from API 95, and a seq 0
+    design-review shot also MP3, M4A, AAC or WAV sound), whole numbers for seq (0 to 2^49), index (0 to 100) and
     size, `path` and `src` 2 KB each; refused otherwise. A page of messages
     reads at most 300 of each kind of picture (the newest), an older page
     only its own, and at most 8 MB of messages (then `hasMore`; a client
@@ -299,7 +304,7 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
   key can't bring up stay in its own `schedules.json`, all of them, and `tb
   status` says how many. What an agent asks for directly (a
   schedule) is refused when too big, so it hears why. The owner key isn't
-  capped. `pruneOld` works 1,000 rows (20 messages) a run, finds finished
+  capped. `pruneOld` works 1,000 rows (5 messages) a run, finds finished
   commands by when they finished, drops thread tombstones after 30 days (a
   share link's stay), and runs again if there's more. What frees stored
   files is `pruneFiles`, a cron of its own, so one can't hold up the
@@ -450,10 +455,11 @@ anyone's); "any runner" is any good key. Anything not sorted is owner only.
 | `issueToken` | owner only | a phone token reads everything and queues commands for every runner |
 | `manageArtifact` | owner only | publishes, changes or takes down a hosted HTML page |
 | `artifactData` | owner only | reads and writes a hosted page's own tables (API 121) |
+| `artifactDataWatch` | owner only | follows a hosted page's tables while its Data view is open (API 125) |
 | `issuePairingCode` | owner only | a pairing code is traded for a phone token |
 | `listTokens` | owner only | |
 | `revokeToken` | owner only | |
-| `addRunnerKey` | owner only | never for `"any"` or the asking Mac's own id (recorded, for the audit); over a live key only with `replace`; at most three live |
+| `addRunnerKey` | owner only | never for `"any"` or the asking Mac's own id (recorded, for the audit); over a live key only with `replace`; at most four live |
 | `listRunnerKeys` | owner only | |
 | `revokeRunnerKey` | owner only | |
 | `audit` | owner only | what the old shared key could have left (`tb runner audit`) |
@@ -495,7 +501,7 @@ anyone's); "any runner" is any good key. Anything not sorted is owner only.
 | `startThread` | owner only | a thread on a virtual runner: its runner, box and `create` command in one step, refused past `maxBoxes` (Virtual runners) |
 | `wakePastHours` | owner only | wakes a thread's box that's waiting for tomorrow's hours, and lets it run the rest of today (Virtual runners) |
 | `setCloudToken` | owner only | a Claude login's cloud token for boxes, sealed under `BOX_SEAL_KEY` (`convex/boxes.ts`, Box keys) |
-| `cloudTokens` | owner only | which logins have a cloud token, when each was made and set, and whether it's `valid` or `dead` (API 94); never the token |
+| `cloudTokens` | owner only | which logins have a cloud token, when each was made and set, and its `state` (`valid`; `dead` only on old rows) (API 94); never the token |
 | `tokenRefused` | its own | a box's key only: its login's cloud token was refused by a turn (API 94, Box mode) |
 | `boxCloudToken` | its own | a box's key only: its login's cloud token while it's valid, for a box waiting after a refusal (API 94, Box mode) |
 | `mintBootToken` | owner only | a boot token for a thread's booting box: returned once, only its hash kept, 10 minutes |
@@ -554,7 +560,7 @@ has to be on for it.
   `status: "starting"`), so the thread is listed everywhere at once and
   stays listed while it waits, before its box has written anything.
 - **Waiting for a cloud token** (API 94). A thread whose login has no
-  cloud token, or only a refused one (`cloudToken`'s `dead`, below), starts
+  cloud token, or only one a box has refused (below), starts
   in the box state `needsToken`: nothing is asked of the provider, its
   `create` waits in the queue, and it counts toward nothing. Setting a
   valid token for that login (`setCloudToken`) releases the boxes waiting
@@ -573,14 +579,14 @@ has to be on for it.
   back. Deleting another runner's thread from the Mac isn't a command
   (`threads.delete` on one is refused), so there's no delete to handle.
 - **Cloud tokens' lifecycle** (API 94). A `cloudTokens` row is a state
-  machine (`convex/cloudTokenMachine.ts`, `tokenState`): `valid` once set,
-  `dead` once a box's turn on it was refused (a 401), `valid` again when a
-  new one is set. No row is a login with none. `setCloudToken` sends `SET`
-  (and releases the boxes waiting on the login); a box's
-  `boxes:tokenRefused({ key, setAt })` sends `REFUSED`, which only kills
-  the token it was given (`setAt` the row's own), so a token set since is
-  never marked dead by an older one's refusal. `boxes:cloudTokens` adds
-  each one's `state`.
+  machine (`convex/cloudTokenMachine.ts`, `tokenState`):
+  `valid` once set; `dead` is only ever read from rows an older backend
+  wrote. No row is a login with none. `setCloudToken` sends `SET` (and
+  releases the boxes waiting on the login). A box's refusal doesn't touch
+  the login's token: `boxes:tokenRefused({ key, setAt })` sends `REFUSED`
+  (or `QUARANTINE`) to that box's own grant in `boxTokenGrants`, so one
+  box's 401 never stalls the other boxes on the login (boxes.md, the
+  wait for a token). `boxes:cloudTokens` adds each one's `state`.
 - **Cloud tokens on the Mac.** The app asks its own runner (owner key):
   `cloudTokens.make { login }` runs `claude setup-token` for this Mac's
   login with that email, in a pseudo-terminal with no window, as that

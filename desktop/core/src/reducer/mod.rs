@@ -1,9 +1,9 @@
 // How a thread's events become transcript rows: a port of the Swift app's
 // ThreadbearCore/Transcript (and what it depends on in Protocol/). The Swift
-// is the definition of right: desktop/core/tests/golden holds the rows the
-// Swift reducer makes for every mock-runner fixture, and both the Swift
-// tests (app/Tests/ThreadbearCoreTests/GoldenTranscriptTests.swift) and the
-// Rust ones (tests/golden.rs) have to match them.
+// was the definition of right: desktop/core/tests/golden holds the rows the
+// Swift reducer made for every mock-runner fixture, which the Rust tests
+// (tests/golden.rs) have to match. The Swift app and its golden test were
+// deleted on 2 Dec 2026.
 //
 // Each file below says which Swift type or function it ports. Events stay as
 // serde_json::Value right up to `Event::decode`, whose lenient decoders

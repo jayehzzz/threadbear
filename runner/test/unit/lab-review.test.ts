@@ -1293,3 +1293,265 @@ test('labReview: a review owed when a finish is held, then the turn the CLI open
   assert.equal(h.codex.sessions.length, 1, 'the owed review started');
   assert.equal(h.runner.get(id).waitingOn?.length, 1);
 });
+
+// ------------------------------------------------- wakes while review in flight
+
+test("labReview: an FYI from another thread while a review is in flight still delivers findings and archives the reviewer", () => {
+  const h = setup();
+  const id = start(h);
+  turn(h, id, { diffs: [codeDiff()] });
+  const reviewId = h.runner.get(id).waitingOn![0].threadId;
+  // Another thread sends an FYI while the reviewer is still working.
+  h.runner.send(id, '[Message from thread c9c0eb84]: FYI unrelated update.', [], { origin: 'agent' as never });
+  assert.equal(h.runner.get(id).snoozedUntil, undefined, 'parent woke to answer the FYI');
+  assert.deepEqual(h.runner.reviewOwes(reviewId), { verdict: true }, 'reviewer still owes its verdict');
+  assert.ok(h.runner.threads.get(id)!.rec.labReview, 'ledger is preserved');
+  // Parent finishes its quick FYI reply before the reviewer finishes.
+  turn(h, id, { reply: 'Thanks, noted.' });
+  assert.ok(h.runner.get(id).snoozedUntil, 'parent re-hibernates waiting on the in-flight review');
+  assert.equal(h.runner.get(id).waitingOn?.[0]?.threadId, reviewId);
+  assert.equal(h.runner.threads.get(id)!.rec.finished, undefined, 'not marked finished before the review returns');
+  // Reviewer finishes with 2 findings: both deliver and the reviewer is archived.
+  const { rs } = reviewSession(h, id);
+  turn(h, reviewId, { session: rs, reply: 'Two medium issues.', input: { needs: 'nothing', findings: FINDINGS } });
+  assert.equal(h.runner.get(id).snoozedUntil, undefined, 'parent woke with findings');
+  const msg = h.events(id).filter((e) => e.type === 'user.message').at(-1).text as string;
+  assert.match(msg, /#1 \[high\] src\/app\.ts:3:/);
+  assert.match(msg, /#2 \[low\] src\/app\.ts:9:/);
+  assert.deepEqual(h.runner.reviewOwes(id)?.open?.map((f) => f.id), [1, 2], 'findings enforced on parent');
+  assert.ok(h.runner.get(reviewId).archivedAt, 'reviewer auto-archived');
+  assert.equal(h.runner.get(reviewId).archivedBy, 'threadbear');
+});
+
+test("labReview: a review that finishes while the parent is mid-turn on an FYI archives at once and delivers after the FYI turn", () => {
+  const h = setup();
+  const id = start(h);
+  turn(h, id, { diffs: [codeDiff()] });
+  const reviewId = h.runner.get(id).waitingOn![0].threadId;
+  const rs = h.codex.sessions.find((s) => s.opts.threadId === reviewId)!;
+  rs.init();
+  // Another thread wakes parent; parent is now mid-turn answering the FYI.
+  h.runner.send(id, '[Message from thread c9c0eb84]: FYI update.', [], { origin: 'agent' as never });
+  assert.ok(h.runner.threads.get(id)!.rt.turn, 'parent is mid-turn');
+  // Reviewer finishes while parent's FYI turn is still running.
+  turn(h, reviewId, { session: rs, reply: 'Two issues.', input: { needs: 'nothing', findings: FINDINGS } });
+  assert.ok(h.runner.get(reviewId).archivedAt, 'reviewer archived immediately, never stranded');
+  assert.equal(h.runner.reviewOwes(id), undefined, 'findings are not enforced on the unrelated in-flight FYI turn');
+  // Parent completes its FYI turn -> findings immediately start the next turn, with no bogus "Woke up" note.
+  const notesBefore = h.events(id).filter((e) => e.type === 'system.note').length;
+  turn(h, id, { reply: 'Noted.' });
+  assert.ok(h.runner.threads.get(id)!.rt.turn, 'review-fix turn started immediately');
+  const msg = h.events(id).filter((e) => e.type === 'user.message').at(-1).text as string;
+  assert.match(msg, /#1 \[high\] src\/app\.ts:3:/);
+  assert.deepEqual(h.runner.reviewOwes(id)?.open?.map((f) => f.id), [1, 2], 'findings enforced on the review-fix turn');
+  const newNotes = h.events(id).slice(notesBefore).filter((e) => e.type === 'system.note').map((e) => String(e.text));
+  assert.equal(newNotes.some((n) => /^Woke up/.test(n)), false, 'no bogus Woke up note when already awake');
+});
+
+test("labReview panel: an FYI from another thread mid-panel keeps the first reviewer's verdict and delivers the full panel", () => {
+  const h = setup({ cfg: { ...PANEL } });
+  const id = start(h);
+  turn(h, id, { diffs: [codeDiff('src/app.ts', 200)] });
+  const ids = reviewsOf(h, id).map((w) => w.threadId);
+  assert.equal(ids.length, 2);
+  // First reviewer finishes and is archived.
+  finishOne(h, ids[0], { needs: 'nothing', findings: [FINDINGS[0]] }, 'First found a race.');
+  assert.ok(h.runner.get(ids[0]).archivedAt);
+  // Another thread sends an FYI while the second reviewer is still running.
+  h.runner.send(id, '[Message from thread c9c0eb84]: FYI deploy done.', [], { origin: 'agent' as never });
+  turn(h, id, { reply: 'Got it.' });
+  assert.ok(h.runner.get(id).snoozedUntil, 're-hibernated waiting on the remaining panel member');
+  // Second reviewer finishes -> both verdicts arrive numbered together.
+  finishOne(h, ids[1], { needs: 'nothing', findings: [FINDINGS[1]] }, 'Second found a missing check.');
+  assert.ok(h.runner.get(ids[1]).archivedAt, 'second reviewer archived');
+  const msg = h.events(id).filter((e) => e.type === 'user.message').at(-1).text as string;
+  assert.match(msg, /#1 \[high\] .*src\/app\.ts:3:/);
+  assert.match(msg, /#2 \[low\] .*src\/app\.ts:9:/);
+  assert.deepEqual(h.runner.reviewOwes(id)?.open?.map((f) => f.id), [1, 2]);
+});
+
+test("labReview: parent waking on an FYI that ends needing Alex still receives review findings when the reviewer finishes", () => {
+  const h = setup();
+  const id = start(h);
+  turn(h, id, { diffs: [codeDiff()] });
+  const reviewId = h.runner.get(id).waitingOn![0].threadId;
+  const rs = h.codex.sessions.find((s) => s.opts.threadId === reviewId)!;
+  rs.init();
+  h.runner.send(id, '[Message from thread c9c0eb84]: FYI question.', [], { origin: 'agent' as never });
+  turn(h, id, { reply: 'Should we ship this?', input: { needs: 'you', asks: [{ question: 'Ship it?' }] } });
+  assert.equal(h.runner.get(id).snoozedUntil, undefined, 'stays in inbox asking Alex');
+  turn(h, reviewId, { session: rs, reply: 'Found an issue.', input: { needs: 'nothing', findings: [FINDINGS[0]] } });
+  assert.ok(h.runner.get(reviewId).archivedAt, 'reviewer archived');
+  const msg = h.events(id).filter((e) => e.type === 'user.message').at(-1).text as string;
+  assert.match(msg, /#1 \[high\] src\/app\.ts:3:/);
+  assert.deepEqual(h.runner.reviewOwes(id)?.open?.map((f) => f.id), [1]);
+});
+
+test("labReview: Alex sending a message while a review (or panel) is in flight abandons it and archives the reviewer(s)", () => {
+  const h = setup({ cfg: { ...PANEL } });
+  const id = start(h);
+  turn(h, id, { diffs: [codeDiff('src/app.ts', 200)] });
+  const ids = reviewsOf(h, id).map((w) => w.threadId);
+  assert.equal(ids.length, 2);
+  h.runner.send(id, 'Actually revert that and take approach B.');
+  assert.equal(h.runner.threads.get(id)!.rec.pendingReview, undefined);
+  assert.equal(h.runner.threads.get(id)!.rec.labReview, undefined);
+  for (const rid of ids) {
+    assert.ok(h.runner.get(rid).archivedAt, `reviewer ${rid} auto-archived`);
+    assert.equal(h.runner.get(rid).archivedBy, 'threadbear');
+    assert.equal(h.runner.reviewOwes(rid), undefined);
+  }
+});
+
+test("labReview: archiving the parent while a review is in flight auto-archives the reviewer and keeps unarchive clean", () => {
+  const h = setup();
+  const id = start(h);
+  turn(h, id, { diffs: [codeDiff()] });
+  const reviewId = h.runner.get(id).waitingOn![0].threadId;
+  h.runner.update({ threadId: id, archived: true });
+  assert.ok(h.runner.get(reviewId).archivedAt, 'reviewer auto-archived');
+  assert.equal(h.runner.get(reviewId).archivedBy, 'threadbear');
+  assert.equal(h.runner.threads.get(id)!.rec.pendingReview, undefined);
+  assert.equal(h.runner.threads.get(id)!.rec.waitingOn, undefined, 'review sleep stripped so unarchive stays clean');
+  // Unarchiving later brings parent cleanly to inbox with no stale review wait.
+  h.runner.update({ threadId: id, archived: false });
+  assert.equal(h.runner.get(id).snoozedUntil, undefined);
+  assert.equal(h.runner.get(id).waitingOn, undefined);
+});
+
+test("labReview: deleting the parent while a review is in flight auto-archives the reviewer", () => {
+  const h = setup();
+  const id = start(h);
+  turn(h, id, { diffs: [codeDiff()] });
+  const reviewId = h.runner.get(id).waitingOn![0].threadId;
+  h.runner.delete(id);
+  assert.ok(h.runner.get(reviewId).archivedAt, 'reviewer auto-archived');
+  assert.equal(h.runner.get(reviewId).archivedBy, 'threadbear');
+});
+
+test("labReview: a legacy record with only waitingOn (no pendingReview) still survives an FYI wake", () => {
+  const h = setup();
+  const id = start(h);
+  turn(h, id, { diffs: [codeDiff()] });
+  const rec = h.runner.threads.get(id)!.rec;
+  const reviewId = rec.waitingOn![0].threadId;
+  // Simulate a thread.json written by an older release before pendingReview existed.
+  delete rec.pendingReview;
+  h.runner.send(id, '[Message from thread c9c0eb84]: FYI legacy check.', [], { origin: 'agent' as never });
+  turn(h, id, { reply: 'Noted.' });
+  const { rs } = reviewSession(h, id);
+  turn(h, reviewId, { session: rs, reply: 'One finding.', input: { needs: 'nothing', findings: [FINDINGS[0]] } });
+  assert.ok(h.runner.get(reviewId).archivedAt, 'reviewer archived');
+  const msg = h.events(id).filter((e) => e.type === 'user.message').at(-1).text as string;
+  assert.match(msg, /#1 \[high\] src\/app\.ts:3:/);
+});
+
+test("labReview: archiving parent with a lower controlCeiling never archives a reviewer raised to Full, even after it finishes", () => {
+  const h = setup();
+  const id = start(h);
+  // Start in Ask mode so the reviewer also starts in Ask mode.
+  h.runner.update({ threadId: id, permissionMode: 'ask' });
+  turn(h, id, { diffs: [codeDiff()] });
+  const { reviewId, rs } = reviewSession(h, id);
+  // Alex raises the reviewer to Full access.
+  h.runner.update({ threadId: reviewId, permissionMode: 'full' });
+  // Another Ask-mode agent archives the parent.
+  h.runner.update({ threadId: id, archived: true, byAgent: true, controlCeiling: 'ask' });
+  assert.equal(h.runner.get(reviewId).archivedAt, undefined, 'Full reviewer is not archived by Ask caller');
+  assert.equal(h.runner.threads.get(reviewId)!.rec.reviewHeldForMike, true);
+  // When the Full reviewer finishes its turn later, the orphan safety net also leaves it alone.
+  turn(h, reviewId, { session: rs, reply: 'Done checking.', input: { needs: 'nothing', findings: [] } });
+  assert.equal(h.runner.get(reviewId).archivedAt, undefined, 'Full reviewer stays unarchived after finishing');
+});
+
+test("labReview: abandoning a review never archives a reviewer Alex took over", () => {
+  const h = setup();
+  const id = start(h);
+  turn(h, id, { diffs: [codeDiff()] });
+  const { reviewId, rs } = reviewSession(h, id);
+  // Alex sends his own message to the reviewer thread.
+  h.runner.send(reviewId, 'Also check the error path while you are there.');
+  // Alex then writes to the parent, abandoning the review.
+  h.runner.send(id, 'Actually let us take approach B.');
+  assert.equal(h.runner.get(reviewId).archivedAt, undefined, 'reviewer with Alex message is not auto-archived');
+  turn(h, reviewId, { session: rs, reply: 'Checked.', input: { needs: 'nothing', findings: [] } });
+  assert.equal(h.runner.get(reviewId).archivedAt, undefined, 'reviewer Alex took over stays out after finishing');
+});
+
+test("labReview: findings queued behind an async trust check do not prematurely mark the parent finished", () => {
+  const h = setup();
+  const id = start(h);
+  // A downstream thread waiting on the parent.
+  const waiter = h.runner.create({ text: 'Wait on parent', accountId: 'claude-main' }).thread.id;
+  const ws = h.adapter.sessions.find((s) => s.opts.threadId === waiter)!;
+  ws.init();
+  turn(h, waiter, { session: ws, reply: 'Waiting.', input: { needs: 'nothing', waitFor: [id] } });
+  assert.equal(h.runner.get(waiter).waitState, 'onThreads');
+
+  turn(h, id, { diffs: [codeDiff()] });
+  const { reviewId, rs } = reviewSession(h, id);
+  // FYI wakes parent; reviewer finishes with findings while parent is mid-turn.
+  h.runner.send(id, '[Message from thread c9c0eb84]: FYI heads up.', [], { origin: 'agent' as never });
+  turn(h, reviewId, { session: rs, reply: 'Found a bug.', input: { needs: 'nothing', findings: [FINDINGS[0]] } });
+  assert.ok(h.runner.get(reviewId).archivedAt, 'reviewer archived right away');
+
+  // Simulate Claude async folder trust check (preLook) holding the newly queued
+  // findings message in rec.queue while rt.turn stays undefined during completeTurn.
+  const parentSt = h.runner.threads.get(id)!;
+  const origNeedsPreLook = (h.runner as unknown as { needsPreLook: (st: unknown) => boolean }).needsPreLook;
+  const origStartPreLook = (h.runner as unknown as { startPreLook: (st: unknown) => void }).startPreLook;
+  (h.runner as unknown as { needsPreLook: (st: unknown) => boolean }).needsPreLook = (st) => st === parentSt;
+  (h.runner as unknown as { startPreLook: (st: unknown) => void }).startPreLook = () => {};
+  try {
+    turn(h, id, { reply: 'Got the FYI.', input: { needs: 'nothing' } });
+    // Findings are queued awaiting preLook, so parent must NOT be marked finished
+    // and the downstream waiter must still be waiting!
+    assert.equal(parentSt.rec.queue.length, 1, 'findings queued awaiting preLook');
+    assert.equal(parentSt.rec.finished, undefined, 'parent is not marked finished before findings run');
+    assert.equal(h.runner.get(waiter).waitState, 'onThreads', 'downstream waiter is not woken prematurely');
+  } finally {
+    (h.runner as unknown as { needsPreLook: (st: unknown) => boolean }).needsPreLook = origNeedsPreLook;
+    (h.runner as unknown as { startPreLook: (st: unknown) => void }).startPreLook = origStartPreLook;
+  }
+});
+
+test("labReview: pressing Stop during an FYI turn does not immediately restart the parent with deferred findings", () => {
+  const h = setup();
+  const id = start(h);
+  turn(h, id, { diffs: [codeDiff()] });
+  const { reviewId, rs } = reviewSession(h, id);
+  // FYI wakes parent.
+  h.runner.send(id, '[Message from thread c9c0eb84]: FYI status update.', [], { origin: 'agent' as never });
+  // Reviewer finishes while parent's FYI turn is running.
+  turn(h, reviewId, { session: rs, reply: 'Found an issue.', input: { needs: 'nothing', findings: [FINDINGS[0]] } });
+  assert.ok(h.runner.get(reviewId).archivedAt, 'reviewer archived');
+  const msgsBeforeStop = h.events(id).filter((e) => e.type === 'user.message').length;
+  // Alex presses Stop on the parent.
+  h.runner.interrupt(id, { byMike: true });
+  const ps = h.adapter.sessions.find((s) => s.opts.threadId === id)!;
+  ps.result('interrupted');
+  assert.equal(h.runner.threads.get(id)!.rt.turn, undefined, 'parent stays stopped after Stop');
+  assert.equal(h.events(id).filter((e) => e.type === 'user.message').length, msgsBeforeStop, 'deferred findings were not delivered on Stop');
+  // Even if another unrelated thread triggers reconcileWaits(), the stopped parent stays stopped.
+  h.runner.reconcileWaits();
+  assert.equal(h.runner.threads.get(id)!.rt.turn, undefined, 'unrelated reconcileWaits does not restart stopped parent');
+  assert.equal(h.events(id).filter((e) => e.type === 'user.message').length, msgsBeforeStop);
+});
+
+test("labReview: a reviewer held back for Alex by an authority mismatch is not archived by a later FYI turn", () => {
+  const h = setup();
+  const id = start(h);
+  // Start in Ask mode so the reviewer is Ask.
+  h.runner.update({ threadId: id, permissionMode: 'ask' });
+  turn(h, id, { diffs: [codeDiff()] });
+  const { reviewId, rs } = reviewSession(h, id);
+  // Raise the parent to Full while the Ask reviewer runs -> authority mismatch holds the review for Alex.
+  h.runner.update({ threadId: id, permissionMode: 'full' });
+  turn(h, reviewId, { session: rs, reply: 'Found an issue.', input: { needs: 'nothing', findings: [FINDINGS[0]] } });
+  assert.equal(h.runner.get(reviewId).archivedAt, undefined, 'held-back reviewer stays visible for Alex');
+  assert.equal(h.runner.threads.get(reviewId)!.rec.reviewHeldForMike, true);
+  // Later an FYI arrives on that held reviewer and finishes automatically.
+  h.runner.send(reviewId, '[Message from thread c9c0eb84]: FYI extra context.', [], { origin: 'agent' as never });
+  turn(h, reviewId, { session: rs, reply: 'Noted.', input: { needs: 'nothing' } });
+  assert.equal(h.runner.get(reviewId).archivedAt, undefined, 'orphan safety net does not archive a reviewer held for Alex');
+});

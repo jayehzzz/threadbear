@@ -151,5 +151,12 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         | { code: "missing" | "invalid"; error: string; ok: false },
         Name
       >;
+      watchTables: FunctionReference<
+        "query",
+        "internal",
+        { slug: string },
+        Array<{ id: string; rows: number; specAt: number; version: number }>,
+        Name
+      >;
     };
   };

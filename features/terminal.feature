@@ -16,7 +16,7 @@ Feature: The Terminal
 
   # GPUI's scripted command clicks the actual grid cell; the frozen Swift
   # driver has no matching command (its view already follows links).
-  @terminal.panel @windows-pending @swift-pending
+  @terminal.panel @windows-pending
   Scenario: A printed Terminal link opens through the app's gate
     Given the thread "Rename the Settings tabs" works in a folder of its own
     When I open the thread "Rename the Settings tabs"
@@ -26,7 +26,7 @@ Feature: The Terminal
     When I follow the Terminal link "https://example.com/terminal"
     Then "https://example.com/terminal" was opened through the app
 
-  @terminal.panel @windows-pending @swift-pending
+  @terminal.panel @windows-pending
   Scenario: A labelled Terminal hyperlink follows its address
     Given the thread "Rename the Settings tabs" works in a folder of its own
     When I open the thread "Rename the Settings tabs"
@@ -36,7 +36,7 @@ Feature: The Terminal
     When I follow the Terminal link "Open the page"
     Then "https://example.com/labelled" was opened through the app
 
-  @terminal.panel @windows-pending @swift-pending
+  @terminal.panel @windows-pending
   Scenario: A Terminal hyperlink cannot run a program without asking
     Given the thread "Rename the Settings tabs" works in a folder of its own
     When I open the thread "Rename the Settings tabs"
@@ -253,7 +253,7 @@ Feature: The Terminal
 
   # Claude Code's bash mode: a message that starts with ! is a command I
   # typed myself, so it runs at once and never goes to the agent.
-  @terminal.putcommand @windows-pending @swift-pending
+  @terminal.putcommand @windows-pending
   Scenario: A message that starts with ! runs in the Terminal, not the agent
     Given the thread "Rename the Settings tabs" works in a folder of its own
     When I open the thread "Rename the Settings tabs"
@@ -321,7 +321,7 @@ Feature: The Terminal
     When I open the thread "Export last quarter's invoices as CSV"
     Then the reply only offers to copy "make report"
 
-  @terminal.panel @windows-pending @swift-pending
+  @terminal.panel @windows-pending
   Scenario: Output from a terminal program cannot replace the clipboard
     Given the thread "Rename the Settings tabs" works in a folder of its own
     When I open the thread "Rename the Settings tabs"

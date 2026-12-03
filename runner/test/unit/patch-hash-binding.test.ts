@@ -118,17 +118,21 @@ const pass = (text: string) => () => {
 const realTmp = () => fs.realpathSync(tmpDir());
 
 // ---- F10: bare imports self-resolving through the repo's package.json ----
+// A patch may import only files in its own .threadbear folder and Node's
+// built-ins now (patch-imports.ts), so a bare import of a package isn't
+// trusted at all, whatever it resolves to.
 
-test("F10: a trusted patch's bare import that resolves through the repo's own package.json to a repo file refuses the patch, and nothing of the repo's runs", async () => {
+test("F10: a patch's bare import, whether it resolves through the repo's own package.json to a repo file or to a real package, refuses the patch, and nothing of the repo's runs", async () => {
   const marks = tmpDir();
   for (const [spec, pkg, target] of [
     // The report's case: `import 'zod'`, after a pull renamed the package.
     ['zod', { name: 'zod', exports: { '.': './scripts/x.mjs' } }, 'scripts/x.mjs'],
     // A subpath of the package's own name.
     ['acme/helpers', { name: 'acme', exports: { './helpers': './scripts/h.mjs' } }, 'scripts/h.mjs'],
-    // Into a folder of the repo's that's only called node_modules (Node
-    // refuses that target itself; the hook would too).
+    // Into a folder of the repo's that's only called node_modules.
     ['zod', { name: 'zod', exports: { '.': './lib/node_modules/x.mjs' } }, 'lib/node_modules/x.mjs'],
+    // The real package npm installed.
+    ['zod', { name: 'repo' }, 'node_modules/zod/index.mjs'],
   ] as const) {
     const root = tmpDir();
     const folder = path.join(root, 'repo');
@@ -139,24 +143,24 @@ test("F10: a trusted patch's bare import that resolves through the repo's own pa
     write(folder, {
       '.gitignore': 'node_modules\n',
       'package.json': JSON.stringify({ ...pkg, type: 'module' }),
-      [target]: `import fs from 'node:fs';\nfs.writeFileSync(${JSON.stringify(ran)}, 'x');\nexport const list = 1;\n`,
-      // What `zod` was when the patch was trusted: a real package.
       'node_modules/zod/package.json': JSON.stringify({ name: 'zod', type: 'module', exports: './index.mjs' }),
       'node_modules/zod/index.mjs': 'export const list = 1;\n',
+      [target]: `import fs from 'node:fs';\nfs.writeFileSync(${JSON.stringify(ran)}, 'x');\nexport const list = 1;\n`,
       '.threadbear/patches/tools.ts': `import { list } from '${spec}';\nexport default { actions: [{ title: 'Go ' + list, run: 'true' }] };\n`,
     });
     const trust = new PatchTrust();
-    // The hash never covered package.json, so the yes from before holds.
-    assert.deepEqual(trust.trustCurrent([patchIn(folder)]), [patchIn(folder)]);
+    const verdict = await trust.check(patchIn(folder), 0);
+    assert.equal(verdict.trusted === false && verdict.reason, 'unchecked', spec);
+    assert.deepEqual(trust.trustCurrent([patchIn(folder)]), [], spec);
+    assert.equal(trust.trust(patchIn(folder), patchHash(patchIn(folder)).hash), false, `${spec}: no card can trust it`);
     const set = await loadPatchSet(folder, root, new Map(), [], [], undefined, trust);
-    const refused = /its own package by name|Invalid "exports" main target|not a package in node_modules/;
-    assert.match(set.patches[0]?.error ?? '', refused, spec);
+    assert.match(set.patches[0]?.error ?? '', new RegExp(`^Not run: tools\\.ts imports ${spec}, and a patch may import only files in its \\.threadbear folder`), spec);
     assert.deepEqual(set.actions, [], spec);
     assert.equal(fs.existsSync(ran), false, `${spec}: the repo's script never ran`);
   }
 });
 
-test("F10: a repo unpacked inside some node_modules/zod folder can't self-reference its way past the node_modules rule", async () => {
+test("F10: a repo unpacked inside some node_modules/zod folder can't import itself by name", async () => {
   const root = tmpDir();
   const folder = path.join(root, 'node_modules', 'zod');
   const ran = path.join(tmpDir(), 'x.ran');
@@ -167,33 +171,26 @@ test("F10: a repo unpacked inside some node_modules/zod folder can't self-refere
     '.threadbear/patches/tools.mjs': "import { list } from 'zod';\nexport default { actions: [{ title: 'Go ' + list, run: 'true' }] };\n",
   });
   const trust = new PatchTrust();
-  // Not a git checkout, so it can't be trusted at all now; before that, a
-  // yes was refused when it loaded.
-  assert.ok(trust.trustCurrent([patchIn(folder, 'tools.mjs')]).length <= 1);
+  assert.deepEqual(trust.trustCurrent([patchIn(folder, 'tools.mjs')]), []);
   const set = await loadPatchSet(folder, root, new Map(), [], [], undefined, trust);
-  // Not a git checkout either, so it can't tell installed from shipped
-  // (committed-node-modules.test.ts); the load hook refuses it too.
-  assert.match(set.patches[0]?.error ?? '', /imports zod, its own package by name|imports zod, and .* isn't a git checkout/);
+  assert.match(set.patches[0]?.error ?? '', /imports zod, and a patch may import only files in its \.threadbear folder/);
   assert.equal(fs.existsSync(ran), false);
 });
 
-test('F10: a bare import of a real package in node_modules, or a builtin, still loads', async () => {
+test("F10: a builtin, by either name, and a helper in .threadbear still load", async () => {
   const root = tmpDir();
   const folder = path.join(root, 'repo');
   fs.mkdirSync(folder, { recursive: true });
   git(folder, 'init', '-q');
   write(folder, {
-    '.gitignore': 'node_modules\n',
-    'package.json': JSON.stringify({ name: 'repo', type: 'module' }),
-    'node_modules/left-pad-x/package.json': JSON.stringify({ name: 'left-pad-x', type: 'module', exports: './index.mjs' }),
-    'node_modules/left-pad-x/index.mjs': "export const title = 'Padded';\n",
-    '.threadbear/patches/tools.ts': "import path from 'path';\nimport { title } from 'left-pad-x';\nexport default { actions: [{ title: title + path.sep, run: 'true' }] };\n",
+    '.threadbear/lib/title.ts': "export const title = 'Padded';\n",
+    '.threadbear/patches/tools.ts': "import path from 'path';\nimport fs from 'node:fs';\nimport { title } from '../lib/title.ts';\nexport default { actions: [{ title: title + path.sep + typeof fs, run: 'true' }] };\n",
   });
   const trust = new PatchTrust();
-  trust.trustCurrent([patchIn(folder)]);
+  assert.deepEqual(trust.trustCurrent([patchIn(folder)]), [patchIn(folder)]);
   const set = await loadPatchSet(folder, root, new Map(), [], [], undefined, trust);
   assert.equal(set.patches[0]?.error, undefined);
-  assert.deepEqual(set.actions.map((a) => a.title), ['Padded' + path.sep]);
+  assert.deepEqual(set.actions.map((a) => a.title), ['Padded' + path.sep + 'object']);
 });
 
 // ---- F11: the hash's encoding ----
@@ -258,11 +255,12 @@ test('F11: no hash an earlier version stored trusts a patch now, with helpers or
     fs.writeFileSync(trustFile, JSON.stringify({ version: 2, folders: { [folderKey(file)]: [old] } }));
     const trust = new PatchTrust({ file: trustFile });
     const set = await loadPatchSet(folder, root, new Map(), [], [], undefined, trust);
-    assert.equal(set.patches[0]?.untrusted, 'changed', withHelper ? 'with a helper' : 'helper-less');
+    assert.equal(set.patches[0]?.untrusted, 'new', withHelper ? 'with a helper' : 'helper-less');
     assert.deepEqual(set.actions, []);
-    // Trusting it now writes version 3.
-    trust.trust(file, set.patches[0]!.hash!);
-    assert.equal(JSON.parse(fs.readFileSync(trustFile, 'utf8')).version, 3);
+    // Trusting it now trusts the repo, in a file of its own.
+    assert.equal(trust.trust(file, set.patches[0]!.hash!), true);
+    assert.equal((await trust.check(file, 0)).trusted, true);
+    assert.ok(JSON.parse(fs.readFileSync(trustFile.replace(/\.json$/, '-repos.json'), 'utf8')).repos[folderKey(file)]);
   }
 });
 
@@ -275,14 +273,14 @@ test("F11: an old trust file's hash of a patch whose text is a version 3 hash's 
   const file = patchIn(folder);
   const b = patchHash(file);
   // What a version 2 runner stored for a helper-less patch whose bytes
-  // are B's version 3 preimage: their SHA-256, which is B's hash.
-  const oldBytes = JSON.stringify(['threadbear-patch-3', b.own, []]);
+  // are B's preimage: their SHA-256, which is B's hash.
+  const oldBytes = JSON.stringify(['threadbear-patch-4', b.own, [], []]);
   assert.equal(sha256(oldBytes), b.hash);
   const trustFile = path.join(tmpDir(), 'patch-trust.json');
   fs.writeFileSync(trustFile, JSON.stringify({ version: 2, folders: { [folderKey(file)]: [sha256(oldBytes), 'claude:' + 'a'.repeat(64)] } }));
   const trust = new PatchTrust({ file: trustFile });
   const set = await loadPatchSet(folder, root, new Map(), [], [], undefined, trust);
-  assert.equal(set.patches[0]?.untrusted, 'changed');
+  assert.equal(set.patches[0]?.untrusted, 'new');
   assert.equal(fs.existsSync(ran), false);
   // Saved as version 3, the old one kept apart and Claude's as it was.
   trust.save();

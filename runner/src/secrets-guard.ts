@@ -105,7 +105,9 @@ export function protectedRunnerPaths(home: string): { secrets: string[]; tools: 
 
 // The native CLI reports its final merged settings, including user and
 // policy exclusions that an empty flag-layer array cannot erase.
-export function unsafeSecretsSandbox(settings: unknown, home: string): string | undefined {
+// `patchDenies`: the patch folders it must deny writing too
+// (code-writes.ts, patchFolderDenies), each as given.
+export function unsafeSecretsSandbox(settings: unknown, home: string, patchDenies: string[] = []): string | undefined {
   const fail = "Claude's effective sandbox cannot protect the runner's secrets. Use Full access for this command, or remove the sandbox exception in Claude settings.";
   if (!settings || typeof settings !== 'object') return fail;
   const sandbox = (settings as { sandbox?: Record<string, unknown> }).sandbox;
@@ -118,6 +120,7 @@ export function unsafeSecretsSandbox(settings: unknown, home: string): string | 
   const writes = Array.isArray(filesystem.denyWrite) ? filesystem.denyWrite.filter((p): p is string => typeof p === 'string') : [];
   if (!protectedPaths.secrets.every((p) => reads.some((d) => inside(resolved(p), resolved(d))))) return fail;
   if (![...protectedPaths.secrets, ...protectedPaths.tools, ...protectedPaths.home].every((p) => writes.some((d) => inside(resolved(p), resolved(d))))) return fail;
+  if (!patchDenies.every((p) => writes.includes(p))) return "Claude's effective sandbox doesn't keep shell commands out of Threadbear's patch folders (.threadbear), so restricted shell tools are blocked. Remove the sandbox exception in Claude settings, or use Full access.";
   const allowed = Array.isArray(filesystem.allowRead) ? filesystem.allowRead : [];
   if (allowed.some((p) => typeof p !== 'string' || !path.isAbsolute(p) || /^[/\\]{2}/.test(p) || /[*?[\]{}()!+@$%\\]/.test(p) || protectedPaths.secrets.some((s) => inside(resolved(s), resolved(p)) || inside(resolved(p), resolved(s))))) return fail;
   return undefined;

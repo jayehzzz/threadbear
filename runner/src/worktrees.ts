@@ -9,6 +9,9 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+// The checks a teardown runs on (worktreeFolderNow) read through patch
+// trust's own node:fs, which a patch can't change (trusted-fs.ts).
+import tfs from './trusted-fs.ts';
 import os from 'node:os';
 import path from 'node:path';
 import { realPath } from './platform.ts';
@@ -2863,7 +2866,7 @@ export async function worktreeGone(w: WorktreeRecord): Promise<false | 'gone' | 
 // that the same way for trust).
 function isWorktreeItself(w: WorktreeRecord): boolean {
   try {
-    if (!fs.lstatSync(w.path).isDirectory()) return false;
+    if (!tfs.lstatSync(w.path).isDirectory()) return false;
   } catch {
     return false;
   }
@@ -2879,16 +2882,16 @@ function isWorktreeItself(w: WorktreeRecord): boolean {
 export function readPlainFile(file: string, max = 1024 * 1024): string | undefined {
   let fd: number | undefined;
   try {
-    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
-    const st = fs.fstatSync(fd);
+    fd = tfs.openSync(file, tfs.constants.O_RDONLY | tfs.constants.O_NONBLOCK);
+    const st = tfs.fstatSync(fd);
     if (!st.isFile() || st.size > max) return undefined;
     const buf = Buffer.alloc(st.size);
-    const n = st.size ? fs.readSync(fd, buf, 0, st.size, 0) : 0;
+    const n = st.size ? tfs.readSync(fd, buf, 0, st.size, 0) : 0;
     return buf.subarray(0, n).toString('utf8');
   } catch {
     return undefined;
   } finally {
-    if (fd !== undefined) fs.closeSync(fd);
+    if (fd !== undefined) tfs.closeSync(fd);
   }
 }
 

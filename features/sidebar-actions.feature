@@ -36,7 +36,7 @@ Feature: Acting on a thread from its sidebar row
 
   # Another Mac's thread is deleted through Convex, which has no delete
   # (runner/src/parity.ts), so its Delete is greyed out and names that Mac.
-  @sidebar.row.hoverbuttons @remote-threads @swift-pending
+  @sidebar.row.hoverbuttons @remote-threads
   Scenario: Another Mac's archived row greys out Delete and names that Mac
     When I hover the row "Tidy the media drive"
     And I press the row button "Archive"
@@ -58,7 +58,7 @@ Feature: Acting on a thread from its sidebar row
 
   # The Swift app's is AppKit's own menu, which takes Escape by itself; its
   # script can't press a key into one.
-  @sidebar.row.menu @swift-pending
+  @sidebar.row.menu
   Scenario: Escape closes a row's right-click menu
     When I right-click the row "Morning brief" and leave its menu open
     Then a right-click menu is open
@@ -68,7 +68,7 @@ Feature: Acting on a thread from its sidebar row
   # Rename in a row's menu used to open the thread and edit the title in its
   # panel's bar, which isn't there when that panel's title is hidden. The
   # Swift app's menu still does that.
-  @sidebar.row.menu @swift-pending
+  @sidebar.row.menu
   Scenario: Rename in a row's menu renames that thread without opening it
     When I open the thread "Rename the Settings tabs"
     And I right-click the row "Morning brief" and leave its menu open
@@ -80,7 +80,7 @@ Feature: Acting on a thread from its sidebar row
     And the sidebar lists "Evening brief"
     And the open thread is "Rename the Settings tabs"
 
-  @sidebar.row.menu @swift-pending
+  @sidebar.row.menu
   Scenario: Escape in the rename box leaves the name as it was
     When I open the thread "Rename the Settings tabs"
     And I right-click the row "Morning brief" and leave its menu open

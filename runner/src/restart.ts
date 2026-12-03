@@ -940,10 +940,10 @@ export function handoverResumes(
 
 // The notice while a restart waits. onYou of the waiting threads are
 // waiting on Mike's answer to an approval or a question, which won't come by
-// itself, so the line says so. The Mac app reads these sentences
-// (RunnerRestart.parse in app/Sources/ThreadbearCore/RPC/RunnerRestart.swift:
-// the prefix, and the numbers after it adding up to the count), and so does
-// the mock runner's copy; restart.test.ts pins them.
+// itself, so the line says so. The Swift Mac app parsed these sentences
+// (its RunnerRestart.parse: the prefix, and the numbers after it adding up
+// to the count), and an installed one still may, as does the mock runner's
+// copy; restart.test.ts pins them.
 export function pendingMessage(waiting: number, onYou = 0): string {
   if (waiting === 0) return 'The runner is restarting now.';
   const answer = Math.min(Math.max(0, onYou), waiting);

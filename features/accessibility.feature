@@ -9,7 +9,7 @@ Feature: Screen readers
   Background:
     Given the app is connected to a runner with the demo threads
 
-  @foundation.accessibility @swift-pending
+  @foundation.accessibility
   Scenario: Send is a button, dimmed with nothing to send
     When I open the thread "Morning brief"
     Then "Send" is a button to a screen reader
@@ -17,13 +17,13 @@ Feature: Screen readers
     When I type "Ship it" in the composer
     Then "Send" is enabled to a screen reader
 
-  @foundation.accessibility @swift-pending
+  @foundation.accessibility
   Scenario: A thread's row is a list item, selected while it's open
     When I open the thread "Morning brief"
     Then the row of "Morning brief" is a list item to a screen reader
     And the row of "Morning brief" is selected to a screen reader
 
-  @foundation.accessibility @header.share @swift-pending
+  @foundation.accessibility @header.share
   Scenario: The share popover's choices say who can read it, and which is chosen
     When I open the thread "Morning brief"
     And I click the share button

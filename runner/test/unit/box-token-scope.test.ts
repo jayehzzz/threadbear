@@ -38,6 +38,24 @@ test('only an owner-set replacement releases the reporting box grant', async () 
   assert.equal(s.rows('cloudTokens')[0].tokenState.kind, 'valid');
 });
 
+test("a new token's release drops a refused grant whose box has since lost its key, rather than failing the whole release", async () => {
+  const s = await boxBackend();
+  const got = await s.boot();
+  await call(s.ctx, boxes.tokenRefused, { key: got.boxKey, setAt: got.tokenSetAt });
+  const grantOf = (boxId: unknown) => s.rows('boxTokenGrants').find((r) => r.boxId === boxId);
+  const old = s.box();
+  assert.equal(grantOf(old._id)?.grantState.kind, 'refused');
+  // Its box took a new key since (or failed, or was archived): the grant's
+  // key can't fetch anything any more, so the release drops it.
+  old.boxKeyHash = 'a-later-key';
+  await s.setToken('a-fresh-owner-token');
+  await call(s.ctx, boxes.releaseForToken, { login: LOGIN });
+  assert.ok(!s.rows('boxTokenGrants').some((r) => r.keyHash !== 'a-later-key' && r.boxId === old._id), "the dead key's grant went");
+  // Its live key gets the owner's new token, as any legacy key does.
+  assert.equal(grantOf(old._id)?.keyHash, 'a-later-key');
+  assert.equal(grantOf(old._id)?.grantState.kind, 'issued');
+});
+
 test('a legacy live key adopts one canonical token snapshot and its refusal is quarantined', async () => {
   const s = await boxBackend();
   const got = await s.boot();

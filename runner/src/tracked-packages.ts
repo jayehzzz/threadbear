@@ -1,14 +1,14 @@
 // Files under node_modules that a repo commits, which patch trust hashes
-// like the rest of the repo (docs/protocol/trust.md, "Committed node_modules").
+// like the rest of the repo (docs/protocol/trust.md, "Only code is followed").
 //
 // A package `npm install` put in node_modules is the folder's dependency,
 // and isn't hashed: that would re-ask after every install. But a repo can
 // commit its own `node_modules/zod` (git add -f gets past .gitignore), and
-// a bare `import 'zod'` from a trusted patch then loaded whatever a later
-// pull put there, unasked (Mike's call, 7 Nov, after Gautam's scan). So
-// files git tracks under any node_modules folder of the repo, submodules
-// included, are the repo's own: once a patch, or a script one of its
-// commands runs, has any bare import of a package, every one of them is
+// a bare `import 'zod'` from a script a trusted patch runs then loaded
+// whatever a later pull put there, unasked (Mike's call, 7 Nov, after
+// Gautam's scan). So files git tracks under any node_modules folder of the
+// repo, submodules included, are the repo's own: once a script one of a
+// patch's commands runs has any bare import of a package, every one of them is
 // hashed and followed for its own imports, as a helper is. Not only the
 // package the import names: Node finds one in more places than a folder of
 // that name (`node_modules/payload.js` for require('payload'), a parent
@@ -17,7 +17,8 @@
 // packages stay as they are. When git can't say what it tracks (it fails,
 // or the folder isn't a git checkout but has a node_modules), patch trust
 // can't tell an installed package from a shipped one, so it fails closed.
-import fs from 'node:fs';
+import fs from './trusted-fs.ts';
+import type { Dirent } from 'node:fs';
 import { isBuiltin } from 'node:module';
 import path from 'node:path';
 import { untrustedGitSync } from './safe-git.ts';
@@ -176,7 +177,7 @@ export function linkedPackages(fromDir: string, top: string, reads?: Reads): str
     }
     if (real !== undefined && inside(real, top) && !inNodeModules(path.relative(top, real))) out.add(real);
   };
-  const links = (dir: string): fs.Dirent[] => {
+  const links = (dir: string): Dirent[] => {
     try {
       return fs.readdirSync(dir, { withFileTypes: true });
     } catch {
@@ -212,7 +213,7 @@ export function packageFiles(root: string, limit: number): { files: string[] } |
   const queue = [root];
   while (queue.length) {
     const dir = queue.shift()!;
-    let entries: fs.Dirent[];
+    let entries: Dirent[];
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch {
@@ -234,21 +235,6 @@ export function packageFiles(root: string, limit: number): { files: string[] } |
     }
   }
   return { files };
-}
-
-// For the module hooks (verified-imports.ts): why a file a trusted patch's
-// bare import resolved to mustn't load from disk, or undefined when it may:
-// one git tracks under node_modules in the patch's repo (`top`) that
-// `served` (the hashed files) hasn't got, or one inside a repo git can't
-// list. The hash covers every committed file once the patch has a bare
-// import, so this only catches one it couldn't have seen (an import a
-// pull's data turns on before the hash is read again).
-export function unhashedPackageFile(file: string, top: string, served: (file: string) => boolean): string | undefined {
-  if (!inside(file, top)) return undefined;
-  const tracked = trackedNodeModules(top);
-  if ('problem' in tracked) return inNodeModules(path.relative(top, file)) ? tracked.problem : undefined;
-  if (tracked.lower.has(fold(file)) && !served(file)) return `${file} is a file the repo commits under node_modules that patch trust didn't hash`;
-  return undefined;
 }
 
 // The checkout a patch file is in, as patch trust finds it: the nearest

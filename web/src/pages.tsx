@@ -2,7 +2,8 @@
 // column, like a thread and the threads list. They only subscribe while they're
 // showing. Most of what they say comes from the queries the phone reads, and
 // most of it is for reading: a schedule can be paused or run from here, and any
-// other change to one, or to a project, happens on the Mac or through an agent.
+// other change to one, or to a project (bar ticking its tasks), happens on the
+// Mac or through an agent.
 import { useEffect, useState, type ReactNode } from 'react';
 import { BudgetedPicture } from './budgeted-picture';
 import { useMutation } from 'convex/react';
@@ -10,6 +11,7 @@ import { api } from '../../convex/_generated/api';
 import { useLiveQuery, usePageAway } from './live';
 import { useInbox } from './inbox';
 import { MessageText } from './messages';
+import { ProjectTasks } from './project-tasks-view';
 import { CommandNote, useCommand } from './command-state';
 import { go, projectPath, threadPath, type RailView, viewPath } from './route';
 import { ago, day, folderName } from './format';
@@ -410,6 +412,8 @@ export function ProjectPage({ token, runnerId, id }: { token: string; runnerId?:
   // Archived threads too, so the list matches the "22 threads" in the
   // sidebar rather than only the ones still in the inbox.
   const threads = useLiveQuery(api.phone.projectThreads, head ? { token, runnerId: head.runnerId, projectId: id, limit } : 'skip');
+  // A task's threads can be past the first page: the inbox has the live ones.
+  const inbox = useInbox();
   // A new project starts from the first page again.
   useEffect(() => setLimit(PROJECT_THREADS_FIRST), [id]);
   if (!rows) return <div className="pad muted">Loading…</div>;
@@ -432,6 +436,7 @@ export function ProjectPage({ token, runnerId, id }: { token: string; runnerId?:
         <div className="page-col">
           {block('Goals', p.goals)}
           {block('Where it stands', p.state)}
+          <ProjectTasks token={token} runnerId={head.runnerId} projectId={id} threads={[...(threads ?? []), ...(inbox ?? [])]} />
           {live.length ? (
             <section className="block">
               <h2>Live threads</h2>

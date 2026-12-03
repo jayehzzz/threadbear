@@ -170,7 +170,7 @@ export const releaseForToken = machines.internalMutation({
     const grants = await ctx.db.query('boxTokenGrants').withIndex('by_login_state', (q) => q.eq('login', login).eq('grantState.kind', 'refused').lt('grantState.afterSetAt', token.setAt)).take(RELEASE_PAGE);
     for (const grant of grants) {
       const box = await ctx.db.get("boxes", grant.boxId);
-      if (!box || box.boxKeyHash !== grant.keyHash || BOX_KEY_DEAD.includes(box.boxState.kind)) await grantMachine.purge(ctx, grant._id);
+      if (!box || box.boxKeyHash !== grant.keyHash || BOX_KEY_DEAD.includes(box.boxState.kind)) await grantMachine.purge(ctx, grant._id, { force: true }); // never final: forced, or the whole release is undone
       else {
         await ctx.db.patch('boxTokenGrants', grant._id, { sealedToken: token.sealed });
         await grantMachine.send(ctx, grant._id, { type: 'ISSUE', setAt: token.setAt });

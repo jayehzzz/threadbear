@@ -1,6 +1,6 @@
 {
   "about": "Cases for how much an inbox thread wants Alex (urgency, lowest first) and whether it counts in the badge. The desktop app (sidebar.rs), the frozen Swift Mac app (ThreadSections, ThreadbearCoreTests/InboxUrgencyTests.swift), the iPhone (InboxSections, ThreadbearKitTests/InboxUrgencyTests.swift), Android (InboxTest.kt) and the website (web/src/sections.ts, sections.test.ts) all run every case through their own inbox code. The rule is app/Sources/ThreadbearCore/Threads/InboxUrgency.swift. Each thread is short: status (idle when absent), needsYou, unread, pendingReviews. counted is whether it's in the badge (the website's Needs you filter).",
-  "platforms": ["desktop", "ios", "android", "web", "mac"],
+  "platforms": ["desktop", "ios", "android", "web"],
   "cases": [
     { "name": "asking a question", "thread": { "status": "waiting" }, "urgency": 0, "counted": true },
     { "name": "a design review waiting", "thread": { "pendingReviews": 1 }, "urgency": 0, "counted": true },

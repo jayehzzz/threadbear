@@ -17,14 +17,14 @@ Feature: Design reviews
   # The card shows each option's small picture and name (Mike, 20 Nov: the
   # reply needn't list them), and a click on one opens the window on it. The
   # Swift app's card has only the button.
-  @review.window @transcript.review @swift-pending
+  @review.window @transcript.review
   Scenario: An option's picture on the card opens the review on that option
     When I press the picture of "C. Account pools" on the review's card
     Then the review window is open on option "C"
 
   # The native fallback's first layout used to consume the requested option
   # before WebKit was ready, so a fresh comparison sometimes opened on A.
-  @review.window @transcript.review @swift-pending
+  @review.window @transcript.review
   Scenario: Reopening from another picture starts the new comparison there
     When I press the picture of "C. Account pools" on the review's card
     Then the review window is open on option "C"
@@ -53,7 +53,7 @@ Feature: Design reviews
 
   # The Swift bar's list is a popover, a window of its own that the Swift
   # app's `click` doesn't look in.
-  @header.pendingreviews @swift-pending
+  @header.pendingreviews
   Scenario: The bar's list opens a review that's waiting
     When I press the bar's "Review design options (1)"
     And I press the review "Account picker" in the bar's list
@@ -87,7 +87,7 @@ Feature: Design reviews
   # window in front. He ticks an option and talks straight away, before
   # clicking the reply box, and the words went nowhere (12 Nov). The Swift
   # app's `clipboard` can't be set from a script.
-  @review.picks @swift-pending
+  @review.picks
   Scenario: Words pasted after ticking an option go in the reply box
     When I open the review
     And I tick "B" in the review
@@ -101,7 +101,7 @@ Feature: Design reviews
 
   # Mike, 17 Nov: a screenshot pasted in the reply went in as its file path,
   # where the thread's box makes it a chip, so the agent never saw it.
-  @review.picks @swift-pending @windows-pending @linux-pending
+  @review.picks @windows-pending @linux-pending
   Scenario: A picture pasted in the reply is a chip and goes with the answer
     When I open the review
     And I tick "C" in the review

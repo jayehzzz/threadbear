@@ -102,3 +102,28 @@ test('runner.json parsing keeps only well-formed entries, and off turns them all
   assert.deepEqual(extraUpdatesFrom(raw, 'off', '/Users/me'), []);
   assert.deepEqual(extraUpdatesFrom(undefined, undefined, '/Users/me'), []);
 });
+
+// R15 (2 Dec 2026): the pass's state save threw (a full disk, a folder in
+// the way) out of a promise nothing awaited: an unhandled rejection, which
+// restarts the runner. It's a warning now, and the pass still ends.
+test("a pass whose state can't be saved is a warning, not an unhandled rejection", async () => {
+  const s = setup();
+  const warned: string[] = [];
+  const u = new ExtraUpdates({ home: s.home, log: { info() {}, error() {}, debug() {}, warn: (m: string) => warned.push(m) } as never, clock: s.clock, extra: [{ name: 'grok', command: ['/bin/grok', 'update'] }], exec: async () => ({ code: 0, stdout: '', stderr: '' }), env: {} });
+  // A folder where the state file goes: the rename over it fails.
+  fs.mkdirSync(path.join(s.home, 'extra-updates.json', 'x'), { recursive: true });
+  const rejections: unknown[] = [];
+  const onRejection = (e: unknown) => rejections.push(e);
+  process.on('unhandledRejection', onRejection);
+  try {
+    u.start();
+    s.clock.advance(FIRST_RUN_MS);
+    await settle();
+    await settle();
+  } finally {
+    process.off('unhandledRejection', onRejection);
+    u.stop();
+  }
+  assert.deepEqual(rejections, []);
+  assert.ok(warned.some((m) => m.includes('extra update pass failed')), warned.join('; '));
+});

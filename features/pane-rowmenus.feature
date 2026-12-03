@@ -1,4 +1,4 @@
-@highlights.rowmenus @swift-pending
+@highlights.rowmenus
 Feature: A pane row's menu owns its right click
   Background:
     Given the app is connected to a runner with the demo threads

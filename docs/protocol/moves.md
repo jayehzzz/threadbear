@@ -140,7 +140,7 @@ these strings, written from it. Its one state runners don't see is
   returns, and
   `threads.move` with that `previewId` (once only, for the same thread,
   runner and picks) starts the move with it as `expect`. Without one (the
-  Swift app, an older `tb`, `move_thread`) `threads.move` looks itself and
+  old Swift app, an older `tb`, `move_thread`) `threads.move` looks itself and
   binds to that, refusing a move with a problem, or one that would clone
   (a clone is shown first, in the Move sheet). T works the digest out
   again from the description on the row and its own plan, at `asking`
@@ -171,7 +171,7 @@ these strings, written from it. Its one state runners don't see is
   waits for that with no timeout (a long turn can take hours); Mike can
   Cancel. At `moveFrozen` the CLI is released, so background shells stop.
   `ThreadSummary.moving` says so (below).
-- **The bundle.** A tar, gzipped, of: `thread.json`, `events.ndjson`,
+- **The bundle.** A gzipped archive of its own format (not tar; `runner/src/move-pack.ts`): the magic `TBMOVE1\n`, a 4-byte big-endian header length, a JSON header `[{ path, size, mode? }]`, then the files' bytes in that order. Unpacking refuses anything but plain files at plain relative paths. It holds: `thread.json`, `events.ndjson`,
   `blobs/` and `media/` from the thread's folder; the Claude session's
   transcript and its `<sessionId>/` folder; the thread's schedules (from
   `schedules.list`); and `git.bundle` with `git.json`. Sealed to `key` as
@@ -185,7 +185,9 @@ these strings, written from it. Its one state runners don't see is
   move's 24 tickets bound that), and is named with the move
   (`storageOwners.moveId`): when the move ends, however it ends, every
   upload made for it goes, listed in `movePacked` or not, and S gets its
-  bytes back. The main Mac's own chunks are Convex uploads with no such
+  bytes back. `movePacked` from a runner key lists only uploads made for
+  that move (any other file of S's, a picture or a box's save, would go
+  with them). The main Mac's own chunks are Convex uploads with no such
   record, so when its `movePacked` (or a chunk) fails because the move
   ended meanwhile, its runner names them in `moves:moveDropChunks {
   moveId, chunks }` (owner only, once the move has ended), which deletes

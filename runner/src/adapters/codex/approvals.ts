@@ -4,10 +4,11 @@
 // rules. Every request gets an answer: a card, a rule, or a refusal at once.
 import fs from 'node:fs';
 import path from 'node:path';
-import { codeWriteNote, type CodeWrite } from '../../code-writes.ts';
+import { agentPaths, canonicalPath, codeWriteNote, hasNamedStream, inPatchFolder, PATCH_FOLDER_REFUSED, type CodeWrite } from '../../code-writes.ts';
 import type { Question } from '../../protocol.ts';
 import type { Logger } from '../../log.ts';
-import { cardInput, displayPath, toolTitle, tooLongForCard } from '../../tools.ts';
+import { IS_WINDOWS } from '../../platform.ts';
+import { cardInput, displayPath, hasProtoKey, toolTitle, tooLongForCard } from '../../tools.ts';
 import type { QuestionAnswer, QuestionRequest, ToolApprovalAnswer, ToolApprovalRequest } from '../types.ts';
 import type {
   ApplyPatchApprovalParams,
@@ -285,9 +286,18 @@ export type ApprovalsDeps = {
   addRules(rules: string[]): void; // kept for the thread (an allowRules output)
   note(text: string): void; // a system.note in the thread
   cwd(): string;
+  // The folder Codex is executing the given turn in (undefined if no active
+  // turn matches `turnId`). Prevents mid-turn `setCwd` from shifting relative
+  // patch review and code-write classification onto the next turn's folder.
+  turnCwd?(turnId?: string): string | undefined;
+  activeTurnCwd?(): string | undefined;
   // What the session saw of an item on item/started: the paths a fileChange
   // touches, for the card's title.
   itemPaths(itemId: string): string[] | undefined;
+  // Full fileChange diffs observed on item/started (and updated by
+  // item/fileChange/patchUpdated) on this thread, so Auto's card reviewer can
+  // inspect the exact patch before allowing an apply_patch card.
+  itemChanges?(itemId: string): TrackedFileChange | undefined;
   // In-flight MCP tool calls from item/started on this thread, so Codex's
   // mcp_tool_call approval elicitation can attach its itemId and verify its
   // full arguments.
@@ -303,9 +313,14 @@ export type ApprovalsDeps = {
   // those itself, as a Claude thread on Full never asks (Ian, 13 Nov: a
   // GPT-6.1-Sol thread on Full access showed Allow and Deny for a command).
   fullAccess?(): boolean;
+  // A file change below Full access that made a folder writable for the
+  // rest of the session (its grantRoot) was accepted.
+  grantedRoot?(): void;
   coordinatorRole?: 'coordinator' | 'helper';
   checkCoordinator?(method: string, input: Record<string, unknown>): string | undefined;
 };
+
+export type TrackedFileChange = { changes: unknown[]; version: number; valid: boolean; turnId?: string };
 
 export type OpenMcpCall = { itemId: string; server: string; tool: string; arguments: unknown };
 
@@ -324,8 +339,8 @@ export class CodexApprovals {
   }
 
   // Codex reports a patch's paths as written, maybe relative to the folder.
-  private runsAsCode(paths: string[]): CodeWrite {
-    const kinds = paths.map((f) => this.deps.runsAsCode(path.resolve(this.deps.cwd(), f)));
+  private runsAsCode(paths: string[], baseCwd = this.deps.cwd()): CodeWrite {
+    const kinds = paths.map((f) => this.deps.runsAsCode(path.resolve(baseCwd, f)));
     return kinds.includes(true) || (kinds.includes('unsure') ? 'unsure' : false);
   }
 
@@ -470,28 +485,81 @@ export class CodexApprovals {
   }
 
   private fileChange(id: RequestId, p: FileChangeRequestApprovalParams, fromChild: boolean): void {
-    const known = p.itemId ? this.deps.itemPaths(p.itemId) : undefined;
+    const tracked = !fromChild && p.itemId ? this.deps.itemChanges?.(p.itemId) : undefined;
+    const turnMismatch = Boolean(tracked && (!p.turnId || !tracked.turnId || tracked.turnId !== p.turnId));
+    const invalidated = Boolean(tracked && (!tracked.valid || turnMismatch));
+    const known = !fromChild && !invalidated && p.itemId ? this.deps.itemPaths(p.itemId) : undefined;
     const paths = known ?? [];
+    const boundCwd = this.deps.turnCwd ? this.deps.turnCwd(p.turnId) : this.deps.cwd();
+    const baseCwd = boundCwd ?? this.deps.cwd();
+    const classify = (): CodeWrite => {
+      if (!boundCwd && paths.some((f) => !path.isAbsolute(f))) return 'unsure';
+      return this.runsAsCode(paths, baseCwd);
+    };
+    // A patch folder (any `.threadbear`) is Full access's alone to write: a
+    // trusted repo's patches load as they are (code-writes.ts).
+    if (!this.deps.fullAccess?.() && [...paths, ...(p.grantRoot ? [p.grantRoot] : [])].some((f) => agentPaths(baseCwd, f).some((g) => inPatchFolder(g)))) {
+      this.deps.note(PATCH_FOLDER_REFUSED);
+      this.deps.reply(id, { decision: 'decline' });
+      return;
+    }
+    const inFolder = !fromChild && !p.grantRoot && !invalidated && Boolean(known?.length) && Boolean(inFolderPatch(paths, boundCwd));
     // A patch to a file that runs as code asks every time, past an "Always
-    // allow", as does one whose files weren't seen (code-writes.ts).
-    const code = this.runsAsCode(paths);
-    if (this.deps.fullAccess?.() || (!code && known && hasRule(this.deps.rules(), FILE_CHANGE_RULE))) {
+    // allow", as does one outside the turn's folder or whose files weren't seen
+    // or were invalidated (code-writes.ts).
+    const code = classify();
+    if (this.deps.fullAccess?.() || (!code && inFolder && hasRule(this.deps.rules(), FILE_CHANGE_RULE))) {
       this.deps.reply(id, { decision: 'accept' });
       return;
     }
     const input: Record<string, unknown> = { paths };
     if (p.reason) input.reason = p.reason;
     if (p.grantRoot) input.grantRoot = p.grantRoot;
-    const title = editTitle(paths, this.deps.cwd());
+    const title = editTitle(paths, baseCwd);
+    const reviewed = boundCwd && !invalidated ? reviewableFileChange(tracked, known, boundCwd, p, fromChild) : undefined;
+    const askedVersion = tracked?.version;
+    const askedValid = Boolean(tracked?.valid && !turnMismatch);
+    const askedChangesJson = tracked ? JSON.stringify(tracked.changes) : undefined;
+    // For reviewed patches, initial safety + canonical destinations + lstat identity
+    // were captured atomically in `reviewed.checks`. For manual/noReview cards with
+    // known paths, still snapshot `patchPlaces` so symlink swaps while waiting decline.
+    const askedManualPlaces = !reviewed && boundCwd && paths.length ? patchPlaces(paths, boundCwd) : undefined;
+    const askedCodeRank = codeRank(code);
     this.ask(
       id,
       'item/fileChange/requestApproval',
-      // Only names the files (the diff arrives separately as edit.diff), so
-      // Auto's card reviewer can't see what it would allow.
-      { toolUseId: fromChild ? undefined : p.itemId, name: 'apply_patch', title: code ? `${title} (${codeWriteNote(code)})` : title, input, noReview: true, canAlwaysAllow: !code },
+      // When item/started delivered the full, verified, in-folder diff (no
+      // grantRoot, symlinks, hard links or subagent ambiguity), hand wholeInput
+      // to Auto's card reviewer; otherwise fail closed with noReview: true.
+      {
+        toolUseId: fromChild ? undefined : p.itemId,
+        name: 'apply_patch',
+        title: code ? `${title} (${codeWriteNote(code)})` : title,
+        input,
+        ...(reviewed ? { wholeInput: reviewed.wholeInput } : { noReview: true as const }),
+        canAlwaysAllow: !code && inFolder,
+      },
       (a) => {
-        if (a.decision === 'allowAlways' && !code) this.deps.addRules([FILE_CHANGE_RULE]);
-        return { decision: commandDecision(a) };
+        const allow = a.decision === 'allow' || a.decision === 'allowAlways';
+        const fullAllow = Boolean(this.deps.fullAccess?.()) && a.decision === 'allow';
+        const codeNow = classify();
+        if (allow && !fullAllow) {
+          const trackedNow = !fromChild && p.itemId ? this.deps.itemChanges?.(p.itemId) : undefined;
+          const patchChanged =
+            tracked !== undefined
+              ? !trackedNow || (askedValid && !trackedNow.valid) || trackedNow.version !== askedVersion || JSON.stringify(trackedNow.changes) !== askedChangesJson
+              : trackedNow !== undefined;
+          const reviewedPlacesChanged = reviewed !== undefined && boundCwd !== undefined && !reviewedPlacesUnchanged(reviewed, boundCwd);
+          const manualPlacesChanged = askedManualPlaces !== undefined && boundCwd !== undefined && patchPlaces(paths, boundCwd) !== askedManualPlaces;
+          if (patchChanged || reviewedPlacesChanged || manualPlacesChanged || codeRank(codeNow) > askedCodeRank) {
+            this.deps.note(`"${firstLine(title, 80)}" changed while it waited for an answer (what it edits, or where its files are), so it wasn't applied. The agent can ask again.`);
+            return { decision: 'decline' };
+          }
+        }
+        if (a.decision === 'allowAlways' && !code && !codeNow && inFolder) this.deps.addRules([FILE_CHANGE_RULE]);
+        const decision = commandDecision(a);
+        if (decision === 'accept' && p.grantRoot && !this.deps.fullAccess?.()) this.deps.grantedRoot?.();
+        return { decision };
       },
     );
   }
@@ -812,23 +880,48 @@ export class CodexApprovals {
     const changes = Object.entries(p.fileChanges ?? {});
     const paths = changes.map(([f]) => f);
     const moves = changes.flatMap(([, c]) => [(c as { move_path?: unknown })?.move_path, (c as { kind?: { move_path?: unknown } })?.kind?.move_path]).filter((x): x is string => typeof x === 'string' && x !== '');
-    const code = this.runsAsCode([...paths, ...moves]);
-    if (this.deps.fullAccess?.() || (!code && hasRule(this.deps.rules(), FILE_CHANGE_RULE))) {
+    const allPaths = [...paths, ...moves];
+    const boundCwd = this.deps.activeTurnCwd ? this.deps.activeTurnCwd() : this.deps.cwd();
+    const baseCwd = boundCwd ?? this.deps.cwd();
+    const classify = (): CodeWrite => {
+      if (!boundCwd && allPaths.some((f) => !path.isAbsolute(f))) return 'unsure';
+      return this.runsAsCode(allPaths, baseCwd);
+    };
+    if (!this.deps.fullAccess?.() && allPaths.some((f) => agentPaths(baseCwd, f).some((g) => inPatchFolder(g)))) {
+      this.deps.note(PATCH_FOLDER_REFUSED);
+      this.deps.reply(id, { decision: { denied: { rejection: PATCH_FOLDER_REFUSED } } });
+      return;
+    }
+    const code = classify();
+    const inFolder = !fromChild && allPaths.length > 0 && Boolean(inFolderPatch(allPaths, boundCwd));
+    if (this.deps.fullAccess?.() || (!code && inFolder && hasRule(this.deps.rules(), FILE_CHANGE_RULE))) {
       this.deps.reply(id, { decision: 'approved' });
       return;
     }
     // Where a rename goes is part of what Allow allows, as the newer
     // fileChange's paths already are (adapter.ts itemPaths): a rename names
     // two files, so the phone can't show it all (Codex review, 9 Nov 2026).
-    const input: Record<string, unknown> = { paths: [...paths, ...moves] };
+    const input: Record<string, unknown> = { paths: allPaths };
     if (p.reason) input.reason = p.reason;
-    const title = editTitle(paths, this.deps.cwd());
+    const title = editTitle(paths, baseCwd);
+    const askedPlaces = boundCwd && allPaths.length ? patchPlaces(allPaths, boundCwd) : undefined;
+    const askedCodeRank = codeRank(code);
     this.ask(
       id,
       'applyPatchApproval',
-      { toolUseId: fromChild ? undefined : p.callId, name: 'apply_patch', title: code ? `${title} (${codeWriteNote(code)})` : title, input, noReview: true, canAlwaysAllow: !code },
+      { toolUseId: fromChild ? undefined : p.callId, name: 'apply_patch', title: code ? `${title} (${codeWriteNote(code)})` : title, input, noReview: true, canAlwaysAllow: !code && inFolder },
       (a) => {
-        if (a.decision === 'allowAlways' && !code) this.deps.addRules([FILE_CHANGE_RULE]);
+        const allow = a.decision === 'allow' || a.decision === 'allowAlways';
+        const fullAllow = Boolean(this.deps.fullAccess?.()) && a.decision === 'allow';
+        const codeNow = classify();
+        if (allow && !fullAllow) {
+          const placesChanged = askedPlaces !== undefined && boundCwd !== undefined && patchPlaces(allPaths, boundCwd) !== askedPlaces;
+          if (placesChanged || codeRank(codeNow) > askedCodeRank) {
+            this.deps.note(`"${firstLine(title, 80)}" changed while it waited for an answer (what it edits, or where its files are), so it wasn't applied. The agent can ask again.`);
+            return { decision: { denied: { rejection: 'The patch targets changed while waiting for approval.' } } };
+          }
+        }
+        if (a.decision === 'allowAlways' && !code && !codeNow && inFolder) this.deps.addRules([FILE_CHANGE_RULE]);
         return { decision: legacyDecision(a) };
       },
     );
@@ -902,6 +995,138 @@ function mcpToolApprovalMeta(p: McpServerElicitationRequestParams): Record<strin
   if (p._meta.codex_approval_kind !== 'mcp_tool_call') return undefined;
   if (p._meta.codex_requires_user_input === true) return undefined;
   return p._meta;
+}
+
+function codeRank(c: CodeWrite): number {
+  return c === true ? 2 : c === 'unsure' ? 1 : 0;
+}
+
+function isInsidePath(target: string, base: string): boolean {
+  const rel = path.relative(base, target);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+type ValidatedPatchPath = { raw: string; canon: string; place: string };
+
+function safePatchPath(raw: string, baseLex: string, baseReal: string): ValidatedPatchPath | undefined {
+  if (!raw || !raw.trim() || raw.startsWith('~') || /[\u0000-\u001f\u007f]/.test(raw)) return undefined;
+  if (raw.split(/[\\/]/).includes('..')) return undefined;
+  if (IS_WINDOWS && hasNamedStream(raw)) return undefined;
+  const abs = path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(baseLex, raw);
+  const canon = canonicalPath(abs);
+  let expected: string;
+  if (isInsidePath(abs, baseReal)) expected = abs;
+  else if (isInsidePath(abs, baseLex)) expected = path.resolve(baseReal, path.relative(baseLex, abs));
+  else return undefined;
+  if (canon !== expected || !isInsidePath(canon, baseReal)) return undefined;
+  let place = 'missing';
+  try {
+    const st = fs.lstatSync(abs);
+    if (st.isSymbolicLink() || !st.isFile() || st.nlink > 1) return undefined;
+    place = `${st.dev}:${st.ino}:${st.nlink}:${st.mode}`;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code !== 'ENOENT') return undefined;
+  }
+  return { raw, canon, place };
+}
+
+function inFolderPatch(rawPaths: string[], baseCwd: string | undefined): { baseLex: string; baseReal: string } | undefined {
+  if (!baseCwd || !rawPaths.length) return undefined;
+  const baseReal = realFolder(baseCwd);
+  if (!baseReal) return undefined;
+  const baseLex = path.resolve(baseCwd);
+  for (const f of rawPaths) if (!safePatchPath(f, baseLex, baseReal)) return undefined;
+  return { baseLex, baseReal };
+}
+
+function patchPlaces(rawPaths: string[], baseCwd: string): string {
+  const baseReal = realFolder(baseCwd) ?? null;
+  const entries = rawPaths.map((raw) => {
+    const abs = path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(baseCwd, raw);
+    const canon = canonicalPath(abs);
+    let stat = 'missing';
+    try {
+      const st = fs.lstatSync(abs);
+      stat = `${st.dev}:${st.ino}:${st.nlink}:${st.mode}`;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code !== 'ENOENT') stat = 'error';
+    }
+    return [raw, canon, stat];
+  });
+  return JSON.stringify([baseReal, entries]);
+}
+
+type ReviewedFileChange = {
+  wholeInput: Record<string, unknown>;
+  baseReal: string;
+  checks: ValidatedPatchPath[];
+};
+
+function reviewedPlacesUnchanged(reviewed: ReviewedFileChange, baseCwd: string): boolean {
+  const baseReal = realFolder(baseCwd);
+  if (!baseReal || baseReal !== reviewed.baseReal) return false;
+  const baseLex = path.resolve(baseCwd);
+  for (const prev of reviewed.checks) {
+    const now = safePatchPath(prev.raw, baseLex, baseReal);
+    if (!now || now.canon !== prev.canon || now.place !== prev.place) return false;
+  }
+  return true;
+}
+
+function reviewableFileChange(
+  tracked: TrackedFileChange | undefined,
+  knownPaths: string[] | undefined,
+  baseCwd: string,
+  p: FileChangeRequestApprovalParams,
+  fromChild: boolean,
+): ReviewedFileChange | undefined {
+  if (fromChild || p.grantRoot || !tracked?.valid || !tracked.changes.length || !knownPaths?.length) return undefined;
+  if (!p.turnId || !tracked.turnId || tracked.turnId !== p.turnId) return undefined;
+  const baseReal = realFolder(baseCwd);
+  if (!baseReal) return undefined;
+  const baseLex = path.resolve(baseCwd);
+  const normalized: Record<string, unknown>[] = [];
+  const checks: ValidatedPatchPath[] = [];
+  for (const raw of tracked.changes) {
+    if (!isPlainObject(raw) || hasProtoKey(raw)) return undefined;
+    if (!Object.keys(raw).every((k) => k === 'path' || k === 'kind' || k === 'diff')) return undefined;
+    if (typeof raw.path !== 'string' || typeof raw.diff !== 'string' || !isPlainObject(raw.kind)) return undefined;
+    const kindType = raw.kind.type;
+    if (kindType !== 'add' && kindType !== 'delete' && kindType !== 'update') return undefined;
+    let movePath: string | undefined;
+    if (kindType === 'update') {
+      if (!Object.keys(raw.kind).every((k) => k === 'type' || k === 'move_path')) return undefined;
+      const mp = raw.kind.move_path;
+      if (mp !== undefined && mp !== null) {
+        if (typeof mp !== 'string' || !mp.trim()) return undefined;
+        movePath = mp;
+      }
+      if (!movePath && raw.diff === '') return undefined;
+    } else if (!Object.keys(raw.kind).every((k) => k === 'type')) {
+      return undefined;
+    }
+    const checkedPath = safePatchPath(raw.path, baseLex, baseReal);
+    if (!checkedPath) return undefined;
+    checks.push(checkedPath);
+    let checkedMove: ValidatedPatchPath | undefined;
+    if (movePath !== undefined) {
+      checkedMove = safePatchPath(movePath, baseLex, baseReal);
+      if (!checkedMove) return undefined;
+      checks.push(checkedMove);
+    }
+    normalized.push({
+      path: checkedPath.canon,
+      kind: kindType,
+      ...(checkedMove ? { movePath: checkedMove.canon } : {}),
+      diff: raw.diff,
+    });
+  }
+  const expectedSet = new Set(checks.map((c) => c.raw));
+  if (knownPaths.length !== checks.length || !knownPaths.every((f) => expectedSet.has(f))) return undefined;
+  const wholeInput: Record<string, unknown> = { cwd: baseReal, changes: normalized };
+  if (p.reason) wholeInput.reason = p.reason;
+  if (hasProtoKey(wholeInput)) return undefined;
+  return { wholeInput, baseReal, checks };
 }
 
 function sameJson(a: unknown, b: unknown, depth = 0): boolean {

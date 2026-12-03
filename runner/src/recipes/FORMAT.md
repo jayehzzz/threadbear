@@ -92,6 +92,9 @@ The fields:
 - `by`: who wrote it.
 - `when`: how often, in words.
 - `color`: the header's colour, `#rrggbb`, when there's no picture.
+- `feature`: the id of a built-in Threadbear feature this recipe configures and
+  switches (such as `mailWatch`). Its switch in Recipes enables or pauses that
+  feature, and "Each run" isn't needed.
 - `experiment`: the id of a Threadbear experiment this recipe switches. Its
   switch in Recipes is that experiment's, and "Each run" isn't needed.
 - `runsFrom`: for an experiment that starts threads of its own, the label it

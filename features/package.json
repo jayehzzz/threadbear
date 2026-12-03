@@ -2,7 +2,7 @@
   "name": "threadbear-features",
   "private": true,
   "type": "module",
-  "description": "Behaviour specs for Threadbear's desktop apps: one set of .feature files, run against the Swift app and the GPUI app.",
+  "description": "Behaviour specs for Threadbear's desktop app: .feature files run against the GPUI app on the Mac, Windows and Linux.",
   "scripts": {
     "check": "node verify-pairing.mjs && cucumber-js --dry-run --format summary",
     "test": "cucumber-js",

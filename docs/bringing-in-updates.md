@@ -177,7 +177,7 @@ bootstrap_git() {
 }
 bootstrap_git init -q --bare --template= "$replay_dir/objects.git"
 bootstrap_git -C "$replay_dir/objects.git" -c fetch.fsckObjects=true fetch --depth=1 --no-tags -- https://github.com/mikecann/threadbear.git <commit>
-for file in format-replay.ts safe-git.ts platform.ts; do
+for file in format-replay.ts safe-git.ts platform.ts trusted-fs.ts startup-env.ts; do
   bootstrap_git -C "$replay_dir/objects.git" show "<commit>:runner/src/$file" > "$replay_dir/$file"
 done
 node "$replay_dir/format-replay.ts" --merge <commit> -m "Bring in Mike's release <date>"

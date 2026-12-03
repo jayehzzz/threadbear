@@ -17,7 +17,7 @@ Feature: The panels round the thread
 
   # A scripted Swift app's menu items keep their titles from the last time
   # the menu was opened, so only the GPUI app can say them as they change.
-  @menu.view @swift-pending
+  @menu.view
   Scenario: The View menu's items say what they'll do once the list is folded away
     When I choose "Collapse Threads" from the menu bar
     Then the "View" menu has "Expand Threads" on "⌘/"
@@ -41,7 +41,7 @@ Feature: The panels round the thread
     Then the Threads panel is folded away
 
   # ⇧⌘B is the GPUI app's own (Wayne, 22 Nov).
-  @menu.view @swift-pending
+  @menu.view
   Scenario: ⇧⌘B closes the panels under the list and brings the same ones back
     When I open the Runners panel
     And I open the Connectors panel
@@ -85,13 +85,13 @@ Feature: The panels round the thread
   # too: they used to change whichever thread the main panel had open, and
   # do nothing with none open (23 Nov review). The script reaches a panel's
   # box by its thread, which only the GPUI app's does.
-  @dock.threadpanel @swift-pending
+  @dock.threadpanel
   Scenario: A chip in a thread's own panel changes that thread, with nothing open in the main panel
     When I open "Morning brief" in a new panel
     And I pick "Ask before edits" from the "permission" menu in the panel of "Morning brief"
     Then the panel of "Morning brief" says its permission mode is "ask"
 
-  @dock.threadpanel @swift-pending
+  @dock.threadpanel
   Scenario: A chip in a thread's own panel leaves the main panel's thread alone
     When I open "Morning brief" in a new panel
     And I open the thread "Rename the Settings tabs"
@@ -99,7 +99,7 @@ Feature: The panels round the thread
     Then the panel of "Morning brief" says its permission mode is "ask"
     And the composer's permission mode is "full"
 
-  @dock.threadpanel @card.done @swift-pending
+  @dock.threadpanel @card.done
   Scenario: Archive on the done card in a thread's own panel archives that thread
     When I open "Tidy the imports in the uploader" in a new panel
     And I open the thread "Rename the Settings tabs"
@@ -110,7 +110,7 @@ Feature: The panels round the thread
     And the "Archived" section doesn't list "Rename the Settings tabs"
 
   # The menu's thread commands act on the thread being typed in.
-  @dock.threadpanel @swift-pending
+  @dock.threadpanel
   Scenario: ⌘E in a thread's own panel's box archives that thread
     When I open "Tidy the imports in the uploader" in a new panel
     And I open the thread "Rename the Settings tabs"

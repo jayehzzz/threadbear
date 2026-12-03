@@ -35,7 +35,7 @@ Feature: Words selected in a reply
   # the pane's update, and GPUI aborts on that: every follow-up took the app
   # down until 18 Nov (explain_pane.rs, `fetch_explanation`). GPUI's only, as
   # the Swift app is frozen and its script has no way to ask one.
-  @rich.explain @swift-pending
+  @rich.explain
   Scenario: A follow-up question in the pane gets its own answer
     When I open the thread "Morning brief"
     And a reply saying "Ship the [release notes](https://example.com/notes) **today**." streams in
@@ -48,7 +48,7 @@ Feature: Words selected in a reply
   # instance's own that `clipboard` reads (Automation.pasteboard), so it
   # can't be read back there; its Copy on the bar is checked above. And as
   # above, only the Mac's clipboard gets the HTML so far.
-  @rich.copy @swift-pending @windows-pending @linux-pending
+  @rich.copy @windows-pending @linux-pending
   Scenario: ⌘C on selected words copies them with their links
     When I open the thread "Morning brief"
     And a reply saying "Ship the [release notes](https://example.com/notes) **today**." streams in

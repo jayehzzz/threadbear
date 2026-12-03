@@ -556,8 +556,9 @@ through the deploy script (Releases and deploys, above).
   typed, plus a system note.
 - **Delete.** Stops the thread's CLI, moves its folder to `trash/` and
   sends `thread.deleted`; whatever the old CLI still reports is dropped.
-- **Deltas** are coalesced to at most about 30 a second per thread, carry the
-  seq of the last persisted event, and are never persisted.
+- **Deltas** are coalesced to at most about 30 a second per thread (the
+  first after a quiet 33 ms goes at once, the rest wait for the interval's
+  end), carry the seq of the last persisted event, and are never persisted.
   `threads.events` and `threads.subscribe` return `inProgress` with the text
   streamed so far; a client takes the subscribe reply's as the base for the
   deltas that follow, since deltas sent before it subscribed never reach it.

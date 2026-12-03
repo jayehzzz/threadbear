@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { checkSummary } from '../helpers/protocol-check.ts';
-import { PatchTrust, patchHash } from '../../src/patch-trust.ts';
+import { PatchTrust, cardHash } from '../../src/patch-trust.ts';
 import { buildThreadbearTools } from '../../src/threadbear-mcp.ts';
 import { borrowedPanelId } from '../../src/runner/buttons.ts';
 import { SHELL } from '../helpers/platform.ts';
@@ -40,7 +40,7 @@ function youtubeFolder(): { dir: string; file: string } {
 async function fixture() {
   const yt = youtubeFolder();
   const trust = new PatchTrust({ file: path.join(tmpDir(), 'patch-trust.json') });
-  assert.ok(trust.trust(yt.file, patchHash(yt.file).hash));
+  assert.ok(trust.trust(yt.file, cardHash(yt.file)));
   const h = makeHarness(undefined, {}, { panelsRoot: fs.realpathSync(tmpDir()), patchTrust: trust, actionShell: SHELL, actionTimeoutMs: 5000 });
   const brief = h.runner.create({ text: 'Daily brief', accountId: 'claude-3', cwd: fs.realpathSync(tmpDir()) }).thread;
   await tick();
@@ -154,8 +154,8 @@ test('a panel button opens its panel without waiting for the thread\'s own slow 
 `);
   fs.writeFileSync(path.join(briefDir, 'slow.mjs'), "import fs from 'node:fs';\nif (fs.existsSync('slow')) await new Promise((r) => setTimeout(r, 4000));\nconsole.log(1);\n");
   const trust = new PatchTrust({ file: path.join(tmpDir(), 'patch-trust.json') });
-  assert.ok(trust.trust(yt.file, patchHash(yt.file).hash));
-  assert.ok(trust.trust(slow, patchHash(slow).hash));
+  assert.ok(trust.trust(yt.file, cardHash(yt.file)));
+  assert.ok(trust.trust(slow, cardHash(slow)));
   const h = makeHarness(undefined, {}, { panelsRoot: fs.realpathSync(tmpDir()), patchTrust: trust, actionShell: SHELL, actionTimeoutMs: 10_000 });
   const brief = h.runner.create({ text: 'Daily brief', accountId: 'claude-3', cwd: briefDir }).thread;
   await settle(h);
@@ -192,8 +192,8 @@ test('a read that started before a press keeps the panel the press opened', asyn
   const a = youtubeFolder();
   const b = youtubeFolder();
   const trust = new PatchTrust({ file: path.join(tmpDir(), 'patch-trust.json') });
-  assert.ok(trust.trust(a.file, patchHash(a.file).hash));
-  assert.ok(trust.trust(b.file, patchHash(b.file).hash));
+  assert.ok(trust.trust(a.file, cardHash(a.file)));
+  assert.ok(trust.trust(b.file, cardHash(b.file)));
   const h = makeHarness(undefined, {}, { panelsRoot: fs.realpathSync(tmpDir()), patchTrust: trust, actionShell: SHELL, actionTimeoutMs: 10_000 });
   const brief = h.runner.create({ text: 'Daily brief', accountId: 'claude-3', cwd: fs.realpathSync(tmpDir()) }).thread;
   await settle(h);
@@ -272,7 +272,7 @@ test('a panel button pressed again runs its badge again before showing it', asyn
 test('a panel button for the thread\'s own folder opens its own panel', async () => {
   const yt = youtubeFolder();
   const trust = new PatchTrust({ file: path.join(tmpDir(), 'patch-trust.json') });
-  assert.ok(trust.trust(yt.file, patchHash(yt.file).hash));
+  assert.ok(trust.trust(yt.file, cardHash(yt.file)));
   const h = makeHarness(undefined, {}, { panelsRoot: fs.realpathSync(tmpDir()), patchTrust: trust, actionShell: SHELL, actionTimeoutMs: 10_000 });
   const thread = h.runner.create({ text: 'Comments', accountId: 'claude-3', cwd: yt.dir }).thread;
   await settle(h);

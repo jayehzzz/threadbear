@@ -1512,6 +1512,12 @@ impl ReviewWindow {
                 "camera": snap.camera,
                 "flying": snap.flying,
                 "stopRect": c.stops.get(snap.stop.saturating_sub(1)).map(|s| [s.rect.x, s.rect.y, s.rect.w, s.rect.h]),
+                // Where that stop sits in the window (points from its top left),
+                // for real-screen specs that aim the pointer at a card's edge.
+                "stopInWindow": c.stops.get(snap.stop.saturating_sub(1)).zip(c.bounds.get()).map(|(st, b)| {
+                    let [k, tx, ty] = snap.camera;
+                    [f32::from(b.origin.x) + st.rect.x * k + tx, f32::from(b.origin.y) + st.rect.y * k + ty, st.rect.w * k, st.rect.h * k]
+                }),
                 "peek": c.stops.get(snap.stop.saturating_sub(1)).and_then(|s| s.peek),
                 "agentMarks": notes,
                 "tool": c.tool.name(),
@@ -1711,9 +1717,9 @@ impl ReviewWindow {
         let cam = c.camera_now();
         c.flight = None;
         // A mouse's wheel zooms round the pointer, as Mike asked (22 Nov),
-        // whether it counts notches (lines) or pixels like his Razer; a
-        // trackpad's two fingers move, and zoom with ⌘ or Control held, or by
-        // pinching.
+        // whether it counts notches (lines) or pixels (his Mikey Mouse tool
+        // smoothed his wheel into pixels); a trackpad's two fingers move, and
+        // zoom with ⌘ or Control held, or by pinching.
         let wheel = ev.source == ScrollSource::Wheel;
         c.camera = match ev.delta {
             ScrollDelta::Lines(l) => cam.zoom_at(at, board::wheel_zoom(l.y)),

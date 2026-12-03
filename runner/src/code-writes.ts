@@ -10,7 +10,7 @@
 // auto classifier would say, and what it writes isn't trusted: Mike trusts
 // it in Patches. On Full access nothing changes, as the agent could run
 // anything there already.
-import fs from 'node:fs';
+import fs from './trusted-fs.ts';
 import os from 'node:os';
 import path from 'node:path';
 import { IS_WINDOWS } from './platform.ts';
@@ -62,6 +62,63 @@ export function runsAsCodeByName(file: string, home: string = os.homedir()): boo
     if (name === '.mcp.json') return true;
     return path.basename(dir) === '.claude' && /^settings(\..*)?\.json$/.test(name);
   });
+}
+
+// Whether a write lands in a patch folder: any `.threadbear` folder, a
+// repo's or home's, by the path as written and as the disk has it, without
+// case (macOS and Windows name it either way). A repo's trusted patches
+// load whatever they hold, later versions too, so below Full access an
+// agent can't write there at all (docs/protocol/trust.md, "Who can change
+// a trusted repo's patches"): its edit tools are refused, and Claude's
+// sandbox denies its shell commands the same. On Windows also by the name
+// NTFS reads (`.threadbear.` and `.threadbear:x` are the folder).
+export function inPatchFolder(file: string): boolean {
+  const asked = IS_WINDOWS ? [file, windowsFileName(file)] : [file];
+  return asked.flatMap((f) => [path.resolve(f), canonicalPath(f)]).some((p) => p.split(/[\\/]/).some((part) => part.toLowerCase() === '.threadbear'));
+}
+
+// A path an agent named, absolute: a leading `~` is home, as the agents'
+// own tools read it, so `~/x` isn't taken as a folder named `~` in `cwd`.
+export function agentPath(cwd: string, p: string, home: string = os.homedir()): string {
+  if (p === '~') return path.resolve(home);
+  if (p.startsWith('~/') || (IS_WINDOWS && p.startsWith('~\\'))) return path.resolve(home, p.slice(2));
+  return path.resolve(cwd, p);
+}
+
+// Both ways a tool may read a path starting `~`: as home, and as a folder
+// of that name in `cwd`.
+export function agentPaths(cwd: string, p: string, home: string = os.homedir()): string[] {
+  const as = agentPath(cwd, p, home);
+  const plain = path.resolve(cwd, p);
+  return as === plain ? [as] : [as, plain];
+}
+
+// What an agent below Full access is told when it tries.
+export const PATCH_FOLDER_REFUSED =
+  "Threadbear patch folders (.threadbear) can only be changed on Full access: a trusted repo's patches run as they are, so an agent that asks first can't write them. Ask the user to switch this thread to Full access, or to make the change themselves.";
+
+// What Claude's sandbox denies a shell below Full access writing, for the
+// patch folders: on a Mac every `.threadbear` folder anywhere, by a glob
+// the sandbox turns into a pattern on the real path (it holds for a link,
+// a hard link or a rename through one, and for a folder not made yet). On
+// Linux the sandbox takes only exact paths, so the ones a thread in `cwd`
+// loads patches from (its folder and each above, and home's); a
+// `.threadbear` made anywhere else isn't covered there, and those sessions
+// are watched instead (patch-exposure.ts). None on Windows, which has no
+// sandbox.
+export const PATCH_FOLDER_GLOB = '/**/.threadbear';
+export function patchFolderDenies(platform: NodeJS.Platform, cwd: string, home: string = os.homedir()): string[] {
+  if (platform === 'darwin') return [PATCH_FOLDER_GLOB];
+  if (platform === 'win32') return [];
+  const out = new Set<string>();
+  for (let d = path.resolve(cwd); ; d = path.dirname(d)) {
+    out.add(path.join(d, '.threadbear'));
+    out.add(path.join(canonicalPath(d), '.threadbear'));
+    if (path.dirname(d) === d) break;
+  }
+  out.add(path.join(path.resolve(home), '.threadbear'));
+  out.add(path.join(canonicalPath(path.resolve(home)), '.threadbear'));
+  return [...out];
 }
 
 // A path as NTFS reads each name in it, for the names a write can be spelt

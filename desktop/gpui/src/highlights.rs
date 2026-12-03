@@ -570,6 +570,7 @@ impl SidePane {
                 if let Some(thread) = this.thread(cx) {
                     this.refresh_highlights(thread.id, Duration::ZERO, cx);
                 }
+                this.page_data_reconnected(cx);
                 // Files opened while the runner was away: read now, or when
                 // their thread is next shown (reread_file puts that off).
                 let waiting: Vec<String> = this
@@ -2503,7 +2504,7 @@ impl SidePane {
         // behind an ⓘ, showing an inline project brief (state, open questions
         // and tasks, open threads and compact links).
         for (index, row) in projects.iter().enumerate() {
-            list = list.child(self.project_block(row, index == 0, thread, p, cx));
+            list = list.child(self.project_block(row, index == 0, thread, p, window, cx));
         }
         if !scheduled.is_empty() {
             let folded = self.is_folded(fold::SCHEDULED);

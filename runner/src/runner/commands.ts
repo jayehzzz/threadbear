@@ -107,6 +107,7 @@ export const commandsPart = {
         }
         case 'clear':
           delete rec.interruptedMessages;
+          delete rec.interruptedCeilings;
           delete rec.messageRecoveries;
           // A fresh native session from the next message; the CLI that has
           // the old one goes once this turn is over.

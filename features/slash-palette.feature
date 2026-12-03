@@ -120,7 +120,7 @@ Feature: The slash command palette
   # pointer (NSEvent.mouseLocation), which a script can't move without taking
   # the Mac's own, so these are driven on the GPUI app, with real presses and
   # moves on its edges.
-  @composer.slash.resize @swift-pending
+  @composer.slash.resize
   Scenario: Its top edge drags it taller, and it stays that tall next time
     When I type "/" in the composer
     And I note the palette's size
@@ -130,7 +130,7 @@ Feature: The slash command palette
     And I type "m" in the composer
     Then the palette is still 60 points taller than it was
 
-  @composer.slash.resize @swift-pending
+  @composer.slash.resize
   Scenario: Default Size, from its right-click menu, puts it back
     When I type "/" in the composer
     And I note the palette's size
@@ -140,7 +140,7 @@ Feature: The slash command palette
 
   # The detail keeps 200 points, so in a palette as narrow as the box the
   # list has nowhere to grow: the palette is widened first.
-  @composer.slash.resize @swift-pending
+  @composer.slash.resize
   Scenario: Its sides drag it wider, and the line after the list drags the list wider
     When I type "/" in the composer
     And I note the palette's size
@@ -155,7 +155,7 @@ Feature: The slash command palette
   # because the box was measured from its bottom edge, and at other zooms
   # because the window's size was turned into points with the zoom rounded to
   # a whole point (1 from 80% to 140%). The Swift dump has no palette frame.
-  @composer.slash @swift-pending
+  @composer.slash
   Scenario Outline: On the new-thread page the palette stays inside the window at <zoom>%
     When I set the zoom to <zoom> percent
     And I start a new thread
@@ -169,7 +169,7 @@ Feature: The slash command palette
 
   # With less room over the box than its least height, it's shorter rather
   # than off the top.
-  @composer.slash @swift-pending
+  @composer.slash
   Scenario: In a short window at 200% the palette is shorter rather than off the top
     When the window is 1100 by 700 points
     And I set the zoom to 200 percent
@@ -180,7 +180,7 @@ Feature: The slash command palette
   # A palette as wide as a narrow box (a narrow window, or panels open beside
   # the thread) left its details a few letters wide: it's as wide as a dragged
   # one can be made at least, room allowing. The Swift dump has no size.
-  @composer.slash @swift-pending
+  @composer.slash
   Scenario: In a narrow box the palette still has room for its details
     When the window is 560 points wide
     And I type "/" in the composer
@@ -188,7 +188,7 @@ Feature: The slash command palette
 
   # A width it was dragged to is kept to the window as well, 8 in from each
   # side where the window has less than the 480 a dragged one keeps.
-  @composer.slash.resize @swift-pending
+  @composer.slash.resize
   Scenario: A palette dragged wider still fits a narrow window
     When I type "/" in the composer
     And I drag the palette's right edge 100 points right

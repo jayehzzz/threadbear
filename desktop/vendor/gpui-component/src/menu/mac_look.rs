@@ -2,8 +2,8 @@
 //!
 //! The layout is macOS's own (a tick column, then the icon, then the title),
 //! measured off real menus (NSMenu and SwiftUI's) captured from the screen on
-//! macOS 26, 12 Nov 2026 (features/tools/menu-shot.ts,
-//! docs/gpui-port/PARITY.md), in points. The look on top of it is softer
+//! macOS 26, 12 Nov 2026 (features/tools/menu-shot.ts, since deleted with
+//! the Swift app; docs/gpui-port/PARITY.md), in points. The look on top of it is softer
 //! than the system's: Mike picked it on 12 Nov from three variants ("C",
 //! ~/Library/Caches/Threadbear/gpui-compare/menu-options). A faint wash for
 //! the line under the pointer instead of the system's blue, a size taller

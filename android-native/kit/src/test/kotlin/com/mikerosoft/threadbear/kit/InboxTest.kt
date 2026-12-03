@@ -264,6 +264,17 @@ class InboxTest {
         assertEquals(java.time.Instant.parse("2026-11-09T09:00:00Z"), p.last().date)
     }
 
+    @Test fun aCardLeftOpenWhileHibernatingIsNotMarkedRead() {
+        // R19 (2 Dec): with a wait state, only `card` counted as a card, so
+        // opening a hibernating thread whose card was still open marked it
+        // read; the iPhone checks the card and status as well.
+        val asleep = thread("h", 1, needsYou = true).copy(status = ThreadStatus.WAITING, unread = true, waitState = WaitState.HIBERNATING)
+        assertFalse(InboxSections.shouldMarkSeen(asleep))
+        assertFalse(MarkSeenGate().shouldSend(asleep))
+        // Without the card it's read on opening, as before.
+        assertTrue(MarkSeenGate().shouldSend(asleep.copy(status = ThreadStatus.IDLE)))
+    }
+
     @Test fun markSeenGateDoesNotLoopOnPendingReviewsOrStickyNeedsYou() {
         val gate = MarkSeenGate()
         // Already-read thread with a pending design review: needsYou stays true until answered.

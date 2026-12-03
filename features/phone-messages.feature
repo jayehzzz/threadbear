@@ -20,7 +20,7 @@ Feature: Messages sent from the phone
     Then the phone origin mark is drawn
 
   # Swift's click shows an AppKit tooltip, outside its scripted view tree.
-  @transcript.user @remote-threads @swift-pending
+  @transcript.user @remote-threads
   Scenario: Clicking the phone mark says where the message came from
     When I open the thread "Tidy the media drive"
     And I press the phone origin mark

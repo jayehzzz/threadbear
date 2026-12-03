@@ -3,14 +3,12 @@ Feature: Open Anything
   I want one box that opens any thread, panel, project or page
   So I can get there without hunting through the sidebar and the rails
 
-  # GPUI-only: the Swift app is frozen and hasn't got the box (Mike picked
-  # this design, "A, the palette", in thread 5d33618f), so every scenario
-  # here is @swift-pending.
+  # Mike picked this design, "A, the palette", in thread 5d33618f.
 
   Background:
     Given the app is connected to a runner with the demo threads
 
-  @nav.openanything @swift-pending
+  @nav.openanything
   Scenario: ⌘K puts the box up with the pages and their keys, and Esc puts it away
     When I press "k" with "cmd"
     Then the Open Anything box is up
@@ -20,13 +18,13 @@ Feature: Open Anything
     When I press Escape
     Then the Open Anything box is down
 
-  @nav.openanything @swift-pending
+  @nav.openanything
   Scenario: What was opened lately is under Recent
     When I open the thread "Rename the Settings tabs"
     And I press "k" with "cmd"
     Then the box lists "Rename the Settings tabs | thread" under "Recent"
 
-  @nav.openanything @swift-pending
+  @nav.openanything
   Scenario: Typing finds a thread by name, archived ones too, and Return opens it
     When I press "k" with "cmd"
     And I type "cloudflare tunnel" in the Open Anything box
@@ -38,7 +36,7 @@ Feature: Open Anything
   # Picking the thread that's open already used to leave the keyboard with
   # no one: the box's field went, and opening a shown thread focused nothing,
   # so ⌘K did nothing until a click (found benchmarking, thread 0b6b183c).
-  @nav.openanything @swift-pending
+  @nav.openanything
   Scenario: Picking the thread that's open already leaves the keys working
     When I open the thread "Rename the Settings tabs"
     And I press "k" with "cmd"
@@ -49,7 +47,7 @@ Feature: Open Anything
     When I press "k" with "cmd"
     Then the Open Anything box is up
 
-  @nav.openanything @swift-pending
+  @nav.openanything
   Scenario: A panel opens where it's from, with its button lit
     When I press "k" with "cmd"
     And I type "simulator" in the Open Anything box
@@ -57,7 +55,7 @@ Feature: Open Anything
     When I press Return in the Open Anything box
     Then the "Simulator" button in the right rail is lit
 
-  @nav.openanything @swift-pending
+  @nav.openanything
   Scenario: Settings' sections are there to type
     When I press "k" with "cmd"
     And I type "keyboard" in the Open Anything box
@@ -67,7 +65,7 @@ Feature: Open Anything
 
   # "usage" finds "Make a poster for the meetup" by its words, and Threads
   # come before App, but a page named for what's typed is the pick.
-  @nav.openanything @swift-pending
+  @nav.openanything
   Scenario: A page named for what's typed is the pick over a thread that mentions it
     When I press "k" with "cmd"
     And I type "usage" in the Open Anything box
@@ -75,7 +73,7 @@ Feature: Open Anything
     And the box lists "Usage" under "App"
     And the box's pick is "Usage"
 
-  @nav.openanything @swift-pending
+  @nav.openanything
   Scenario: The arrows move the pick, and ⌘Return opens a thread in a panel of its own
     When I press "k" with "cmd"
     And I press the down arrow
@@ -89,7 +87,7 @@ Feature: Open Anything
   # thread, so a letter shows at once (Mike, 13 Nov: typing fast lagged). A
   # thread that starts while it's up still shows: the list is made again
   # shortly after the app changes.
-  @nav.openanything @swift-pending
+  @nav.openanything
   Scenario: A thread that starts while the box is up shows in it
     When I press "k" with "cmd"
     And I type "zebra crossing" in the Open Anything box
@@ -98,7 +96,7 @@ Feature: Open Anything
     When I press Return in the Open Anything box
     Then the open thread is "Paint the zebra crossing"
 
-  @nav.openanything @swift-pending
+  @nav.openanything
   Scenario: ⌘P opens it as well, and Settings lists both keys
     When I press "p" with "cmd"
     Then the Open Anything box is up

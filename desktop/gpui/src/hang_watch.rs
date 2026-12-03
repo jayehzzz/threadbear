@@ -18,7 +18,7 @@ use futures::StreamExt as _;
 use gpui_kit::App;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use threadbear_core::hang_watch::{self as rules, Beats, Context, Record, Tick};
 
 /// Where this launch's stalls go, if it watches at all.
@@ -68,7 +68,7 @@ fn watch(
     let started = Instant::now();
     let now = || started.elapsed().as_millis() as u64;
     let mut beats = Beats::default();
-    let mut next_tick = Instant::now() + Duration::from_secs(1);
+    let mut next_tick = Instant::now() + rules::TICK;
     loop {
         match back.recv_timeout(next_tick.saturating_duration_since(Instant::now())) {
             Ok(()) => {
@@ -88,7 +88,7 @@ fn watch(
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                next_tick = Instant::now() + Duration::from_secs(1);
+                next_tick = Instant::now() + rules::TICK;
                 match beats.tick(now(), || rules::file_name(chrono_now())) {
                     Tick::Post => {
                         // The app has gone.

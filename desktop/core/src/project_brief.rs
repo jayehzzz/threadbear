@@ -38,12 +38,14 @@ pub enum BriefTarget {
     Thread {
         thread_id: String,
     },
-    /// One of the project's own tasks (project_tasks.rs): opens the thread
-    /// working on it, else the project's page.
+    /// One of the project's own tasks (project_tasks.rs): when `live_needs_you`
+    /// is true, clicking opens its live Needs-you thread directly; otherwise it
+    /// expands inline in Highlights so the user can resolve, discuss or drop it.
     ProjectTask {
         project_id: String,
         task_id: String,
         thread_id: Option<String>,
+        live_needs_you: bool,
     },
 }
 
@@ -257,20 +259,68 @@ impl ProjectBrief {
 
     /// Adds the project's own open tasks and questions (docs/protocol/projects.md,
     /// "Tasks"), one row each: questions with the other questions, the rest by
-    /// how urgent, each group keeping its order.
+    /// how urgent, each group keeping its order. Any question or Needs-you task
+    /// whose linked thread is already listed as a live `NeedsYou` thread row is
+    /// skipped so Highlights doesn't show the same ask twice.
     pub fn add_project_tasks(
         &mut self,
         project_id: &str,
         tasks: &[crate::project_tasks::ProjectTask],
         thread: impl Fn(&str) -> Option<crate::project_tasks::ThreadLive>,
     ) {
-        use crate::project_tasks::{open_rows, Status};
+        use crate::project_tasks::{open_rows, Status, ThreadLive};
         let rows = open_rows(tasks, &thread);
         self.project_tasks_open = Some(tasks.iter().filter(|t| !t.state.closed()).count());
+        // A coordinator's board has moved into these (coordinator-board-move.ts),
+        // so its own rows would show each task twice.
+        self.items
+            .retain(|item| !matches!(item.target, BriefTarget::CoordinatorTask { .. }));
+        self.coordinator_open_tasks = 0;
+        self.has_task_board = false;
+        let live_needs_threads: HashSet<String> = self
+            .items
+            .iter()
+            .filter_map(|item| match &item.target {
+                BriefTarget::Thread { thread_id } if item.urgency == BriefUrgency::NeedsYou => {
+                    Some(thread_id.clone())
+                }
+                _ => None,
+            })
+            .collect();
         for (task, status) in rows {
+            let needs_thread = task
+                .thread_ids
+                .iter()
+                .rev()
+                .find(|id| thread(id) == Some(ThreadLive::NeedsYou))
+                .cloned();
+            // Already surfaced as a live Needs-you thread row: don't show a duplicate.
+            if status == Status::NeedsYou
+                && task
+                    .thread_ids
+                    .iter()
+                    .any(|id| live_needs_threads.contains(id))
+            {
+                continue;
+            }
+            let live_needs_you = needs_thread.is_some();
             let (urgency, tag) = match status {
-                Status::NeedsYou => (BriefUrgency::NeedsYou, "You →".to_owned()),
-                Status::Doing => (BriefUrgency::Working, "Working".to_owned()),
+                Status::NeedsYou => (
+                    BriefUrgency::NeedsYou,
+                    if live_needs_you {
+                        "You →".to_owned()
+                    } else {
+                        "You".to_owned()
+                    },
+                ),
+                Status::Doing => (
+                    BriefUrgency::Working,
+                    if task.is_question() {
+                        "Running".to_owned()
+                    } else {
+                        "Working".to_owned()
+                    },
+                ),
                 Status::Waiting => (
                     BriefUrgency::Waiting,
                     task.owner
@@ -281,12 +331,13 @@ impl ProjectBrief {
                 ),
                 _ => (BriefUrgency::Waiting, "To do".to_owned()),
             };
-            let thread_id = task
-                .thread_ids
-                .iter()
-                .rev()
-                .find(|id| thread(id).is_some())
-                .cloned();
+            let thread_id = needs_thread.or_else(|| {
+                task.thread_ids
+                    .iter()
+                    .rev()
+                    .find(|id| thread(id).is_some())
+                    .cloned()
+            });
             self.items.push(BriefItem {
                 id: format!("ptask:{}", task.id),
                 title: task.title.clone(),
@@ -298,6 +349,7 @@ impl ProjectBrief {
                     project_id: project_id.to_owned(),
                     task_id: task.id.clone(),
                     thread_id,
+                    live_needs_you,
                 },
             });
         }
@@ -752,6 +804,28 @@ mod tests {
             brief.collapsed_summary(4).as_deref(),
             Some("2 waiting · 3 open")
         );
+
+        // Once the project's tasks are in, the board has moved into them
+        // (runner coordinator-board-move.ts): its rows go, the thread ask stays.
+        let mut brief = brief;
+        let tasks = crate::project_tasks::decode_list(&serde_json::json!([
+            { "id": "t_m", "number": 1, "projectId": "p_tb", "type": "task", "title": "Moved from the board", "state": "todo", "threadIds": [], "order": 1 }
+        ]));
+        brief.add_project_tasks("p_tb", &tasks, |_| None);
+        assert!(!brief.has_task_board);
+        assert_eq!(brief.coordinator_open_tasks, 0);
+        assert!(brief
+            .items
+            .iter()
+            .all(|i| !matches!(i.target, BriefTarget::CoordinatorTask { .. })));
+        assert!(brief
+            .items
+            .iter()
+            .any(|i| i.title == "Moved from the board"));
+        assert!(brief.items.iter().any(|i| i.target
+            == BriefTarget::Thread {
+                thread_id: "t_ask".into()
+            }));
     }
 
     #[test]
@@ -829,7 +903,7 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                ("Which way?", true, "You →"),
+                ("Which way?", true, "You"),
                 ("Ship it", false, "Working"),
                 ("Ask Wayne", false, "Wayne")
             ]
@@ -840,7 +914,67 @@ mod tests {
             BriefTarget::ProjectTask {
                 project_id: "p_t".into(),
                 task_id: "t_a".into(),
-                thread_id: Some("th_1".into())
+                thread_id: Some("th_1".into()),
+                live_needs_you: false,
+            }
+        );
+    }
+
+    #[test]
+    fn project_questions_dedup_live_needs_you_and_show_running() {
+        let now = now();
+        let proj = project("p_t", "Tasks", "", None);
+        let mut ask_thread = thread("th_ask", "Email watcher", "p_t", "2026-11-27T11:55:00Z");
+        ask_thread.needs = Some("you".into());
+        ask_thread.needs_you = true;
+        ask_thread.asks = Some(vec![OpenAsk {
+            action: "Keep the email watcher running?".into(),
+            ticked: Some(false),
+            ..Default::default()
+        }]);
+        let mut brief = ProjectBrief::build(Some(&proj), None, "t_cur", [&ask_thread], &now);
+        let tasks = crate::project_tasks::decode_list(&serde_json::json!([
+            { "id": "t_dup", "number": 1, "projectId": "p_t", "type": "question", "title": "Keep the email watcher running?", "state": "todo", "threadIds": ["th_ask"], "order": 1 },
+            { "id": "t_run", "number": 2, "projectId": "p_t", "type": "question", "title": "Accept higher memory?", "state": "todo", "threadIds": ["th_run"], "order": 2 },
+            { "id": "t_solo", "number": 3, "projectId": "p_t", "type": "question", "title": "Orphaned question?", "state": "todo", "threadIds": [], "order": 3 }
+        ]));
+        brief.add_project_tasks("p_t", &tasks, |id| match id {
+            "th_ask" => Some(crate::project_tasks::ThreadLive::NeedsYou),
+            "th_run" => Some(crate::project_tasks::ThreadLive::Running),
+            _ => None,
+        });
+        let rows: Vec<(&str, BriefUrgency, &str)> = brief
+            .items
+            .iter()
+            .map(|i| (i.title.as_str(), i.urgency, i.tag.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "Keep the email watcher running?",
+                    BriefUrgency::NeedsYou,
+                    "You →"
+                ),
+                ("Orphaned question?", BriefUrgency::NeedsYou, "You"),
+                ("Accept higher memory?", BriefUrgency::Working, "Running"),
+            ]
+        );
+        // The live thread ask stays a direct thread jump; the orphaned question
+        // stays a standalone project task (expands inline).
+        assert_eq!(
+            brief.items[0].target,
+            BriefTarget::Thread {
+                thread_id: "th_ask".into()
+            }
+        );
+        assert_eq!(
+            brief.items[1].target,
+            BriefTarget::ProjectTask {
+                project_id: "p_t".into(),
+                task_id: "t_solo".into(),
+                thread_id: None,
+                live_needs_you: false,
             }
         );
     }

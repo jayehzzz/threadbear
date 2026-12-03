@@ -636,7 +636,7 @@ export const poolsPart = {
     }
     try {
       const wakeReason = text === CARRY_ON_BACK ? 'The login had room again' : text === CARRY_ON_SIGNED_OUT ? 'Moved to another login after a sign-out' : 'Moved to another login';
-      this.sendTo(st, text, [], { origin: 'runner', queue: true, wakeReason });
+      this.sendTo(st, text, [], { origin: 'runner', queue: true, wakeReason, ...this.carryOnCeiling(st) });
     } catch (e) {
       this.log.error('could not carry on after a move', { threadId: rec.id, error: String(e) });
     }

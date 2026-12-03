@@ -55,10 +55,10 @@ test('with only the one host, a check that ran it out of disk runs there again',
 });
 
 test('a check only the host that ran out can take runs there again, not given up for one that cannot', () => {
-  // Touching app/ needs a Mac: the Linux host can't take it.
+  // Touching ios/ needs a Mac: the Linux host can't take it.
   const s = setup({ h1: { state: 'free', outOfDisk: 1 }, h2: { state: 'free', os: 'Linux' } });
-  fs.mkdirSync(path.join(s.repo, 'app'));
-  fs.writeFileSync(path.join(s.repo, 'app', 'x.swift'), '\n');
+  fs.mkdirSync(path.join(s.repo, 'ios'));
+  fs.writeFileSync(path.join(s.repo, 'ios', 'x.swift'), '\n');
   const r = s.run('h1,h2', 3600);
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stderr, /No other host could take it, so h1 is tried again/);
@@ -68,8 +68,8 @@ test('a check only the host that ran out can take runs there again, not given up
 test('every host set aside for running out of disk comes back when none of the rest can take it', () => {
   // h1 and h2 (Macs) each run out once; h3 is Linux and can't take a Mac check.
   const s = setup({ h1: { state: 'free', outOfDisk: 1 }, h2: { state: 'free', outOfDisk: 1 }, h3: { state: 'free', os: 'Linux' } });
-  fs.mkdirSync(path.join(s.repo, 'app'));
-  fs.writeFileSync(path.join(s.repo, 'app', 'x.swift'), '\n');
+  fs.mkdirSync(path.join(s.repo, 'ios'));
+  fs.writeFileSync(path.join(s.repo, 'ios', 'x.swift'), '\n');
   const r = s.run('h1,h2,h3', 3600);
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stderr, /so h1 is tried again/);

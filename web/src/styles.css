@@ -379,6 +379,10 @@ button.fold:hover > svg:last-child, button.fold:focus-visible > svg:last-child {
 .msg.user { display: flex; flex-direction: column; align-items: flex-end; }
 .msg.user .md { background: var(--bubble); border-radius: 14px; padding: 8px 13px; max-width: min(85%, 600px); }
 .msg .origin { font-size: 12px; color: var(--faint); margin-bottom: 3px; }
+/* A schedule's message: a card on the left with a clock and its name, as on the Mac and the phones. */
+.msg.schedule-card { border: 1px solid var(--line-strong); border-radius: 10px; padding: 10px 14px; }
+.schedule-card-head { display: flex; align-items: center; gap: 5px; font-size: 12px; color: var(--faint); margin-bottom: 4px; }
+.schedule-card-head svg { width: 12px; height: 12px; flex: none; }
 .meta { font-size: 12.5px; color: var(--faint); margin-top: -6px; }
 /* The line a thread writes when its login runs out and it moves to another
    or waits for room: quiet and centred, as on the Mac. */
@@ -400,6 +404,36 @@ button.fold:hover > svg:last-child, button.fold:focus-visible > svg:last-child {
 .facts dt { color: var(--faint); }
 .facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .block h2 { font-size: 13px; font-weight: 600; color: var(--muted); margin: 0 0 6px; }
+.tasks-count { margin-left: 8px; font-weight: 400; color: var(--faint); }
+.tasks-problem { display: flex; align-items: center; gap: 6px; margin: 0 0 6px; font-size: 13px; color: var(--red); }
+.tasks-problem .clear { display: grid; place-items: center; width: 18px; height: 18px; padding: 0; border: 0; border-radius: 50%; background: none; color: var(--faint); }
+.tasks-problem .clear svg { width: 10px; height: 10px; }
+.task-new { margin: 2px 0 4px; }
+.task-new-left { flex: none; font-size: 11px; color: var(--faint); font-variant-numeric: tabular-nums; }
+.task-row.pending { opacity: 0.6; }
+.task-group-head { display: flex; align-items: center; gap: 6px; width: 100%; padding: 12px 0 4px; border: 0; background: none; font-size: 12px; color: var(--faint); text-align: left; }
+.task-group-head .tasks-heading { font-weight: 600; color: var(--muted); }
+.task-group-head > svg { width: 10px; height: 10px; transition: transform 0.15s; }
+.task-group.folded .task-group-head > svg { transform: rotate(-90deg); }
+.task-list { list-style: none; margin: 0; padding: 0; }
+.task-row { display: flex; align-items: center; gap: 8px; padding: 0 6px; border-radius: 5px; }
+.task-row:hover { background: var(--hover); }
+.task-tick { display: grid; place-items: center; width: 18px; height: 18px; flex: none; padding: 0; border: 0; background: none; }
+.task-tick:disabled { opacity: 1; }
+.task-body { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; padding: 5px 0; color: var(--text); }
+a.task-body:hover { text-decoration: none; }
+.task-n { flex: none; width: 34px; font-size: 12px; color: var(--faint); font-variant-numeric: tabular-nums; }
+.task-title { flex: 1; min-width: 0; font-size: 14px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.task-title.closed { color: var(--faint); text-decoration: line-through; }
+.task-thread { flex: none; max-width: 160px; font-size: 12px; color: var(--accent); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.task-owner { flex: none; max-width: 80px; font-size: 12px; color: var(--faint); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.task-mark { display: grid; place-items: center; width: 13px; height: 13px; flex: none; border-radius: 50%; border: 1.5px solid var(--muted); font-size: 9px; font-weight: 700; line-height: 1; color: var(--muted); }
+.task-mark.needsYou { border-color: var(--orange); background: var(--orange); color: var(--bg); }
+.task-mark.doing { border-color: var(--accent); background: linear-gradient(90deg, var(--accent) 50%, transparent 50%); color: var(--text); }
+.task-mark.waiting { border-color: var(--faint); color: var(--faint); opacity: 0.6; }
+.task-mark.done, .task-mark.dropped { border: 0; background: var(--accent); color: #fff; }
+.task-mark.dropped { background: var(--faint); }
+.task-mark svg { width: 9px; height: 9px; }
 .prompt { background: var(--bubble); border-radius: 12px; padding: 10px 14px; font-size: 14px; }
 .meters { display: flex; flex-direction: column; gap: 14px; }
 .meter { display: flex; flex-direction: column; gap: 5px; }

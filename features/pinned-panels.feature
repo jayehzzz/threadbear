@@ -7,7 +7,7 @@ Feature: A side panel pinned to its thread
     Given the app is connected to a runner with the demo threads
 
   # The Swift app is frozen (AGENTS.md, "The GPUI port"), so Pin is GPUI's only.
-  @dock.pin @swift-pending
+  @dock.pin
   Scenario: A pinned panel stays on its thread when another thread is picked
     When I open the thread "Rebuild the three landing pages"
     And I show the "deploys.previews" section of the pane
@@ -18,7 +18,7 @@ Feature: A side panel pinned to its thread
     Then "Previews" is pinned to "Rebuild the three landing pages" and showing
     And the pinned "Previews" panel lists "Home | Pricing | Docs"
 
-  @dock.pin @swift-pending
+  @dock.pin
   Scenario: A pinned panel comes back after a relaunch, and Unpin puts the ordinary one back
     When I open the thread "Rebuild the three landing pages"
     And I show the "deploys.previews" section of the pane
@@ -35,7 +35,7 @@ Feature: A side panel pinned to its thread
     Then the pane is showing "deploys.previews"
     And the "deploys.previews" panel's menu offers "Pin"
 
-  @dock.pin @swift-pending
+  @dock.pin
   Scenario: Only a thread's own patch panels offer Pin
     When I open the thread "Rebuild the three landing pages"
     Then the "threadbear.highlights" panel's menu offers nothing

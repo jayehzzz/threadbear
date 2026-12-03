@@ -530,9 +530,9 @@ test('a review page that is UTF-8 without saying so gets a charset in its copy',
 });
 
 // The bubbles leave the "Passed over:" line out by its wording, so theirs must match.
-test('the Mac, phone and GPUI bubbles know the passed-over line', () => {
+test('the phone and GPUI bubbles know the passed-over line', () => {
   const root=path.join(import.meta.dirname,'../../..');
-  for (const file of ['app/Sources/ThreadbearCore/Protocol/DesignReview.swift','ios/ThreadbearKit/Sources/ThreadbearKit/ReviewAnswer.swift','desktop/core/src/reducer/event.rs'])
+  for (const file of ['ios/ThreadbearKit/Sources/ThreadbearKit/ReviewAnswer.swift','desktop/core/src/reducer/event.rs'])
     assert.ok(fs.readFileSync(path.join(root,file),'utf8').includes(JSON.stringify(PASSED_OVER_TAIL)),file);
 });
 

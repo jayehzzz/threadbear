@@ -1,6 +1,5 @@
 // The Usage panel and the activity bar's honey pot (features/usage.feature).
-// Both apps' dumps say what each part of the panel draws, under `usage`
-// (app/README.md, the `usage` command).
+// The app's dump says what each part of the panel draws, under `usage`.
 import { Then, When } from '@cucumber/cucumber';
 import assert from 'node:assert/strict';
 import type { Dump } from '../support/driver.ts';

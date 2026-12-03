@@ -19,5 +19,5 @@
     "skipLibCheck": true,
     "resolveJsonModule": true
   },
-  "include": ["src/**/*.ts", "test/**/*.ts", "bin/*.ts"]
+  "include": ["src/**/*.ts", "test/**/*.ts", "bin/*.ts", "evals/**/*.ts", "scripts/eval-memory.ts"]
 }

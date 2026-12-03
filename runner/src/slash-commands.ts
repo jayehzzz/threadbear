@@ -49,8 +49,8 @@ const ELSEWHERE: Record<string, string> = {
   help: 'Type / in the message box to see the commands this thread can run.',
   rewind: 'To go back, edit one of your earlier messages: hover it and click the pencil. The conversation (and the files the agent edited) goes back to just before it.',
   resume: 'Each Threadbear thread keeps its own session. Open the thread you want to carry on from the sidebar, or search for it.',
-  login: 'Sign in from Settings > Accounts in the Mac app.',
-  logout: 'Sign out from Settings > Accounts in the Mac app.',
+  login: 'A login that needs signing in has Sign in… on its row in the Usage panel. To add one, see "Accounts, pools and Usage" in the guide.',
+  logout: 'To drop a login, add its id to hiddenLogins in runner.json ("Accounts, pools and Usage" in the guide says how).',
   permissions: 'Pick Full access, Auto or Ask before edits from the menu under the message box.',
   approvals: 'Pick Full access, Auto or Ask before edits from the menu under the message box.',
   exit: 'Nothing to quit here: archive the thread when you are done with it.',
@@ -128,7 +128,7 @@ export function planCommand(provider: Provider, cmd: ParsedCommand, skills: Read
   if (name === 'clear' || name === 'new') return { kind: 'clear' };
   if (name === 'status' || name === 'context' || name === 'cost' || name === 'usage') return { kind: 'status' };
   if (skills.has(cmd.name)) return { kind: 'cli' };
-  if (name in ELSEWHERE) {
+  if (Object.hasOwn(ELSEWHERE, name)) {
     const said = ELSEWHERE[name];
     return { kind: 'note', text: `/${name} is part of ${providerName(provider)}'s terminal app and doesn't run in Threadbear.${said ? ` ${said}` : ''}` };
   }

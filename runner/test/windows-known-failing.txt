@@ -28,7 +28,6 @@ box-mode.test.ts
 box-save.test.ts
 check-cache-run.test.ts
 check-cache.test.ts
-check-mock-swift-tests.test.ts
 check-only.test.ts
 check-remote-line.test.ts
 check-remote-room-failures.test.ts
@@ -79,7 +78,6 @@ perf-lock-probe.test.ts
 perf-lock-queue.test.ts
 perf-lock-reap.test.ts
 perf-lock.test.ts
-perf-swift.test.ts
 projects.test.ts
 reinstall.test.ts
 release.test.ts
@@ -101,7 +99,6 @@ site-build-check.test.ts
 slash-commands.test.ts
 stage-update-hosts.test.ts
 stuck-jobs.test.ts
-swift-freeze.test.ts
 sync-main.test.ts
 tb-dev.test.ts
 thread-keys.test.ts

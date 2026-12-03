@@ -4,28 +4,25 @@
 // Takes the shared performance and check locks automatically.
 // CPU is percent of one core; wakeups come from proc_pid_rusage. The command
 // round trip measures scheduling responsiveness, not event-to-paint latency.
-import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
-import { createHash } from 'node:crypto';
-import { promisify } from 'node:util';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { GpuiDriver } from '../support/gpui.ts';
-import { SwiftDriver } from '../support/swift.ts';
 import { ensurePerfLock } from './perf-lock.ts';
 import { recording } from './real-screen.ts';
 
 await ensurePerfLock();
 const onlyLoading = process.env.TB_IDLE_ONLY === 'loading';
 const requireLoaderPhase = process.env.TB_IDLE_REQUIRE_LOADER_PHASE === 'on';
-if (requireLoaderPhase && (!onlyLoading || process.env.TB_REDUCE_MOTION === 'on' || process.env.TB_APP === 'swift')) throw new Error('The loader phase gate requires a focused GPUI loading run with Reduce Motion off.');
+if (requireLoaderPhase && (!onlyLoading || process.env.TB_REDUCE_MOTION === 'on')) throw new Error('The loader phase gate requires a focused GPUI loading run with Reduce Motion off.');
 const mixed = process.env.TB_IDLE_WORKING === 'on';
 if (mixed && (!onlyLoading || process.argv[2])) throw new Error('TB_IDLE_WORKING requires TB_IDLE_ONLY=loading and a generated fixture.');
 const offscreen = process.env.TB_IDLE_ONLY === 'offscreen';
 if (offscreen) {
-  if (process.env.TB_APP === 'swift' || process.argv[2] || process.env.TB_IDLE_LOADING === 'on') throw new Error('Offscreen requires GPUI, a generated fixture and no held transcript read.');
+  if (process.argv[2] || process.env.TB_IDLE_LOADING === 'on') throw new Error('Offscreen requires a generated fixture and no held transcript read.');
   const others = Number(process.env.TB_IDLE_OTHERS ?? 60);
   const archived = Number(process.env.TB_IDLE_ARCHIVED ?? 0);
   if (!Number.isInteger(others) || !Number.isInteger(archived) || archived < 0 || others - archived < 8) throw new Error('Offscreen requires at least eight unarchived other threads.');
@@ -40,11 +37,6 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const work = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tb-idle-perf-'));
 const counters = path.join(work, 'counters');
 const windowWatch = path.join(work, 'window-watch');
-const ownedActivator = path.join(work, 'activate-owned');
-let swiftActivation: Record<string, unknown> | null = null;
-let swiftBinarySha256: string | null = null;
-let swiftBinaryUuids: string | null = null;
-const activateOwned = promisify(execFile);
 const fixtures = process.argv[2] ?? path.join(work, 'fixtures');
 const id = process.argv[3] ?? 'long_thread';
 execFileSync('clang', ['-O2', path.join(root, 'features/tools/process-counters.c'), '-o', counters]);
@@ -89,8 +81,7 @@ if ((focus === 'background' || focus === 'folded' || focus === 'offscreen' || mi
 }
 
 type Counters = { cpuNs: number; interruptWakeups: number; idleWakeups: number; contextSwitches: number };
-const swift = process.env.TB_APP === 'swift';
-const app = swift ? new SwiftDriver() : new GpuiDriver();
+const app = new GpuiDriver();
 let appPid: number;
 let awake: ChildProcess | undefined;
 const loads: ChildProcess[] = [];
@@ -186,18 +177,16 @@ async function measure(label: string) {
   let before: Counters, after: Counters, elapsed: number, frames, windowChecks;
   let windowActiveBefore: boolean | null = null;
   try {
-    if (!swift) {
-      const initial = JSON.parse(await app.do({ cmd: 'frame-stats', reset: true }));
-      if (initial.windowActive === false || (process.env.TB_IDLE_REQUIRE_ACTIVE === 'on' && initial.windowActive !== true)) throw new Error('GPUI window is not active or this binary cannot report its active state.');
-      windowActiveBefore = initial.windowActive ?? null;
-    }
+    const initial = JSON.parse(await app.do({ cmd: 'frame-stats', reset: true }));
+    if (initial.windowActive === false || (process.env.TB_IDLE_REQUIRE_ACTIVE === 'on' && initial.windowActive !== true)) throw new Error('GPUI window is not active or this binary cannot report its active state.');
+    windowActiveBefore = initial.windowActive ?? null;
     before = read();
     const at = performance.now();
     await sleep(seconds * 1000);
     elapsed = (performance.now() - at) / 1000;
     after = read();
-    frames = swift ? null : JSON.parse(await app.do({ cmd: 'frame-stats', reset: true }));
-    if (!swift && (frames.windowActive === false || (process.env.TB_IDLE_REQUIRE_ACTIVE === 'on' && frames.windowActive !== true))) throw new Error('GPUI window lost its active state during the interval.');
+    frames = JSON.parse(await app.do({ cmd: 'frame-stats', reset: true }));
+    if (frames.windowActive === false || (process.env.TB_IDLE_REQUIRE_ACTIVE === 'on' && frames.windowActive !== true)) throw new Error('GPUI window lost its active state during the interval.');
   } finally {
     windowChecks = await finishWatch();
   }
@@ -211,17 +200,15 @@ async function measure(label: string) {
       if (!loader || loader.source !== 'transcript' || !Number.isInteger(loader.phaseChanges) || loader.phaseChanges < seconds * 10 || !Number.isFinite(loader.maxGapMs) || loader.maxGapMs > 500) throw new Error(`Transcript loader phase validation failed: ${JSON.stringify(loader)}`);
     }
     const drawn = frames?.screens.reduce((n: number, s: { drawn: number }) => n + s.drawn, 0) ?? 0;
-    if (!swift && process.env.TB_REDUCE_MOTION !== 'on' && drawn < seconds * 10) throw new Error('Too few spinner frames; the display may be asleep or the app covered.');
+    if (process.env.TB_REDUCE_MOTION !== 'on' && drawn < seconds * 10) throw new Error('Too few spinner frames; the display may be asleep or the app covered.');
   }
   if (focus === 'offscreen') assertOffscreen(await app.dump());
-  if (!swift && (offscreen || label === 'another thread working') && process.env.TB_REDUCE_MOTION !== 'on') {
+  if ((offscreen || label === 'another thread working') && process.env.TB_REDUCE_MOTION !== 'on') {
     const drawn = frames?.screens.reduce((n: number, s: { drawn: number }) => n + s.drawn, 0) ?? 0;
     if (drawn < Math.max(2, offscreen ? seconds / 2 : seconds)) throw new Error('Too few working frames; the display may be asleep or the app covered.');
   }
   const times: number[] = [];
-  // Swift's automation uses JXA and a file, so its round trip would mostly
-  // time that transport. Only compare CPU and wakeups across the apps.
-  for (let i = 0; !swift && i < 40; i++) {
+  for (let i = 0; i < 40; i++) {
     const at = performance.now();
     await app.do({ cmd: 'frame-stats', reset: false });
     times.push(performance.now() - at);
@@ -238,31 +225,20 @@ async function measure(label: string) {
     interruptWakeupsPerSecond: (after.interruptWakeups - before.interruptWakeups) / elapsed,
     idleWakeupsPerSecond: (after.idleWakeups - before.idleWakeups) / elapsed,
     contextSwitchesPerSecond: (after.contextSwitches - before.contextSwitches) / elapsed,
-    commandMs: swift ? null : { p50: times[19], p95: times[37], max: times[39] }, load: os.loadavg(), frames, windowChecks,
+    commandMs: { p50: times[19], p95: times[37], max: times[39] }, load: os.loadavg(), frames, windowChecks,
     loaderGateEnforced: requireLoaderPhase && label === loadingLabel,
-    windowActiveBefore, windowActiveAfter: frames?.windowActive ?? null, swiftActivation,
+    windowActiveBefore, windowActiveAfter: frames?.windowActive ?? null,
     priority: execFileSync('ps', ['-p', String(appPid), '-o', 'pri=,nice='], { encoding: 'utf8' }).trim() }));
   // Capture only after the counters and responsiveness probes are complete.
   if (process.env.TB_IDLE_SHOT) await app.shot(path.resolve(process.env.TB_IDLE_SHOT));
 }
 try {
-  if (swift && loadingPhase) throw new Error('The Swift reference supports idle and working phases; its dump has no loading-spinner field.');
-  if (swift && process.env.TB_IDLE_SWIFT_SHA256 && !process.env.TB_IDLE_SWIFT_UUIDS) throw new Error('A sealed Swift source hash also requires TB_IDLE_SWIFT_UUIDS; private bundle signing changes its raw hash.');
   if (recording()) throw new Error('A recording or encode is running; wait before bringing the test app forward.');
   awake = spawn('/usr/bin/caffeinate', ['-u', '-d', '-w', String(process.pid)], { stdio: 'ignore' });
-  if (swift) execFileSync('swiftc', ['-O', path.join(root, 'features/tools/idle-activate.swift'), '-o', ownedActivator]);
   await app.start();
   abort.signal.throwIfAborted();
-  appPid = app instanceof SwiftDriver ? await app.processId() : app.pid!;
-  if (app instanceof SwiftDriver) {
-    swiftBinarySha256 = createHash('sha256').update(fs.readFileSync(app.privateExecutablePath())).digest('hex');
-    const uuids = execFileSync('/usr/bin/dwarfdump', ['--uuid', app.privateExecutablePath()], { encoding: 'utf8', timeout: 10_000 });
-    swiftBinaryUuids = [...uuids.matchAll(/^UUID: ([a-f0-9-]+) \([^)]+\)/gim)].map(row => row[1].toLowerCase()).sort().join(',');
-    if (!swiftBinaryUuids || (process.env.TB_IDLE_SWIFT_UUIDS && process.env.TB_IDLE_SWIFT_UUIDS !== swiftBinaryUuids)) throw new Error(`Private Swift build UUID mismatch: expected ${process.env.TB_IDLE_SWIFT_UUIDS}, got ${swiftBinaryUuids}`);
-    // The frozen launcher re-signs each private bundle. Record the resulting
-    // file hash separately; its build UUID remains the sealed source's UUID.
-  }
-  console.log(JSON.stringify({ swiftBinarySha256, swiftBinaryUuids, swiftSourceSha256: swift ? process.env.TB_IDLE_SWIFT_SHA256 : null, fixture: path.basename(fixtures), id, app: swift ? 'swift' : 'gpui', pid: appPid, cores: os.cpus().length, workingBesideLoader: mixed, offscreenWorking: focus === 'offscreen' }));
+  appPid = app.pid!;
+  console.log(JSON.stringify({ fixture: path.basename(fixtures), id, app: 'gpui', pid: appPid, cores: os.cpus().length, workingBesideLoader: mixed, offscreenWorking: focus === 'offscreen' }));
   if (process.env.TB_IDLE_STRESS === 'on') startLoad();
   for (let i = 0; i < 400; i++) {
     const dump = await app.dump();
@@ -270,14 +246,6 @@ try {
     await sleep(50);
   }
   await app.do({ cmd: 'front' });
-  if (app instanceof SwiftDriver) {
-    // Frozen front requests can be refused by AppKit. Activate only this
-    // existing private process, then let the external watcher prove focus.
-    const activation = await activateOwned(ownedActivator, [String(appPid), app.privateExecutablePath()], {
-      encoding: 'utf8', signal: abort.signal, timeout: 10_000, killSignal: 'SIGKILL',
-    });
-    swiftActivation = JSON.parse(activation.stdout);
-  }
   await sleep(2000);
   await app.do({ cmd: 'open', id });
   if (loadingPhase) {

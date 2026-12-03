@@ -513,7 +513,9 @@ fn is_word_char(c: char) -> bool {
 /// Decisions.impliedChoices: 'Reply "export" when…' or "Say go for Short 2",
 /// so the word becomes a button; a list of quoted words a button each.
 pub fn implied_choices(action: &str) -> Vec<String> {
-    let lower = action.to_lowercase();
+    // ASCII only: the words are, and its offsets are `action`'s. A full
+    // lowercase changes some letters' lengths (İ), so the quote was missed.
+    let lower = action.to_ascii_lowercase();
     // The words 'say', 'reply', 'type', 'send', 'answer' (Decisions.quoted).
     for (start, _) in lower.char_indices() {
         if start > 0 && lower[..start].chars().next_back().is_some_and(is_word_char) {
@@ -1054,6 +1056,17 @@ mod tests {
             vec!["Land it", "Website, then land it", "Hold"]
         );
         assert!(implied_choices("Have a look at the build").is_empty());
+    }
+
+    #[test]
+    fn implied_choices_survive_letters_that_lowercase_longer() {
+        // İ lowercases to two characters (3 bytes for 2), which moved the
+        // quote's offset by one in the lowercased copy.
+        assert_eq!(
+            implied_choices("İzmir: Reply \"yes\" to book it"),
+            vec!["yes"]
+        );
+        assert_eq!(implied_choices("REPLY \"Ship\" for İstanbul"), vec!["Ship"]);
     }
 
     #[test]

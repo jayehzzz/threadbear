@@ -141,8 +141,15 @@ impl Books {
             Ok(true)
         } else {
             self.wanted = self.wanted.max(bytes);
+            wake_janitor();
             Ok(false)
         }
+    }
+
+    /// Nothing waits for room and nothing's over the limit: the janitor
+    /// has nothing to do until a decode is refused room.
+    pub(crate) fn idle(&self) -> bool {
+        self.wanted == 0 && self.used <= self.limit
     }
 
     pub(crate) fn release(&mut self, bytes: u64) {
@@ -176,6 +183,9 @@ impl Books {
         self.release(reserved);
         let old = self.forget(&key);
         self.used = self.used.saturating_add(ready.cost);
+        if self.used > self.limit {
+            wake_janitor();
+        }
         self.kept_bytes = self.kept_bytes.saturating_add(ready.cost);
         self.kept.insert(
             key,
@@ -381,13 +391,34 @@ pub(crate) fn start_janitor(cx: &mut App) {
     if std::mem::replace(&mut cx.default_global::<Janitor>().0, true) {
         return;
     }
+    let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+    let _ = JANITOR_WAKE.set(tx);
     cx.spawn(async move |cx| loop {
+        // With nothing waiting for room it sleeps until a decode is refused
+        // (`wake_janitor`), rather than waking an idle app twice a second. A
+        // refusal between the look and the wait is already in the channel.
+        if books().idle() && futures::StreamExt::next(&mut rx).await.is_none() {
+            break;
+        }
+        while rx.try_recv().is_ok() {}
         cx.background_executor()
             .timer(Duration::from_millis(500))
             .await;
         cx.update(clear_out);
     })
     .detach();
+}
+
+/// The janitor's wake-up, once it's started (`start_janitor`).
+static JANITOR_WAKE: std::sync::OnceLock<futures::channel::mpsc::UnboundedSender<()>> =
+    std::sync::OnceLock::new();
+
+/// A decode was refused room, or kept pictures went over the limit: the
+/// janitor looks again (it may be asleep, with nothing to do).
+fn wake_janitor() {
+    if let Some(tx) = JANITOR_WAKE.get() {
+        let _ = tx.unbounded_send(());
+    }
 }
 
 fn clear_out(cx: &mut App) {

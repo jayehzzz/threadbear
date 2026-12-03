@@ -938,13 +938,24 @@ function nudgedSince(events: PersistedEvent[], note: string): boolean {
 // be checked by rule: lettered labels are common and fine for mockups in a
 // show_options review, and a card is written before the reply it could be
 // checked against. A card that opens a review is left alone.
+// Done cards with `next` rows get the same once-a-turn check (1 Dec 2026: four
+// times across 26 Nov to 1 Dec Mike clicked Explain on `next` rows that used
+// compressed shorthand or introduced follow-ups the reply never explained, vs
+// zero on option cards since this note landed).
+export type PlainCardKind = 'asks' | 'next';
 export const PLAIN_CARD_NUDGE = 'Not ended: read this card as the user will.';
-export function plainCardNudge(): string {
+export function plainCardNudge(kind: PlainCardKind = 'asks'): string {
+  if (kind === 'next') {
+    return `${PLAIN_CARD_NUDGE} They read these follow-up rows hours later, with this thread forgotten. Would they know at once what each follow-up does and why it matters? Never use compressed jargon, coined names, or bring up something your reply doesn't explain: explain it briefly in your reply too, reword the row in plain words, or drop filler rows, then call end_turn again. If they already read plainly, call end_turn again as it was. This note comes once a turn.`;
+  }
   return `${PLAIN_CARD_NUDGE} They read it first, often on their phone, before your reply or any file it links, with this thread forgotten. Would they know what each question and button means? If a label or does uses a name you or a file coined ("plan B", "thin machine"), or a term they wouldn't use, reword it to say what that choice does in their words, then call end_turn again. If it already reads plainly, call end_turn again as it was. This note comes once a turn.`;
 }
-export function wantsPlainCard(asks: Ask[]): boolean {
-  if (asks.some((a) => a.links?.some((l) => l.url.startsWith('review:')))) return false;
-  return asks.some((a) => (a.options?.length ?? 0) > 0);
+export function wantsPlainCard(asks: Ask[], next?: string[]): boolean {
+  if (asks.length) {
+    if (asks.some((a) => a.links?.some((l) => l.url.startsWith('review:')))) return false;
+    return asks.some((a) => (a.options?.length ?? 0) > 0);
+  }
+  return Boolean(next?.some((n) => n.trim() !== ''));
 }
 
 // A change only Mike can judge, left as a soft line at the end of a done

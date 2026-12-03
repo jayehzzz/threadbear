@@ -36,8 +36,8 @@ When you open a PR:
   someone sees or does, [docs/on-your-mac.md](docs/on-your-mac.md) when it adds
   a file, a timer, something it reads or a network call, and
   [docs/forking.md](docs/forking.md) when it adds or moves a feature.
-- Desktop app changes go in `desktop/`, the GPUI app. The Swift app in `app/`
-  and `dock/` is frozen and isn't taking changes.
+- Desktop app changes go in `desktop/`, the GPUI app. The old Swift app
+  (`app/`, `dock/`) was deleted on 2 Dec 2026.
 - Leave out your own planning files, like a `prds/` folder.
 
 A few of the repo's own checks catch most people out:

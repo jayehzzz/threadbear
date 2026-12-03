@@ -168,7 +168,7 @@ impl SettingsWindow {
             rows.push(row_with(
                 div()
                     .text_color(style::tertiary_label(cx))
-                    .child("No providers — add one or reset to default")
+                    .child("No providers. Add one or reset to the default.")
                     .into_any_element(),
                 div().into_any_element(),
                 cx,

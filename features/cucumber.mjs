@@ -1,18 +1,18 @@
 import fs from 'node:fs';
 
-// One profile, two apps: TB_APP says which to drive (gpui by default, or
-// swift), and a scenario tagged @<app>-pending hasn't been done on that app
-// yet, or @<os>-pending on the GPUI app on that system. TB_INCLUDE_PENDING=1
+// The specs drive the GPUI app (TB_APP=gpui, the default; the Swift app they
+// once ran against too was deleted on 2 Dec 2026). A scenario tagged
+// @<os>-pending hasn't been done on that system yet. TB_INCLUDE_PENDING=1
 // runs those too, to see what's left.
 //
-// Each run writes reports/<app>-<os>.json, which parity.mjs turns into the
+// Each run writes reports/gpui-<os>.json, which parity.mjs turns into the
 // table in docs/gpui-port/PARITY.md.
-const app = process.env.TB_APP ?? 'gpui';
+const app = process.env.TB_APP || 'gpui';
+if (app !== 'gpui') throw new Error(`TB_APP=${app}: the specs only drive the GPUI app now (TB_APP=gpui, or leave it out). The Swift app was deleted on 2 Dec 2026.`);
 const os = { darwin: 'mac', win32: 'windows', linux: 'linux' }[process.platform] ?? process.platform;
-// @mac-pending, @windows-pending and @linux-pending: the GPUI app on that
-// system doesn't pass it yet (the Swift app only runs on the Mac, and has
-// @swift-pending for itself).
-const pending = process.env.TB_INCLUDE_PENDING ? '' : ` and not @${app}-pending${app === 'gpui' ? ` and not @${os}-pending` : ''}`;
+// @gpui-pending: not done on the GPUI app anywhere; @mac-pending,
+// @windows-pending and @linux-pending: not on that system yet.
+const pending = process.env.TB_INCLUDE_PENDING ? '' : ` and not @gpui-pending and not @${os}-pending`;
 // Real pointer events are opt-in on a check host's desktop, never Mike's Mac.
 const realScreen = process.env.TB_REAL_SCREEN === '1' ? '' : ' and not @real-screen';
 

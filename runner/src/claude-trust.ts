@@ -16,8 +16,8 @@
 //
 // Trust itself is kept with the patches' (patch-trust.ts), per folder,
 // under the same folder key, so a worktree counts as its main checkout.
-import crypto from 'node:crypto';
-import fs from 'node:fs';
+import fs, { digestOf } from './trusted-fs.ts';
+import type { Dirent } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { followOptions } from './module-scan.ts';
@@ -26,6 +26,7 @@ import { untrustedGitSync } from './safe-git.ts';
 import { dirKey, hashFileCached, inspectPathEntry, isStandardRuntimeBinary, looksRunnable, reachOf, reachOfCommand, Reads, trustedProgramDirs } from './script-trust.ts';
 import { allowCommand } from './shell-allowlist.ts';
 import { IS_WINDOWS, realPath } from './platform.ts';
+import { recording } from './look-record.ts';
 
 // The id the folder's entry has in a thread's `patches`.
 export const CLAUDE_PATCH_ID = 'claude-settings';
@@ -217,7 +218,7 @@ function commandsOf(cwd: string, home: string, opts: ClaudeOptions, findMarkdown
   }
   // Nothing found, unless the look for nested skills couldn't finish:
   // then what it missed can't be vouched for either.
-  if (!files.length) return incomplete ? { files: [], named: [], hash: sha256(Buffer.from(incomplete)), read: {}, incomplete } : undefined;
+  if (!files.length) return incomplete ? { files: [], named: [], hash: sha256(incomplete), read: {}, incomplete } : undefined;
   if (grants) incomplete ??= threadbearGrant(parts);
   const follow = reachedFiles(parts, dir, files);
   incomplete ??= follow.problem;
@@ -250,7 +251,7 @@ function commandsOf(cwd: string, home: string, opts: ClaudeOptions, findMarkdown
   // joined paths that could hold newlines, and was fooled: Gautam's scan,
   // 6 Nov. Moving this to its JSON form too would ask about every
   // folder's Claude settings again for nothing.)
-  const hash = sha256(Buffer.from(['threadbear-claude-1', stableJson(parts), ...lines].join('\n')));
+  const hash = sha256(['threadbear-claude-1', stableJson(parts), ...lines].join('\n'));
   const words = grants ? grantWords(parts) : [];
   return {
     files,
@@ -380,7 +381,7 @@ function walkMarkdown(root: string): string[] {
   for (let seen = 0; queue.length; seen++) {
     if (seen >= MAX_WALK) throw new TooBig(root);
     const d = queue.shift()!;
-    let entries: fs.Dirent[];
+    let entries: Dirent[];
     try {
       entries = fs.readdirSync(d, { withFileTypes: true });
     } catch {
@@ -413,11 +414,17 @@ function nestedSkills(dir: string, depth = 0): { files: string[]; problem?: stri
     try {
       // Not plain git: the folder's own .git/config could name an fsmonitor
       // program, and this runs before the folder is trusted.
-      return untrustedGitSync(dir, args);
+      const out = untrustedGitSync(dir, args);
+      recording?.git.push({ dir, args, ok: true });
+      return out;
     } catch {
+      recording?.git.push({ dir, args, ok: false });
       return undefined;
     }
   };
+  // A look taken ahead (look-ahead.ts) can't see what git reads, so it
+  // looks at what's on disk first: the listing only ever picks from that.
+  const disk = recording && depth === 0 ? onDisk(dir) : undefined;
   // One listing of the tracked files (with their modes) and the untracked
   // ones, each line tagged with which it is (`-t`: `?` untracked, a letter
   // for tracked), and the skill files picked from it here. It was three
@@ -447,6 +454,10 @@ function nestedSkills(dir: string, depth = 0): { files: string[]; problem?: stri
       else if (m[1] === '120000') links.add(path.join(dir, m[2]));
       if (isSkillFile(m[2])) listed.add(m[2]);
     }
+    if (recording && disk) {
+      if (disk.why) recording.refuse(disk.why);
+      else if ([...disk.skills].some((f) => !listed.has(f)) || [...disk.links].some((f) => !links.has(path.join(dir, f)))) recording.refuse("a skill file or link on disk isn't in git's listing, and a change to what git ignores could bring it in");
+    }
     const files = [...listed].map((f) => path.join(dir, f)).filter(isFile);
     for (const l of links) {
       if (!isLink(l) || !isDir(l)) continue;
@@ -474,8 +485,215 @@ function nestedSkills(dir: string, depth = 0): { files: string[]; problem?: stri
   // (through a link into a repo), or as git itself says (a repo shaped
   // like a bare one, with no .git); either is enough.
   if (inCheckout(realpath(dir)) || git('rev-parse', '--is-inside-work-tree') !== undefined) return { files: [], problem: "git couldn't list the folder's files, so Threadbear can't tell which skills Claude would load." };
-  // Not a git checkout: look through the folders.
+  // Not a git checkout: look through the folders. Taken ahead, only while
+  // no folder above could be a repository git finds by itself (one shaped
+  // like a bare one has a HEAD): then git's failing isn't a passing fault.
+  if (recording) {
+    for (let d = realpath(dir); ; d = path.dirname(d)) {
+      if (fs.existsSync(path.join(d, 'HEAD'))) recording.refuse(`${d} has a HEAD, so git may find a repository there`);
+      if (path.dirname(d) === d) break;
+    }
+  }
   return walkForSkills(dir, false);
+}
+
+// Why a git index (formats 2 to 4, SHA-1) is one a look taken ahead
+// doesn't follow, if it is: a split index (`link`), a sparse one
+// (`sdir`), one with a directory entry, or one this can't read through
+// to its checksum.
+export function indexOddity(b: Buffer): string | undefined {
+  if (b.length < 12 || b.toString('latin1', 0, 4) !== 'DIRC') return "isn't one this can read";
+  const version = b.readUInt32BE(4);
+  if (version < 2 || version > 4) return `is version ${version}`;
+  const count = b.readUInt32BE(8);
+  let at = 12;
+  for (let i = 0; i < count; i++) {
+    if (at + 62 > b.length) return 'is cut short';
+    const mode = b.readUInt32BE(at + 24);
+    if ((mode & 0o170000) === 0o040000) return 'has a directory entry';
+    const flags = b.readUInt16BE(at + 60);
+    let p = at + 62 + (flags & 0x4000 ? 2 : 0);
+    if (version === 4) {
+      // A varint (how much of the previous name to drop), then the rest of
+      // the name, NUL-ended.
+      for (let k = 0; ; k++) {
+        if (p >= b.length || k > 8) return 'is cut short';
+        if (!(b[p++] & 0x80)) break;
+      }
+      const end = b.indexOf(0, p);
+      if (end < 0) return 'is cut short';
+      at = end + 1;
+    } else {
+      const end = b.indexOf(0, p);
+      if (end < 0) return 'is cut short';
+      // Padded with NULs to a multiple of eight from the entry's start.
+      at = at + Math.ceil((end + 1 - at) / 8) * 8;
+    }
+  }
+  // Extensions, each a four-byte name and size, then a SHA-1 checksum (a
+  // SHA-256 repository isn't taken: onDisk), ending exactly there.
+  const end = b.length - 20;
+  while (at + 8 <= end) {
+    const name = b.toString('latin1', at, at + 4);
+    const size = b.readUInt32BE(at + 4);
+    if (name === 'link' || name === 'sdir') return name === 'link' ? 'is split' : 'is sparse';
+    at += 8 + size;
+  }
+  return at === end ? undefined : "doesn't end where it should";
+}
+
+// At most this many folders are looked through for a look taken ahead.
+const MAX_AHEAD_DIRS = 1000;
+
+// For a look taken ahead, in a checkout: the skill files and links on disk
+// under `dir`, every folder but .git's (ignored ones too), each folder
+// read through fs so its times are recorded before its entries are. If
+// every one is in git's listing, nothing git reads (its config, what it
+// ignores, its index) can add a file to what the look found without a
+// folder here changing: a new file changes its folder's times. Stated
+// first: where git finds the repository, and its HEAD, index and config,
+// so a change there looks again too, as git may answer differently.
+function onDisk(dir: string): { skills: Set<string>; links: Set<string>; why?: string } {
+  const skills = new Set<string>();
+  const links = new Set<string>();
+  let found = false;
+  for (let d = realpath(dir); ; d = path.dirname(d)) {
+    // What git ignores here applies below: noted, so an edit looks again.
+    fs.existsSync(path.join(d, '.gitignore'));
+    const dotGit = path.join(d, '.git');
+    // Git takes a folder shaped like a bare repository (a HEAD in it) on
+    // its way up too, after a .git there: noted, so one made later shows.
+    if (!fs.existsSync(dotGit) && fs.existsSync(path.join(d, 'HEAD'))) return { skills, links, why: `${d} has a HEAD, so git may take it for a repository` };
+    if (fs.existsSync(dotGit)) {
+      found = true;
+      // A worktree's or submodule's .git is a file naming its git folder,
+      // and a worktree's git folder names its common one. Read only when
+      // there's one way to read it (no spaces around it, which git keeps,
+      // and no going into a folder and back out, which git does through
+      // links; leading `..`s, a worktree's `../..`, are fine), from the
+      // real folder it's in.
+      const named = (from: string, text: string, prefix: string): string | undefined => {
+        const line = text.replace(/\n$/, '');
+        if (!line.startsWith(prefix) || line.includes('\n')) return undefined;
+        const v = line.slice(prefix.length);
+        if (!v || v !== v.trim() || /(^|\/)(?!\.\.(\/|$))[^/]+\/(.*\/)?\.\.(\/|$)/.test(v)) return undefined;
+        return path.resolve(realpath(from), v);
+      };
+      let gitDir: string | undefined = dotGit;
+      if (!isDir(dotGit)) {
+        try {
+          gitDir = named(d, fs.readFileSync(dotGit, 'utf8'), 'gitdir: ');
+        } catch {
+          gitDir = undefined;
+        }
+      }
+      if (!gitDir) return { skills, links, why: `${dotGit} names its git folder in a way a look taken ahead doesn't follow` };
+      let common: string | undefined = gitDir;
+      if (fs.existsSync(path.join(gitDir, 'commondir'))) {
+        try {
+          common = named(gitDir, fs.readFileSync(path.join(gitDir, 'commondir'), 'utf8'), '');
+        } catch {
+          common = undefined;
+        }
+      }
+      if (!common) return { skills, links, why: `${gitDir} names its common folder in a way a look taken ahead doesn't follow` };
+      // Only a git folder git itself would take (a HEAD naming a branch or
+      // a commit, objects and refs): one it wouldn't, it looks past, to a
+      // repository further up that isn't followed here.
+      let head = '';
+      try {
+        head = fs.readFileSync(path.join(gitDir, 'HEAD'), 'utf8');
+      } catch {
+        // No HEAD: not taken, below.
+      }
+      if (!/^(ref: refs\/\S+|[0-9a-f]{40}|[0-9a-f]{64})\s*$/.test(head) || !isDir(path.join(common, 'objects')) || !isDir(path.join(common, 'refs'))) return { skills, links, why: `${dotGit} isn't a git folder git would take, so it may look past it` };
+      // Both folders' own entries: a file made, renamed or removed there (a
+      // lock renamed over the index or config, config.worktree, objects)
+      // shows. A split index's shared part is a file of its own, not
+      // followed here.
+      for (const g of new Set([gitDir, common])) {
+        let entries: string[] = [];
+        try {
+          entries = fs.readdirSync(g);
+        } catch {
+          // Unreadable: git fails there too, and its stat is noted.
+        }
+        if (entries.some((f) => f.toLowerCase().startsWith('sharedindex.'))) return { skills, links, why: `${g} has a split index` };
+      }
+      fs.existsSync(path.join(gitDir, 'config.worktree'));
+      // The index itself, read for what it is: a split or sparse one reads
+      // more than itself (a shared index, tree objects), whatever the
+      // config now says.
+      let index: Buffer | undefined;
+      try {
+        index = fs.readFileSync(path.join(gitDir, 'index'));
+      } catch {
+        // None (a repository with nothing added) or unreadable, noted.
+      }
+      const odd = index && indexOddity(index);
+      if (odd) return { skills, links, why: `${gitDir}'s index ${odd}, which a look taken ahead doesn't follow` };
+      // The config git reads there, each file noted, so an edit git would
+      // fail on looks again; one that brings in more (an include), or makes
+      // the listing read elsewhere (a sparse or split index, a partial
+      // clone, another work tree), isn't followed here.
+      for (const config of new Set([path.join(gitDir, 'config'), path.join(common, 'config'), path.join(gitDir, 'config.worktree')])) {
+        let text: string;
+        try {
+          text = fs.readFileSync(config, 'utf8');
+        } catch {
+          continue;
+        }
+        const odd = /\b(include|includeif|sparse|sparsecheckout|splitindex|partialclone|promisor|excludesfile|refstorage|reftable|objectformat)\b|\bworktree\s*=/i.exec(text);
+        if (odd) return { skills, links, why: `${config} sets ${odd[0]}, which a look taken ahead doesn't follow` };
+      }
+      fs.existsSync(path.join(common, 'info', 'exclude'));
+      break;
+    }
+    if (path.dirname(d) === d) break;
+  }
+  // Not a checkout by its .git (git may still find a bare-shaped one): no
+  // walk, and a listing that works anyway isn't one this can follow.
+  if (!found) return { skills, links, why: "git found a repository with no .git folder or file, which a look taken ahead doesn't follow" };
+  const queue = [''];
+  for (let seen = 0; queue.length; seen++) {
+    if (seen >= MAX_AHEAD_DIRS) return { skills, links, why: `the folder has more than ${MAX_AHEAD_DIRS} folders, more than a look taken ahead goes through` };
+    const rel = queue.shift()!;
+    let entries: Dirent[];
+    try {
+      entries = fs.readdirSync(path.join(dir, rel), { withFileTypes: true });
+    } catch {
+      return { skills, links, why: `${path.join(dir, rel)} couldn't be read` };
+    }
+    for (const e of entries) {
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      // Without case: a Mac's disk opens .GIT for .git, as git does.
+      const lower = e.name.toLowerCase();
+      if (lower === '.git') {
+        // The folder's own .git, by that name only; another spelling at the
+        // top is one thing to git on a Mac's disk and another on Linux's.
+        if (!rel && e.name === '.git') continue;
+        if (!rel) return { skills, links, why: `${path.join(dir, e.name)} is spelled unlike .git` };
+        // A repository of its own inside, which git doesn't list into.
+        return { skills, links, why: `${path.join(dir, rel)} is a repository of its own` };
+      }
+      // An ignore file: noted, as an edit to it changes what git lists
+      // (all of it can't be more than what's on disk, but enough could be
+      // more than git's listing has room for, which fails a fresh look).
+      if (lower === '.gitignore') fs.existsSync(path.join(dir, r));
+      if (e.isSymbolicLink()) links.add(r);
+      else if (e.isDirectory()) {
+        queue.push(r);
+        continue;
+      } else if (!e.isFile() && !e.isFIFO() && !e.isSocket() && !e.isBlockDevice() && !e.isCharacterDevice()) {
+        // Node lstats an entry the filesystem doesn't type (XFS without
+        // ftype), so this shouldn't be; one it still can't tell could be
+        // a folder not gone through.
+        return { skills, links, why: `couldn't tell what ${path.join(dir, r)} is` };
+      }
+      if (isSkillFile(r)) skills.add(r);
+    }
+  }
+  return { skills, links };
 }
 
 // Whether `dir` or a folder above it has a .git (a folder, or a file for a
@@ -505,7 +723,7 @@ function walkForSkills(root: string, self: boolean): { files: string[]; problem?
     const real = realpath(d);
     if (seenDirs.has(real)) continue;
     seenDirs.add(real);
-    let entries: fs.Dirent[];
+    let entries: Dirent[];
     try {
       entries = fs.readdirSync(d, { withFileTypes: true });
     } catch {
@@ -1148,10 +1366,12 @@ function isObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+// JSON's own, taken as the runner starts (patch-trust.ts says why).
+const stringify = JSON.stringify;
 function stableJson(v: unknown): string {
   if (Array.isArray(v)) return `[${v.map(stableJson).join(',')}]`;
-  if (isObject(v)) return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stableJson(v[k])}`).join(',')}}`;
-  return JSON.stringify(v) ?? 'null';
+  if (isObject(v)) return `{${Object.keys(v).sort().map((k) => `${stringify(k)}:${stableJson(v[k])}`).join(',')}}`;
+  return stringify(v) ?? 'null';
 }
 
 function isFile(p: string): boolean {
@@ -1188,8 +1408,7 @@ function readOr(file: string): Buffer {
   }
 }
 
-const nativeCreateHash = crypto.createHash;
-
-function sha256(data: Buffer): string {
-  return nativeCreateHash('sha256').update(data).digest('hex');
+// Through trusted-fs.ts's one-shot hash, which a patch can't reach into.
+function sha256(data: Buffer | string): string {
+  return digestOf('sha256', data);
 }

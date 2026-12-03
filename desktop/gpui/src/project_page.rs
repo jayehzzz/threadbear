@@ -17,9 +17,7 @@ use gpui_kit::*;
 use threadbear_core::highlights::patches::{gives, source_name};
 use threadbear_core::inbox::ThreadSummary;
 use threadbear_core::new_thread::abbreviate_home;
-use threadbear_core::projects::{
-    self as rules, Project, Task, TaskColumn, TaskKind, Tasks, TextField,
-};
+use threadbear_core::projects::{self as rules, Project, TextField};
 use threadbear_core::sidebar::local_now;
 
 /// The page's column (`ProjectPage`'s maxWidth).
@@ -50,12 +48,11 @@ impl Threadbear {
         }
         column = column
             .child(self.render_text_section(&project, TextField::Goals, window, cx))
-            .child(self.render_text_section(&project, TextField::State, window, cx))
-            .child(if self.project_tasks_on() {
-                self.render_project_tasks_section(&project.id, window, cx)
-            } else {
-                self.render_tasks_section(&project, cx)
-            })
+            .child(self.render_text_section(&project, TextField::State, window, cx));
+        if self.project_tasks_on() {
+            column = column.child(self.render_project_tasks_section(&project.id, window, cx));
+        }
+        column = column
             .child(self.render_text_section(&project, TextField::Notes, window, cx))
             .child(self.render_folders_section(&project, cx))
             .child(self.render_threads_section(&project, &threads, cx))
@@ -427,313 +424,6 @@ impl Threadbear {
             .child(saved)
             .child(acknowledge)
             .into_any_element()
-    }
-
-    /// `TasksSection`: the board read from the Notion page, a column per Status
-    /// option. Read-only: a card opens in Notion, where it's moved. Opening
-    /// the page asks the runner to read it again if it's over a minute old.
-    fn render_tasks_section(&mut self, project: &Project, cx: &mut Context<Self>) -> AnyElement {
-        let id = project.id.clone();
-        let detail = project
-            .tasks
-            .as_ref()
-            .and_then(|t| rules::tasks_detail(t, &local_now()));
-        let trailing: AnyElement = match &project.notion {
-            Some(notion) => {
-                let busy = self.projects.busy.contains(&format!("tasks:{id}"));
-                let open_url = project
-                    .tasks
-                    .as_ref()
-                    .map(|t| t.url.clone())
-                    .filter(|u| !u.is_empty())
-                    .unwrap_or_else(|| notion.clone());
-                let refresh_id = id;
-                let refresh: AnyElement = if busy {
-                    div()
-                        .size(px(16.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            Spinner::new()
-                                .icon(gpui_kit::assets::IconName::LoaderCircle)
-                                .color(style::secondary_text(cx))
-                                .with_size(px(11.)),
-                        )
-                        .into_any_element()
-                } else {
-                    icon_button(
-                        "tasks-refresh",
-                        "arrow.clockwise",
-                        "Read the board from Notion again",
-                        cx,
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.refresh_project_tasks(&refresh_id, true, cx)
-                        }),
-                    )
-                };
-                h_flex()
-                    .gap(px(10.))
-                    .child(refresh)
-                    .child(icon_button(
-                        "tasks-open",
-                        "arrow.up.forward.square",
-                        "Open the board in Notion, where cards are moved",
-                        cx,
-                        move |_, _, cx| {
-                            crate::open_gate::open_web(&open_url, cx);
-                        },
-                    ))
-                    .into_any_element()
-            }
-            None => quiet_button(
-                "tasks-add",
-                "Add Notion page…",
-                "Show a task board from a Notion page here",
-                true,
-                cx,
-                cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.link_project_notion(&id, window, cx)
-                }),
-            ),
-        };
-        let mut section =
-            v_flex()
-                .w_full()
-                .child(page_heading("Tasks", detail, Some(trailing), cx));
-        let faint = style::faint_text(cx);
-        let note = |text: String, color: Hsla| {
-            div()
-                .text_size(px(style::size::LABEL))
-                .line_height(px(16.))
-                .text_color(color)
-                .child(text)
-        };
-        section = match (&project.notion, &project.tasks) {
-            (None, _) => section.child(note(
-                "None yet. A Notion page with a Tasks database shows here as a board.".into(),
-                faint,
-            )),
-            (Some(_), Some(tasks)) if !tasks.columns.is_empty() => {
-                let section = match &tasks.error {
-                    Some(error) => section.child(
-                        div()
-                            .pb(px(8.))
-                            .text_size(px(style::size::DETAIL))
-                            .line_height(px(15.))
-                            .text_color(style::needs_you(cx))
-                            .child(error.clone()),
-                    ),
-                    None => section,
-                };
-                section.child(self.render_task_board(tasks, cx))
-            }
-            (
-                Some(_),
-                Some(Tasks {
-                    error: Some(error), ..
-                }),
-            ) => section.child(note(error.clone(), style::needs_you(cx))),
-            (Some(_), tasks) => section.child(note(
-                if tasks.as_ref().is_some_and(|t| !t.loading) {
-                    "No cards yet.".into()
-                } else {
-                    "Reading the board from Notion…".into()
-                },
-                faint,
-            )),
-        };
-        section.into_any_element()
-    }
-
-    /// `TaskBoard`: the columns side by side, each as wide as the others. A
-    /// Done column shows its newest few; the rest are a click away in Notion.
-    fn render_task_board(&mut self, tasks: &Tasks, cx: &mut Context<Self>) -> AnyElement {
-        let mut board = h_flex().w_full().items_start().gap(px(8.));
-        for (n, column) in tasks.columns.iter().enumerate() {
-            let items = tasks.items_in(column);
-            let done = column.kind == TaskKind::Done;
-            let shown: Vec<&Task> = if done {
-                items.iter().take(rules::DONE_SHOWN).copied().collect()
-            } else {
-                items.clone()
-            };
-            let mut col = v_flex()
-                .flex_1()
-                .min_w_0()
-                .min_h(px(80.))
-                .gap(px(6.))
-                .p(px(6.))
-                .rounded(px(8.))
-                .bg(style::card_background(cx))
-                .child(
-                    h_flex()
-                        .gap(px(6.))
-                        .px(px(4.))
-                        .pb(px(2.))
-                        .items_center()
-                        .child(
-                            div()
-                                .flex_none()
-                                .size(px(6.))
-                                .rounded_full()
-                                .bg(task_color(column, cx)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(style::size::DETAIL))
-                                .line_height(px(15.))
-                                .font_semibold()
-                                .text_color(style::secondary_text(cx))
-                                .child(column.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(px(style::size::DETAIL))
-                                .line_height(px(15.))
-                                .text_color(style::faint_text(cx))
-                                .child(items.len().to_string()),
-                        ),
-                );
-            for (i, task) in shown.iter().enumerate() {
-                col = col.child(self.render_task_card(task, done, n * 1000 + i, cx));
-            }
-            if shown.len() < items.len() {
-                let url = tasks.url.clone();
-                col = col.child(
-                    crate::highlights::tipped(
-                        div()
-                            .id(("tasks-more", n))
-                            .px(px(4.))
-                            .cursor_pointer()
-                            .text_size(px(style::size::DETAIL))
-                            .line_height(px(15.))
-                            .text_color(style::faint_text(cx))
-                            .hover(|s| s.underline()),
-                        "See them in Notion",
-                    )
-                    .on_click(move |_, _, cx| {
-                        crate::open_gate::open_web(&url, cx);
-                    })
-                    .child(format!("{} more", items.len() - shown.len())),
-                );
-            }
-            board = board.child(col);
-        }
-        board.into_any_element()
-    }
-
-    /// `TaskCard`: its title, then who, when and the thread working on it. A
-    /// click opens it in Notion; the thread's chip opens the thread.
-    fn render_task_card(
-        &mut self,
-        task: &Task,
-        done: bool,
-        n: usize,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let faint = style::faint_text(cx);
-        let thread = task
-            .thread
-            .as_deref()
-            .map(str::to_lowercase)
-            .filter(|t| t.chars().count() >= 6)
-            .and_then(|t| {
-                self.threads
-                    .get(&t)
-                    .map(|t| &**t)
-                    .or_else(|| {
-                        self.threads
-                            .values()
-                            .map(|t| &**t)
-                            .find(|x| x.id.starts_with(&t))
-                    })
-                    .cloned()
-            });
-        let mut meta = h_flex()
-            .flex_wrap()
-            .gap(px(6.))
-            .items_center()
-            .text_size(px(style::size::SMALL))
-            .line_height(px(14.))
-            .text_color(faint);
-        let has_meta = !task.who.is_empty() || task.due.is_some() || thread.is_some();
-        if !task.who.is_empty() {
-            meta = meta.child(div().truncate().child(task.who.join(", ")));
-        }
-        if let Some(due) = rules::task_due(task) {
-            meta = meta.child(div().whitespace_nowrap().child(due));
-        }
-        if let Some(thread) = thread {
-            let id = thread.id.clone();
-            let busy = thread.busy();
-            let accent = style::control_accent(cx);
-            meta = meta.child(
-                crate::highlights::tipped(
-                    h_flex()
-                        .id(("task-thread", n))
-                        .gap(px(3.))
-                        .items_center()
-                        .px(px(4.))
-                        .py(px(1.))
-                        .rounded(px(4.))
-                        .bg(style::primary_opacity(cx, 0.07))
-                        .cursor_pointer(),
-                    format!("Open the thread working on it: {}", thread.title),
-                )
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    cx.stop_propagation();
-                    this.open_thread_from_page(id.clone(), window, cx);
-                }))
-                .when(busy, |s| {
-                    s.child(div().size(px(5.)).rounded_full().bg(accent))
-                })
-                .child(
-                    icons::symbol("bubble.left")
-                        .with_size(px(10.))
-                        .text_color(faint),
-                ),
-            );
-        }
-        let url = task.url.clone();
-        let (hover, code) = (style::hover_fill(cx), style::code_background(cx));
-        crate::highlights::tipped(
-            v_flex()
-                .id(("task", n))
-                .w_full()
-                .gap(px(4.))
-                .px(px(8.))
-                .py(px(7.))
-                .rounded(px(6.))
-                .bg(code)
-                .hover(move |s| s.bg(hover))
-                .border(gpui_kit::px(0.5))
-                .border_color(style::card_border(cx))
-                .cursor_pointer(),
-            "Open in Notion",
-        )
-        .on_click(move |_, _, cx| {
-            crate::open_gate::open_web(&url, cx);
-        })
-        .child(
-            div()
-                .text_size(px(style::size::DETAIL))
-                .line_height(px(15.))
-                .line_clamp(4)
-                .text_color(if done {
-                    style::secondary_text(cx)
-                } else {
-                    cx.theme().foreground
-                })
-                .child(task.title.clone()),
-        )
-        .when(has_meta, |s| s.child(meta))
-        .into_any_element()
     }
 
     /// `FoldersSection`: patches load from each of its folders. A folder shows
@@ -1111,7 +801,22 @@ impl Threadbear {
                     .child("Projects"),
                 )
                 .child(div().flex_none().text_color(faint).child("/"))
-                .child(project_icon(Some(&project), "", 14., cx))
+                // A project with a coordinator rings its icon, as the
+                // Projects list and the coordinator's sidebar row do.
+                .child(match self.coordinator_for_project(&project.id) {
+                    Some(c) => div()
+                        .flex_none()
+                        .px(px(2.))
+                        .child(crate::projects::coordinator_ringed(
+                            project_icon(Some(&project), "", 14., cx),
+                            14.,
+                            1.5,
+                            c.state == threadbear_core::coordinators::State::Paused,
+                            cx,
+                        ))
+                        .into_any_element(),
+                    None => project_icon(Some(&project), "", 14., cx),
+                })
                 .child(
                     div()
                         .min_w_0()
@@ -1332,22 +1037,6 @@ fn large_push_button(
         tip,
     )
     .into_any_element()
-}
-
-/// Notion's colour names (`TaskColors`), for a column's dot.
-pub(crate) fn task_color(column: &TaskColumn, cx: &App) -> Hsla {
-    let rgb = |r: f32, g: f32, b: f32| Hsla::from(Rgba { r, g, b, a: 1. });
-    match column.color.as_deref() {
-        Some("blue") => rgb(0.04, 0.52, 1.),
-        Some("green") => rgb(0.2, 0.78, 0.35),
-        Some("orange") => rgb(1., 0.62, 0.04),
-        Some("yellow") => rgb(1., 0.84, 0.04),
-        Some("red") => rgb(1., 0.27, 0.23),
-        Some("purple") => rgb(0.75, 0.35, 0.95),
-        Some("pink") => rgb(1., 0.22, 0.37),
-        Some("brown") => rgb(0.67, 0.56, 0.41),
-        _ => style::faint_text(cx),
-    }
 }
 
 /// The Swift page reads only bold, code and links in these, with every line

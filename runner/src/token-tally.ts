@@ -723,7 +723,7 @@ export class TokenTally {
       })
       .catch((err) => {
         this.log.warn('token tally: could not write token-tally.json', { error: String(err) });
-        void fs.promises.rm(tmp, { force: true });
+        void fs.promises.rm(tmp, { force: true }).catch(() => {});
       });
   }
 }

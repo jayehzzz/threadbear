@@ -462,39 +462,8 @@ export type Project = {
   stateUpdatedAt?: string;
   archived?: boolean;
   icon?: ProjectIcon;
-  // A Notion page (or database) with the project's task board on it, and
-  // the board as last read (see "Notion task boards").
-  notion?: string;
-  tasks?: ProjectTasks;
   threadCount: number;
   lastActivityAt?: string;
-};
-
-// A project's task board, read from the Notion database on its page.
-// Notion is where it's changed; Threadbear only shows it.
-export type ProjectTasks = {
-  url: string; // the database (or page) to open in Notion
-  columns: TaskColumn[]; // the Status options, in Notion's order
-  items: ProjectTask[];
-  fetchedAt?: string; // absent while the first read is going
-  loading?: boolean; // the first read hasn't come back yet
-  error?: string; // the last read failed; columns and items are the last good ones
-  more?: boolean; // more than 100 rows: only the first 100 are here
-};
-
-// A Status option. kind is Notion's group for it: To do, In progress
-// or Complete.
-export type TaskColumn = { name: string; kind: 'todo' | 'doing' | 'done'; color?: string };
-
-export type ProjectTask = {
-  id: string; // the Notion page id
-  title: string;
-  url: string;
-  status: string; // a column's name, or empty
-  who: string[];
-  due?: string; // ISO date
-  dueEnd?: string;
-  thread?: string; // a Threadbear thread id (or prefix) working on it
 };
 
 // A place Mike goes for a project: its live site, admin page, dashboard,
@@ -641,7 +610,7 @@ export type PatchInfo = {
   // run as code").
   editsAsk?: string;
   // A project's patch file that isn't trusted yet, so wasn't loaded and
-  // gives nothing (docs/protocol/trust.md, "Trusting a folder's patches"): "new"
+  // gives nothing (docs/protocol/trust.md, "Trusting a repo's patches"): "new"
   // when nothing from its folder is trusted, "changed" when an earlier
   // version was. `hash` is the version patches.trust would trust.
   untrusted?: 'new' | 'changed';
@@ -655,11 +624,13 @@ export type PatchInfo = {
   iconFile?: string; // or its picture (absolute path: an image or a .app)
 };
 
-// What changed in a waiting patch since the version last trusted in its
-// folder (docs/protocol/trust.md, "What changed").
+// What changed in a waiting patch of a trusted repo: the scripts it runs
+// by themselves since they were approved, or why its folder waits again
+// (docs/protocol/trust.md, "What changed").
 export type PatchChanges = {
   since?: string; // ISO time that version was trusted
   recheck?: true; // nothing on record, and all that was trusted there was before 6 Nov's change to how patches are checked
+  note?: string; // why a trusted repo's patch folder waits for you again (written while a thread without Full access could have, or moved in from another Mac), in words
   files?: {
     path: string; // relative to the folder holding .threadbear/ (absolute outside it)
     was: 'changed' | 'added' | 'removed'; // added: now in the hash, not then (a new helper, or one Threadbear now follows)
@@ -932,7 +903,9 @@ export type EventBody =
     }
   // One per file: a repeated path on the same itemId replaces that file's
   // diff, a new path adds one.
-  | { type: 'edit.diff'; itemId: string; path: string; hunks: Hunk[] }
+  // moved: it came with the thread from another runner, whose paths these
+  // are: shown, but an edit of an earlier message never undoes it here.
+  | { type: 'edit.diff'; itemId: string; path: string; hunks: Hunk[]; moved?: true }
   | {
       type: 'approval.requested';
       approvalId: string;

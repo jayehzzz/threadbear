@@ -1,4 +1,3 @@
-@swift-pending
 Feature: Tables and lists fit their words
   Background:
     Given the app is connected to a runner with the demo threads

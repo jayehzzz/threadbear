@@ -7,7 +7,7 @@ Feature: Bringing the Swift app's settings across
     Given the app is connected to a runner with the demo threads
 
   # The Swift app is where these come from, so it has nothing to bring.
-  @system.swiftimport @swift-pending
+  @system.swiftimport
   Scenario: The first launch brings the zoom, the Inbox's order and a draft across, once, and says so
     Given the Swift app had its zoom at 125%, the Inbox newest first, and "half a thought" in the box of "Morning brief"
     When the app opens again

@@ -25,6 +25,14 @@ class SlashCommandsTest {
         assertEquals("/u/.claude/skills/deslop/SKILL.md", s.commands?.last()?.path)
     }
 
+    @Test fun aNameListedTwiceIsOneCommand() {
+        // R19 (2 Dec): the palette keys its rows by name, so a list naming one
+        // twice (a fork's or an older runner's) crashed it on typing "/".
+        val s = status("""{"state":"done","result":[{"name":"review","source":"skill"},{"name":"compact","source":"cli"},{"name":"review","source":"cli"}]}""")
+        assertEquals(listOf("review", "compact"), s.commands?.map { it.name })
+        assertEquals("skill", s.commands?.first()?.source)
+    }
+
     @Test fun anyOtherResultReadsAsNone() {
         for (json in listOf("""{"state":"done","result":{"items":[]}}""", """{"state":"pending"}""", """{"state":"done","result":[{"title":"x"}]}""")) {
             assertNull(status(json).commands, json)

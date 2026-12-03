@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { claudeCommands, CLAUDE_PATCH_ID } from '../../src/claude-trust.ts';
-import { PatchTrust, TRUST_ALL } from '../../src/patch-trust.ts';
+import { PatchTrust, TRUST_ALL, type ClaudeLook } from '../../src/patch-trust.ts';
 import { TrustOffThread } from '../../src/trust-off-thread.ts';
 import { SCAN_SHOWN_MS, codeOfUnhashedPatch } from '../../src/unhashed-scan.ts';
 import { execFileSync } from 'node:child_process';
@@ -17,6 +17,8 @@ import { until } from '../helpers/worktrees-git.ts';
 // so a look there can't get stuck on one: Git Bash's mkfifo makes an
 // ordinary file that only MSYS treats as a pipe.
 const unixOnly = { skip: process.platform === 'win32' && 'no FIFOs in folders on Windows' };
+// look-record.ts takes no looks ahead on Windows (no ctime it can trust).
+const aheadOnly = { skip: process.platform === 'win32' && "looks aren't taken ahead on Windows" };
 
 function hooked(folder: string): string {
   fs.mkdirSync(path.join(folder, '.claude', 'hooks'), { recursive: true });
@@ -623,4 +625,73 @@ test('a thread with a schedule booked reads as about to start, not Hibernating, 
   await until(() => s.sent.length >= 2, 'the message to reach the CLI');
   const notes = h.runner.events(thread.id, { limit: 10_000 }).events.filter((e) => e.type === 'system.note' && e.text.startsWith('Moved to Hibernating'));
   assert.equal(notes.length, 0);
+});
+
+// A folder the look takes ahead of (look-ahead.ts): a checkout with
+// nothing in it to ask about. Just made, so the first look ahead finds it
+// changed too lately to keep, and the runner looks again once it has
+// been still two seconds (the worker has its own copy of that, so it
+// can't be shortened from here).
+function freshRepo(): { root: string; project: string } {
+  const root = tmpDir();
+  const project = path.join(root, 'fresh');
+  fs.mkdirSync(path.join(project, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(project, 'src', 'a.ts'), 'export {}\n');
+  execFileSync('git', ['init', '-q', project]);
+  return { root, project };
+}
+
+function aheadHarness(t: { after: (fn: () => void) => void }, root: string) {
+  const off = new TrustOffThread();
+  t.after(() => off.close());
+  const home = tmpDir();
+  const trust = new PatchTrust({ file: path.join(home, 'patch-trust.json'), claudeHome: root, offThread: off });
+  const kept: { kept: boolean; racy?: boolean; why?: string }[] = [];
+  const lookAhead = trust.lookAhead.bind(trust);
+  trust.lookAhead = async (cwd) => {
+    const r = await lookAhead(cwd);
+    kept.push(r);
+    return r;
+  };
+  // What each new CLI's look ahead came to (undefined: looked afresh).
+  const looks: (ClaudeLook[] | undefined)[] = [];
+  const take = trust.takeAhead.bind(trust);
+  trust.takeAhead = (...args) => {
+    const l = take(...args);
+    looks.push(l);
+    return l;
+  };
+  const h = makeHarness(home, {}, { panelsRoot: root, offThread: off, patchTrust: trust });
+  return { h, kept, looks, trust };
+}
+
+test("a new thread's first message uses the look taken when its page opened, and takes the CLI started then", aheadOnly, async (t) => {
+  const { root, project } = freshRepo();
+  const { h, kept, looks, trust } = aheadHarness(t, root);
+  const { warmId } = h.runner.warm({ cwd: project, accountId: 'claude-3', permissionMode: 'full' }, 1);
+  assert.ok(warmId);
+  const spare = h.adapter.last;
+  await until(() => kept.some((r) => r.kept), 'a look ahead to be kept', 20_000);
+  assert.equal(kept[0].racy, true, 'the first, of a folder just made, was too soon');
+  h.runner.create({ text: 'hi', cwd: project, accountId: 'claude-3', permissionMode: 'full', warmId });
+  await until(() => spare.sent.length === 1, 'the message to reach the CLI started ahead');
+  assert.equal(h.adapter.sessions.length, 1);
+  assert.ok(looks[0]?.every((l) => l.ahead), 'the look ahead was used');
+  // Used once: the next CLI there looks afresh.
+  assert.equal(trust.takeAhead(project, [false, true]), undefined);
+});
+
+test('settings that arrive between the page opening and the message are looked at afresh, and the CLI starts without them', aheadOnly, async (t) => {
+  const { root, project } = freshRepo();
+  const { h, kept, looks } = aheadHarness(t, root);
+  const { warmId } = h.runner.warm({ cwd: project, accountId: 'claude-3', permissionMode: 'full' }, 1);
+  const spare = h.adapter.last;
+  await until(() => kept.some((r) => r.kept), 'a look ahead to be kept', 20_000);
+  // A pull while the message is being written.
+  hooked(project);
+  h.runner.create({ text: 'hi', cwd: project, accountId: 'claude-3', permissionMode: 'full', warmId });
+  await until(() => h.adapter.sessions.length === 2 && h.adapter.last.sent.length === 1, 'a CLI of its own');
+  assert.equal(spare.killed, true);
+  assert.equal(looks[0], undefined);
+  assert.deepEqual(h.adapter.last.opts.untrustedProjectSettings, {});
 });

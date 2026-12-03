@@ -7,7 +7,7 @@
 // in-memory database (test/helpers/convex-memory.ts).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { call, claimAndFinish, load, memoryBackend, THREAD_BASICS } from '../helpers/convex-memory.ts';
+import { call, claimAndFinish, load, memoryBackend, outcome, THREAD_BASICS } from '../helpers/convex-memory.ts';
 import { BOX_RUNNER, boxBackend, OWNER, THREAD } from '../helpers/box-backend.ts';
 
 const MINI_KEY = 'tbr_mac-mini';
@@ -301,6 +301,27 @@ test("a thread moved to a box and back keeps every row and file charged to the r
 
 // Codex's review (24 Nov 2026): a file that went to the owner lost its
 // record, and a move on to a runner key gave it one charging nothing.
+// R15 (2 Dec 2026): a runner key could name any upload of its own as a move
+// chunk (a stored picture, a box's save), and the move's end deleted it
+// with the chunks, still in use.
+test("a runner key's move chunks are its uploads for that move, not a picture of its own", async () => {
+  const s = await keyed();
+  await s.mini.upsert('M1', MINI);
+  await s.mini.picture('M1', 'pic', 500);
+  const { moveId } = await s.owner.start('M1', LAPTOP);
+  await s.mini.info(moveId);
+  await s.owner.ready(moveId);
+  await s.mini.frozen(moveId);
+  assert.equal(await outcome(s.fn(moves.movePacked, { key: MINI_KEY, moveId, chunks: ['pic'], sha256: SHA, bytes: 500 })), 'forbidden');
+  // Nor the other way (Gemini's review): a move's chunk named as a picture.
+  const ticket = new URL(await s.fn(moves.moveChunkUrl, { key: MINI_KEY, moveId })).searchParams.get('ticket');
+  const chunk = s.file('chunk-early');
+  assert.equal(await claimAndFinish(s.ctx, sync.claimUpload, sync.finishUpload, { ticket, storageId: chunk, bytes: 1000 }), true);
+  assert.equal(await outcome(s.fn(sync.addReplyImage, { key: MINI_KEY, threadId: 'M1', seq: 1, path: 'c.png', storageId: chunk, mediaType: 'image/png' })), 'forbidden');
+  await s.mini.pack(moveId);
+  assert.equal(moveOf(s, moveId).state, 'unpacking');
+});
+
 test("a picture moved to the main Mac and on to a runner key is charged to it", async () => {
   const s = await keyed();
   await s.cloud.upsert('T', CLOUD);

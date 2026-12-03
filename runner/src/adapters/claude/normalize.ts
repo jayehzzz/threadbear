@@ -452,10 +452,11 @@ export class ClaudeNormalizer {
 
   // Big output (Bash over about 30 KB) is saved by the CLI to a file in the
   // account's folder, and the result only holds a preview. Keep a copy of
-  // the full output in the thread and point at it.
+  // the full output in the thread and point at it. Only the CLI's own field
+  // says where: the path in a preview's text is whatever the tool printed
+  // (an agent can print one naming any file), so it's never followed.
   private persistedOutput(id: string, text: string, tur: AnyMsg | undefined): { text: string; truncated: boolean; blobPath?: string } | null {
-    let src = typeof tur?.persistedOutputPath === 'string' ? (tur.persistedOutputPath as string) : '';
-    if (!src && text.startsWith('<persisted-output>')) src = /Full output saved to: (.+)/.exec(text)?.[1]?.trim() ?? '';
+    const src = typeof tur?.persistedOutputPath === 'string' ? (tur.persistedOutputPath as string) : '';
     if (!src) return null;
     const blobPath = this.ctx.copyBlob(id, src);
     const r = truncateText(text, id, this.ctx);

@@ -6,7 +6,6 @@ import { StandInBrowserBear } from './browserbear.ts';
 import { sleep, type Driver, type Dump, type Row, type Thread } from './driver.ts';
 import { GpuiDriver } from './gpui.ts';
 import { longThreadFolder } from './long-thread.ts';
-import { SwiftDriver } from './swift.ts';
 import { removeTempFolders, tempFolder } from './temp.ts';
 import { webRuntimeCleanup, webRuntimeSetup } from './web-runtime.ts';
 
@@ -41,7 +40,7 @@ export class ThreadbearWorld extends World {
 
   constructor(options: IWorldOptions) {
     super(options);
-    this.app = (process.env.TB_APP ?? 'gpui') === 'swift' ? new SwiftDriver() : new GpuiDriver();
+    this.app = new GpuiDriver();
   }
 
   /** Waits until a dump passes `check` (it's slow to land, as everything is). */
@@ -156,7 +155,7 @@ Before(async function (this: ThreadbearWorld, { pickle }) {
   if (long) process.env.TB_MOCK_FIXTURES = longThreadFolder();
   else if (startingFixtures === undefined) delete process.env.TB_MOCK_FIXTURES;
   // A scenario about other machines needs the mock's mac-mini threads, which
-  // both drivers leave out otherwise (TB_MOCK_NO_REMOTE in gpui.ts, swift.ts).
+  // the driver leaves out otherwise (TB_MOCK_NO_REMOTE in gpui.ts).
   if (pickle.tags.some((t) => t.name === '@remote-threads')) process.env.TB_MOCK_REMOTE = '1';
   else delete process.env.TB_MOCK_REMOTE;
   // Virtual runners: the mock's "Cloud (Fly)" and a thread on a box of it in
@@ -179,6 +178,15 @@ Before(async function (this: ThreadbearWorld, { pickle }) {
   // The Recipes view: seeds the mock's sample recipes and demo runs.
   if (pickle.tags.some((t) => t.name === '@recipes')) process.env.TB_MOCK_RECIPES = '1';
   else delete process.env.TB_MOCK_RECIPES;
+  // The projectTasks experiment, on in the mock unless @project-tasks-off (or
+  // @coordinators without @projects.tasks, since coordinator specs test the
+  // legacy coordinator task board that projectTasks replaces).
+  const hasTasks = pickle.tags.some((t) => t.name === '@projects.tasks');
+  if (pickle.tags.some((t) => t.name === '@project-tasks-off' || (t.name === '@coordinators' && !hasTasks))) {
+    process.env.TB_MOCK_TASKS_OFF = '1';
+  } else {
+    delete process.env.TB_MOCK_TASKS_OFF;
+  }
   if (pickle.tags.some((t) => t.name === '@coordinators')) process.env.TB_MOCK_COORDINATORS = '1';
   else delete process.env.TB_MOCK_COORDINATORS;
   // Example annotations only; the review board itself is always on.

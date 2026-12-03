@@ -5,7 +5,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { BUILTIN_RECIPES_DIR, Recipes, parseRecipe, readRecipes, recipeMethods, type RecipesDeps } from '../../src/recipes.ts';
+import { BUILTIN_RECIPES_DIR, RECIPE_FEATURES, Recipes, parseRecipe, readRecipes, recipeMethods, type RecipesDeps } from '../../src/recipes.ts';
+import { mailWatchStatus, setMailWatchEnabled } from '../../src/mail-watch.ts';
 import { buildEvalPrompt, checkDeterministic, parseJudgeVerdict, parseRecipeEvals, readRecipeEvals } from '../../src/recipe-evals.ts';
 import { EXPERIMENTS } from '../../src/experiments.ts';
 import type { Schedule, ThreadSummary } from '../../src/protocol.ts';
@@ -45,6 +46,7 @@ type World = {
   threads: ThreadSummary[];
   started: { text: string; title: string; cwd: string }[];
   experiments: Record<string, boolean>;
+  features: Record<string, { configured: boolean; enabled: boolean }>;
   published: number;
 };
 
@@ -52,7 +54,7 @@ function world(): World {
   const home = tmpDir();
   const folder = path.join(tmpDir(), 'recipes');
   const builtin = tmpDir();
-  const w = { home, folder, builtin, schedules: [], threads: [], started: [], experiments: {}, published: 0 } as unknown as World;
+  const w = { home, folder, builtin, schedules: [], threads: [], started: [], experiments: {}, features: {}, published: 0 } as unknown as World;
   w.deps = {
     home,
     folder: () => folder,
@@ -65,6 +67,18 @@ function world(): World {
     experimentOn: (id) => w.experiments[id] === true,
     setExperiment: (id, on) => {
       w.experiments[id] = on;
+    },
+    featureStatus: (id) => {
+      const f = w.features[id];
+      return { configured: Boolean(f?.configured), on: Boolean(f?.configured && f.enabled) };
+    },
+    setFeature: (id, on, opts) => {
+      const cur = w.features[id];
+      if (opts?.remove && !cur?.configured) {
+        delete w.features[id];
+        return;
+      }
+      w.features[id] = { configured: Boolean(cur?.configured), enabled: on };
     },
     schedules: {
       list: () => w.schedules,
@@ -125,6 +139,7 @@ test('recipes: every one that comes with Threadbear reads, can be set up, and ke
   const all = readRecipes(BUILTIN_RECIPES_DIR, undefined);
   assert.ok(all.length >= 3);
   const experiments = new Set(EXPERIMENTS.map((x) => x.id));
+  const features = new Set<string>(RECIPE_FEATURES);
   for (const r of all) {
     assert.ok(/^[a-z0-9-]+$/.test(r.id), `${r.id}: a folder name in kebab-case`);
     assert.ok(r.about.length > 40, `${r.id}: says what it's for`);
@@ -133,6 +148,7 @@ test('recipes: every one that comes with Threadbear reads, can be set up, and ke
     // One that's only a habit has nothing to set up or run.
     if (!r.habit || r.setup) assert.ok(r.setup, `${r.id}: tells the agent how to set it up`);
     if (r.experiment) assert.ok(experiments.has(r.experiment), `${r.id}: ${r.experiment} is an experiment`);
+    else if (r.feature) assert.ok(features.has(r.feature), `${r.id}: ${r.feature} is a built-in feature`);
     else if (!r.habit) assert.ok(r.eachRun, `${r.id}: says what each run does`);
     const text = fs.readFileSync(r.file, 'utf8');
     assert.ok(!text.includes('—'), `${r.id}: no em dashes`);
@@ -190,7 +206,7 @@ test('recipes: adding one starts a thread in its working folder, and the schedul
   assert.throws(() => w.recipes.add('nope'), /no recipe/);
 });
 
-test('recipes: off pauses its schedules and on resumes them; one still setting up just keeps the choice', async () => {
+test('recipes: off pauses its schedules and on resumes them; one still setting up keeps the choice for the schedule its setup makes', async () => {
   const w = world();
   writeRecipe(w.builtin, 'daily-brief', { name: 'Daily brief', icon: '☀️', description: 'A short note.' });
   w.recipes.add('daily-brief');
@@ -198,7 +214,8 @@ test('recipes: off pauses its schedules and on resumes them; one still setting u
   assert.equal(w.recipes.get('daily-brief').state, 'settingUp');
   w.schedules.push(schedule('s1', { createdBy: 't1' }));
   assert.equal(w.recipes.get('daily-brief').state, 'off', 'it was switched off while setting up');
-  assert.equal(w.schedules[0].paused, false);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(w.schedules[0].paused, true, "off, so the schedule its setup made doesn't run");
   await w.recipes.setOn('daily-brief', false);
   assert.equal(w.schedules[0].paused, true);
   const r = await w.recipes.setOn('daily-brief', true);
@@ -206,22 +223,175 @@ test('recipes: off pauses its schedules and on resumes them; one still setting u
   assert.equal(w.schedules[0].paused, false);
 });
 
-test("recipes: one that switches an experiment is on while it is, and its switch is the experiment's", async () => {
+test("recipes: a pause owed to a recipe switched off while setting up is asked again when it fails, and a switch back on waits for one on its way", async () => {
   const w = world();
-  writeRecipe(w.builtin, 'email-watcher', { name: 'Email watcher', icon: '✉️', description: 'Wakes threads.', experiment: 'mailWatch' }, { About: 'Why.' });
+  writeRecipe(w.builtin, 'daily-brief', { name: 'Daily brief', icon: '☀️', description: 'A short note.' });
+  w.recipes.add('daily-brief');
+  await w.recipes.setOn('daily-brief', false);
+  const update = w.deps.schedules.update;
+  let fails = 1;
+  let release = () => {};
+  let gate: Promise<void> | undefined;
+  w.deps.schedules.update = async (p) => {
+    if (gate) await gate;
+    if (fails > 0) {
+      fails--;
+      throw new Error('the backend is being updated');
+    }
+    return update(p);
+  };
+  w.schedules.push(schedule('s1', { createdBy: 't1' }));
+  w.recipes.get('daily-brief');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(w.schedules[0].paused, false, 'the first pause failed');
+  // The next look asks again.
+  w.recipes.get('daily-brief');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(w.schedules[0].paused, true, 'paused at the second ask');
+
+  // Another, whose pause is still on its way when Mike switches it back on.
+  w.schedules.push(schedule('s2', { createdBy: 't1' }));
+  gate = new Promise((r) => (release = () => { gate = undefined; r(); }));
+  w.recipes.get('daily-brief');
+  const on = w.recipes.setOn('daily-brief', true);
+  await new Promise((r) => setImmediate(r));
+  release();
+  const r = await on;
+  assert.equal(r.state, 'on');
+  assert.deepEqual(w.schedules.map((x) => [x.id, x.paused]), [['s1', false], ['s2', false]], 'on, so both run');
+});
+
+test('recipes: a pause still owed when the runner restarts is asked again after it', async () => {
+  const w = world();
+  writeRecipe(w.builtin, 'daily-brief', { name: 'Daily brief', icon: '☀️', description: 'A short note.' });
+  w.recipes.add('daily-brief');
+  await w.recipes.setOn('daily-brief', false);
+  const update = w.deps.schedules.update;
+  w.deps.schedules.update = async () => {
+    throw new Error('the backend is being updated');
+  };
+  w.schedules.push(schedule('s1', { createdBy: 't1' }));
+  w.recipes.get('daily-brief');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(w.schedules[0].paused, false, 'the pause failed');
+  // A restart: the next runner reads recipes.json.
+  w.deps.schedules.update = update;
+  const again = new Recipes(w.deps);
+  again.get('daily-brief');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(w.schedules[0].paused, true, 'still owed, so paused after the restart');
+});
+
+test('recipes: a schedule its pause has reached, resumed by hand, stays resumed', async () => {
+  const w = world();
+  writeRecipe(w.builtin, 'daily-brief', { name: 'Daily brief', icon: '☀️', description: 'A short note.' });
+  w.recipes.add('daily-brief');
+  await w.recipes.setOn('daily-brief', false);
+  w.schedules.push(schedule('s1', { createdBy: 't1' }));
+  w.recipes.get('daily-brief');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(w.schedules[0].paused, true);
+  // Mike resumes it in Schedules before the next look.
+  w.schedules[0].paused = false;
+  w.recipes.get('daily-brief');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(w.schedules[0].paused, false, 'nothing was owed any more');
+});
+
+test('recipes: one that switches a built-in feature tracks setup, pause, resume and remove', async () => {
+  // Run against the real mailWatchStatus / setMailWatchEnabled over runner.json.
+  const w = world();
+  w.deps.featureStatus = (id) => (id === 'mailWatch' ? mailWatchStatus(w.home) : { configured: false, on: false });
+  w.deps.setFeature = (id, on, opts) => {
+    if (id === 'mailWatch') setMailWatchEnabled(w.home, on, opts);
+  };
+  w.recipes = new Recipes(w.deps);
+  const cfgPath = path.join(w.home, 'runner.json');
+  writeRecipe(w.builtin, 'email-watcher', { name: 'Email watcher', icon: '✉️', description: 'Wakes threads.', feature: 'mailWatch' }, { About: 'Why.' });
   assert.equal(w.recipes.get('email-watcher').state, 'add');
-  w.experiments.mailWatch = true;
-  assert.equal(w.recipes.get('email-watcher').state, 'on', 'already on from runner.json');
+  // Not added and not configured: setOn refuses.
+  await assert.rejects(() => w.recipes.setOn('email-watcher', true), /isn't added yet/);
+
+  // Add starts setup thread without writing enabled: true into runner.json yet.
+  w.recipes.add('email-watcher');
+  assert.equal(w.started.length, 1);
+  assert.equal(w.recipes.get('email-watcher').state, 'settingUp');
+  assert.equal(fs.existsSync(cfgPath), false);
+
+  // Turning off during setup writes enabled: false and shows off; removing with no command drops empty mailWatch.
   await w.recipes.setOn('email-watcher', false);
-  assert.equal(w.experiments.mailWatch, false);
+  assert.equal(JSON.parse(fs.readFileSync(cfgPath, 'utf8')).mailWatch.enabled, false);
+  assert.equal(w.recipes.get('email-watcher').state, 'off');
+  await w.recipes.remove('email-watcher');
+  assert.equal(JSON.parse(fs.readFileSync(cfgPath, 'utf8')).mailWatch, undefined);
+  assert.equal(w.recipes.get('email-watcher').state, 'add');
+
+  // Setup finishes: writes command + other settings into runner.json.
+  w.recipes.add('email-watcher');
+  fs.writeFileSync(cfgPath, JSON.stringify({ mailWatch: { command: '/usr/local/bin/fetch-mail', everyMinutes: 10, enabled: true } }));
+  assert.equal(w.recipes.get('email-watcher').state, 'on');
+  assert.equal(w.recipes.get('email-watcher').feature, 'mailWatch');
+
+  // Pausing and resuming preserve command and everyMinutes.
+  await w.recipes.setOn('email-watcher', false);
+  assert.deepEqual(JSON.parse(fs.readFileSync(cfgPath, 'utf8')).mailWatch, { command: '/usr/local/bin/fetch-mail', everyMinutes: 10, enabled: false });
   assert.equal(w.recipes.get('email-watcher').state, 'off');
   await w.recipes.setOn('email-watcher', true);
-  assert.equal(w.experiments.mailWatch, true);
+  assert.deepEqual(JSON.parse(fs.readFileSync(cfgPath, 'utf8')).mailWatch, { command: '/usr/local/bin/fetch-mail', everyMinutes: 10, enabled: true });
+  assert.equal(w.recipes.get('email-watcher').state, 'on');
+
+  // Removing clears mailWatch from runner.json (leaving script files on disk) and returns to add.
   await w.recipes.remove('email-watcher');
-  assert.equal(w.experiments.mailWatch, false);
+  assert.equal(JSON.parse(fs.readFileSync(cfgPath, 'utf8')).mailWatch, undefined);
   assert.equal(w.recipes.get('email-watcher').state, 'add');
+
+  // Re-adding starts cleanly in settingUp (so the setup-thread link shows and flipping the switch
+  // cannot run an old command before setup finishes).
   w.recipes.add('email-watcher');
-  assert.equal(w.experiments.mailWatch, true, 'adding it turns it on, and its thread sets up the rest');
+  assert.equal(JSON.parse(fs.readFileSync(cfgPath, 'utf8')).mailWatch, undefined);
+  assert.equal(w.recipes.get('email-watcher').state, 'settingUp');
+  await w.recipes.setOn('email-watcher', true);
+  assert.equal(w.recipes.get('email-watcher').state, 'settingUp');
+  assert.equal(mailWatchStatus(w.home).on, false);
+
+  // An older runner that had kept on: true in recipes.json and paused via Settings > Experiments
+  // (experiments.mailWatch: false) shows off — one click turns it back on.
+  fs.writeFileSync(cfgPath, JSON.stringify({ experiments: { mailWatch: false }, mailWatch: { command: '/usr/local/bin/fetch-mail' } }));
+  assert.equal(w.recipes.get('email-watcher').state, 'off');
+  await w.recipes.setOn('email-watcher', true);
+  assert.equal(w.recipes.get('email-watcher').state, 'on');
+
+  // Fresh setup finishing with enabled: false (user asked to leave it paused) also shows off.
+  await w.recipes.remove('email-watcher');
+  w.recipes.add('email-watcher');
+  assert.equal(w.recipes.get('email-watcher').state, 'settingUp');
+  fs.writeFileSync(cfgPath, JSON.stringify({ mailWatch: { command: '/usr/local/bin/fetch-mail', enabled: false } }));
+  assert.equal(w.recipes.get('email-watcher').state, 'off');
+
+  // Already configured and enabled in runner.json (without clicking Add): shows on right away, and can be paused.
+  await w.recipes.remove('email-watcher');
+  fs.writeFileSync(cfgPath, JSON.stringify({ mailWatch: { command: '/usr/local/bin/fetch-mail' } }));
+  assert.equal(w.recipes.get('email-watcher').state, 'on');
+  await w.recipes.setOn('email-watcher', false);
+  assert.equal(w.recipes.get('email-watcher').state, 'off');
+});
+
+test("recipes: one that switches an experiment is on while it is, and its switch is the experiment's", async () => {
+  const w = world();
+  writeRecipe(w.builtin, 'demo-exp', { name: 'Demo exp', icon: '🧪', description: 'Tries a thing.', experiment: 'archive' }, { About: 'Why.' });
+  assert.equal(w.recipes.get('demo-exp').state, 'add');
+  w.experiments.archive = true;
+  assert.equal(w.recipes.get('demo-exp').state, 'on', 'already on from runner.json');
+  await w.recipes.setOn('demo-exp', false);
+  assert.equal(w.experiments.archive, false);
+  assert.equal(w.recipes.get('demo-exp').state, 'off');
+  await w.recipes.setOn('demo-exp', true);
+  assert.equal(w.experiments.archive, true);
+  await w.recipes.remove('demo-exp');
+  assert.equal(w.experiments.archive, false);
+  assert.equal(w.recipes.get('demo-exp').state, 'add');
+  w.recipes.add('demo-exp');
+  assert.equal(w.experiments.archive, true, 'adding it turns it on, and its thread sets up the rest');
   assert.equal(w.started.length, 1);
 });
 
@@ -245,9 +415,9 @@ test('recipes: its numbers count the threads its schedules started in the last 3
 
 test('recipes: one whose feature starts its own threads counts those as its runs, by the label it starts them under', () => {
   const w = world();
-  writeRecipe(w.builtin, 'email-watcher', { name: 'Email watcher', icon: '✉️', description: 'Wakes threads.', experiment: 'mailWatch', runsFrom: 'Email' }, { About: 'Why.' });
+  writeRecipe(w.builtin, 'email-watcher', { name: 'Email watcher', icon: '✉️', description: 'Wakes threads.', feature: 'mailWatch', runsFrom: 'Email' }, { About: 'Why.' });
   writeRecipe(w.builtin, 'other', { name: 'Other', icon: '🧪', description: 'Another.', experiment: 'feed' }, { About: 'Why.' });
-  w.experiments.mailWatch = true;
+  w.features.mailWatch = { configured: true, enabled: true };
   w.experiments.feed = true;
   w.threads.push(
     thread('list', { startedBy: { kind: 'runner', label: 'Email', why: 'Email list' }, createdAt: new Date(NOW - DAY).toISOString(), needs: 'you', preview: '3 emails to look at' }),

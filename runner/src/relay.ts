@@ -1156,9 +1156,12 @@ export class Relay {
     if (open && !w.cards.has(open.approvalId)) {
       // An older runner doesn't say the card's seq: after the newest row.
       // Two slots after each row (3 and 5), each with its answer one after.
+      // A seq that isn't one (isRelaySeq), or is a row's or another card's,
+      // would put the card on top or hide that event: placed the same way.
       const newest = w.rows.size ? Math.max(...w.rows.keys()) : 0;
       const used = new Set([...w.cards.values()].map((c) => c.slot));
-      const slot = open.seq !== undefined ? open.seq * SCALE + 1 : [3, 5].map((k) => newest * SCALE + k).find((s) => !used.has(s));
+      const own = isRelaySeq(open.seq) && open.seq >= 1 && !w.rows.has(open.seq) && !used.has(open.seq * SCALE + 1) ? open.seq : undefined;
+      const slot = own !== undefined ? own * SCALE + 1 : [3, 5].map((k) => newest * SCALE + k).find((s) => !used.has(s));
       if (slot !== undefined) w.cards.set(open.approvalId, { pending: open, slot });
     }
     for (const [id, c] of w.cards) {
@@ -2234,7 +2237,9 @@ export class Relay {
   }
 
   /** threads.create with a runnerId that's another runner's: a `create` command, answered with the new thread's id. */
-  async create(runnerId: string, p: Record<string, unknown>): Promise<{ thread: Record<string, unknown> }> {
+  // `beforeSend`: checked just before the command goes, after any pictures
+  // are up (rpc.ts: the thread asking may have been lowered meanwhile).
+  async create(runnerId: string, p: Record<string, unknown>, beforeSend?: () => void): Promise<{ thread: Record<string, unknown> }> {
     const args: Record<string, unknown> = { text: String(p.text ?? '') };
     for (const k of ['cwd', 'accountId', 'model', 'effort']) if (typeof p[k] === 'string') args[k] = p[k];
     // Left out, that runner would give it full access, so every mode goes
@@ -2243,9 +2248,10 @@ export class Relay {
     Object.assign(args, remoteCreateMode(p.permissionMode));
     const started = this.deps.clock.now();
     // With pictures, the fetch is part of the wait: whatever's left of REPLY_BUDGET_MS.
-    const done = await this.withPictures(runnerId, p.images, started, (images) =>
-      this.command(runnerId, undefined, 'create', { ...args, ...(images.length ? { images } : {}) }, images.length ? { done: true, ms: REPLY_BUDGET_MS, settleBy: started + REPLY_BUDGET_MS } : { done: true, ms: CALL_MS }),
-    );
+    const done = await this.withPictures(runnerId, p.images, started, (images) => {
+      beforeSend?.();
+      return this.command(runnerId, undefined, 'create', { ...args, ...(images.length ? { images } : {}) }, images.length ? { done: true, ms: REPLY_BUDGET_MS, settleBy: started + REPLY_BUDGET_MS } : { done: true, ms: CALL_MS });
+    });
     if (!done.threadId) throw new RpcError(ErrorCode.other, `${this.runnerName(runnerId)} didn't say which thread it made.`);
     const now = new Date(this.deps.clock.now()).toISOString();
     // Opened at once, before the sidebar's list has its row.

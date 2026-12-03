@@ -104,144 +104,6 @@ impl Link {
     }
 }
 
-/// Notion's group for a Status option (`TaskColumn.Kind`); an unknown one
-/// reads as to do.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum TaskKind {
-    #[default]
-    Todo,
-    Doing,
-    Done,
-}
-
-/// A column of a project's task board (`TaskColumn`).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct TaskColumn {
-    pub name: String,
-    pub kind: TaskKind,
-    /// Notion's colour name: gray, blue, orange, green...
-    pub color: Option<String>,
-}
-
-/// A card on the board (`ProjectTask`).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Task {
-    pub id: String,
-    pub title: String,
-    pub url: String,
-    pub status: String,
-    pub who: Vec<String>,
-    pub due: Option<String>,
-    pub due_end: Option<String>,
-    /// A Threadbear thread id (or the start of one) working on it.
-    pub thread: Option<String>,
-}
-
-impl Task {
-    /// Its Thread column names this thread: the id or a prefix of it, six
-    /// characters at least, so a stray word doesn't match.
-    pub fn is_worked_by(&self, thread_id: &str) -> bool {
-        let Some(mine) = self
-            .thread
-            .as_deref()
-            .map(|t| t.trim().to_lowercase())
-            .filter(|t| t.chars().count() >= 6)
-        else {
-            return false;
-        };
-        thread_id.to_lowercase().starts_with(&mine)
-    }
-}
-
-/// A project's task board, read from the Notion database on its page
-/// (`ProjectTasks`). Notion is where it's changed; the app only shows it.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Tasks {
-    /// The database (or page) to open in Notion.
-    pub url: String,
-    pub columns: Vec<TaskColumn>,
-    pub items: Vec<Task>,
-    pub fetched_ms: Option<i64>,
-    /// The first read hasn't come back yet.
-    pub loading: bool,
-    /// The last read failed; the columns and cards are the last good ones.
-    pub error: Option<String>,
-    /// Over 100 cards: only the first 100 are here.
-    pub more: bool,
-}
-
-impl Tasks {
-    pub fn decode(v: &Value) -> Option<Tasks> {
-        if !v.is_object() {
-            return None;
-        }
-        let some = |key: &str| v[key].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
-        Some(Tasks {
-            url: v["url"].as_str().unwrap_or("").to_owned(),
-            columns: v["columns"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|c| {
-                    Some(TaskColumn {
-                        name: c["name"].as_str()?.to_owned(),
-                        kind: match c["kind"].as_str() {
-                            Some("doing") => TaskKind::Doing,
-                            Some("done") => TaskKind::Done,
-                            _ => TaskKind::Todo,
-                        },
-                        color: c["color"].as_str().map(str::to_owned),
-                    })
-                })
-                .collect(),
-            items: v["items"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|i| {
-                    let some =
-                        |key: &str| i[key].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
-                    Some(Task {
-                        id: i["id"].as_str()?.to_owned(),
-                        title: some("title").unwrap_or_else(|| "Untitled".to_owned()),
-                        url: some("url").unwrap_or_default(),
-                        status: some("status").unwrap_or_default(),
-                        who: strings(&i["who"]),
-                        due: some("due"),
-                        due_end: some("dueEnd"),
-                        thread: some("thread"),
-                    })
-                })
-                .collect(),
-            fetched_ms: v["fetchedAt"].as_str().and_then(parse_ms),
-            loading: v["loading"].as_bool().unwrap_or(false),
-            error: some("error"),
-            more: v["more"].as_bool().unwrap_or(false),
-        })
-    }
-
-    /// The cards in a column, in Notion's order.
-    pub fn items_in<'a>(&'a self, column: &TaskColumn) -> Vec<&'a Task> {
-        self.items
-            .iter()
-            .filter(|t| t.status == column.name)
-            .collect()
-    }
-
-    /// Cards not in a Done column.
-    pub fn open_count(&self) -> usize {
-        self.items
-            .iter()
-            .filter(|item| {
-                self.columns
-                    .iter()
-                    .find(|c| c.name == item.status)
-                    .is_none_or(|c| c.kind != TaskKind::Done)
-            })
-            .count()
-    }
-}
-
 /// A grouping above folders that carries goals, state and notes forward
 /// (`Project`).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -266,10 +128,6 @@ pub struct Project {
     /// Threads in it, put away ones included.
     pub thread_count: usize,
     pub last_activity_ms: Option<i64>,
-    /// A Notion page (or database) with its task board on it, and the board
-    /// as the runner last read it (protocol "Notion task boards").
-    pub notion: Option<String>,
-    pub tasks: Option<Tasks>,
 }
 
 fn strings(v: &Value) -> Vec<String> {
@@ -321,9 +179,9 @@ impl Project {
             archived: v["archived"].as_bool().unwrap_or(false),
             icon: Icon::decode(&v["icon"]),
             thread_count: lenient_count(&v["threadCount"]).unwrap_or(0),
+            // An older runner's `notion` and `tasks` (Notion task boards,
+            // dropped 2 Dec 2026) are left unread.
             last_activity_ms: v["lastActivityAt"].as_str().and_then(parse_ms),
-            notion: some("notion"),
-            tasks: Tasks::decode(&v["tasks"]),
         })
     }
 
@@ -369,8 +227,6 @@ pub struct Update {
     pub state: Option<String>,
     pub notes: Option<String>,
     pub archived: Option<bool>,
-    /// A Notion page with the project's task board; empty takes it off.
-    pub notion: Option<String>,
 }
 
 impl Update {
@@ -396,16 +252,12 @@ impl Update {
         if let Some(archived) = self.archived {
             put(&mut params, "archived", json!(archived));
         }
-        if let Some(notion) = &self.notion {
-            put(&mut params, "notion", json!(notion));
-        }
         params
     }
 
     /// The project as it will be once the runner has made this change, so a
     /// save shows straight away however slow the runner is; its reply
-    /// replaces the guess. A different Notion page has a board nobody has
-    /// read yet, so the old one goes. The runner keeps a title on an empty one.
+    /// replaces the guess. The runner keeps a title on an empty one.
     pub fn applied(&self, project: &Project, now_ms: i64) -> Project {
         let mut project = project.clone();
         if let Some(title) = self.title.as_deref().filter(|t| !t.is_empty()) {
@@ -426,13 +278,6 @@ impl Update {
         }
         if let Some(archived) = self.archived {
             project.archived = archived;
-        }
-        if let Some(notion) = &self.notion {
-            let link = (!notion.is_empty()).then(|| notion.clone());
-            if link != project.notion {
-                project.tasks = None;
-            }
-            project.notion = link;
         }
         project
     }
@@ -684,6 +529,17 @@ impl<'a> Sections<'a> {
         Sections { sections, unfiled }
     }
 
+    /// Moves the projects with a coordinator to the top, each group keeping
+    /// its order, and says how many there are: the lists draw them apart.
+    pub fn coordinated_first(&mut self, coordinated: &HashSet<&str>) -> usize {
+        self.sections
+            .sort_by_key(|s| !coordinated.contains(s.project.id.as_str()));
+        self.sections
+            .iter()
+            .take_while(|s| coordinated.contains(s.project.id.as_str()))
+            .count()
+    }
+
     pub fn section(&self, id: &str) -> Option<&Section<'a>> {
         self.sections.iter().find(|s| s.project.id == id)
     }
@@ -930,6 +786,18 @@ pub fn first_lines(text: &str) -> String {
         .join(" ")
 }
 
+/// What a project is, for its card: the goals' first sentence, on one run
+/// and without markdown's marks.
+pub fn first_sentence(text: &str) -> String {
+    let run = first_lines(text).replace(['*', '`'], "");
+    let run = run.trim_start_matches(['#', '-', ' ']);
+    let end = run
+        .char_indices()
+        .find(|&(i, c)| matches!(c, '.' | '!' | '?') && run[i + 1..].starts_with(' '))
+        .map_or(run.len(), |(i, c)| i + c.len_utf8());
+    run[..end].trim_end_matches('.').to_owned()
+}
+
 /// "1 open thread", "3 open threads": the card's corner count's tooltip.
 pub fn open_threads_tip(count: usize) -> String {
     if count == 1 {
@@ -1090,38 +958,6 @@ pub fn put_here_by(m: &Membership) -> &'static str {
     }
 }
 
-/// "8 open · read 2m ago", beside the Tasks heading; none while it loads.
-pub fn tasks_detail<Tz: TimeZone>(tasks: &Tasks, now: &DateTime<Tz>) -> Option<String> {
-    if tasks.loading {
-        return None;
-    }
-    let mut parts = vec![format!("{} open", tasks.open_count())];
-    if let Some(at) = tasks.fetched_ms {
-        parts.push(format!("read {}", ago(at, now)));
-    }
-    Some(parts.join(" · "))
-}
-
-/// A card's dates: "29 Nov", or "29 Nov to 4 Dec" (`TaskCard.due`).
-pub fn task_due(task: &Task) -> Option<String> {
-    let day = |s: &str| -> Option<String> {
-        const MONTHS: [&str; 12] = [
-            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-        ];
-        let date = s.get(..10)?;
-        let month: usize = date.get(5..7)?.parse().ok()?;
-        let day: u32 = date.get(8..10)?.parse().ok()?;
-        (1..=12)
-            .contains(&month)
-            .then(|| format!("{day} {}", MONTHS[month - 1]))
-    };
-    let start = task.due.as_deref().and_then(day)?;
-    Some(match task.due_end.as_deref().and_then(day) {
-        Some(end) => format!("{start} to {end}"),
-        None => start,
-    })
-}
-
 /// "1 thread", "4 threads".
 pub fn thread_count_words(count: usize) -> String {
     if count == 1 {
@@ -1130,9 +966,6 @@ pub fn thread_count_words(count: usize) -> String {
         format!("{count} threads")
     }
 }
-
-/// The Done column shows its newest few; the rest are a click away in Notion.
-pub const DONE_SHOWN: usize = 3;
 
 // ---------------------------------------------------------------- what a page borrows from its threads
 
@@ -1338,7 +1171,7 @@ mod tests {
     }
 
     #[test]
-    fn icons_and_task_boards_read_leniently() {
+    fn icons_read_leniently_and_old_task_boards_are_ignored() {
         let picture = Project::decode(&json!({ "id": "p", "icon": { "image": { "path": "/d/p-ab.png" }, "from": "/r/AppIcon.png", "by": "librarian" } })).unwrap();
         let icon = picture.icon.unwrap();
         assert_eq!(icon.image_path.as_deref(), Some("/d/p-ab.png"));
@@ -1357,51 +1190,15 @@ mod tests {
             "an icon that isn't an object is dropped, not the project"
         );
 
-        let p = Project::decode(&json!({ "id": "p_1", "notion": "https://www.notion.so/abc", "tasks": {
-            "url": "https://www.notion.so/db", "fetchedAt": "2026-10-30T05:00:00Z", "error": "",
-            "columns": [{ "name": "To do", "kind": "todo", "color": "gray" }, { "name": "Blocked", "kind": "stuck" }, { "name": "Done", "kind": "done" }],
-            "items": [{ "id": "t1", "title": "Eventbrite link", "status": "To do", "who": ["Zaran", 3], "due": "2026-11-29", "thread": "60f772ab" },
-                      { "id": "t2", "status": "Done" }, { "title": "no id" }] } }))
-        .unwrap();
-        let tasks = p.tasks.unwrap();
+        let old = Project::decode(
+            &json!({ "id": "p_1", "title": "Old", "notion": "https://www.notion.so/abc", "tasks": {
+            "url": "https://www.notion.so/db", "columns": [{ "name": "To do", "kind": "todo" }], "items": [{ "id": "t1", "status": "To do" }] } }),
+        );
         assert_eq!(
-            tasks.columns.iter().map(|c| c.kind).collect::<Vec<_>>(),
-            [TaskKind::Todo, TaskKind::Todo, TaskKind::Done],
-            "an unknown kind reads as to do"
+            old.map(|p| p.title).as_deref(),
+            Some("Old"),
+            "a Notion board from an older runner doesn't stop the project reading"
         );
-        assert_eq!(tasks.items.len(), 2, "a card without an id is skipped");
-        assert_eq!(tasks.items[0].who, ["Zaran"]);
-        assert_eq!(tasks.items[1].title, "Untitled");
-        assert_eq!(tasks.error, None, "an empty error is none");
-        assert_eq!(tasks.open_count(), 1);
-        assert_eq!(
-            tasks
-                .items_in(&tasks.columns[2])
-                .iter()
-                .map(|t| t.id.as_str())
-                .collect::<Vec<_>>(),
-            ["t2"]
-        );
-        assert_eq!(task_due(&tasks.items[0]).as_deref(), Some("29 Nov"));
-        let range = Task {
-            due: Some("2026-11-29".into()),
-            due_end: Some("2026-12-04T00:00:00Z".into()),
-            ..Default::default()
-        };
-        assert_eq!(task_due(&range).as_deref(), Some("29 Nov to 4 Dec"));
-        assert!(
-            !Task {
-                thread: Some("abc".into()),
-                ..Default::default()
-            }
-            .is_worked_by("abcdef12"),
-            "a short Thread value matches nothing"
-        );
-        assert!(Task {
-            thread: Some("85046057".into()),
-            ..Default::default()
-        }
-        .is_worked_by("85046057-1df7"));
     }
 
     #[test]
@@ -1410,11 +1207,6 @@ mod tests {
             id: "p".into(),
             title: "T".into(),
             folders: vec!["/a".into()],
-            notion: Some("https://n/1".into()),
-            tasks: Some(Tasks {
-                url: "https://n/1".into(),
-                ..Default::default()
-            }),
             ..Default::default()
         };
         assert_eq!(
@@ -1446,35 +1238,6 @@ mod tests {
             "the runner keeps a title on an empty one"
         );
         assert_eq!(Update::default().applied(&base, 100), base);
-        let other = Update {
-            notion: Some("https://n/2".into()),
-            ..Default::default()
-        }
-        .applied(&base, 100);
-        assert_eq!(
-            (other.notion.as_deref(), other.tasks.is_none()),
-            (Some("https://n/2"), true),
-            "a different page drops the old board"
-        );
-        assert!(
-            Update {
-                notion: Some("https://n/1".into()),
-                ..Default::default()
-            }
-            .applied(&base, 100)
-            .tasks
-            .is_some(),
-            "the same page keeps it"
-        );
-        assert_eq!(
-            Update {
-                notion: Some(String::new()),
-                ..Default::default()
-            }
-            .applied(&base, 100)
-            .notion,
-            None
-        );
         let params = Update {
             folders: Some(vec!["/a".into()]),
             notes: Some(String::new()),
@@ -1558,6 +1321,54 @@ mod tests {
             ["t3", "t2"],
             "the page lists put away ones too"
         );
+    }
+
+    #[test]
+    fn first_sentence_is_what_a_project_is() {
+        assert_eq!(
+            first_sentence(
+                "Evals that measure how well AI models write Convex code. Curated models run."
+            ),
+            "Evals that measure how well AI models write Convex code"
+        );
+        assert_eq!(
+            first_sentence("Grow Mike's X account (@mikeysee): draft posts.\nMore"),
+            "Grow Mike's X account (@mikeysee): draft posts"
+        );
+        assert_eq!(
+            first_sentence("## Goal\n**Ship** `v2` by 1.5 weeks"),
+            "Goal Ship v2 by 1.5 weeks"
+        );
+        assert_eq!(first_sentence("   "), "");
+    }
+
+    #[test]
+    fn coordinated_projects_come_first_in_their_own_order() {
+        let projects = vec![project("a", "A"), project("b", "B"), project("c", "C")];
+        let threads = vec![
+            thread("t1", 1., &["a"]),
+            thread("t2", 2., &["b"]),
+            thread("t3", 3., &["c"]),
+        ];
+        let mut built = Sections::build(&projects, &threads, NOW);
+        let order = |s: &Sections| {
+            s.sections
+                .iter()
+                .map(|s| s.id().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(&built), ["a", "b", "c"]);
+        assert_eq!(
+            built.coordinated_first(&HashSet::from(["c", "b", "gone"])),
+            2
+        );
+        assert_eq!(order(&built), ["b", "c", "a"]);
+        assert_eq!(
+            built.order(),
+            ["t2", "t3", "t1"],
+            "the arrow keys follow it"
+        );
+        assert_eq!(built.coordinated_first(&HashSet::new()), 0);
     }
 
     #[test]

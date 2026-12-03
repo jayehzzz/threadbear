@@ -138,6 +138,9 @@ test('a wand turned on in the runner sends the PR\'s problem to its thread and s
   await until(() => asked.length > 0 && !h.runner.prWatchBusy, 'a look');
   const saved = JSON.parse(fs.readFileSync(path.join(home, 'pr-watch.json'), 'utf8'));
   assert.deepEqual(saved[KEY].seen, ['conflict']);
+  // Sent as the runner's note, not as words Mike typed (as red-watch's are).
+  const sent = h.events(thread.id).find((e) => e.type === 'user.message' && String(e.text).startsWith('PR watch:'));
+  assert.equal(sent?.type === 'user.message' ? sent.origin : undefined, 'runner');
   assert.ok(h.runner.prWatchTimer, 'the next look booked');
   assert.deepEqual(h.runner.listPrWatch().watches.map((w) => [w.url, w.threadId]), [[URL, thread.id]]);
 

@@ -7,7 +7,8 @@
 // absolute tool path in src/ against a list.
 
 import { execFileSync } from 'node:child_process';
-import fs from 'node:fs';
+import fs from './trusted-fs.ts';
+import { startupEnv } from './startup-env.ts';
 import path from 'node:path';
 
 type Probe = {
@@ -37,7 +38,7 @@ const GIT_KEYS = ['HKLM\\SOFTWARE\\GitForWindows', 'HKCU\\SOFTWARE\\GitForWindow
 export function installPathFromRegistry(key: string, env: NodeJS.ProcessEnv): string | undefined {
   try {
     const reg = path.win32.join(env.SystemRoot || env.windir || 'C:\\Windows', 'System32', 'reg.exe');
-    const out = execFileSync(reg, ['query', key, '/v', 'InstallPath'], { encoding: 'utf8', timeout: 5000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const out = execFileSync(reg, ['query', key, '/v', 'InstallPath'], { env, encoding: 'utf8', timeout: 5000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
     return /^\s*InstallPath\s+REG_(?:EXPAND_)?SZ\s+(.+?)\s*$/m.exec(out)?.[1];
   } catch {
     return undefined;
@@ -45,7 +46,9 @@ export function installPathFromRegistry(key: string, env: NodeJS.ProcessEnv): st
 }
 
 function probe(p: Probe): Required<Omit<Probe, 'fresh'>> & { fresh: boolean } {
-  const env = p.env ?? process.env;
+  // The runner's own, from before any patch ran (startup-env.ts): a patch
+  // mustn't choose the shell hash-bound commands start in.
+  const env = p.env ?? startupEnv();
   // A probe with its own files or environment is a stand-in machine: it
   // has no registry unless it brings one.
   const registry = p.registry ?? (p.executable || p.env ? () => undefined : (key: string) => installPathFromRegistry(key, env));
@@ -94,7 +97,7 @@ function findBash(q: ReturnType<typeof probe>): string | undefined {
   for (const r of roots) for (const f of inGit(win.join(r, 'Git'))) if (usable(f)) return f;
   // A git.exe on the PATH: its folder is cmd or bin of the Git folder, or
   // mingw64\bin (or mingw32, clangarm64) a level further in.
-  for (const entry of (env.PATH ?? env.Path ?? '').split(';')) {
+  for (const entry of (Object.entries(env).find(([k]) => k.toUpperCase() === 'PATH')?.[1] ?? '').split(';')) {
     const dir = entry.trim().replace(/^"|"$/g, '');
     if (!dir || !q.executable(win.join(dir, 'git.exe'))) continue;
     const up = win.dirname(dir);

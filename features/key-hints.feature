@@ -23,7 +23,7 @@ Feature: The keys, shown while ⌘ is held
   # The Swift app's scripted keys go straight to the menu bar
   # (`performKeyEquivalent`), past the event watch that puts the keys away,
   # so only the GPUI app can be pressed through here.
-  @nav.hints @swift-pending
+  @nav.hints
   Scenario: Using ⌘ for a shortcut puts the keys away
     When I hold ⌘
     And I press "1" with "cmd"

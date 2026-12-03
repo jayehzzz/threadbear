@@ -201,13 +201,14 @@ impl ScrollBounce {
     /// whole of it at once, as `NSScrollView` does. Needs
     /// [`Self::scroll_wheel`]. Trackpad gestures are left as they come.
     ///
-    /// Some wheels report in pixels with no gesture phase: Mike's Razer turns
-    /// one notch into a burst about 30 times a second, its first 20 to 90 px,
-    /// so the transcript jumped that far in one frame, then sat for three
-    /// frames before the next jump (Threadbear, 27 Nov 2026). A line wheel's
-    /// notch is a jump of a line or more too. A stream already smoothed by a driver
-    /// (Mikey Mouse, a pixel or a few each frame) passes through nearly as it
-    /// came: every frame moves at least a pixel of what's left.
+    /// Some wheels report in pixels with no gesture phase: Mike's Mikey Mouse
+    /// smooth-scrolling tool turned one notch of his Razer into a burst about
+    /// 30 times a second, its first 20 to 90 px, so the transcript jumped that
+    /// far in one frame, then sat for three frames before the next jump
+    /// (Threadbear, 27 Nov 2026). A line wheel's notch is a jump of a line or
+    /// more too. A stream that already comes every frame, a pixel or a few at
+    /// a time, passes through nearly as it came: every frame moves at least a
+    /// pixel of what's left.
     ///
     /// The glide stops when the view's moved some other way, which only a
     /// handle that counts its jumps can tell (`ScrollbarHandle::jumps`:
@@ -276,8 +277,8 @@ struct WheelGlide {
 impl WheelGlide {
     /// Seconds for what's left to shrink to about 37%: a 20 px notch takes
     /// about a tenth of a second, most of it in the first few frames. Long
-    /// enough to join up a wheel that reports 30 times a second (Mike's
-    /// Razer) into steady motion on a 120 Hz screen.
+    /// enough to join up a wheel that reports 30 times a second (Mike's,
+    /// through Mikey Mouse) into steady motion on a 120 Hz screen.
     const TIME_CONSTANT: f32 = 0.06;
     /// A frame at 120 Hz: the first frame after a pause moves at least this
     /// much time's share, however soon after the event it's drawn.

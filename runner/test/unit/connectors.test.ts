@@ -119,22 +119,22 @@ test('a cleartext gateway URL from the env, runner.json or ~/.claude.json leaves
     fs.writeFileSync(path.join(home, 'runner.json'), JSON.stringify(o.runner ? { connectors: o.runner } : {}));
     fs.writeFileSync(claudeJson, JSON.stringify({ mcpServers: o.claude ? { connectors: { type: 'http', url: o.claude, headersHelper: '/x/h.sh' } } : {} }));
     const c = loadConfig({ THREADBEAR_HOME: home, THREADBEAR_PORT: '0', THREADBEAR_CLAUDE_MAIN_JSON: claudeJson, ...(o.env !== undefined ? { THREADBEAR_CONNECTORS_URL: o.env } : {}) });
-    return { url: c.connectorsUrl, client: c.connectorsClient, refused: c.connectorsRefused };
+    return { url: c.connectorsUrl, refused: c.connectorsRefused };
   };
   // Alex's own, and a test's fake gateway on this Mac.
-  assert.deepEqual(cfgWith({ claude: 'https://mac-mini.tail1234.ts.net:8443/mcp' }), { url: 'https://mac-mini.tail1234.ts.net:8443', client: { mcpUrl: 'https://mac-mini.tail1234.ts.net:8443/mcp', headersHelper: '/x/h.sh' }, refused: undefined });
-  assert.deepEqual(cfgWith({ env: 'http://127.0.0.1:9/mcp' }), { url: 'http://127.0.0.1:9', client: undefined, refused: undefined });
-  assert.deepEqual(cfgWith({ runner: { url: 'http://localhost:9/mcp' } }), { url: 'http://localhost:9', client: undefined, refused: undefined });
+  assert.deepEqual(cfgWith({ claude: 'https://mac-mini.tail1234.ts.net:8443/mcp' }), { url: 'https://mac-mini.tail1234.ts.net:8443', refused: undefined });
+  assert.deepEqual(cfgWith({ env: 'http://127.0.0.1:9/mcp' }), { url: 'http://127.0.0.1:9', refused: undefined });
+  assert.deepEqual(cfgWith({ runner: { url: 'http://localhost:9/mcp' } }), { url: 'http://localhost:9', refused: undefined });
   for (const bad of CLEARTEXT) {
     const env = cfgWith({ env: bad, claude: 'https://mac-mini.tail1234.ts.net:8443/mcp' });
-    assert.deepEqual([env.url, env.client], [undefined, undefined], bad);
+    assert.equal(env.url, undefined, bad);
     assert.match(env.refused ?? '', /^THREADBEAR_CONNECTORS_URL /, bad);
     // runner.json's wins over ~/.claude.json, and a bad one doesn't fall back on it.
     const json = cfgWith({ runner: { url: bad }, claude: 'https://mac-mini.tail1234.ts.net:8443/mcp' });
-    assert.deepEqual([json.url, json.client], [undefined, undefined], bad);
+    assert.equal(json.url, undefined, bad);
     assert.match(json.refused ?? '', /^connectors\.url in runner\.json /, bad);
     const claude = cfgWith({ claude: bad });
-    assert.deepEqual([claude.url, claude.client], [undefined, undefined], bad);
+    assert.equal(claude.url, undefined, bad);
     assert.match(claude.refused ?? '', /connectors MCP server/, bad);
     assert.ok(claude.refused?.includes(claudeJson), bad);
   }

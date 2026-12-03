@@ -14,7 +14,7 @@ Feature: The Browser pane
   # (agent_browser.rs), and the stand-in can't listen on a file path there
   # (Windows wants a named pipe: listen EACCES on browserbear.sock).
 
-  @browserbear @windows-pending @browser.pages @rail.right @swift-pending
+  @browserbear @windows-pending @browser.pages @rail.right
   Scenario: The Browser button counts a thread's pages and the pane lists them
     Given BrowserBear has "Example Domain" at "https://example.com/" open for "Morning brief"
     When I open the thread "Morning brief"
@@ -22,7 +22,7 @@ Feature: The Browser pane
     When I click the right rail's Browser button
     Then the Browser pane lists "Example Domain" from "example.com" with "Show window"
 
-  @browserbear @windows-pending @browser.show @swift-pending
+  @browserbear @windows-pending @browser.show
   Scenario: Show window asks BrowserBear to bring the page's window forward
     Given BrowserBear has "Example Domain" at "https://example.com/" open for "Morning brief"
     When I open the thread "Morning brief"
@@ -30,7 +30,7 @@ Feature: The Browser pane
     And I press "Show window" on "Example Domain"
     Then BrowserBear was asked to show that page for "Morning brief"
 
-  @browserbear @windows-pending @browser.handoff @swift-pending
+  @browserbear @windows-pending @browser.handoff
   Scenario: A page handed to me opens the pane by itself, and Done tells the agent
     Given BrowserBear has "Sign in" at "https://login.example.com/" open for "Morning brief"
     When I open the thread "Morning brief"
@@ -41,7 +41,7 @@ Feature: The Browser pane
     Then BrowserBear was told I'm done with "Sign in"
     And the Browser pane lists "Sign in" from "login.example.com" with "Show window"
 
-  @browserbear @windows-pending @browser.handoff @panel.requests @swift-pending
+  @browserbear @windows-pending @browser.handoff @panel.requests
   Scenario: show_panel for the browser brings the Browser pane up
     Given BrowserBear has "Example Domain" at "https://example.com/" open for "Morning brief"
     When I open the thread "Morning brief"

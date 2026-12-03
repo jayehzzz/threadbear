@@ -41,7 +41,6 @@ const ALLOWED: &[&str] = &[
 ///   builds only), keeping its umask, permissions and links like image.save;
 /// - the open gate opening a file it has checked, to read only
 ///   (`open_without_waiting`: read(true), O_NOFOLLOW, nothing written).
-/// - an existing user file saved in place by the text editor, keeping its mode.
 /// - a local page scanned for Run them, to read only (read(true),
 ///   O_NONBLOCK and O_NOFOLLOW, nothing written).
 /// - BrowserBear's tabs.json opened to read only, non-blocking so a pipe
@@ -65,11 +64,6 @@ const ALLOWED_LINES: &[(&str, &str, usize)] = &[
     (
         "core/src/open_policy.rs",
         "let mut options = std::fs::OpenOptions::new();",
-        1,
-    ),
-    (
-        "core/src/open_policy.rs",
-        "std::fs::OpenOptions::new().write(true).open(path)",
         1,
     ),
     (

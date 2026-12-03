@@ -24,6 +24,9 @@ export default defineSchema({
     maxRows: v.number(),
     fields: v.optional(v.array(fieldValidator)),
     rowCount: v.number(),
+    // Bumped by every row added, changed or removed: what the owner's open
+    // Data view watches (`watchTables`). Missing on tables made before it.
+    rowsVersion: v.optional(v.number()),
     updatedAt: v.number(),
   })
     .index('by_slug_name', ['slug', 'name']),

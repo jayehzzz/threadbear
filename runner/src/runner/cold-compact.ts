@@ -24,6 +24,7 @@ import { fromMike, isAutomaticInput } from './messages.ts';
 import type { RunnerPart } from './part.ts';
 import type { QueuedSend } from '../store.ts';
 import type { TurnResult } from '../adapters/types.ts';
+import { movingFreezes } from '../moves.ts';
 
 // The thread's context (its last model call's, rec.contextTokens) from
 // which a cold wake compacts. Measured on 402 cold wakes of Opus threads
@@ -180,6 +181,7 @@ export const coldCompactPart = {
     if (fromMike(msg.text, msg)) {
       if (seq === undefined || rec.interruptedMessages?.includes(seq)) return;
       rec.interruptedMessages = [...(rec.interruptedMessages ?? []), seq];
+      this.noteInterruptedCeiling(st, seq, msg.ceiling);
       this.emit(st, { type: 'system.note', savedMessage: true, text: 'Your stopped message and pictures are saved for your next message.' }, turn.turnId);
     } else if (!isAutomaticInput(msg)) {
       rec.queue.unshift({ turnId: crypto.randomUUID(), retryAfterInterrupt: true, text: msg.text, images: msg.images, ...(seq !== undefined ? { seq } : {}), ...(msg.origin ? { origin: msg.origin } : {}), ...(msg.ceiling !== undefined ? { ceiling: msg.ceiling } : {}) });
@@ -256,7 +258,7 @@ export const coldCompactPart = {
     const { rec, rt } = st;
     const noted = new Map((pre.meanwhile ?? []).map((m) => [m.id, m.before]));
     // A move to another runner under way: they go with the thread.
-    if (!noted.size || rt.moving) return;
+    if (!noted.size || movingFreezes(rt.moving)) return;
     for (let i = 0; i < rec.queue.length; ) {
       const q = rec.queue[i]!;
       if (isAutomaticInput(q)) {
@@ -287,6 +289,7 @@ export const coldCompactPart = {
           if (rt.turn) rt.turn.messages = rt.turn.messages.filter((id) => id !== q.turnId);
           if (!rec.interruptedMessages?.includes(seq)) {
             rec.interruptedMessages = [...(rec.interruptedMessages ?? []), seq];
+            this.noteInterruptedCeiling(st, seq, q.ceiling);
             this.emit(st, { type: 'system.note', savedMessage: true, text: 'Your stopped message and pictures are saved for your next message.' }, rt.turn?.turnId);
           }
         }

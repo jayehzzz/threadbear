@@ -66,7 +66,7 @@ For v1, set `CLAUDE_CODE_USE_POWERSHELL_TOOL=0` in `cliEnv`.
 
 | Assumption | Examples and count | Windows replacement | Size |
 |---|---|---|---|
-| `/bin/sh`, zsh, login shell | `src/system-tools.ts:34-39`, `src/worktrees.ts:552`, `src/schedule-check.ts:174`, `src/notion-tasks.ts:94`, `src/runner-keys.ts:223` | Resolve Git's `bash.exe` explicitly and **never** `System32\bash.exe`, which is the WSL stub. **Verify** that `tb` stays on PATH after `-l` runs `/etc/profile`. | S |
+| `/bin/sh`, zsh, login shell | `src/system-tools.ts:34-39`, `src/worktrees.ts:552`, `src/schedule-check.ts:174`, `src/runner-keys.ts:223` | Resolve Git's `bash.exe` explicitly and **never** `System32\bash.exe`, which is the WSL stub. **Verify** that `tb` stays on PATH after `-l` runs `/etc/profile`. | S |
 | Root bash scripts | `root:check.sh`, `root:worktree-setup.sh`, `root:borrow-worktree.sh`, `scripts/deploy-runner.sh`, `dev-runner.sh`, `find-node.sh` | Run under Git Bash. Add `*.sh text eol=lf` to `.gitattributes` (absent today; autocrlf would break them). `check-remote.sh` needs rsync, which Git Bash lacks, so run local or `--runner` only. | S |
 | Lock tools | `src/worktrees.ts:355` (no flock, so `tb land` fails), `scripts/deploy-backend.mjs:117-24`, `check-remote.sh`, `root:scripts/one-build.sh` (fails open) | Named pipe as a mutex: `net.listen('\\\\.\\pipe\\tb-land-<hash>')`. The OS releases it on death and `EADDRINUSE` means held. Pure Node. | S |
 | Open a URL | `src/runner.ts:3851` hard-codes `/usr/bin/open`. | Argument-safe `rundll32 url.dll,FileProtocolHandler <url>`. Avoid `cmd /c start`, which re-parses the URL. | S |

@@ -1,15 +1,15 @@
-// Pictures of the Settings window's sections, in both apps, for checking a
-// section against the Swift one (features/tools/compare.ts does the threads).
+// Pictures of the Settings window's sections in the GPUI app.
 //
 //   node features/tools/settings-shot.ts <out folder> [section ...]
 //
 // Sections by their names (general, models, pools, runners, devices,
-// keyboard); with none, all of them. TB_APPEARANCE sets the look. Needs both
-// apps built and a desktop, so on Tinker Desk (compare.ts's header says how).
+// keyboard); with none, all of them. TB_APPEARANCE sets the look. Needs the
+// app built with automation and a desktop, so on Tinker Desk:
+//
+//   desktop/scripts/remote.sh tinker-desk --desk -- bash -c '(cd desktop && cargo build -p threadbear-gpui --features automation | tail -1) && node features/tools/settings-shot.ts <out folder> ...'
 import fs from 'node:fs';
 import path from 'node:path';
 import { GpuiDriver } from '../support/gpui.ts';
-import { SwiftDriver } from '../support/swift.ts';
 import { sleep, type Driver } from '../support/driver.ts';
 import { ensurePerfLock } from './perf-lock.ts';
 
@@ -21,7 +21,7 @@ const out = path.resolve(outArg);
 fs.mkdirSync(out, { recursive: true });
 const sections = wanted.length ? wanted : ['general', 'models', 'pools', 'runners', 'devices', 'keyboard'];
 
-async function shoot(name: 'swift' | 'gpui', app: Driver): Promise<void> {
+async function shoot(name: 'gpui', app: Driver): Promise<void> {
   await app.start();
   try {
     for (let i = 0; i < 400; i += 1) {
@@ -40,6 +40,5 @@ async function shoot(name: 'swift' | 'gpui', app: Driver): Promise<void> {
   }
 }
 
-await shoot('swift', new SwiftDriver());
 await shoot('gpui', new GpuiDriver());
 process.exit(0);

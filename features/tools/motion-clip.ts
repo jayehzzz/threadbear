@@ -1,29 +1,27 @@
-// Short clips of the same animation in the Swift app and the GPUI app, side by
-// side (Swift on the left), for checking a port's motion against the original:
-// its timing and curves, and whether it holds up with the main thread busy.
-// Each app is recorded in turn on the real screen, in front, with
-// `screencapture -v` of its window, so it needs a desktop nobody's using:
+// Short clips of an animation in the GPUI app, for checking its motion: its
+// timing and curves, and whether it holds up with the main thread busy. (It
+// filmed the Swift app beside it until that was deleted on 2 Dec 2026.) The
+// app is recorded on the real screen, in front, with `screencapture -v` of its
+// window, so it needs a desktop nobody's using:
 //
-//   desktop/scripts/remote.sh tinker-desk --desk -- bash -c '(cd app && swift build --disable-keychain --product Threadbear | tail -1) &&
-//     (cd desktop && cargo build --release -p threadbear-gpui --features automation | tail -1) &&
-//     TB_GPUI_PROFILE=release node features/tools/motion-clip.ts <out folder> <scene> [--busy <seconds>]'
+//   desktop/scripts/remote.sh tinker-desk --desk -- bash -c '(cd desktop && cargo build --release -p threadbear-gpui --features automation | tail -1) &&
+//     TB_GPUI_PROFILE=release node features/tools/motion-clip.ts <out folder> <scene> [--busy <seconds>] [--sharp] [--keep-mov]'
 //
 // Scenes: archive, hibernate (archive-flight.feature), the panel ones
 // (panel-motion.feature): terminal, terminal-close, highlights-close,
-// threads opening (opening.feature): switch, arrows, new-thread, and the
-// Swift app's small motions beside GPUI's: select, finish, archive-row,
-// inbox-zero, send, bear-hover, woke, background, activity, librarian,
-// milestone, and GPUI's own: year-token, pick-answer, paste-picture,
-// reply-flow. `--busy` blocks each app's
-// main thread for that long straight after the click (the automation's
-// `stall`), as opening a heavy next thread would. Writes <scene>.mp4 at full
-// speed and <scene>-slow.mp4 at a quarter of it, both apps in dark mode.
+// threads opening (opening.feature): switch, arrows, new-thread, the small
+// motions: select, finish, archive-row, inbox-zero, send, bear-hover, woke,
+// background, activity, librarian, milestone, and year-token, pick-answer,
+// paste-picture, reply-flow. `--busy` blocks the app's main thread for that
+// long straight after the click (the automation's `stall`), as opening a
+// heavy next thread would. Writes <scene>.mp4 at full speed and
+// <scene>-slow.mp4 at a quarter of it, in dark mode; `--keep-mov` keeps the
+// raw recording too.
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { GpuiDriver } from '../support/gpui.ts';
-import { SwiftDriver } from '../support/swift.ts';
 import { okValue, sleep, type Driver, type Dump } from '../support/driver.ts';
 import { windowFrame } from './real-screen.ts';
 import { fileURLToPath } from 'node:url';
@@ -34,7 +32,6 @@ await ensurePerfLock();
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
 const [outArg, scene = 'archive', ...rest] = process.argv.slice(2);
-const only = rest.includes('--only') ? rest[rest.indexOf('--only') + 1] : '';
 if (!outArg) throw new Error('usage: motion-clip.ts <out folder> <scene> [--busy <seconds>]');
 const out = path.resolve(outArg);
 fs.mkdirSync(out, { recursive: true });
@@ -42,15 +39,10 @@ const busyAt = rest.indexOf('--busy');
 const busy = busyAt >= 0 ? Number(rest[busyAt + 1]) : 0;
 const ffmpeg = fs.existsSync('/opt/homebrew/bin/ffmpeg') ? '/opt/homebrew/bin/ffmpeg' : 'ffmpeg';
 
-/** The app's process: the GPUI driver knows it, and dev-app.sh says the Swift one's. */
-function pidOf(app: Driver): number {
-  if (app instanceof GpuiDriver) return app.pid!;
-  const id = (app as unknown as { id: string }).id;
-  const status = execFileSync(path.join(root, 'app/Tools/dev-app.sh'), ['status']).toString();
-  const line = status.split('\n').find((l) => l.includes(` ${id} `));
-  const pid = line?.match(/pid (\d+)/)?.[1];
-  if (!pid) throw new Error(`no pid for ${id} in:\n${status}`);
-  return Number(pid);
+/** The app's process, for finding its window. */
+function pidOf(app: GpuiDriver): number {
+  if (!app.pid) throw new Error('the GPUI app has no process');
+  return app.pid;
 }
 
 const titled = (d: Dump, title: string) => d.sidebar.sections.flatMap((s) => s.threads).find((t) => t.title === title);
@@ -78,7 +70,7 @@ type Scene = {
 const byId = (d: Dump, id: string) => d.sidebar.sections.flatMap((s) => s.threads).find((t) => t.id === id || t.id.startsWith(id));
 
 /** Clicks the control whose tooltip starts with `label` where it is, through
- * the window as a real click goes: both apps say where (`label-point`). */
+ * the window as a real click goes: the app says where (`label-point`). */
 async function clickLabel(app: Driver, label: string): Promise<void> {
   const [x, y] = okValue(await app.do({ cmd: 'label-point', label, prefix: true })).split(' ').map(Number);
   await app.do({ cmd: 'click-at', x, y });
@@ -168,7 +160,6 @@ const scenes: Record<string, Scene> = {
   },
   // Archiving the last thread in the inbox: the page flies to Archived, then
   // the bear rises over the new thread page and in the sidebar, and waves.
-  // TB_BEAR_DATE=2026-11-13T23:00 for the bedtime one (the Swift app only).
   'inbox-zero': {
     setup: async (app) => {
       await archiveAllBut(app, 'demo_reply_buttons');
@@ -244,14 +235,14 @@ const scenes: Record<string, Scene> = {
     },
     seconds: 7,
   },
-  // The working line through a long turn: Swift's bear pops up, waves,
-  // breathes and blinks; GPUI's paw moves every couple of seconds.
+  // The working line through a long turn: the bear's paw moves every couple
+  // of seconds.
   'bear-hover': {
     setup: async (app) => scenes.archive.setup(app),
     act: async (app) => {
       await app.do({ cmd: 'mock', method: 'stream', params: { threadId: 'demo_reply_buttons', seconds: 30, hz: 1 } });
     },
-    // TB_CLIP_SECONDS for longer, to see more of the GPUI paw's moves.
+    // TB_CLIP_SECONDS for longer, to see more of the paw's moves.
     seconds: Number(process.env.TB_CLIP_SECONDS) || 8,
   },
   // A thread woken by its background jobs, opened: the bear getting up.
@@ -268,7 +259,7 @@ const scenes: Record<string, Scene> = {
     },
     seconds: 3,
   },
-  // Background work: the sitting bear (still in Swift too).
+  // Background work: the sitting bear.
   background: {
     setup: async (app) => scenes.archive.setup(app),
     act: async (app) => {
@@ -297,7 +288,7 @@ const scenes: Record<string, Scene> = {
       await sleep(800);
     },
     act: async (app) => {
-      // Where both apps draw the picture in a 1180 by 760 window.
+      // Where the app draws the picture in a 1180 by 760 window.
       const [x, y] = (process.env.TB_PICTURE_AT ?? '530,190').split(',').map(Number);
       await app.do({ cmd: 'click-at', x, y });
       await sleep(1200);
@@ -305,13 +296,11 @@ const scenes: Record<string, Scene> = {
     },
     seconds: 3.5,
   },
-  // The milestone toast: Swift's drops in with its bear waving; GPUI's is
-  // still, with confetti from its paw (`tier` is the Swift command's, `count`
-  // and `shown` the GPUI one's).
+  // The milestone toast, with confetti from its bear's paw.
   milestone: {
     setup: async (app) => scenes.archive.setup(app),
     act: async (app) => {
-      await app.do({ cmd: 'milestone', tier: 1000, count: 1000, shown: 100 }).catch(() => {});
+      await app.do({ cmd: 'milestone', count: 1000, shown: 100 }).catch(() => {});
     },
     seconds: 3.5,
   },
@@ -322,8 +311,8 @@ const scenes: Record<string, Scene> = {
       await app.do({ cmd: 'snooze', id: d.selection!.id, seconds: 3600 });
     },
   },
-  // Threads coming in as they open (opening.feature, open_motion.rs; the
-  // Swift app swaps them on the spot): clicking two rows, then the arrows.
+  // Threads coming in as they open (opening.feature, open_motion.rs):
+  // clicking two rows, then the arrows.
   switch: {
     setup: async (app) => scenes.archive.setup(app),
     act: async (app) => {
@@ -342,15 +331,8 @@ const scenes: Record<string, Scene> = {
       await until(app, 'its transcript', (d) => d.transcript.threadId === t.id && d.transcript.state === 'loaded');
     },
     act: async (app) => {
-      // A scripted Swift app's arrows only reach a text box
-      // (navigation.feature), so it clicks the same rows, which swap the
-      // same way there.
-      const d = await app.dump();
-      const rows = d.sidebar.sections.filter((s) => !s.collapsed).flatMap((s) => s.threads);
-      const at = rows.findIndex((t) => t.id === d.selection?.id);
-      for (const [dir, step] of [['down', 1], ['down', 2], ['up', 1]] as const) {
-        if (app instanceof GpuiDriver) await app.do({ cmd: 'arrow', dir });
-        else await app.do({ cmd: 'click', tipPrefix: `${rows[at + step].title}\n` });
+      for (const dir of ['down', 'down', 'up'] as const) {
+        await app.do({ cmd: 'arrow', dir });
         await sleep(600);
       }
     },
@@ -358,8 +340,7 @@ const scenes: Record<string, Scene> = {
   // ⌘N, then a message from the new-thread page: the page fades up, and the
   // box drops to the bottom as the thread opens.
   // A thread at work in the background: its row's arc turning in the
-  // sidebar (spinner.rs's layer in the GPUI app). Swift's turns in Core
-  // Animation, so the two should look alike.
+  // sidebar (spinner.rs's layer).
   spinner: {
     setup: async (app) => {
       await scenes.archive.setup(app);
@@ -382,7 +363,7 @@ const scenes: Record<string, Scene> = {
   },
 };
 
-async function record(app: Driver, file: string): Promise<void> {
+async function record(app: GpuiDriver, file: string): Promise<void> {
   const s = scenes[scene];
   if (!s) throw new Error(`no scene "${scene}": ${Object.keys(scenes).join(', ')}`);
   await app.start();
@@ -407,25 +388,15 @@ async function record(app: Driver, file: string): Promise<void> {
   }
 }
 
-const swift = path.join(out, `${scene}-swift.mov`);
-const gpui = path.join(out, `${scene}-gpui.mov`);
-// `--only swift|gpui` films one app, to look at, and keeps its .mov.
-if (only) {
-  await record(only === 'swift' ? new SwiftDriver() : new GpuiDriver(), only === 'swift' ? swift : gpui);
-  console.log(`wrote ${only === 'swift' ? swift : gpui}`);
-  process.exit(0);
-}
-await record(new SwiftDriver(), swift);
-await record(new GpuiDriver(), gpui);
 const name = busy > 0 ? `${scene}-busy` : scene;
-// Both at the Swift window's height, side by side, with a gap between:
-// 720 tall, or `--sharp` at the windows' own Retina size (1440), to crop in
+const mov = path.join(out, `${name}.mov`);
+await record(new GpuiDriver(), mov);
+// 720 tall, or `--sharp` at the window's own Retina size (1440), to crop in
 // on something small (a dot, a tick) and still see it.
 const height = rest.includes('--sharp') ? 1440 : 720;
-const stack = `[0:v]scale=-2:${height},pad=iw+16:ih:0:0:black[a];[1:v]scale=-2:${height}[b];[a][b]hstack=inputs=2,format=yuv420p`;
-execFileSync(ffmpeg, ['-y', '-loglevel', 'error', '-i', swift, '-i', gpui, '-filter_complex', `${stack}[v]`, '-map', '[v]', '-r', '60', '-c:v', 'libx264', '-crf', '20', path.join(out, `${name}.mp4`)]);
-execFileSync(ffmpeg, ['-y', '-loglevel', 'error', '-i', swift, '-i', gpui, '-filter_complex', `${stack},setpts=4*PTS[v]`, '-map', '[v]', '-r', '60', '-c:v', 'libx264', '-crf', '20', path.join(out, `${name}-slow.mp4`)]);
-fs.rmSync(swift, { force: true });
-fs.rmSync(gpui, { force: true });
+const scale = `scale=-2:${height},format=yuv420p`;
+execFileSync(ffmpeg, ['-y', '-loglevel', 'error', '-i', mov, '-vf', scale, '-r', '60', '-c:v', 'libx264', '-crf', '20', path.join(out, `${name}.mp4`)]);
+execFileSync(ffmpeg, ['-y', '-loglevel', 'error', '-i', mov, '-vf', `${scale},setpts=4*PTS`, '-r', '60', '-c:v', 'libx264', '-crf', '20', path.join(out, `${name}-slow.mp4`)]);
+if (!rest.includes('--keep-mov')) fs.rmSync(mov, { force: true });
 console.log(`wrote ${path.join(out, `${name}.mp4`)} and ${name}-slow.mp4`);
 process.exit(0);

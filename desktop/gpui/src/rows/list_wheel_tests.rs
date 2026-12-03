@@ -287,9 +287,10 @@ fn a_slow_wheel_leaves_the_bottom_a_pixel_at_a_time(cx: &mut TestAppContext) {
     assert_eq!(painted.last(), Some(&(END + 12.)), "{painted:?}");
 }
 
-/// One notch of Mike's Razer, as macOS reports it (logged on his Mac, 23 Nov):
+/// One notch of Mike's wheel smoothed by his Mikey Mouse tool, as macOS
+/// reported it (logged on his Mac, 23 Nov):
 /// a single precise scroll with no gesture phase, here 21 px toward the top.
-fn razer_notch(dy: f32) -> Option<ScrollDelta> {
+fn smoothed_notch(dy: f32) -> Option<ScrollDelta> {
     Some(ScrollDelta::Pixels(point(px(0.), px(dy))))
 }
 
@@ -312,12 +313,13 @@ fn motion(painted: &[f32], from: f32) -> (f32, usize) {
 fn one_wheel_notch_eases_up_from_the_bottom_instead_of_jumping(cx: &mut TestAppContext) {
     // Idle at the end, one notch up. It used to move all 21 px in the first
     // frame (Mike, 27 Nov: "a single small notch still makes it jump").
-    let painted = wheel(
-        cx,
-        None,
-        0.4,
-        |t| if t == 0. { razer_notch(21.) } else { None },
-    );
+    let painted = wheel(cx, None, 0.4, |t| {
+        if t == 0. {
+            smoothed_notch(21.)
+        } else {
+            None
+        }
+    });
     let (biggest, frames) = motion(&painted, END);
     assert!(
         painted[0] > END,
@@ -342,10 +344,11 @@ fn one_wheel_notch_eases_up_from_the_bottom_instead_of_jumping(cx: &mut TestAppC
     );
 }
 
-/// A slow turn of Mike's Razer down, as macOS delivered it on his Mac (27 Nov):
+/// A slow turn of Mike's wheel down, smoothed by his Mikey Mouse tool, as macOS
+/// delivered it on his Mac (27 Nov):
 /// ms after the first event, and px. Phaseless precise scrolls about 30 times
 /// a second, the first ones big, tailing off.
-const RAZER_TURN: [(f64, f32); 18] = [
+const SMOOTHED_TURN: [(f64, f32); 18] = [
     (0., -22.),
     (33., -12.),
     (67., -32.),
@@ -373,8 +376,8 @@ fn a_real_wheel_turn_moves_steadily_not_in_jumps(cx: &mut TestAppContext) {
     let mut next = 0;
     let painted = wheel(cx, Some(800.), 1.0, |t| {
         let mut dy = 0.;
-        while next < RAZER_TURN.len() && RAZER_TURN[next].0 / 1000. <= t + 1e-9 {
-            dy += RAZER_TURN[next].1;
+        while next < SMOOTHED_TURN.len() && SMOOTHED_TURN[next].0 / 1000. <= t + 1e-9 {
+            dy += SMOOTHED_TURN[next].1;
             next += 1;
         }
         (dy != 0.).then(|| ScrollDelta::Pixels(point(px(0.), px(dy))))
@@ -391,7 +394,7 @@ fn a_real_wheel_turn_moves_steadily_not_in_jumps(cx: &mut TestAppContext) {
         painted.windows(2).all(|w| w[1] <= w[0]),
         "only ever down: {painted:?}"
     );
-    let total: f32 = RAZER_TURN.iter().map(|e| e.1).sum();
+    let total: f32 = SMOOTHED_TURN.iter().map(|e| e.1).sum();
     let landed = painted.last().copied().unwrap_or_default();
     assert!(
         (landed - (-800. + total)).abs() < 0.01,
@@ -423,7 +426,7 @@ fn one_line_notch_eases_down_mid_thread(cx: &mut TestAppContext) {
 fn a_notch_into_the_bottom_never_moves(cx: &mut TestAppContext) {
     let painted = wheel(cx, None, 0.2, |t| {
         if t == 0. {
-            razer_notch(-30.)
+            smoothed_notch(-30.)
         } else {
             None
         }
@@ -436,8 +439,8 @@ fn turning_the_wheel_back_stops_the_glide_at_once(cx: &mut TestAppContext) {
     // A big notch up, then one back down two frames later: nothing more of
     // the first is left to carry the rows up.
     let painted = wheel(cx, Some(800.), 0.4, |t| match (t * 120.).round() as u32 {
-        0 => razer_notch(44.),
-        2 => razer_notch(-1.),
+        0 => smoothed_notch(44.),
+        2 => smoothed_notch(-1.),
         _ => None,
     });
     let turned = painted[1];
@@ -457,7 +460,7 @@ fn the_wheel_glides_where_nothing_bounces(cx: &mut TestAppContext) {
         None,
         0.4,
         false,
-        |t| if t == 0. { razer_notch(21.) } else { None },
+        |t| if t == 0. { smoothed_notch(21.) } else { None },
         |_, _| {},
     );
     assert!(painted[0] > END, "{painted:?}");
@@ -476,7 +479,7 @@ fn a_jump_to_the_end_mid_glide_ends_the_glide(cx: &mut TestAppContext) {
         None,
         0.4,
         true,
-        |t| if t == 0. { razer_notch(44.) } else { None },
+        |t| if t == 0. { smoothed_notch(44.) } else { None },
         {
             let followed = followed.clone();
             move |n, list| {

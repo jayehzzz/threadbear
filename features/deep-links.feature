@@ -24,18 +24,18 @@ Feature: Links into the app from outside
     Then the open thread is "Check the photo library backup"
 
   # The Swift app is frozen, so it never gets settings links (AGENTS.md).
-  @nav.deeplink @settings.window @swift-pending
+  @nav.deeplink @settings.window
   Scenario: A threadbear settings link opens Settings on General
     When I open Settings on "models"
     And the link "threadbear://settings" comes from outside the app
     Then Settings shows "general"
 
-  @nav.deeplink @settings.window @swift-pending
+  @nav.deeplink @settings.window
   Scenario: A threadbear settings link opens the section it names
     When the link "threadbear://settings/models" comes from outside the app
     Then Settings shows "models"
 
-  @nav.deeplink @settings.window @swift-pending
+  @nav.deeplink @settings.window
   Scenario: A settings link in a reply opens Settings too
     When I open the thread "Morning brief"
     And a reply linking "the settings" to "threadbear://settings/models" streams in

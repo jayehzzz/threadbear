@@ -1,13 +1,13 @@
 // A new runner's start sweeps up temp files from atomic writes a crash cut
 // short. During a handover the old runner is still writing them without the
 // lock, so the sweep must leave a living process's alone (THREADBEAR-9).
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { mock, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { atomicWriteFileSync, removeTempFiles, removeTempFilesAsync } from '../../src/fsutil.ts';
+import { atomicWriteFileSync, copyRegular, guardRunnerPaths, inRunnerHome, openRegular, readRegular, removeTempFiles, removeTempFilesAsync } from '../../src/fsutil.ts';
 import { onlyOnWindows } from '../helpers/platform.ts';
 
 function tmpDir(): string {
@@ -182,4 +182,54 @@ test('removeTempFilesAsync removes dead temp files and spares living ones', asyn
   assert.equal(removed, 1);
   assert.equal(fs.existsSync(dead), false);
   assert.equal(fs.existsSync(alive), true);
+});
+
+// R15 (2 Dec 2026): paths an agent names (a review's page, a picture, a
+// file it edited) were stat'ed, then opened blocking later: a named pipe
+// swapped in between blocked the runner for good, and /dev/zero read on
+// for ever. openRegular checks the open file, and never blocks.
+test('openRegular, readRegular and copyRegular take only a plain file, without blocking', { skip: process.platform === 'win32' }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-regular-'));
+  const file = path.join(dir, 'a.html');
+  fs.writeFileSync(file, '<p>hi</p>');
+  assert.equal(readRegular(file)?.toString(), '<p>hi</p>');
+  assert.equal(readRegular(file, 3), null, 'over max');
+  copyRegular(file, path.join(dir, 'b.html'));
+  assert.equal(fs.readFileSync(path.join(dir, 'b.html'), 'utf8'), '<p>hi</p>');
+  const pipe = path.join(dir, 'pipe.html');
+  execFileSync('mkfifo', [pipe]);
+  assert.equal(openRegular(pipe), null);
+  assert.equal(readRegular(pipe), null);
+  assert.throws(() => copyRegular(pipe, path.join(dir, 'c.html')));
+  assert.equal(readRegular('/dev/zero'), null);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+// Gemini's review: a name checked, then swapped for a link (or a folder on
+// the way), reached the runner's secrets, which an agent can't read but
+// could read a copy of. The open file is compared with them, however it
+// was reached; and nothing is ever undone into the runner's folder.
+test("a runner secret is never opened for a copy, by any path; inRunnerHome follows links", { skip: process.platform === 'win32' }, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-guard-'));
+  const home = path.join(root, 'home');
+  const secrets = path.join(home, 'secrets');
+  fs.mkdirSync(path.join(secrets, 'values'), { recursive: true });
+  fs.writeFileSync(path.join(secrets, 'runner-token'), 'tbk_x');
+  fs.writeFileSync(path.join(secrets, 'values', 'v1'), 'pw');
+  fs.symlinkSync(path.join(secrets, 'runner-token'), path.join(root, 'link.txt'));
+  fs.symlinkSync(path.join(secrets, 'values'), path.join(root, 'dir'));
+  fs.writeFileSync(path.join(root, 'plain.txt'), 'ok');
+  fs.symlinkSync(home, path.join(root, 'work'));
+  guardRunnerPaths({ secrets: [secrets], home: [home] });
+  try {
+    assert.equal(readRegular(path.join(root, 'link.txt')), null);
+    assert.equal(readRegular(path.join(root, 'dir', 'v1')), null);
+    assert.equal(readRegular(path.join(secrets, 'runner-token')), null);
+    assert.equal(readRegular(path.join(root, 'plain.txt'))?.toString(), 'ok');
+    assert.equal(inRunnerHome(path.join(root, 'work', 'tools', 'x')), true, 'through a link to it, and a file not there yet');
+    assert.equal(inRunnerHome(path.join(root, 'plain.txt')), false);
+  } finally {
+    guardRunnerPaths({ secrets: [], home: [] });
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

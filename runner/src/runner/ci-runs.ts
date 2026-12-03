@@ -149,8 +149,7 @@ export const ciRunsPart = {
       }
     }
     if (!until || Date.parse(until) <= now) until = new Date(now + WAIT_FOR_DEFAULT_MS).toISOString();
-    this.update({ threadId: rec.id, snoozedUntil: until, noted: true });
-    if (!this.park(st, { kind: 'forRuns', keys })) return false;
+    if (!this.update({ threadId: rec.id, snoozedUntil: until, noted: true }, { thenPark: [{ kind: 'forRuns', keys }] }).parked) return false;
     this.markDirty(st);
     const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     this.emit(st, { type: 'system.note', text: `Hibernating until its GitHub workflows finish, or ${localWhen(Date.parse(until), timeZone)} at the latest.` });

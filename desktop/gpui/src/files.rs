@@ -990,11 +990,14 @@ impl SidePane {
                         answer["available"] == true && answer["hasTables"] == true && url.is_some();
                     let known = answer["available"] != true || answer.get("hasTables").is_some();
                     if known && (!tables || page.data.url != url) {
-                        // The count of requests carries on, so no answer to
-                        // one made before can pass for one made after.
+                        // The counts of requests and of openings carry on,
+                        // so no answer, or live watch, from before can pass
+                        // for one made after.
                         let generation = page.data.generation + 1;
+                        let watch = page.data.watch + 1;
                         page.data = Default::default();
                         page.data.generation = generation;
+                        page.data.watch = watch;
                     }
                     if known {
                         page.data.has_tables = tables;
@@ -1236,7 +1239,10 @@ impl SidePane {
                 .child(open_button)
                 .child(self.artifact_visibility_menu(thread_id, opened, visibility, working, cx));
 
-            let copy_thread = thread_id.to_owned();
+            // `thread_id` here is the file panel's key (`panel_key`), so the
+            // check is the file panel's, as change_publication's is: the
+            // thread's preview map never has it, and the press did nothing.
+            let copy_panel = thread_id.to_owned();
             row = row.child(
                 PushButton::new(
                     "hl-page-copy-link",
@@ -1247,16 +1253,16 @@ impl SidePane {
                     cx,
                     cx.listener(move |this, _, _, cx| {
                         if !this
-                            .previews
-                            .get(&copy_thread)
-                            .is_some_and(|preview| preview.opened == opened)
+                            .file_panels
+                            .get(&copy_panel)
+                            .is_some_and(|meta| meta.opened == opened)
                         {
                             return;
                         }
                         let Some(open) = this
                             .files
                             .open
-                            .get_mut(&copy_thread)
+                            .get_mut(&copy_panel)
                             .filter(|file| file.opened == opened)
                         else {
                             return;
@@ -1510,6 +1516,10 @@ impl SidePane {
                 OpenFile::new(path.clone(), opened, FileBody::Loading),
             );
             cx.notify();
+        } else if let Some(open) = self.files.open.get_mut(panel_id) {
+            // This read takes in what changed while it was hidden: only a
+            // change from now on (kept through show_read) reads again.
+            open.changed_away = false;
         }
         let client = self.client.clone();
         let panel_id = panel_id.to_owned();
@@ -1640,10 +1650,26 @@ impl SidePane {
         message: String,
         cx: &mut Context<Self>,
     ) {
-        self.files.open.insert(
-            thread_id.to_owned(),
-            OpenFile::new(path.to_owned(), opened, FileBody::Failed { message }),
-        );
+        // A read that failed (the file gone for a moment: an agent's
+        // checkout, or rm then write) keeps the folder watch, as show_read
+        // does, and a re-read the file's return has already booked, so the
+        // file coming back reads again. Dropped, the preview stayed on the
+        // error for good. One on this Mac that never had a watch (its first
+        // read failed) gets one.
+        let previous = self.files.open.remove(thread_id).filter(|f| f.path == path);
+        let mut open = OpenFile::new(path.to_owned(), opened, FileBody::Failed { message });
+        if let Some(previous) = previous {
+            open._file_watch = previous._file_watch;
+            open._reread = previous._reread;
+            open.changed_away = previous.changed_away;
+        }
+        // Any kind: what it is shows only once its bytes do (an extensionless
+        // README is text by its contents).
+        let local = self.file_panels.get(thread_id).is_some_and(|p| !p.remote);
+        if local && open._file_watch.is_none() {
+            open._file_watch = self.watch_file(thread_id, path, cx);
+        }
+        self.files.open.insert(thread_id.to_owned(), open);
         cx.notify();
     }
 
@@ -1754,7 +1780,15 @@ impl SidePane {
                 had_edit = previous.edit.is_some();
                 open.edit = previous.edit;
             }
-            open._file_watch = previous._file_watch;
+            // Not for a file that turned out to open in its own app: one a
+            // failed first read watched would be read again at every write.
+            if text || is_picture {
+                open._file_watch = previous._file_watch;
+            }
+            // A re-read a newer change booked while this read was out, or
+            // one put off as the panel was hidden (reread_file).
+            open._reread = previous._reread;
+            open.changed_away = previous.changed_away;
             open.lines_shown = previous.lines_shown;
             open.line_marks = previous.line_marks;
         }

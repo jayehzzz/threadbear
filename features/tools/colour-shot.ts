@@ -1,13 +1,13 @@
-// A picture of the whole window off the real screen, in either app, and the
-// colours a few known places come out as there: for checking the GPUI app's
-// colours reach the screen as the Swift app's do (colour_space.rs). A capture
+// A picture of the GPUI app's whole window off the real screen, and the
+// colours a few known places come out as there: for checking its colours
+// reach the screen as asked (colour_space.rs). A capture
 // of the app's window from inside the app (`shot` on the GPUI app) shows the
 // colours it asked for, not what the screen showed, so this takes it with
 // screencapture and converts it to sRGB with the display's profile, as the
 // eye would see it, before reading it. Brings the window to the front, so
 // only on a machine nobody's using, on Tinker Desk's desktop:
 //
-//   desktop/scripts/remote.sh tinker-desk --desk -- node features/tools/colour-shot.ts <out.png> swift|gpui [light|dark]
+//   desktop/scripts/remote.sh tinker-desk --desk -- node features/tools/colour-shot.ts <out.png> [light|dark]
 //
 // Prints a line of JSON: each place's sRGB colour as hex. TB_GPUI_BIN picks
 // another GPUI build (a "before" one), TB_PLACE="x,y" moves the window there.
@@ -15,15 +15,14 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { GpuiDriver } from '../support/gpui.ts';
-import { SwiftDriver } from '../support/swift.ts';
-import { sleep, type Driver } from '../support/driver.ts';
+import { sleep } from '../support/driver.ts';
 import { windowFrame, work } from './real-screen.ts';
 import { ensurePerfLock } from './perf-lock.ts';
 
 await ensurePerfLock();
 
-const [outArg, which, look = 'dark'] = process.argv.slice(2);
-if (!outArg || !which) throw new Error('usage: colour-shot.ts <out.png> swift|gpui [light|dark]');
+const [outArg, look = 'dark'] = process.argv.slice(2);
+if (!outArg) throw new Error('usage: colour-shot.ts <out.png> [light|dark]');
 const out = path.resolve(outArg);
 fs.mkdirSync(path.dirname(out), { recursive: true });
 
@@ -83,7 +82,7 @@ default: exit(2)
 execFileSync('swiftc', ['-O', `${helper}.swift`, '-o', helper]);
 const run = (...args: string[]) => execFileSync(helper, args).toString().trim();
 
-const app: Driver = which === 'swift' ? new SwiftDriver() : new GpuiDriver();
+const app = new GpuiDriver();
 await app.start();
 try {
   let title = '';
@@ -99,18 +98,17 @@ try {
   await app.do({ cmd: 'open', id });
   await app.do({ cmd: 'front' });
   await sleep(1500);
-  const swiftWindow = which === 'swift' ? /ok (\d+)/.exec(await app.do({ cmd: 'window' }))?.[1] : undefined;
-  const pid = which === 'swift' ? 0 : ((app as GpuiDriver).pid ?? 0);
+  const pid = app.pid ?? 0;
   if (process.env.TB_PLACE && pid) {
     run('place', String(pid), ...process.env.TB_PLACE.split(','));
     await sleep(500);
   }
-  const windowId = swiftWindow ?? run('window', String(pid));
-  if (which === 'gpui') console.log(`colour space: ${await app.do({ cmd: 'colour-space' })}`);
+  const windowId = run('window', String(pid));
+  console.log(`colour space: ${await app.do({ cmd: 'colour-space' })}`);
   const raw = `${out}.raw.png`;
   execFileSync('screencapture', ['-x', '-o', `-l${windowId}`, raw]);
   // To sRGB through the display's profile: what the screen showed, in the
-  // numbers the apps' colours are written in.
+  // numbers the app's colours are written in.
   execFileSync('sips', ['-m', '/System/Library/ColorSync/Profiles/sRGB Profile.icc', raw, '--out', out], { stdio: 'ignore' });
   fs.rmSync(raw);
   const said = await app.do({ cmd: 'label-point', label: `${title}\n`, prefix: true });
@@ -118,7 +116,7 @@ try {
   const size = execFileSync('sips', ['-g', 'pixelWidth', '-g', 'pixelHeight', out]).toString();
   const w = Number(/pixelWidth: (\d+)/.exec(size)?.[1]);
   const h = Number(/pixelHeight: (\d+)/.exec(size)?.[1]);
-  const frame = which === 'gpui' ? windowFrame(pid) : [0, 0, w, h];
+  const frame = windowFrame(pid);
   const scale = w / frame[2];
   const s = (n: number) => Math.round(n * scale);
   const [sidebar, row, transcript, accent] = run(
@@ -132,7 +130,7 @@ try {
     `${w - s(220)},${s(70)},${w - s(20)},${s(120)}`,
     'blue',
   ).split(' ');
-  console.log(JSON.stringify({ app: which, look, picture: out, sidebar, selectedRow: row, transcript, accent }));
+  console.log(JSON.stringify({ app: 'gpui', look, picture: out, sidebar, selectedRow: row, transcript, accent }));
 } finally {
   await app.stop();
 }

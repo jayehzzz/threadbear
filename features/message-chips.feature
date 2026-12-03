@@ -26,7 +26,7 @@ Feature: Chips in my messages
     When I follow "thread:demo_tidy_imports" in my message "Look at"
     Then the open thread is "Tidy the imports in the uploader"
 
-  @transcript.user @swift-pending
+  @transcript.user
   Scenario: A web address I paste is a link in my message
     When I open the thread "Morning brief"
     And I send "Someone opened an issue: https://github.com/mikecann/fluent-convex/issues/8."

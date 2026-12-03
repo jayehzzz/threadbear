@@ -32,10 +32,10 @@ test('a patch can carry worktree with setup and check; anything malformed is the
     [{ setup: 3 }, 'worktree.setup should be a command.'],
     [{ check: '  ' }, 'worktree.check should be a command.'],
     [{ teardown: 5 }, 'worktree.teardown should be a command.'],
-    [{ keep: 'app/.build' }, 'worktree.keep should be a list of folders inside the repo, like "app/.build".'],
-    [{ keep: [] }, 'worktree.keep should be a list of folders inside the repo, like "app/.build".'],
-    [{ keep: ['/abs/.build'] }, 'worktree.keep should be a list of folders inside the repo, like "app/.build".'],
-    [{ keep: ['../up'] }, 'worktree.keep should be a list of folders inside the repo, like "app/.build".'],
+    [{ keep: 'app/.build' }, 'worktree.keep should be a list of folders inside the repo, like "desktop/target".'],
+    [{ keep: [] }, 'worktree.keep should be a list of folders inside the repo, like "desktop/target".'],
+    [{ keep: ['/abs/.build'] }, 'worktree.keep should be a list of folders inside the repo, like "desktop/target".'],
+    [{ keep: ['../up'] }, 'worktree.keep should be a list of folders inside the repo, like "desktop/target".'],
   ] as const) {
     const bad = readPatchModule('b', 'project', '/x/b.ts', { worktree });
     assert.equal(bad.info.error, error);

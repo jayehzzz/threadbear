@@ -1,7 +1,7 @@
-// What a spec can do to an app and read back. Both apps take the same JSON
-// commands (app/README.md, "Seeing and driving it from a script") and give the
-// same `dump`, so the steps never ask which app they're driving. Only the
-// handful of things one app can't name the same way are methods here.
+// What a spec can do to the GPUI app and read back: its scripted JSON
+// commands and its `dump` (the `automation` feature, desktop/README.md). The
+// Swift app took the same commands until it was deleted (2 Dec 2026), so some
+// notes below still say "GPUI only".
 export type Row = {
   id: string;
   kind: string;
@@ -206,7 +206,7 @@ export type RailButton = { title: string; badge?: number | null; dot?: boolean; 
 export type PanelLines = { shown: boolean; docked?: boolean; lines: string[] };
 
 export interface Driver {
-  readonly name: 'swift' | 'gpui';
+  readonly name: 'gpui';
   start(): Promise<void>;
   /** Runs one command and returns its result line. Throws if it failed. */
   do(cmd: Record<string, unknown>, timeoutSeconds?: number): Promise<string>;
@@ -215,14 +215,13 @@ export interface Driver {
   shot(file: string): Promise<void>;
   /** Quits the app and opens it again, keeping its data and its settings. */
   relaunch(between?: () => void): Promise<void>;
-  /** The app's own log so far (the connection, failed requests, notices),
-   * as `dev-app.sh log` shows the Swift app's. */
+  /** The app's own log so far (the connection, failed requests, notices). */
   appLog(): Promise<string>;
   stop(): Promise<void>;
 }
 
 export const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
 
-/** What a command answered, past the "ok" (the Swift app's lines start
- * "<cmd> ok ...", the GPUI app's just "ok ..."). */
+/** What a command answered, past the "ok" (the GPUI app's lines start
+ * "ok ..."; the Swift app's started "<cmd> ok ..."). */
 export const okValue = (out: string) => out.replace(/^(\S+ )?ok ?/, '').trim();

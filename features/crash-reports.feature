@@ -14,7 +14,7 @@ Feature: Crash reports
   # Only Rust's own wording for the panics it raises goes, with its numbers:
   # any other text could hold a title, a path or a reply's words, and
   # scrubbing free text missed some (Codex's review, 12 Nov).
-  @system.crash @swift-pending
+  @system.crash
   Scenario: A panic is kept with where it happened, and without the words it had
     When something in the app panics with the message:
       """
@@ -26,7 +26,7 @@ Feature: Crash reports
       """
     And the panic says where in the app's code it was
 
-  @system.crash @swift-pending
+  @system.crash
   Scenario: Rust's own panic keeps its wording and numbers
     When something in the app panics with the message:
       """

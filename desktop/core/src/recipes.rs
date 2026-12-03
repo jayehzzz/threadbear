@@ -93,6 +93,7 @@ pub struct Recipe {
     pub description: String,
     pub by: Option<String>,
     pub yours: bool,
+    pub feature: Option<String>,
     pub experiment: Option<String>,
     pub when: Option<String>,
     pub color: Option<String>,
@@ -243,6 +244,7 @@ impl Recipe {
             description: text(&v["description"]).unwrap_or_default(),
             by: text(&v["by"]),
             yours: v["source"].as_str() == Some("yours"),
+            feature: text(&v["feature"]),
             experiment: text(&v["experiment"]),
             when: text(&v["when"]),
             color: text(&v["color"]),
@@ -368,15 +370,20 @@ impl Recipe {
                     parts.push(format!("next {}", day_time(next, now)));
                 }
                 if parts.is_empty() {
-                    return match (&self.experiment, &self.when) {
+                    return match (self.is_runner_feature(), &self.when) {
                         (_, Some(when)) => when.clone(),
-                        (Some(_), None) => "On".to_owned(),
-                        (None, None) => "On, nothing run yet".to_owned(),
+                        (true, None) => "On".to_owned(),
+                        (false, None) => "On, nothing run yet".to_owned(),
                     };
                 }
                 parts.join(" · ")
             }
         }
+    }
+
+    /// True when this recipe switches a built-in runner feature or experiment rather than schedules.
+    pub fn is_runner_feature(&self) -> bool {
+        self.feature.is_some() || self.experiment.is_some()
     }
 
     /// "By Mike · Every day at 6:30", for the page under its name.
@@ -442,7 +449,7 @@ pub fn setup_summary(recipe: &Recipe, adds: &[RecipeSetupItem]) -> String {
     if !recipe.schedules.is_empty() {
         push("Schedule");
     }
-    if recipe.experiment.is_some() {
+    if recipe.is_runner_feature() {
         push("Runner feature");
     }
     if recipe.habit.is_some() {
@@ -506,7 +513,15 @@ pub fn fallback_adds(recipe: &Recipe) -> Vec<RecipeSetupItem> {
             )),
         });
     }
-    if let Some(exp) = &recipe.experiment {
+    if recipe.feature.is_some() {
+        out.push(RecipeSetupItem {
+            kind: "feature".to_owned(),
+            title: "Turns on a runner feature".to_owned(),
+            detail: Some(
+                "Switches this built-in Threadbear feature on and off with this toggle".to_owned(),
+            ),
+        });
+    } else if let Some(exp) = &recipe.experiment {
         out.push(RecipeSetupItem {
             kind: "feature".to_owned(),
             title: "Turns on a runner feature".to_owned(),
@@ -515,7 +530,7 @@ pub fn fallback_adds(recipe: &Recipe) -> Vec<RecipeSetupItem> {
             )),
         });
     }
-    if !recipe.instant && recipe.experiment.is_none() {
+    if !recipe.instant && !recipe.is_runner_feature() {
         let when = recipe
             .when
             .as_deref()
@@ -928,7 +943,10 @@ mod tests {
         r.state = RecipeState::On;
         r.when = None;
         assert_eq!(r.status_line(now()), "On, nothing run yet");
-        r.experiment = Some("mailWatch".into());
+        r.feature = Some("mailWatch".into());
+        assert_eq!(r.status_line(now()), "On");
+        r.feature = None;
+        r.experiment = Some("archive".into());
         assert_eq!(r.status_line(now()), "On");
         r.stats.runs = 1;
         assert_eq!(r.stat_line(), "1 run in 30 days");

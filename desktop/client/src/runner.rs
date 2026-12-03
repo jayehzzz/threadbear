@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
 /// A lock taken whatever happened to it: one that a panic left poisoned
@@ -37,6 +38,9 @@ pub const MAX_RETRY_MS: u64 = 2_000;
 /// Wait between reconnect tries while a planned runner restart is under way.
 pub const RESTART_RETRY_MS: u64 = 150;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+/// The most one message from the runner may be: above `files.read`'s 48 MiB
+/// as base64, with room for its envelope.
+const MAX_MESSAGE_BYTES: usize = 96 << 20;
 
 /// How long a request waits for its answer (`RunnerAPI`'s timeouts). Two
 /// minutes for most; longer for the ones the runner takes its time over, so
@@ -919,7 +923,14 @@ impl Client {
     /// and then closed; Err with what went wrong before that.
     async fn session(self: Arc<Self>, url: &str) -> Result<(), String> {
         let token = self.config.read_token()?;
-        let (ws, _) = tokio_tungstenite::connect_async(url)
+        // The runner sends each reply as one frame, and a file read for the
+        // pane can be up to `files.read`'s 48 MiB, 64 MiB as base64:
+        // tungstenite's default 16 MiB frame limit ended the connection on
+        // anything past 12 MiB, and the pane asked again on every reconnect.
+        let limits = WebSocketConfig::default()
+            .max_frame_size(Some(MAX_MESSAGE_BYTES))
+            .max_message_size(Some(MAX_MESSAGE_BYTES));
+        let (ws, _) = tokio_tungstenite::connect_async_with_config(url, Some(limits), false)
             .await
             .map_err(|e| format!("Couldn't reach the runner at {url}: {e}"))?;
         let (mut write, mut read) = ws.split();
@@ -1044,7 +1055,12 @@ impl Client {
             let Some(msg) = msg else { break None };
             let text = match msg {
                 Ok(Message::Text(t)) => t,
-                Ok(Message::Close(_)) | Err(_) => break None,
+                Ok(Message::Close(_)) => break None,
+                Err(e) => {
+                    // What ended it, or the log says only that it ended.
+                    log::write("rpc", &format!("the connection broke: {e}"));
+                    break None;
+                }
                 Ok(_) => continue,
             };
             let v = match serde_json::from_str::<Value>(text.as_str()) {

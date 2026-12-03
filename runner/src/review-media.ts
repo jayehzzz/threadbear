@@ -11,6 +11,7 @@ import zlib from 'node:zlib';
 import { cssUrlCaptures, cutQueryAndHash } from './linear-text.ts';
 import { copyImageInto, readAudioInfo, readImageInfo, readVideoInfo } from './media.ts';
 import type { ImageRef } from './protocol.ts';
+import { copyRegular, readRegular } from './fsutil.ts';
 
 const MAC = process.platform === 'darwin';
 // Longest side of a still, about what the window's stage shows.
@@ -18,6 +19,10 @@ const STILL_PX = 1600;
 // What a page may bring with it from its own folder.
 const maxPageAssets = 100;
 const maxPageAssetBytes = 50 * 1024 * 1024;
+// reviews.ts's limits for the page itself, a clip and a sound.
+const maxPageBytes = 10 * 1024 * 1024;
+const maxVideoBytes = 200 * 1024 * 1024;
+const maxAudioBytes = 100 * 1024 * 1024;
 
 export type ReviewMediaKind = 'video' | 'audio' | 'page';
 
@@ -33,7 +38,7 @@ function copyAudio(dir: string, src: string): ImageRef {
   if (!info) throw new Error(`Not a sound: ${path.basename(src)}`);
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, `${crypto.randomUUID()}.${AUDIO_EXT[info.mediaType]}`);
-  fs.copyFileSync(src, file);
+  copyRegular(src, file, maxAudioBytes);
   return { path: file, mediaType: info.mediaType };
 }
 
@@ -42,7 +47,7 @@ function copyVideo(dir: string, src: string): ImageRef {
   if (!info) throw new Error(`Not a video: ${path.basename(src)}`);
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, `${crypto.randomUUID()}.${info.mediaType === 'video/quicktime' ? 'mov' : 'mp4'}`);
-  fs.copyFileSync(src, file);
+  copyRegular(src, file, maxVideoBytes);
   return { path: file, mediaType: info.mediaType, ...(info.width ? { width: info.width } : {}), ...(info.height ? { height: info.height } : {}) };
 }
 
@@ -55,8 +60,12 @@ function copyPage(dir: string, src: string): ImageRef {
   const into = path.join(dir, crypto.randomUUID());
   fs.mkdirSync(into, { recursive: true });
   const page = path.join(into, path.basename(src));
-  fs.writeFileSync(page, withCharset(fs.readFileSync(src)));
-  const queue = [...namedFiles(fs.readFileSync(src, 'utf8'), root, root)];
+  // Read once, from the open file (readRegular): the path was checked
+  // when the review was made, and could be a named pipe by now.
+  const html = readRegular(src, maxPageBytes);
+  if (!html) throw new Error(`Not a page: ${path.basename(src)}`);
+  fs.writeFileSync(page, withCharset(html));
+  const queue = [...namedFiles(html.toString('utf8'), root, root)];
   const seen = new Set<string>();
   const realRoot = fs.realpathSync(root);
   let bytes = 0;
@@ -75,12 +84,15 @@ function copyPage(dir: string, src: string): ImageRef {
       continue;
     }
     if (!st.isFile() || bytes + st.size > maxPageAssetBytes) continue;
-    bytes += st.size;
+    // What's read counts, not what the name said a moment before.
+    const asset = readRegular(file, maxPageAssetBytes - bytes);
+    if (!asset) continue;
+    bytes += asset.length;
     const out = path.join(into, path.relative(root, file));
     fs.mkdirSync(path.dirname(out), { recursive: true });
-    fs.copyFileSync(file, out);
+    fs.writeFileSync(out, asset);
     // A stylesheet names its own pictures and fonts.
-    if (/\.css$/i.test(file)) for (const named of namedFiles(fs.readFileSync(file, 'utf8'), path.dirname(file), root)) queue.push(named);
+    if (/\.css$/i.test(file)) for (const named of namedFiles(asset.toString('utf8'), path.dirname(file), root)) queue.push(named);
   }
   return { path: page, mediaType: 'text/html' };
 }

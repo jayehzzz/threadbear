@@ -1,8 +1,8 @@
 // The golden files: for every mock-runner fixture (mock-runner/fixtures),
 // the rows this reducer makes from its events must match, row for row,
-// tests/golden/<fixture>.json. The frozen Swift app's reducer reads the same
-// files (GoldenTranscriptTests.swift), so the two agree. Either side
-// rewrites them with UPDATE_GOLDEN=1:
+// tests/golden/<fixture>.json. The Swift app's reducer read the same files
+// until its deletion on 2 Dec 2026, so the two agreed. Rewrite them with
+// UPDATE_GOLDEN=1:
 //
 //   cd desktop && UPDATE_GOLDEN=1 cargo test -p threadbear-core --test golden
 //

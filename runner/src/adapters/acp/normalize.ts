@@ -9,6 +9,7 @@ import { displayPath, truncateInput } from '../../tools.ts';
 import { firstLineSafely } from '../../safe-cut.ts';
 import { isCodeModeVisualCall } from '../../visual-tool.ts';
 import { isPlainObject } from './plain-object.ts';
+import { agentPath } from '../../code-writes.ts';
 import { truncateResultText, type NormalizerContext } from '../context.ts';
 import type { AdapterOutput } from '../types.ts';
 
@@ -62,6 +63,19 @@ export function childSessionOf(u: unknown): OpencodeChildSession | undefined {
 
 export type AcpOutput = AdapterOutput & { toolRefusal?: string; backgroundShell?: AcpBackgroundShell; subagent?: AcpSubagent };
 
+export type OpenAcpTool = {
+  id: string;
+  acpKind?: string;
+  name?: string;
+  title?: string;
+  wrapped?: boolean;
+  unwrapped?: boolean;
+  ran?: boolean;
+  emitted?: boolean;
+  asked?: boolean;
+  allowed?: boolean;
+};
+
 export type AcpToolCall = {
   toolCallId?: string;
   title?: string;
@@ -79,6 +93,7 @@ type AcpToolContent = { type?: string; content?: AcpBlock; path?: string; newTex
 
 type Tool = {
   id: string;
+  childId?: string;
   // Its input came from Cursor's MCP wrapper, which later frames don't replace.
   unwrapped?: boolean;
   // The row's item id: the call's own, or the request's it took over
@@ -553,9 +568,22 @@ export class AcpNormalizer {
     if (!t) {
       t = { id, row: id, emitted: false, done: false, input: {}, paths: [], namedPaths: [], output: [], diffed: new Set(), startedAt: this.now() };
       this.tools.set(id, t);
-      if (this.tools.size > 500) this.tools.delete(this.tools.keys().next().value!);
+      this.pruneTools(this.tools);
     }
     return t;
+  }
+
+  // Prefer evicting completed tool history so long-running unfinished tools
+  // (e.g. a quiet foreground shell) are retained for stall-watchdog checks.
+  private pruneTools(map: Map<string, Tool>): void {
+    if (map.size <= 500) return;
+    for (const [key, tool] of map) {
+      if (map.size <= 500) return;
+      if (tool.done) map.delete(key);
+    }
+    while (map.size > 2000) {
+      map.delete(map.keys().next().value!);
+    }
   }
 
   private merge(t: Tool, u: AcpToolCall): void {
@@ -622,7 +650,7 @@ export class AcpNormalizer {
   // without registering a parent transcript row. Returns the full merged view
   // across all frames seen for this child tool call, plus any nested background
   // shell or sub-agent announced when the child tool call finishes.
-  noteChildCall(call: AcpToolCall): {
+  noteChildCall(childId: string, call: AcpToolCall, opts: { asked?: boolean } = {}): {
     id: string;
     row: string;
     paths: string[];
@@ -635,12 +663,15 @@ export class AcpNormalizer {
     subagent?: AcpSubagent;
   } {
     const id = typeof call.toolCallId === 'string' && call.toolCallId ? call.toolCallId : crypto.randomUUID();
-    let t = this.childTools.get(id);
+    const key = `${childId}\0${id}`;
+    let t = this.childTools.get(key);
     if (!t) {
-      t = { id, row: id, emitted: false, done: false, input: {}, paths: [], namedPaths: [], output: [], diffed: new Set(), startedAt: this.now() };
-      this.childTools.set(id, t);
-      if (this.childTools.size > 500) this.childTools.delete(this.childTools.keys().next().value!);
+      t = { id, childId, row: id, emitted: false, done: false, input: {}, paths: [], namedPaths: [], output: [], diffed: new Set(), startedAt: this.now() };
+      this.childTools.set(key, t);
+      this.pruneTools(this.childTools);
     }
+    if (opts.asked) t.asked = true;
+    else t.ran = true;
     this.merge(t, call);
     const diffs = (Array.isArray(call.content) ? call.content : []).filter((c) => c?.type === 'diff');
     if (diffs.length) t.askedDiffs = [...(t.askedDiffs ?? []), ...diffs];
@@ -901,6 +932,66 @@ export class AcpNormalizer {
     return false;
   }
 
+  // Open tools in the current turn: running, already shown in the transcript
+  // (e.g. a pending tool with input awaiting a permission reply), or on agents
+  // with stable tool IDs, explicitly allowed to run. Excludes completed,
+  // refused, denied, and superseded pre-approval entries.
+  openTools(): OpenAcpTool[] {
+    const out: OpenAcpTool[] = [];
+    for (const tool of this.tools.values()) {
+      if (tool.done || tool.refusal || tool.allowed === false || tool.approvalLink?.kind === 'usedBy') continue;
+      if (!tool.ran && !tool.emitted && (this.movesAskedCalls || !tool.asked || tool.allowed !== true)) continue;
+      out.push({
+        id: tool.id,
+        acpKind: tool.acpKind,
+        name: tool.name,
+        title: tool.title,
+        wrapped: tool.wrapped,
+        unwrapped: tool.unwrapped,
+        ran: tool.ran,
+        emitted: tool.emitted,
+        asked: tool.asked,
+        allowed: tool.allowed,
+      });
+    }
+    return out;
+  }
+
+  answeredChild(childId: string, id: string, allowed: boolean, refusal?: string): void {
+    const t = this.childTools.get(`${childId}\0${id}`);
+    if (!t) return;
+    t.allowed = allowed;
+    if (!allowed && refusal) t.refusal = refusal;
+  }
+
+  closeChildTools(childId: string): void {
+    for (const t of this.childTools.values()) {
+      if (t.childId === childId && !t.done) t.done = true;
+    }
+  }
+
+  openChildTools(childId: string): OpenAcpTool[] {
+    const out: OpenAcpTool[] = [];
+    for (const tool of this.childTools.values()) {
+      if (tool.childId !== childId) continue;
+      if (tool.done || tool.refusal || tool.allowed === false) continue;
+      if (!tool.ran && (!tool.asked || tool.allowed !== true)) continue;
+      out.push({
+        id: tool.id,
+        acpKind: tool.acpKind,
+        name: tool.name,
+        title: tool.title,
+        wrapped: tool.wrapped,
+        unwrapped: tool.unwrapped,
+        ran: tool.ran,
+        emitted: tool.emitted,
+        asked: tool.asked,
+        allowed: tool.allowed,
+      });
+    }
+    return out;
+  }
+
   // The turn has ended, or the agent has gone: no more updates are coming
   // for anything still open.
   closeOpen(reason: string): AcpOutput[] {
@@ -1034,4 +1125,4 @@ function subagentOf(t: Tool, ok: boolean): AcpSubagent | undefined {
 }
 
 // Whether a path someone reported is inside the given folder, resolved.
-export const absolutePath = (p: string, cwd: string): string => path.resolve(cwd, p);
+export const absolutePath = (p: string, cwd: string): string => agentPath(cwd, p);

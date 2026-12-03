@@ -43,18 +43,18 @@ Feature: Swiping a thread's row away
   # The Swift row's mouse drag is a SwiftUI gesture, which only real mouse
   # events reach, and a thread dragged out of it is an AppKit drag session,
   # which follows the real pointer: neither can be scripted there.
-  @sidebar.mousedrag @swift-pending
+  @sidebar.mousedrag
   Scenario: A row dragged left with the mouse past the line is archived
     When I drag the row "Morning brief" 200 points left with the mouse
     Then the "Archived" section lists "Morning brief"
 
-  @sidebar.mousedrag @swift-pending
+  @sidebar.mousedrag
   Scenario: A row dragged left short of the line goes back, and its thread is open
     When I drag the row "Morning brief" 30 points left with the mouse
     Then the "Inbox" section lists "Morning brief"
     And the open thread is "Morning brief"
 
-  @drag.threadout @swift-pending
+  @drag.threadout
   Scenario: A row dragged into the open thread goes into its message as the thread's chip
     When I open the thread "Make uploads resume after a crash"
     And I drag the row "Morning brief" onto the transcript

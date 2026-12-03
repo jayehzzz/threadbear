@@ -31,6 +31,7 @@ object Updates {
     val available: StateFlow<AppUpdate.Available?> = _available
     private var lastAsked = 0L
     private const val EVERY_MS = 6 * 60 * 60 * 1000L
+    private const val RETRY_MS = 10 * 60 * 1000L
     private const val LIMIT = 512 * 1024
 
     val installed: String? get() = BuildConfig.RELEASE_DATE.takeIf { it.isNotEmpty() }
@@ -43,8 +44,16 @@ object Updates {
         if (lastAsked != 0L && now - lastAsked < EVERY_MS) return
         lastAsked = now
         scope.launch {
-            val body = withContext(Dispatchers.IO) { runCatching { fetch(url) }.getOrNull() } ?: return@launch
-            _available.value = AppUpdate.newer(body, mine, BuildConfig.UPDATE_REPO)
+            var answered = false
+            try {
+                val body = withContext(Dispatchers.IO) { runCatching { fetch(url) }.getOrNull() } ?: return@launch
+                answered = true
+                _available.value = AppUpdate.newer(body, mine, BuildConfig.UPDATE_REPO)
+            } finally {
+                // No answer (offline, GitHub's rate limit, the screen made again
+                // mid-ask): asked again in ten minutes, not six hours.
+                if (!answered) lastAsked = now - EVERY_MS + RETRY_MS
+            }
         }
     }
 

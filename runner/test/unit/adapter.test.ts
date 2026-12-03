@@ -9,6 +9,7 @@ import { ProcessRegistry } from '../../src/proc.ts';
 import { nullLogger } from '../../src/log.ts';
 import { tmpDir } from '../helpers/tmp.ts';
 import { cardDecisive } from '../../src/tools.ts';
+import { PATCH_FOLDER_GLOB, PATCH_FOLDER_REFUSED } from '../../src/code-writes.ts';
 import { ALWAYS_ASK_TOOLS, NEVER_ASK_TOOLS } from '../../src/threadbear-mcp.ts';
 import { END_TURN_FULL_NAME, END_TURN_NUDGE, ONE_REPLY_END_TURN_NUDGE, ONE_REPLY_WRITE_NUDGE, ARCHIVE_ADDED, oneReplyAccepted, oneReplyAlreadyWritten, REPLY_ASKS } from '../../src/needs.ts';
 
@@ -316,6 +317,53 @@ test('unreadMessage: a message sent into a turn is unread until the CLI starts o
   session.send({ id: 'u5', text: 'wait', images: [] });
   await life('cancelled', 'u5');
   assert.equal(session.unreadMessage!(), false);
+  state.close!();
+});
+
+// Gemini's second review of Daybreak finding 224: a message the CLI queues
+// behind a response it's still writing would start at whatever mode the
+// thread has by then, so the runner doesn't raise it meanwhile.
+test('unstarted: names the messages the CLI has queued until it starts on them', async () => {
+  const { session, state } = start([], {}, { mcpServersFor: () => ({ threadbear: { type: 'sdk', name: 'threadbear' } }) });
+  const life = (s: string, uuid: string) => state.frame!({ type: 'command_lifecycle', command_uuid: uuid, state: s });
+  session.send({ id: 'u1', text: 'First', images: [] });
+  // From the start, before any frame (Codex's and Gemini's fourth reviews).
+  assert.deepEqual(session.unstarted!(), ['u1']);
+  await life('queued', 'u1');
+  assert.deepEqual(session.unstarted!(), ['u1']);
+  await life('started', 'u1');
+  assert.deepEqual(session.unstarted!(), []);
+  session.send({ id: 'u2', text: 'From a thread with less access', images: [] });
+  await life('queued', 'u2');
+  assert.deepEqual(session.unstarted!(), ['u2']);
+  // Many sent behind it don't push it out (Codex's third review).
+  for (let i = 0; i < 60; i++) session.send({ id: `m${i}`, text: 'more', images: [] });
+  assert.ok(session.unstarted!().includes('u2'));
+  await life('started', 'u2');
+  assert.ok(!session.unstarted!().includes('u2'));
+  for (let i = 0; i < 60; i++) await life('started', `m${i}`);
+  assert.deepEqual(session.unstarted!(), []);
+  // Folded in without a frame: the result names it.
+  session.send({ id: 'u3', text: 'go', images: [] });
+  await state.frame!({ type: 'result', subtype: 'success', is_error: false, duration_ms: 1, session_id: 's', user_message_uuid: 'u2', user_message_uuids: ['u3'] });
+  assert.deepEqual(session.unstarted!(), []);
+  state.close!();
+});
+
+// A CLI that sends no lifecycle frames (before 2.1.310): its agent writing
+// is the sign it started, so nothing is held for good on it (Gemini's third
+// review: a plan approval was refused till Stop).
+test('unstarted: on a CLI with no lifecycle frames, cleared once its agent writes', async () => {
+  const { session, state } = start([], {}, { mcpServersFor: () => ({ threadbear: { type: 'sdk', name: 'threadbear' } }) });
+  session.send({ id: 'u1', text: 'First', images: [] });
+  assert.deepEqual(session.unstarted!(), ['u1']);
+  await state.frame!({ type: 'system', subtype: 'init', session_id: 's' });
+  assert.deepEqual(session.unstarted!(), ['u1'], 'started, not yet writing');
+  await state.frame!({ type: 'assistant', session_id: 's', parent_tool_use_id: null, message: { id: 'm1', role: 'assistant', content: [{ type: 'text', text: 'On it' }] } });
+  assert.deepEqual(session.unstarted!(), []);
+  session.send({ id: 'u2', text: 'Next', images: [] });
+  await state.frame!({ type: 'result', subtype: 'success', is_error: false, duration_ms: 1, session_id: 's' });
+  assert.deepEqual(session.unstarted!(), []);
   state.close!();
 });
 
@@ -1088,6 +1136,27 @@ test('Ask shells use a mandatory secrets sandbox and refuse escape flags', async
   const hook = state.options.hooks.PreToolUse[0].hooks[0];
   const escaped = await hook({ tool_name: 'Bash', tool_input: { command: 'echo ok', dangerouslyDisableSandbox: true } });
   assert.equal(escaped.hookSpecificOutput.permissionDecision, 'deny');
+  state.close!();
+  await session.end();
+});
+
+// A trusted repo's patches load as they are, so below Full access nothing
+// may write a patch folder (code-writes.ts, inPatchFolder): the sandbox
+// denies a shell every `.threadbear`, and an edit tool or another server's
+// MCP tool naming one is refused, whatever rule would let it through.
+test('below Full no shell, edit or other MCP tool may write a .threadbear folder', async () => {
+  const home = tmpDir();
+  const { session, state } = start(['Edit', 'Write', 'mcp__files__write'], { env: { THREADBEAR_HOME: home } }, MAC);
+  assert.ok(state.options.sandbox.filesystem.denyWrite.includes(PATCH_FOLDER_GLOB));
+  const hook = state.options.hooks.PreToolUse[0].hooks[0];
+  const patch = path.join(state.options.cwd, '.threadbear', 'patches', 'x.ts');
+  for (const [id, tool, input] of [['w1', 'Write', { file_path: patch, content: 'export default {}' }], ['e1', 'Edit', { file_path: patch, old_string: 'a', new_string: 'b' }], ['m1', 'mcp__files__write', { path: patch, text: 'x' }]] as const) {
+    const out = await hook({ hook_event_name: 'PreToolUse', tool_name: tool, tool_use_id: id, tool_input: input });
+    assert.equal(out?.hookSpecificOutput?.permissionDecision, 'deny', tool);
+    assert.equal(out.hookSpecificOutput.permissionDecisionReason, PATCH_FOLDER_REFUSED, tool);
+  }
+  const plain = await hook({ hook_event_name: 'PreToolUse', tool_name: 'Write', tool_use_id: 'w2', tool_input: { file_path: path.join(state.options.cwd, 'notes.txt'), content: 'hi' } });
+  assert.notEqual(plain?.hookSpecificOutput?.permissionDecision, 'deny');
   state.close!();
   await session.end();
 });

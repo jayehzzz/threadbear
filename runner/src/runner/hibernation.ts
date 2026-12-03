@@ -5,7 +5,8 @@
 import type { Runner } from '../runner.ts';
 import type { RunnerPart } from './part.ts';
 import type { PermissionMode, ReviewFinding, ThreadSummary } from '../protocol.ts';
-import { ErrorCode, RpcError } from '../protocol.ts';
+import { ErrorCode, RpcError, sentByAgent } from '../protocol.ts';
+import { fromMike } from './messages.ts';
 import { LATE_CHECKS_MAX, LATE_CHECK_LOST, SAID_MAX, WAKE_SYSTEM, awayFor, hibernateNote, lateCheckPrompt, lateChecksOf, lateNews, lateSleepMs, lateWait, lateWhy, localWhen, parseWakeTime, readWakeAnswer, topicCheckNews, wakePrompt, type LateWait } from '../wake-when.ts';
 import type { ThreadState } from '../runner.ts';
 import { NO_WAKE_TIME } from './timings.ts';
@@ -59,9 +60,12 @@ export const hibernationPart = {
     const local = parseWakeTime(said, this.clock.now());
     if (local) {
       if ('error' in local) throw new RpcError(ErrorCode.other, `Couldn't work out when to wake it: ${local.error}`);
-      this.update({ threadId: st.rec.id, snoozedUntil: local.until, noted: true });
-      this.park(st, { kind: 'wordsAsked', said, ...(by ? { by } : {}) });
-      this.park(st, { kind: 'wordsAnswered', said, until: local.until, ...(by ? { by } : {}) });
+      this.update({ threadId: st.rec.id, snoozedUntil: local.until, noted: true }, {
+        thenPark: [
+          { kind: 'wordsAsked', said, ...(by ? { by } : {}) },
+          { kind: 'wordsAnswered', said, until: local.until, ...(by ? { by } : {}) },
+        ],
+      });
       this.markDirty(st);
       this.emit(st, { type: 'system.note', text: hibernateNote(local, said, timeZone, by) });
       this.armSnoozeTimer();
@@ -79,8 +83,7 @@ export const hibernationPart = {
       this.markDirty(st);
     }
     const input = { said, now: this.clock.now(), timeZone, title: st.rec.title, first: gist.first, brief: st.rec.brief?.text, ...(by ? { by } : {}) };
-    this.update({ threadId: st.rec.id, snoozedUntil: NO_WAKE_TIME, noted: true });
-    this.park(st, { kind: 'wordsAsked', said, ...(by ? { by } : {}) });
+    this.update({ threadId: st.rec.id, snoozedUntil: NO_WAKE_TIME, noted: true }, { thenPark: [{ kind: 'wordsAsked', said, ...(by ? { by } : {}) }] });
     this.markDirty(st);
     const ask = (withThread: boolean) =>
       models.generate({
@@ -265,7 +268,7 @@ export const hibernationPart = {
   // waiting on another's report could only end as done, in the inbox.
   // `askedBy`: its access when its agent asked to wait (end_turn), if it
   // has more now, as `by` is the less of the two.
-  waitOn(this: Runner, st: ThreadState, waits: WaitFor[], when: string | undefined, askedBy?: Authority): boolean {
+  waitOn(this: Runner, st: ThreadState, waits: WaitFor[], when: string | undefined, askedBy?: Authority, review?: true): boolean {
     const { rec } = st;
     const list: { threadId: string; title: string; until?: string }[] = [];
     const skipped: string[] = [];
@@ -299,10 +302,16 @@ export const hibernationPart = {
       }
     }
     if (!until || Date.parse(until) <= now) until = new Date(now + WAIT_FOR_DEFAULT_MS).toISOString();
-    this.update({ threadId: rec.id, snoozedUntil: until, noted: true });
     const by = leastAuthority(askedBy, this.authorityNow(rec.id));
-    // Refused only if it has woken already (its time passed meanwhile).
-    if (!this.park(st, { kind: 'waitOn', waits: list.map((x) => ({ ...x, by })) })) return false;
+    const entries = list.map((x) => ({ ...x, ...(review ? { review: true as const } : {}), ...(by !== LEAST ? { by } : {}) }));
+    if (review) rec.pendingReview = entries.map((x) => ({ ...x }));
+    // Apply snooze and waitOn together before update() builds a summary, so
+    // waitState moves straight to onThreads without flashing through hibernating.
+    const { parked } = this.update({ threadId: rec.id, snoozedUntil: until, noted: true }, { thenPark: [{ kind: 'waitOn', waits: entries.map((x) => ({ ...x })) }] });
+    if (!parked) {
+      if (review) delete rec.pendingReview;
+      return false;
+    }
     this.markDirty(st);
     const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     const also = skipped.length ? ` (${skipped.join(', ')} isn't a thread here that's still going, so it isn't waited on.)` : '';
@@ -313,18 +322,90 @@ export const hibernationPart = {
     // One waited on for something may have done it already, and had its
     // look before this wait was there to be judged: one more look.
     for (const x of list) if (x.until && this.threads.has(x.threadId)) this.tellActivity({ kind: 'waited-on', threadId: x.threadId });
-    return rec.waitingOn?.some((wait) => !wait.done) ?? false;
+    return review ? Boolean(rec.pendingReview?.some((wait) => !wait.done)) : (rec.waitingOn?.some((wait) => !wait.done) ?? false);
   },
 
   // A review of this thread's change has started (runner/lab-review.ts):
   // it hibernates until the review finishes, as end_turn's waitFor would.
   // A panel's several reviews: until every one has.
   waitOnReview(this: Runner, st: ThreadState, reviewIds: string[]): void {
-    this.waitOn(st, reviewIds.map((id) => ({ id })), undefined);
-    for (const w of st.rec.waitingOn ?? []) {
-      if (reviewIds.includes(w.threadId)) w.review = true;
-    }
+    this.waitOn(st, reviewIds.map((id) => ({ id })), undefined, undefined, true);
+  },
+
+  // Copies legacy waitingOn review entries (saved by an older release before
+  // pendingReview existed) into pendingReview so waking the thread keeps them.
+  promoteLegacyReview(this: Runner, st: ThreadState): void {
+    const { rec } = st;
+    if (rec.pendingReview?.length || rec.archivedAt || !rec.waitingOn?.length) return;
+    const legacy = rec.waitingOn.filter((w) => w.review);
+    if (!legacy.length) return;
+    rec.pendingReview = legacy.map((w) => structuredClone(w));
     this.markDirty(st);
+  },
+
+  // Re-hibernates a thread after an intervening turn (e.g. an FYI message
+  // from another thread) ends cleanly while its lab review is still running.
+  reattachReviewWait(this: Runner, st: ThreadState): boolean {
+    const waits = st.rec.pendingReview;
+    if (!waits?.length || !waits.some((w) => !w.done) || st.rt.deleted || st.rec.archivedAt) return false;
+    const until = new Date(this.clock.now() + WAIT_FOR_DEFAULT_MS).toISOString();
+    const copy = waits.map((w) => structuredClone(w));
+    const { parked } = this.update({ threadId: st.rec.id, snoozedUntil: until, noted: true }, { thenPark: [{ kind: 'waitOn', waits: copy }] });
+    if (!parked) return false;
+    this.markDirty(st);
+    const pending = copy.filter((w) => !w.done);
+    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    this.emit(st, { type: 'system.note', text: `Hibernating until ${waitsLine(pending)}, or ${localWhen(Date.parse(until), timeZone)} at the latest.` });
+    this.reconcileWaits();
+    return Boolean(st.rec.pendingReview?.some((w) => !w.done));
+  },
+
+  // True when a Review: thread is still an untouched automatic review that
+  // Threadbear owns and may auto-archive (never one Mike took over, stopped,
+  // starred, kept out, or that was held for him by an authority check).
+  reviewUntouched(this: Runner, reviewer: ThreadState): boolean {
+    const { rec, rt } = reviewer;
+    if (rt.deleted || rec.archivedAt || rec.starredAt || rec.keptOut || rec.reviewHeldForMike) return false;
+    if (!rec.reviewOf || rec.startedBy?.kind !== 'thread' || rec.startedBy.label !== 'Review') return false;
+    if (rec.interruptedMessages?.length) return false;
+    // Same check as helperNobodyTouched: the first user.message is the review
+    // brief itself (which create() sends without an origin, so turn.byMike is
+    // true for turn 1); any later message from Mike means he took it over.
+    const log = this.store.log(rec.id);
+    const said = log.read(1, log.lastSeq).filter((e) => e.type === 'user.message');
+    if (said.slice(1).some((m) => (!m.origin || m.origin === 'phone') && !sentByAgent(m.text))) return false;
+    const laterQueued = said.length === 0 ? rec.queue.slice(1) : rec.queue;
+    return !laterQueued.some((q) => fromMike(q.text, q));
+  },
+
+  // Drops an in-flight lab review (Mike wrote to the thread, or the thread was
+  // archived or deleted) and archives its untouched reviewer thread(s) cleanly
+  // so no Review: thread is ever stranded in the inbox, while respecting
+  // control boundaries and any reviewer Mike took over or raised.
+  abandonPendingReview(this: Runner, st: ThreadState, why: string, opts?: { controlCeiling?: PermissionMode; parentAccess?: PermissionMode }): void {
+    const waits = this.reviewWaits(st.rec);
+    st.rt.reviewPausedByStop = undefined;
+    if (!waits.length) return;
+    delete st.rec.pendingReview;
+    // If archived while sleeping on the review, strip the sleep so unarchiving
+    // later doesn't resurrect a stale review wait.
+    if (st.rec.waitingOn?.some((w) => w.review)) this.park(st, { kind: 'unsnooze' });
+    this.markDirty(st);
+    const parentAccess = opts?.parentAccess ?? (this.threads.has(st.rec.id) ? this.accessOf(st.rec.id) : st.rec.permissionMode);
+    for (const w of waits) {
+      const reviewer = this.threads.get(w.threadId);
+      if (!reviewer || !this.reviewUntouched(reviewer)) continue;
+      const reviewerAccess = this.accessOf(w.threadId);
+      if ((opts?.controlCeiling !== undefined && raises(reviewerAccess, opts.controlCeiling)) || raises(reviewerAccess, parentAccess)) {
+        // Reviewer has more access than the caller's control ceiling or than
+        // its parent (Mike raised it): leave it alone and hold it for Mike so
+        // automatic orphan cleanup won't archive it when its turn ends either.
+        reviewer.rec.reviewHeldForMike = true;
+        this.markDirty(reviewer);
+        continue;
+      }
+      this.update({ threadId: w.threadId, archived: true, archivedBy: 'threadbear', why });
+    }
   },
 
   // A turn finished with nothing needed and nothing left running: kept with
@@ -347,10 +428,17 @@ export const hibernationPart = {
   },
 
   waitedOnDeleted(this: Runner, threadId: string): void {
+    const at = this.isoNow();
     for (const st of this.threads.values()) {
       for (const w of st.rec.waitingOn ?? []) {
         if (w.threadId === threadId && !w.done) {
-          w.done = { at: this.isoNow(), how: 'deleted' };
+          w.done = { at, how: 'deleted' };
+          this.markDirty(st);
+        }
+      }
+      for (const w of st.rec.pendingReview ?? []) {
+        if (w.threadId === threadId && !w.done) {
+          w.done = { at, how: 'deleted' };
           this.markDirty(st);
         }
       }
@@ -377,44 +465,129 @@ export const hibernationPart = {
   },
 
   reconcileWaitsOf(this: Runner, st: ThreadState): void {
-    {
-      const waits = st.rec.waitingOn;
-      if (!waits || st.rt.deleted || st.rec.archivedAt || this.bucket(st.rec) !== 'snoozed') return;
-      const putAway: string[] = [];
-      for (const w of waits) {
-        if (w.done) {
-          // One finished under the release before verdicts were kept here.
-          const t = w.review && w.done.how === 'finished' && !w.done.verdict ? this.threads.get(w.threadId) : undefined;
-          if (t?.rec.reviewVerdict) {
-            w.done.verdict = structuredClone(t.rec.reviewVerdict);
-            this.markDirty(st);
-          }
-          continue;
-        }
-        const t = this.threads.get(w.threadId);
-        if (!t || t.rt.deleted) continue;
-        const fin = t.rec.finished;
-        // One waiting for something in particular hears from the librarian
-        // (waitMet), not from any finish.
-        // A review's verdict is kept with its reply, so a panel member
-        // deleted while the others still work keeps its findings.
-        if (fin && !w.until) {
-          const edited = w.review ? [...reviewEdits(this, t)] : [];
-          w.done = { at: fin.at, how: 'finished', ...(fin.reply ? { reply: fin.reply } : {}), ...(w.review && t.rec.reviewVerdict ? { verdict: structuredClone(t.rec.reviewVerdict) } : {}), ...(edited.length ? { edited } : {}) };
-        }
-        else if (t.rec.archivedAt) w.done = { at: t.rec.archivedAt, how: 'archived' };
-        else continue;
-        w.title = t.rec.title;
-        this.markDirty(st);
-        if (w.review && w.done.how === 'finished' && !t.rec.archivedAt && !t.rt.turn) putAway.push(t.rec.id);
-      }
-      if (waits.every((x) => x.done)) return this.deliverWaits(st, waits);
-      // One of a review panel that's done while the rest still work is put
-      // away now, as a single review is once it's back, rather than sitting
-      // in the inbox (Gemini's review of the panel, 19 Nov 2026). Its wait
-      // is already done, with its reply and verdict.
-      for (const id of putAway) this.update({ threadId: id, archived: true, archivedBy: 'threadbear', why: 'its review went back to the thread that asked for it' });
+    if (st.rt.deleted) return;
+    this.promoteLegacyReview(st);
+    if (st.rec.pendingReview?.length) this.reconcilePendingReview(st);
+    const waits = st.rec.waitingOn;
+    if (!waits || st.rec.archivedAt || this.bucket(st.rec) !== 'snoozed') return;
+    // Review waits are reconciled and delivered through pendingReview above.
+    if (waits.every((w) => w.review)) return;
+    for (const w of waits) {
+      if (w.done) continue;
+      const t = this.threads.get(w.threadId);
+      if (!t || t.rt.deleted) continue;
+      const fin = t.rec.finished;
+      // One waiting for something in particular hears from the librarian
+      // (waitMet), not from any finish.
+      if (fin && !w.until) w.done = { at: fin.at, how: 'finished', ...(fin.reply ? { reply: fin.reply } : {}) };
+      else if (t.rec.archivedAt) w.done = { at: t.rec.archivedAt, how: 'archived' };
+      else continue;
+      w.title = t.rec.title;
+      this.markDirty(st);
     }
+    if (waits.every((x) => x.done)) return this.deliverWaits(st, waits);
+  },
+
+  // Collects finished/archived reviewer threads for an in-flight lab review
+  // regardless of whether the parent is still snoozed, awake, or mid-turn.
+  // Finished reviewers are archived right away (once their verdict & reply are
+  // captured and allowed by authority); delivery to the parent waits only
+  // while another turn is running or queued ahead of it so findings are never
+  // enforced on an unrelated turn.
+  reconcilePendingReview(this: Runner, st: ThreadState): boolean {
+    if (this.holdWaits || st.rt.deleted) return false;
+    const waits = st.rec.pendingReview;
+    if (!waits?.length) return false;
+    if (st.rec.archivedAt) {
+      this.abandonPendingReview(st, 'the thread it was reviewing was archived');
+      return false;
+    }
+    const me = this.authorityNow(st.rec.id);
+    const putAway: string[] = [];
+    for (const w of waits) {
+      if (w.done) {
+        // One finished under the release before verdicts were kept here.
+        const t = w.done.how === 'finished' && !w.done.verdict ? this.threads.get(w.threadId) : undefined;
+        if (t?.rec.reviewVerdict) {
+          w.done.verdict = structuredClone(t.rec.reviewVerdict);
+          this.markDirty(st);
+        }
+        continue;
+      }
+      const t = this.threads.get(w.threadId);
+      if (!t || t.rt.deleted) continue;
+      const fin = t.rec.finished;
+      // A review's verdict is kept with its reply, so a panel member deleted
+      // while the others still work (or while the parent finishes a turn)
+      // keeps its findings.
+      if (fin) {
+        const edited = [...reviewEdits(this, t)];
+        w.done = { at: fin.at, how: 'finished', ...(fin.reply ? { reply: fin.reply } : {}), ...(t.rec.reviewVerdict ? { verdict: structuredClone(t.rec.reviewVerdict) } : {}), ...(edited.length ? { edited } : {}) };
+      } else if (t.rec.archivedAt) {
+        w.done = { at: t.rec.archivedAt, how: 'archived' };
+      } else {
+        continue;
+      }
+      w.title = t.rec.title;
+      // Mirror onto any matching sleep entry so summaries stay accurate.
+      const sleepWait = st.rec.waitingOn?.find((x) => x.threadId === w.threadId && x.review);
+      if (sleepWait) {
+        sleepWait.done = structuredClone(w.done);
+        sleepWait.title = w.title;
+      }
+      this.markDirty(st);
+      if (w.done.how === 'finished' && !t.rt.turn && this.mayHear(me, w) && this.reviewUntouched(t)) putAway.push(t.rec.id);
+    }
+    if (waits.every((x) => x.done)) {
+      const busy = Boolean(st.rt.turn) || st.rec.queue.length > 0 || Boolean(st.rt.editing) || Boolean(st.rec.interruptedMessages?.length) || Boolean(st.rec.waitingForNetwork) || Boolean(st.rec.waitingForRoom) || st.rec.limitHitTurn !== undefined || Boolean(st.rt.reviewPausedByStop);
+      if (busy) {
+        for (const id of putAway) this.update({ threadId: id, archived: true, archivedBy: 'threadbear', why: 'its review went back to the thread that asked for it' });
+        if (!st.rt.turn && !st.rt.editing && !st.rec.interruptedMessages?.length && this.bucket(st.rec) === 'snoozed' && st.rec.waitingOn?.every((w) => w.review)) {
+          this.wake(st, { why: waits.length > 1 ? 'the review panel reviewed the change' : 'the review finished' });
+          this.armSnoozeTimer();
+        }
+        return false;
+      }
+      delete st.rec.pendingReview;
+      this.markDirty(st);
+      this.deliverPendingReview(st, waits);
+      return true;
+    }
+    // One of a review panel that's done while the rest still work is put away
+    // now, as a single review is once it's back, rather than sitting in the
+    // inbox (Gemini's review of the panel, 19 Nov 2026). Its wait is already
+    // done, with its reply and verdict.
+    for (const id of putAway) this.update({ threadId: id, archived: true, archivedBy: 'threadbear', why: 'its review went back to the thread that asked for it' });
+    return false;
+  },
+
+  deliverPendingReview(this: Runner, st: ThreadState, waits: NonNullable<ThreadState['rec']['waitingOn']>): void {
+    const me = this.authorityNow(st.rec.id);
+    const held = waits.filter((x) => !this.mayHear(me, x));
+    if (held.length) {
+      for (const x of held) {
+        const reviewer = this.threads.get(x.threadId);
+        if (reviewer && !reviewer.rt.deleted && !reviewer.rec.reviewHeldForMike) {
+          reviewer.rec.reviewHeldForMike = true;
+          this.markDirty(reviewer);
+        }
+      }
+      const names = held.map((x) => `"${x.title}"`).join(', ');
+      const one = held.length === 1;
+      if (placeOf(st.rec).kind === 'snoozed') {
+        this.wake(st, { why: one ? `${names} finished` : 'the threads it was waiting on finished' });
+        this.armSnoozeTimer();
+      } else {
+        st.rec.forceUnread = true;
+        st.rec.updatedAt = this.isoNow();
+        this.markDirty(st);
+      }
+      this.emit(st, { type: 'system.note', text: `${names} ${one ? 'has' : 'have'} less access than this thread, so what ${one ? 'it' : 'they'} said wasn't passed to this thread's agent without you. Read ${one ? 'it' : 'them'}, and send a message here to carry on.` });
+      this.log.info('woke without passing on a reply from a thread with less access', { threadId: st.rec.id, held: held.map((x) => x.threadId) });
+      return;
+    }
+    if (waits.length > 1) return this.deliverPanel(st, waits);
+    return this.deliverReview(st, waits[0]);
   },
 
   // What a thread's agent can do now (threadbear-mcp.ts, Authority).
@@ -502,13 +675,13 @@ export const hibernationPart = {
     const who = reviewer ? providerName(reviewer.rec.provider) : 'The reviewer';
     let text: string;
     if (w.done?.how === 'finished' || w.done?.how === 'met') {
-      const edited = reviewer ? [...reviewEdits(this, reviewer)] : [];
+      const edited = Array.isArray(w.done.edited) ? w.done.edited : reviewer ? [...reviewEdits(this, reviewer)] : [];
       const findings = w.done.reply?.trim() || '(It gave no reply. read_thread has what it did.)';
       const edits = edited.length ? `\n\nIt was asked not to edit files but changed ${edited.join(', ')}. Look at those changes before going on, and keep or undo them.` : '';
       // Its verdict, numbered into the ledger (lab-review.ts): the agent
       // answers each by id in end_turn, and can't end the turn without.
       const ledger = st.rec.labReview;
-      const added = ledger ? addVerdict(ledger, reviewer?.rec.reviewVerdict) : [];
+      const added = ledger ? addVerdict(ledger, w.done.verdict ?? reviewer?.rec.reviewVerdict) : [];
       if (ledger) this.markDirty(st);
       const round = ledger && ledger.rounds > 1 ? ` (review round ${ledger.rounds})` : '';
       if (ledger && !ledger.unstructured && !added.length) {
@@ -523,13 +696,15 @@ export const hibernationPart = {
     } else {
       text = `The review of your change (thread ${id8}) ${w.done?.how === 'deleted' ? 'was deleted' : 'was archived'} before it finished, so it wasn't reviewed. Say so in a line in your reply and finish as you were.`;
     }
-    this.wake(st, { why: `${who} reviewed the change` });
-    this.armSnoozeTimer();
+    if (placeOf(st.rec).kind === 'snoozed') {
+      this.wake(st, { why: `${who} reviewed the change` });
+      this.armSnoozeTimer();
+    }
     // Checked against its access now (deliverWaits): raised again while it
     // waits in the queue, it's held back as it leaves (runner/ceiling.ts).
     this.sendTo(st, text, [], { origin: 'runner', queue: true, ceiling: ceilingMode(this.authorityNow(st.rec.id).mode) });
     this.log.info('woke after a lab review', { threadId: st.rec.id, reviewer: w.threadId });
-    if (reviewer && !reviewer.rt.deleted && !reviewer.rec.archivedAt && !reviewer.rt.turn) {
+    if (reviewer && !reviewer.rt.turn && this.reviewUntouched(reviewer)) {
       this.update({ threadId: w.threadId, archived: true, archivedBy: 'threadbear', why: 'its review went back to the thread that asked for it' });
     }
   },
@@ -566,14 +741,16 @@ export const hibernationPart = {
       ledger,
       leftOut,
     );
-    this.wake(st, { why: 'the review panel reviewed the change' });
-    this.armSnoozeTimer();
+    if (placeOf(st.rec).kind === 'snoozed') {
+      this.wake(st, { why: 'the review panel reviewed the change' });
+      this.armSnoozeTimer();
+    }
     // Checked against its access now (deliverWaits): raised again while it
     // waits in the queue, it's held back as it leaves (runner/ceiling.ts).
     this.sendTo(st, text, [], { origin: 'runner', queue: true, ceiling: ceilingMode(this.authorityNow(st.rec.id).mode) });
     this.log.info('woke after a review panel', { threadId: st.rec.id, reviewers: waits.map((w) => w.threadId) });
     for (const { w, reviewer } of parts) {
-      if (reviewer && !reviewer.rt.deleted && !reviewer.rec.archivedAt && !reviewer.rt.turn) {
+      if (reviewer && !reviewer.rt.turn && this.reviewUntouched(reviewer)) {
         this.update({ threadId: w.threadId, archived: true, archivedBy: 'threadbear', why: 'its review went back to the thread that asked for it' });
       }
     }

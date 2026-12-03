@@ -62,6 +62,7 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.mikerosoft.threadbear.android.AppModel
 import com.mikerosoft.threadbear.android.LocalModel
@@ -94,6 +95,7 @@ import com.mikerosoft.threadbear.kit.Turns
 import com.mikerosoft.threadbear.kit.WaitingSend
 import com.mikerosoft.threadbear.kit.WaitingSends
 import java.time.Instant
+import kotlinx.coroutines.flow.update
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -104,7 +106,24 @@ fun ThreadScreen(threadId: String, back: () -> Unit, open: (String) -> Unit) {
     val runners by model.runners.collectAsStateWithLifecycle()
     val accounts by model.accounts.collectAsStateWithLifecycle()
     // The reply's words and photos (Composer.kt).
-    val box = rememberPhotoBox()
+    val box = rememberPhotoBox("photoBox:$threadId")
+    // Refused sends: this page checks those it didn't send itself (followWaiting)
+    // while it's in sight, as the other lists are (collectAsStateWithLifecycle),
+    // and takes back a refused one's words only while it's the page in front
+    // (resumed): one sliding out, or under another, stays started a while.
+    val life = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(vm, life) {
+        life.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) { vm.followWaiting() }
+    }
+    LaunchedEffect(life) {
+        life.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
+            model.refusedWords.collect { all ->
+                val words = all[threadId] ?: return@collect
+                model.refusedWords.update { it - threadId }
+                if (box.isEmpty) box.text.setTextAndPlaceCursorAtEnd(words)
+            }
+        }
+    }
     val rawThread = (loaded as? Loaded.Here)?.detail?.thread
     val pending by model.commands.entries.collectAsStateWithLifecycle()
     val thread = rawThread?.let { model.shown(it, pending) }
@@ -156,12 +175,17 @@ fun ThreadScreen(threadId: String, back: () -> Unit, open: (String) -> Unit) {
                     running = thread.isBusy,
                     canStop = model.apiVersion >= BackendApi.STOP,
                     stopping = model.stopping(threadId, pending),
-                    onSend = { message, photos ->
+                    onSend = send@{ message, photos ->
+                        // A second tap before Send hides: the box is empty by then.
+                        if (box.isEmpty) return@send
                         // Cleared at once, as the message shows below as it goes;
                         // a send that fails puts it all back if nothing's been typed since.
                         val typed = box.text.text.toString()
                         box.clear()
-                        vm.send(message, photos = photos) { if (box.isEmpty) box.restore(typed, photos) else photos.forEach { it.abandon() } }
+                        // Refused after it went: the words come back, as the iPhone's.
+                        vm.send(message, photos = photos, wordsBack = true) {
+                            if (box.isEmpty) box.restore(typed, photos) else photos.forEach { it.abandon() }
+                        }
                     },
                     onStop = { model.stop(threadId) },
                 )
@@ -556,20 +580,36 @@ private fun StatusCard(vm: ThreadViewModel, thread: PhoneThread, messages: List<
     fun tapped(id: String) = answering[id]
     val lastSeq = messages.lastOrNull()?.seq
     val asks = thread.asks.orEmpty()
-    val showsAsks = asks.isNotEmpty() && nothingOnItsWay && answeredAsks != thread.asksSeq && thread.waitingOnMike
+    // Whenever there are some, as the iPhone and the Mac: the runner sends them
+    // while sub-agents still work (needs isn't "you" yet), and they stay on a
+    // thread put away or with every ask ticked.
+    val showsAsks = asks.isNotEmpty() && nothingOnItsWay && answeredAsks != thread.asksSeq
     // Waiting on its own work isn't done, as on the Mac.
     val done = thread.status == ThreadStatus.IDLE && !thread.needsYou && thread.archivedAt == null && !thread.jobGoing &&
         thread.waitState?.section != PhoneSection.RUNNING &&
         Turns.lastShown(messages)?.role == Role.ASSISTANT && nothingOnItsWay && answeredDone != lastSeq
-    var picks by remember(thread.asksSeq) { mutableStateOf(mapOf<Int, Int>()) }
-    // The card's Add details box: kept if the send's refused, as the card comes back.
-    var note by remember(thread.asksSeq) { mutableStateOf("") }
-    var ticked by remember(lastSeq, thread.nextPick) { mutableStateOf(setOf<Int>()) }
     val plan = remember(pending, messages) { Plans.plan(pending, messages) }
+    // CardDrafts: what's picked or typed on a card is saveable, as the card is a
+    // row of the transcript's lazy list (which forgets plain state once it
+    // scrolls out of sight) and a rotation makes the screen again; each kept
+    // with the card it's for, as a saveable's own inputs don't check what's
+    // restored. The asks and done cards' are kept out here, so they outlive the
+    // card hiding while its answer goes, and are there if it's refused.
+    // Read when they're used, not when drawn: a one-ask card picks and sends in one tap.
+    var picksFor by rememberSaveable { mutableStateOf<Pair<Double?, Map<Int, Int>>>(null to emptyMap()) }
+    fun picks() = picksFor.second.takeIf { picksFor.first == thread.asksSeq } ?: emptyMap()
+    var noteFor by rememberSaveable { mutableStateOf<Pair<Double?, String>>(null to "") }
+    fun note() = noteFor.second.takeIf { noteFor.first == thread.asksSeq } ?: ""
+    val doneCard = lastSeq to thread.nextPick
+    var tickedFor by rememberSaveable { mutableStateOf<Pair<Pair<Int?, String?>, Set<Int>>>(doneCard to emptySet()) }
+    fun ticked() = tickedFor.second.takeIf { tickedFor.first == doneCard } ?: emptySet()
     when {
         pending is PendingApproval.Approval && plan != null -> PlanApprovalCard(pending, plan, tapped(pending.id)) { vm.respond(pending.id, it) }
         pending is PendingApproval.Approval -> ApprovalCard(pending, tapped(pending.id)) { vm.respond(pending.id, it) }
-        pending is PendingApproval.Questions -> QuestionCard(pending, tapped(pending.id)) { chosen, typed -> vm.answer(pending.id, pending.questions, chosen, typed) }
+        // Keyed by the card (CardDrafts); it stays up while its answer goes.
+        pending is PendingApproval.Questions -> androidx.compose.runtime.key(pending.id) {
+            QuestionCard(pending, tapped(pending.id)) { chosen, typed -> vm.answer(pending.id, pending.questions, chosen, typed) }
+        }
         pending is PendingApproval.Secret -> SecretCard(
             pending,
             com.mikerosoft.threadbear.kit.RunnerKeyPins.check(pending.key, model.runnerKey(thread.runnerId)),
@@ -584,13 +624,19 @@ private fun StatusCard(vm: ThreadViewModel, thread: PhoneThread, messages: List<
             }
         }
         // Its own id per status, so the seconds start again when a stopped one runs.
-        thread.isBusy || thread.jobGoing -> androidx.compose.runtime.key(thread.status == ThreadStatus.RUNNING) { WorkingLine(thread.working) }
-        showsAsks -> AsksCard(
-            asks, picks, busy = answeredAsks == thread.asksSeq,
-            pick = { i, c -> picks = if (c == null) picks - i else picks + (i to c) },
-            send = { vm.sendAsks(thread, picks, note) },
-            note = note, onNote = { note = it },
-        )
+        thread.isBusy || (thread.jobGoing && !showsAsks) -> androidx.compose.runtime.key(thread.status == ThreadStatus.RUNNING) { WorkingLine(thread.working) }
+        // A finished turn's card shows while its sub-agents still work, with
+        // their line above it (the working line alone hid it, ThreadView.swift).
+        showsAsks -> Column {
+            thread.working?.let { WorkingLine(it) }
+            AsksCard(
+                asks, picks(), busy = answeredAsks == thread.asksSeq,
+                pick = { i, c -> picksFor = thread.asksSeq to picks().let { if (c == null) it - i else it + (i to c) } },
+                send = { vm.sendAsks(thread, picks(), note()) },
+                // The card's Add details box: kept if the send's refused, as the card comes back.
+                note = note(), onNote = { noteFor = thread.asksSeq to it },
+            )
+        }
         thread.status == ThreadStatus.ERROR -> Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(Line.Alert, null, Modifier.size(16.dp), tint = signals.failed)
             Spacer(Modifier.width(8.dp))
@@ -600,17 +646,18 @@ private fun StatusCard(vm: ThreadViewModel, thread: PhoneThread, messages: List<
             )
         }
         done -> DoneCard(
-            thread.next.orEmpty(), ticked, busy = answeredDone == lastSeq,
+            thread.next.orEmpty(), ticked(), busy = answeredDone == lastSeq,
             nextPick = thread.nextPick, nextSuggested = thread.nextSuggestedIndex,
             looseEnds = thread.looseEnds.orEmpty(), openThread = LocalPushThread.current,
             tick = { i ->
-                ticked = when {
-                    i in ticked -> ticked - i
+                val now = ticked()
+                tickedFor = doneCard to when {
+                    i in now -> now - i
                     thread.nextPickOne -> setOf(i)
-                    else -> ticked + i
+                    else -> now + i
                 }
             },
-            send = { val next = thread.next.orEmpty(); vm.sendFollowUps(ticked.sorted().mapNotNull { next.getOrNull(it) }, lastSeq) },
+            send = { val next = thread.next.orEmpty(); vm.sendFollowUps(ticked().sorted().mapNotNull { next.getOrNull(it) }, lastSeq) },
             archive = { model.change(thread.threadId, ThreadChange.Archive); leave() },
         )
         else -> Spacer(Modifier.height(1.dp))

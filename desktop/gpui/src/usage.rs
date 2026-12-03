@@ -176,6 +176,8 @@ async fn fetch_usage(
     try_refresh: bool,
     force: bool,
 ) -> (Result<Value, threadbear_client::runner::RpcError>, bool) {
+    // The charts show one week, and two weeks tell whether a login keeps
+    // its weekends quiet.
     if try_refresh {
         let res = call(
             client.clone(),
@@ -1413,10 +1415,22 @@ fn hairline(from: Point<f32>, to: Point<f32>, dashed: bool, colour: Hsla, window
 }
 
 fn dashed_line(from: Point<f32>, to: Point<f32>, width: f32, colour: Hsla, window: &mut Window) {
+    dashed_path(&[from, to], width, colour, window);
+}
+
+/// A dashed line through each point in turn, its dashes running on round
+/// each bend.
+fn dashed_path(points: &[Point<f32>], width: f32, colour: Hsla, window: &mut Window) {
+    let [first, rest @ ..] = points else { return };
+    if rest.is_empty() {
+        return;
+    }
     let dash = gpui_kit::px(style::zoomed(3.));
     let mut builder = PathBuilder::stroke(gpui_kit::px(width)).dash_array(&[dash, dash]);
-    builder.move_to(point(gpui_kit::px(from.x), gpui_kit::px(from.y)));
-    builder.line_to(point(gpui_kit::px(to.x), gpui_kit::px(to.y)));
+    builder.move_to(point(gpui_kit::px(first.x), gpui_kit::px(first.y)));
+    for to in rest {
+        builder.line_to(point(gpui_kit::px(to.x), gpui_kit::px(to.y)));
+    }
     if let Ok(path) = builder.build() {
         window.paint_path(path, colour);
     }
@@ -2685,19 +2699,18 @@ fn paint_week(
             }
         }
     }
-    if let [from, to] = chart.ahead.as_slice() {
-        dashed_line(
-            point(x_of(from.at), y_of(from.remaining)),
-            point(x_of(to.at), y_of(to.remaining)),
-            z(1.),
-            if chart.short {
-                orange.opacity(0.8)
-            } else {
-                colour.opacity(0.6)
-            },
-            window,
-        );
-    }
+    // Straight but for a bend at each end of a quiet weekend.
+    let ahead: Vec<Point<f32>> = chart
+        .ahead
+        .iter()
+        .map(|s| point(x_of(s.at), y_of(s.remaining)))
+        .collect();
+    let dashes = if chart.short {
+        orange.opacity(0.8)
+    } else {
+        colour.opacity(0.6)
+    };
+    dashed_path(&ahead, z(1.), dashes, window);
     // Swift Charts' symbolSize 18 is the dot's area.
     let radius = z((18f32 / std::f32::consts::PI).sqrt());
     paint_dot(

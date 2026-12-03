@@ -180,6 +180,7 @@ class WireRowsTest {
             "wakeReason" to m.wakeReason,
         ) +
             under("wokeBy", list(m.wokeBy) { mapOf("kind" to it.kind, "description" to it.description) }) +
+            under("answers", list(m.answers) { mapOf("action" to it.action, "answer" to it.answer) }) +
             under("buttons", list(m.buttons) { b ->
                 mapOf("id" to b.id, "title" to b.title, "kind" to b.kind, "target" to b.target, "pressedThreadId" to b.pressedThreadId, "failed" to b.failed)
             })

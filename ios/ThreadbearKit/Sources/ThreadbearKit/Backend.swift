@@ -57,6 +57,18 @@ public extension Backend {
         AsyncThrowingStream { $0.finish() }
     }
 
+    func projectTasks(runnerId: String, projectId: String) -> AsyncThrowingStream<[PhoneTask], Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+
+    func projectDetail(runnerId: String, projectId: String) -> AsyncThrowingStream<PhoneProjectDetail?, Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+
+    func setTaskState(runnerId: String, taskId: String, rev: Int, done: Bool) async throws -> Int? {
+        nil
+    }
+
     func setUserPrefs(_ patch: UserPrefsPatch, onlyIfUnset: Bool = false) async throws -> UserPrefsSnapshot {
         UserPrefsSnapshot(recentSlash: patch.recentSlash, lastPicker: patch.lastPicker, accent: patch.accent, dictationWords: patch.dictationWords, revs: [:])
     }
@@ -179,6 +191,13 @@ public protocol Backend: Sendable {
     func userPrefs() -> AsyncThrowingStream<UserPrefsSnapshot?, Error>
     /// Patches cross-device user preferences (backend API 118).
     func setUserPrefs(_ patch: UserPrefsPatch, onlyIfUnset: Bool) async throws -> UserPrefsSnapshot
+    /// A project's tasks and open questions, live (`phone:projectTasks`, API 124).
+    func projectTasks(runnerId: String, projectId: String) -> AsyncThrowingStream<[PhoneTask], Error>
+    /// A project's State, live (`phone:project`).
+    func projectDetail(runnerId: String, projectId: String) -> AsyncThrowingStream<PhoneProjectDetail?, Error>
+    /// Ticks a task off or opens it again from the rev the sheet showed: the new
+    /// rev, or nil when it changed meanwhile (`phone:setTaskState`).
+    func setTaskState(runnerId: String, taskId: String, rev: Int, done: Bool) async throws -> Int?
 }
 
 /// The real backend: convex/phone.ts, called with the phone token.
@@ -639,6 +658,21 @@ public final class ConvexBackend: Backend, @unchecked Sendable {
 
     public func userPrefs() -> AsyncThrowingStream<UserPrefsSnapshot?, Error> {
         live("phone:userPrefs", [:], as: UserPrefsSnapshot?.self)
+    }
+
+    public func projectTasks(runnerId: String, projectId: String) -> AsyncThrowingStream<[PhoneTask], Error> {
+        live("phone:projectTasks", ["runnerId": .string(runnerId), "projectId": .string(projectId)], as: [PhoneTask].self)
+    }
+
+    public func projectDetail(runnerId: String, projectId: String) -> AsyncThrowingStream<PhoneProjectDetail?, Error> {
+        live("phone:project", ["runnerId": .string(runnerId), "id": .string(projectId)], as: PhoneProjectDetail?.self)
+    }
+
+    public func setTaskState(runnerId: String, taskId: String, rev: Int, done: Bool) async throws -> Int? {
+        let data = try await transport.mutation("phone:setTaskState", args(["runnerId": .string(runnerId), "taskId": .string(taskId),
+            "rev": .number(Double(rev)), "state": .string(done ? "done" : "todo")]))
+        struct Answer: Decodable { var rev: Int }
+        return try Self.decode(Answer?.self, data)?.rev
     }
 
     public func setUserPrefs(_ patch: UserPrefsPatch, onlyIfUnset: Bool = false) async throws -> UserPrefsSnapshot {

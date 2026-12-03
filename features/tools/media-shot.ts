@@ -1,19 +1,20 @@
-// Pictures of a video playing in the side pane, in both apps, for checking one
-// against the other. The player is the system's own view over the window, which
-// the GPUI app's own picture of its window (`screenshot`) can't see, so the GPUI
-// window is taken from the screen by its number, as the Swift app's always is.
+// Pictures of a video playing in the GPUI app's side pane. The player is the
+// system's own view over the window, which the app's own picture of its window
+// (`screenshot`) can't see, so the window is taken from the screen by its
+// number.
 //
 //   node features/tools/media-shot.ts <out folder> [file in the demo thread's folder]
 //
-// The file is screens/hero-walkthrough.mp4 unless another is named. Needs both
-// apps built and a desktop, so on Tinker Desk (compare.ts's header says how).
+// The file is screens/hero-walkthrough.mp4 unless another is named. Needs the
+// app built with automation and a desktop, so on Tinker Desk:
+//
+//   desktop/scripts/remote.sh tinker-desk --desk -- bash -c '(cd desktop && cargo build -p threadbear-gpui --features automation | tail -1) && node features/tools/media-shot.ts <out folder> ...'
 // TB_APPEARANCE sets the look.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { GpuiDriver } from '../support/gpui.ts';
-import { SwiftDriver } from '../support/swift.ts';
-import { sleep, type Driver } from '../support/driver.ts';
+import { sleep } from '../support/driver.ts';
 import { pane } from '../support/pane.ts';
 import { work } from './real-screen.ts';
 import { ensurePerfLock } from './perf-lock.ts';
@@ -43,7 +44,7 @@ for w in list where (w[kCGWindowOwnerPID as String] as? Int32) == pid && (w[kCGW
   return execFileSync(tool, [String(pid)]).toString().trim();
 }
 
-async function shoot(name: 'swift' | 'gpui', app: Driver): Promise<void> {
+async function shoot(name: 'gpui', app: GpuiDriver): Promise<void> {
   await app.start();
   try {
     let id = '';
@@ -72,19 +73,14 @@ async function shoot(name: 'swift' | 'gpui', app: Driver): Promise<void> {
     // A second or so in, past the first frame.
     await sleep(1500);
     const file = path.join(out, `video-${name}.png`);
-    if (name === 'gpui') {
-      const pid = (app as GpuiDriver).pid;
-      if (!pid) throw new Error('gpui: no app process');
-      execFileSync('screencapture', ['-x', '-o', `-l${windowNumber(pid)}`, file]);
-    } else {
-      await app.shot(file);
-    }
+    const pid = app.pid;
+    if (!pid) throw new Error('gpui: no app process');
+    execFileSync('screencapture', ['-x', '-o', `-l${windowNumber(pid)}`, file]);
     console.log(`${name}: ${file}`);
   } finally {
     await app.stop();
   }
 }
 
-await shoot('swift', new SwiftDriver());
 await shoot('gpui', new GpuiDriver());
 process.exit(0);

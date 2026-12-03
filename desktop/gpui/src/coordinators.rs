@@ -103,6 +103,35 @@ impl Threadbear {
             .flatten()
     }
 
+    /// The projects whose coordinator is running: a paused one's project
+    /// goes back among the others.
+    pub(crate) fn coordinated_projects(&self) -> HashSet<&str> {
+        if !self.coordinators_on() {
+            return HashSet::new();
+        }
+        self.coordinators
+            .list
+            .iter()
+            .filter(|c| c.state == State::Active)
+            .map(|c| c.project_id.as_str())
+            .collect()
+    }
+
+    /// The Projects view's sections as both lists draw them: the coordinated
+    /// ones first, and how many of those there are.
+    pub(crate) fn project_sections(
+        &self,
+        now: i64,
+    ) -> (threadbear_core::projects::Sections<'_>, usize) {
+        let mut sections = threadbear_core::projects::Sections::build(
+            &self.projects.list,
+            self.threads.values().map(|t| &**t),
+            now,
+        );
+        let coordinated = sections.coordinated_first(&self.coordinated_projects());
+        (sections, coordinated)
+    }
+
     pub(crate) fn coordinator_for_thread(&self, id: &str) -> Option<&Coordinator> {
         self.coordinators_on()
             .then(|| self.coordinators.list.iter().find(|c| c.thread_id == id))

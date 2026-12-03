@@ -23,7 +23,7 @@ Feature: Settings › Runners
 
   # The Swift list moves by a real drag, which its scripts can't make without
   # the real pointer (AGENTS.md, "Tests that need the real screen").
-  @settings.runners @swift-pending
+  @settings.runners
   Scenario: Dragging a runner changes the order, here and in the Runners panel
     When I open Settings on "runners"
     And I drag "mac-mini" onto "laptop" in Settings

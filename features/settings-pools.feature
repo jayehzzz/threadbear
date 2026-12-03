@@ -8,7 +8,7 @@ Feature: Settings › Pools
 
   # The list moves by a real drag, which the frozen Swift app's scripts can't
   # make without the real pointer (AGENTS.md, "Tests that need the real screen").
-  @settings.pools @swift-pending
+  @settings.pools
   Scenario: Dragging a pool onto another's row puts it in that place, here and in Usage
     When I open Settings on "pools"
     Then Settings lists the pools "Claude, Work, Codex, Personal, Weekends"
@@ -18,13 +18,13 @@ Feature: Settings › Pools
     Then the Usage panel has a card for each pool: "Weekends, Claude, Work, Codex, Personal"
     And in the "Weekends" card, "alex+4@example.com" says "Limit reached"
 
-  @settings.pools @swift-pending
+  @settings.pools
   Scenario: A pool dropped on a row above it lands in that place, the ones below shifting down
     When I open Settings on "pools"
     And I drag the "Weekends" pool onto "Codex" in Settings
     Then Settings lists the pools "Claude, Work, Weekends, Codex, Personal"
 
-  @settings.pools @swift-pending
+  @settings.pools
   Scenario: A pool dropped on a row below it lands in that place, the ones between moving up
     When I open Settings on "pools"
     And I drag the "Claude" pool onto "Codex" in Settings
@@ -33,21 +33,21 @@ Feature: Settings › Pools
   # The two ways a drag ends with nothing asked for. Each carries the pointer
   # well past the row it started on, so the window sees a drag; both pass
   # while nothing moves at all, and hold the order still once pools do move.
-  @settings.pools @swift-pending
+  @settings.pools
   Scenario: A pool carried off and put back on its own row leaves the order alone
     When I open Settings on "pools"
     And I drag the "Weekends" pool over "Codex" and back onto its own row in Settings
     And I wait a moment
     Then Settings lists the pools "Claude, Work, Codex, Personal, Weekends"
 
-  @settings.pools @swift-pending
+  @settings.pools
   Scenario: A pool let go clear of every row leaves the order alone
     When I open Settings on "pools"
     And I drag the "Weekends" pool clear of every row and let go in Settings
     And I wait a moment
     Then Settings lists the pools "Claude, Work, Codex, Personal, Weekends"
 
-  @settings.pools @swift-pending
+  @settings.pools
   Scenario: The order the pools are left in is still there next time Settings opens
     When I open Settings on "pools"
     And I drag the "Weekends" pool onto "Claude" in Settings

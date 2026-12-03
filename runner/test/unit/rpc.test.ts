@@ -976,3 +976,29 @@ test("files.read for another runner goes to the relay, and without one it's refu
     await assert.rejects(d.call('files.read', { path: '/Users/b/inbox/p.png', runnerId: 'mac-mini' }), (e: { message: string }) => /kept there for now/.test(e.message));
   } finally { d.close(); await without.server.close(); }
 });
+
+// Daybreak finding 224 (Codex's review): a thread's create on another runner
+// goes named as that thread's words, so that runner holds its first message
+// to the new thread's own mode (sync.ts); Mike's own goes as he wrote it.
+test("threads.create for another runner names the thread that asked first, and Mike's goes as written", async () => {
+  const made: { text?: unknown }[] = [];
+  const relay = {
+    owns: () => false,
+    call: async () => ({}),
+    create: async (_runnerId: string, p: { text?: unknown }) => {
+      made.push(p);
+      return { thread: { id: `far-${made.length}` } };
+    },
+    listFolder: async () => ({}),
+    logins: async () => ({}),
+    readFile: async () => ({}),
+  };
+  const withRelay = await serve({ relay });
+  const c = await RunnerClient.connect(withRelay.url, TOKEN);
+  try {
+    await c.call('threads.create', { text: 'Push the tag', runnerId: 'mac-mini', permissionMode: 'ask', startedBy: { kind: 'thread', label: 'Agent', threadId: 'abc123' }, creatorMode: 'ask' });
+    await c.call('threads.create', { text: 'My own', runnerId: 'mac-mini' });
+    assert.equal(made[0]!.text, '[Sent by the agent in the thread abc123 on the main Mac]\n\nPush the tag');
+    assert.equal(made[1]!.text, 'My own');
+  } finally { c.close(); await withRelay.server.close(); }
+});

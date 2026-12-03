@@ -38,6 +38,53 @@ been told about at the start of its next message, in a line beginning
 `[Threadbear project]`; a session from before projects existed gets the
 whole brief that way. An agent that joined a project itself isn't told.
 
+**Brief ceilings.** A brief keeps a ceiling, as words held for later do
+(`runner/src/projects.ts`, "Brief ceilings"; Daybreak finding 219, 1 Dec
+2026): the least access of the agents that changed its title, folders,
+goals, state or notes. An `update_project` or `create_project` from a thread on Ask or
+Auto lowers it to that thread's mode, or, when Mike allowed the change on a
+card, to the access the card was shown for. The librarian's state,
+folders, title and new projects come from the thread it looked at, so they
+lower it to that thread's saved mode as the look began, or the least it was
+ever raised from (`lowestMode`, any raise through `threads.update`), and of any other thread whose
+words are in its prompt (threads waiting on it or on a topic, the threads
+of open questions it's shown that aren't Mike's), never
+refused; its prompt leaves project links out, and
+the projects in that look's prompt are as a thread with that mode is told
+them; its shortening of notes keeps the ceiling the brief had as it began. Taking folders off, and nothing
+else, never lowers it. A project with none is Full: every
+one from before, and every one only Mike and Full threads change. A thread
+with more access than the ceiling (raised since, or put in the project
+since) isn't told the brief as it stands: a fresh session's brief, a
+`[Threadbear project]` line and a coordinator's desk give it the brief as
+it last stood at that thread's level, ending with a line saying a thread
+with less access has changed it since and `read_project` has the newer one. end_turn's project note
+says the title and state as the thread is told them, and a coordinator
+starts its helpers only in folders a Full thread is told of (whose answer, to a thread above the ceiling, starts by saying parts were written by a thread with less access);
+with none kept at that level (a project an Auto thread made), only the
+project's id and that `read_project` has it. A change a writer at a kept
+level makes (a Full thread's, one Mike allowed on a card, or Mike's own
+save with `projects.update` from the app or `tb`, which counts as Full) goes
+into that level's copy too, as far as it's the writer's own: a new title,
+goals or state, whole new notes (any notes Mike saves), a
+paragraph on the end or `editNotes` edits where they fit the copy, and the
+folders it adds or takes off (Mike's whole list). A field it sets to what
+the brief already says counts too, so Mike allowing on a card the words a
+lower thread wrote makes them the copy's. So the card's review (the lines a
+change alters) is worked out from the brief that thread is told now, not
+the one as it stands. A level whose copy then says what the brief says needs none, and the
+ceiling rises past it: once Mike has rewritten what a lower thread wrote,
+every thread is told the brief whole again. The memory vault's copy of a
+project's goals, state and notes is the one Full threads are told. An
+agent's change is checked again as it's saved, on the runner that owns the
+project: a thread in the project (other than the writer) with more access
+than the change was allowed for, raised since `update_project` looked or
+since its card, refuses it with `-32060` and nothing changes. The ceiling
+and the kept briefs are in `projects.json` only, never sent to the apps or
+the backend; an older draining runner (no `creationGuard`) that asks
+`drain.projects` `find` gets the project as Full threads are told it, with
+no ceiling, since it would tell it to its threads as it is.
+
 With the Memory vault experiment on, sessions also carry vault memory, and a
 project joined mid-session sends its vault memory with the next message;
 `runner/src/experiments/memoryVault.md` says what goes and when.
@@ -249,15 +296,18 @@ Nesting goes as deep as it likes, never in a loop, and only inside one
 project. Taking a task out drops its children too (state `dropped`); done
 and dropped tasks stay listed for 30 days after `closedAt`.
 
-**Questions fill in by themselves.** When a thread in a project and Mike
-work out where to go next, the librarian's look (above) lists the open
-questions about the project that came up (`questions: [{ title, details? }]`),
-added as `type: "question"` with `by: "librarian"` and the thread in
-`threadIds`, unless an open one says the same. Its answer also names any of
-the project's open questions Mike has settled in that thread
-(`solved: [{ id, answer }]`): they move to done with the answer. Only Mike's
-own words settle one, never the agent's guess. Agents can add and close
-them too, with `update_tasks`. Mike can tick or untick any of them.
+**Questions fill in by themselves.** When a thread in a project moves on
+without waiting on the user in Needs you, the librarian's look (above) lists
+lingering open questions about where the project goes next
+(`questions: [{ title, details? }]`), added as `type: "question"` with
+`by: "librarian"` and the thread in `threadIds`, unless an open one says the
+same (threads already waiting on Mike in Needs you surface directly in
+Highlights and aren't duplicated as project questions). Its answer also names
+any of the project's open questions settled or shipped in that thread
+(`solved: [{ id, answer }]`): they move to done with the answer. Agents can add
+and close them too, with `update_tasks`. Mike can resolve any of them with an
+optional note, drop them, or start a linked discussion thread directly from
+Highlights or the project page.
 
 | Method | Params | Reply |
 | --- | --- | --- |
@@ -271,66 +321,29 @@ the app loads it again. `tasks.updated` carries `{ projectId, tasks }`, the
 project's whole list, after every change. With the experiment off `tasks.list`
 answers `on: false` and an empty list, and writes refuse.
 
+The iPhone and the website read and tick them in Convex directly (API 124),
+so a tick lands while the Mac sleeps. `phone:projectTasks { token,
+runnerId, projectId }` gives the project's open tasks and those closed in
+the last 30 days, in order. `phone:setTaskState { token, runnerId, taskId,
+rev, state: "todo" | "done" }` ticks one off or opens it again, from the
+`rev` the app showed: it answers `{ rev }`, or `null` when the task changed
+meanwhile (the app shows the newer one). The runner follows the table and
+takes the change. `phone:createTask { token, runnerId, projectId, title,
+type?, parentId? }` (API 126) adds one as Mike's (`by: "you"`), at the end of
+its list or its parent's, numbered after the project's highest; a runner
+adding one at the same moment can give the same number. On the iPhone the list is a sheet: tap the project in a
+thread's title, or a project under Projects in the Inbox's top bar.
+
 Agents get two tools: `list_tasks` (a project's tasks, open ones nested,
 done ones with `all`) and `update_tasks` (`add` and `edit` lists in one
 call). `read_project` lists the open ones, and a thread's brief says how
 many there are.
 
-### Notion task boards
-
-A project can name a Notion page (`notion`) with its task board on it: a
-database with a Status column, like a Notion board. The runner reads it
-through the Connectors gateway (see Connectors), with the main Claude
-login's `connectors` entry in `~/.claude.json` (its URL and its
-`headersHelper`, which prints the Authorization header;
-`runner.json`'s `connectors.headersHelper` can name another). So it's the
-same Notion login the agents use, and the runner keeps no Notion key.
-
-It finds the database on the page (the one called Tasks, else the first;
-a database or a `collection://` address is used as it is) and one of its
-views with no filter, then reads the rows through that view every 5
-minutes, and when the project page asks (`projects.refreshTasks`):
-`notion__notion-query-data-sources` in view mode, 100 a page, 300 at
-most. Not rows or SQL mode: Notion caps those per workspace, and two dozen
-boards used the allowance up in minutes (30 Oct); view queries don't
-count. A database with only filtered views is read in rows mode. Boards are read three at a time: the gateway allows 32 calls in flight, agents' included, and 73 boards read together went past it. The
-columns (`notion__notion-fetch` of the data source) are read again every
-30 minutes, or when a card is in a column they don't have. The last board
-is kept in `project-tasks.json` in the data dir, so a restart shows it at
-once.
-
-```ts
-// On Project
-notion?: string        // the page (or database) Mike or an agent set
-tasks?: ProjectTasks   // with notion only
-
-type ProjectTasks = {
-  url: string          // the database to open in Notion
-  columns: { name: string; kind: "todo" | "doing" | "done"; color?: string }[]
-                       // the Status options in Notion's order; kind is the
-                       // option's group (To do, In progress, Complete)
-  items: {
-    id: string; title: string; url: string
-    status: string     // a column's name
-    who: string[]      // a Who / Assignee / Owner multi-select or people
-    due?: string; dueEnd?: string // the first date property, ISO
-    thread?: string    // a text property called Thread: a thread id or prefix
-  }[]
-  fetchedAt?: string
-  loading?: boolean    // not read yet
-  error?: string       // the last read failed; the rest is the last good board
-  more?: boolean       // over 300 rows
-}
-```
-
-A thread's Highlights lists up to 4 open cards under each of its
-projects: the one whose Thread is this thread first, then those in an
-In progress column, then To do; more opens the project page.
-
-Threadbear only shows the board; cards are moved in Notion, by people
-or by agents with the Notion tools. `read_project` lists the open cards,
-and a thread's brief has one line saying the board is there and how many
-are open. With no gateway, `error` says so.
+Project tasks replaced Notion task boards (2 Dec 2026). A `notion` on a
+project saved by an older runner is dropped when it loads, and a `notion`
+from an older app or session (`projects.update`, `update_project`) is
+ignored. An older runner may still send `notion` and `tasks` on a
+Project: apps ignore them.
 
 ## Schedules
 
@@ -553,7 +566,7 @@ schedule keeps `poolId` (and `provider`), so the run still picks its login.
   it moves its own `schedules.json` up, under its `runnerId`, and from
   then on the file is only the copy. With sync off, or an older backend,
   schedules stay the runner's own file as before.
-  From backend API 45 a runner reads the table once with
+  From backend API 48 a runner reads the table once with
   `sync:schedulesSince` and then only the rows written since, plus the ids
   gone (`scheduleGone`, kept a day), asking again from 5 seconds before the
   newest row it heard. A claim doesn't count as a write for this. An older
@@ -625,7 +638,11 @@ whether it's on, the thread that set it up, and the schedules that are its.
 A schedule made by its setup thread (`createdBy`) becomes its own when the
 runner next looks, so the setup agent needs no tool of its own. A recipe with
 `experiment: <id>` is on while that experiment is: its switch is the
-experiment's switch (`settings.update`'s `experiments`).
+experiment's switch (`settings.update`'s `experiments`). A recipe with
+`feature: <id>` switches a built-in runner feature (such as `mailWatch`): it
+is `on` while that feature is configured and enabled, `settingUp` after
+`recipes.add` until configured, `off` when paused, and `add` before it's added
+or after `recipes.remove`.
 
 `RecipeSummary`:
 
@@ -634,6 +651,7 @@ experiment's switch (`settings.update`'s `experiments`).
   description,               // one line, for its card
   by?,                       // who wrote it
   source: "builtin" | "yours",
+  feature?,                  // the built-in runner feature it switches (e.g. mailWatch)
   experiment?,               // the experiment it switches
   when?,                     // how often, in words: "Every day at 6:30"
   color?,                    // "#rrggbb", the header's colour when it has no picture
@@ -647,7 +665,8 @@ experiment's switch (`settings.update`'s `experiments`).
 ```
 
 `state` is `add` until it's added; `settingUp` from `recipes.add` until it
-has a schedule (or, for an experiment's, until that's on); then `on` or `off`.
+has a schedule (or, for a feature's, until configured; for an experiment's,
+until that's on); then `on` or `off`.
 `stats` count the threads its schedules started in the last 30 days: those
 that ended needing the user, and those they've read (`lastSeenSeq` at
 `lastSeq`).
@@ -692,7 +711,7 @@ back on. Each message reads the recipes afresh, so a habit whose file or
 experiment has gone stops with the next one.
 
 A recipe that is only a habit (no "Setting it up", no "Each run", no
-experiment) is `instant`: there's nothing for an agent to set up, so
+feature, no experiment) is `instant`: there's nothing for an agent to set up, so
 `recipes.add` turns it on and answers `{ recipe }` with no thread, and
 `recipes.setOn` with `on: true` adds it too. It's never `settingUp`. One
 with a habit and a setup is added by its thread as usual, and its habit is
@@ -703,13 +722,13 @@ given from then while it's on.
 | `recipes.list` | `{}` | `{ recipes: RecipeSummary[] }`, on first, then the rest by name |
 | `recipes.get` | `{ id }` | `{ recipe: RecipeSummary & { about, adds: RecipeSetupItem[], folder?, example?, examples: RecipeExample[], file, runs: RecipeRun[] } }`. `about` is Markdown (the file's section). `adds` lists what turning the recipe on creates, reads or inserts (`## What it sets up`, each `{ kind, title, detail? }`); `folder` is its local working folder path (omitted for habit-only recipes). `examples` are its made-up runs, each drawn as its thread would show it: `RecipeExample` is `{ title?, you?, reply, card?: { headline, options: string[] } }`, the thread's title, what the user said first (for a habit), the agent's reply in Markdown and its end card; `example` is the first one's `reply`, for a client from before `examples`; `file` is the `RECIPE.md` path. `RecipeRun` is `{ threadId, title, at, headline?, needsYou, seen, archived }`, the threads its schedules started in the last 30 days (and for a recipe whose feature starts its own threads, those: its file's `runsFrom` names the label they're started under), newest first, 60 at most |
 | `recipes.add` | `{ id, habit?, name? }` | For an `instant` recipe `{ recipe }`, on from now. Otherwise `{ threadId, thread }` (`thread` its `ThreadSummary`, so a client opens it at once): starts a thread in `<recipes folder>/<id>` (made if need be), on the default pool and mode, whose message points its agent at the recipe's file and has it set the recipe up with the user. The recipe is `settingUp` from now |
-| `recipes.setOn` | `{ id, on, habit?, name? }` | `{ recipe }`. Off pauses each of its schedules, stops its habit being given (and turns its experiment off); on resumes them, takes its habit as its file has it now (and turns it on). A recipe still setting up just records the choice |
-| `recipes.remove` | `{ id }` | `{ removed: true }`: deletes its schedules, stops its habit, turns its experiment off and forgets it, so it's `add` again. Its files stay |
-| `recipes.link` | `{ id, scheduleIds: string[] }` | `{ recipe }`: makes schedules the user already runs this recipe's own, as they are, so it isn't set up a second time beside them: it's added (or keeps the ones it has), `on` unless they're all paused, and their threads count as its runs. `-32602` for a schedule that isn't there or is another recipe's, an empty list, or a recipe that's a habit or an experiment's. `tb rpc` and a setup thread on Full access use it; the app doesn't yet |
+| `recipes.setOn` | `{ id, on, habit?, name? }` | `{ recipe }`. Off pauses each of its schedules, stops its habit being given (and turns its feature or experiment off); on resumes them, takes its habit as its file has it now (and turns it on). A recipe still setting up records the choice, and the schedules its setup then makes start that way (paused if it's off) |
+| `recipes.remove` | `{ id }` | `{ removed: true }`: deletes its schedules, stops its habit, removes its feature's `runner.json` config (or turns its experiment off) and forgets it, so it's `add` again. Its files stay |
+| `recipes.link` | `{ id, scheduleIds: string[] }` | `{ recipe }`: makes schedules the user already runs this recipe's own, as they are, so it isn't set up a second time beside them: it's added (or keeps the ones it has), `on` unless they're all paused, and their threads count as its runs. `-32602` for a schedule that isn't there or is another recipe's, an empty list, or a recipe that's a habit, a feature's or an experiment's. `tb rpc` and a setup thread on Full access use it; the app doesn't yet |
 | `recipes.create` | `{ text?, fromThreadId?, editId? }` | `{ threadId, thread }`: starts a thread in the recipes folder whose agent writes a new recipe with the user (from `text`, or from what went well in `fromThreadId`), and a header picture if it can make one. A new recipe shows as `add` until it's added. With `editId` the agent changes that recipe instead, writing a built-in's changed copy into the recipes folder as the user's own |
 
 `recipes.updated` (notification, no params) says the list has changed: a
 recipe's file, its state, its schedules or the threads they started. The
 runner looks every 30 seconds and at once after its own changes; a client
-fetches `recipes.list` again (and `recipes.get` for a recipe it shows). With
-the experiment off every method fails with `-32601`.
+fetches `recipes.list` again (and `recipes.get` for a recipe it shows). A
+runner from before recipes were standard answers `-32601`.

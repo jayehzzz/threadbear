@@ -54,7 +54,9 @@
 // repo may be run only if nobody but you or root could have written it
 // (ownedPathProblem); sourcing one is refused.
 import { execFileSync } from 'node:child_process';
-import fs from 'node:fs';
+import fs from './trusted-fs.ts';
+import { startupEnv } from './startup-env.ts';
+import type { Stats } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -1880,15 +1882,17 @@ const ownedCache = new Map<string, string | undefined>();
 // mode says, so `ls -led` must show no entry that allows anyone but you
 // to write any of them. On Linux a POSIX ACL's mask is the group bits, so
 // the mode check covers it. Elsewhere it's refused.
+// Who the runner runs as, read before any patch could change process.getuid.
+const MY_UID = process.getuid?.();
 export function ownedPathProblem(p: string): string | undefined {
   if (process.platform !== 'darwin' && process.platform !== 'linux') return "this system's permissions aren't ones patch trust checks";
   if (!path.isAbsolute(p)) return "its path isn't absolute";
-  const me = process.getuid?.();
+  const me = MY_UID;
   if (me === undefined) return "patch trust can't tell who you are";
   const ok = (uid: number) => uid === me || uid === 0;
   const passed: string[] = ['/'];
   const sig: string[] = [];
-  const dirOk = (st: fs.Stats) => ok(st.uid) && (!(st.mode & 0o022) || (st.mode & 0o1000) !== 0);
+  const dirOk = (st: Stats) => ok(st.uid) && (!(st.mode & 0o022) || (st.mode & 0o1000) !== 0);
   try {
     const root = fs.lstatSync('/');
     sig.push(`${root.ino}:${root.ctimeMs}`);
@@ -1905,7 +1909,7 @@ export function ownedPathProblem(p: string): string | undefined {
         continue;
       }
       const next = path.join(cur, c);
-      let st: fs.Stats;
+      let st: Stats;
       try {
         st = fs.lstatSync(next);
       } catch {
@@ -1945,7 +1949,7 @@ export function ownedPathProblem(p: string): string | undefined {
 function aclProblem(paths: string[]): string | undefined {
   let out: string;
   try {
-    out = execFileSync('/bin/ls', ['-led', '--', ...paths], { stdio: ['ignore', 'pipe', 'pipe'], timeout: 20_000, maxBuffer: 1024 * 1024 }).toString();
+    out = execFileSync('/bin/ls', ['-led', '--', ...paths], { env: startupEnv(), stdio: ['ignore', 'pipe', 'pipe'], timeout: 20_000, maxBuffer: 1024 * 1024 }).toString();
   } catch {
     return "its folders' access lists can't be read";
   }
@@ -1993,7 +1997,7 @@ function gitNewEnough(): boolean {
   if (gitVersion && Date.now() - gitVersion.at < 10 * 60_000) return gitVersion.ok;
   let ok = false;
   try {
-    const m = /git version (\d+)\.(\d+)/.exec(execFileSync('git', ['--version'], { stdio: ['ignore', 'pipe', 'ignore'], timeout: 20_000 }).toString());
+    const m = /git version (\d+)\.(\d+)/.exec(execFileSync('git', ['--version'], { env: startupEnv(), stdio: ['ignore', 'pipe', 'ignore'], timeout: 20_000 }).toString());
     ok = !!m && (Number(m[1]) > 2 || (Number(m[1]) === 2 && Number(m[2]) >= 31));
   } catch {
     // Not kept: a git that was only slow (a busy Mac) is asked again next
@@ -2006,8 +2010,9 @@ function gitNewEnough(): boolean {
 
 // git config --list --show-scope -z: scope, then key and value.
 // 20 s, not 5: on a busy Mac (load 25) git took longer, and a timeout
-// refuses the command. Refusing is safe, so waiting only costs time.
-function gitConfig(cwd: string, env: Record<string, string | undefined> = process.env): { scope: string; key: string; value?: string }[] {
+// refuses the command. Refusing is safe, so waiting only costs time. The
+// git and its settings are those of the environment before any patch ran.
+function gitConfig(cwd: string, env: Record<string, string | undefined> = startupEnv()): { scope: string; key: string; value?: string }[] {
   const out = execFileSync('git', ['config', '--list', '--show-scope', '--includes', '-z'], { cwd, env: env as NodeJS.ProcessEnv, stdio: ['ignore', 'pipe', 'pipe'], timeout: 20_000, maxBuffer: 4 * 1024 * 1024 }).toString();
   const items = out.split('\0');
   const list: { scope: string; key: string; value?: string }[] = [];

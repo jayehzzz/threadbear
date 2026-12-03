@@ -247,3 +247,27 @@ test('works beside the done card\'s own check, which still fills the card', asyn
   finish(h, child);
   await until(() => Boolean(h.runner.get(child).archivedAt), 'the helper archived');
 });
+
+test("a quiet archive that fails is logged and the thread stays, rather than an uncaught error that restarts the runner", async () => {
+  const h = setup();
+  const parent = mine(h);
+  const child = helper(h, parent);
+  const uncaught: unknown[] = [];
+  const onUncaught = (e: unknown) => uncaught.push(e);
+  process.on('unhandledRejection', onUncaught);
+  const update = h.runner.update.bind(h.runner);
+  h.runner.update = ((p: Parameters<typeof update>[0]) => {
+    if (p.archived) throw new Error('disk full');
+    return update(p);
+  }) as typeof h.runner.update;
+  try {
+    finish(h, child);
+    await until(() => h.runner.get(child).status === 'idle', 'the helper finished');
+    await settle();
+    await settle();
+    assert.deepEqual(uncaught.map(String), []);
+    assert.equal(h.runner.get(child).archivedAt, undefined);
+  } finally {
+    process.off('unhandledRejection', onUncaught);
+  }
+});

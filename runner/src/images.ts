@@ -87,7 +87,9 @@ export function pictureKind(head: Buffer): PictureKind | undefined {
 export function pictureKindOf(file: string): PictureKind | undefined {
   let fd: number | undefined;
   try {
-    fd = fs.openSync(file, 'r');
+    // Not blocking on a named pipe, and only a plain file.
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+    if (!fs.fstatSync(fd).isFile()) return undefined;
     const buf = Buffer.alloc(32);
     return pictureKind(buf.subarray(0, fs.readSync(fd, buf, 0, 32, 0)));
   } catch {

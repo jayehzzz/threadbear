@@ -298,14 +298,18 @@ static void tb_place_in_parent(NSView *view, NSRect slot) {
 @end
 
 @implementation TBCanvasWebView {
-  // The last mouse-wheel notch's time, and the originating scrollable card token (nil = board).
-  NSTimeInterval _wheelAt;
-  NSString *_wheelToken;
-  // Which way that spin went (1 up and down, 2 sideways): a turn the other way is a new spin.
-  NSInteger _wheelWays;
-  // When that card last got a notch: leftovers after leaving it are dropped
-  // only this long after, however long the wheel keeps turning.
-  NSTimeInterval _wheelCardAt;
+  // The mouse-wheel flick under way: the card it started over (nil = the
+  // board), when its last event came, how big that event was (decaying as
+  // the flick coasts), which way it turns, and the last window point inside
+  // its card.
+  BOOL _flickOn;
+  NSString *_flickToken;
+  NSTimeInterval _flickAt;
+  NSTimeInterval _flickStartAt;
+  double _flickSize;
+  NSInteger _flickWays;
+  int _flickSign;
+  NSPoint _flickCardPoint;
   // Latched destination for the current trackpad gesture + its momentum phase.
   BOOL _trackpadLatched;
   NSString *_trackpadToken;
@@ -321,29 +325,81 @@ static void tb_place_in_parent(NSView *view, NSRect slot) {
 
 - (void)mouseDown:(NSEvent *)event {
   tb_canvas_on_focus(self.instanceId, true);
+  _flickOn = NO;
   [super mouseDown:event];
 }
 
-// Intercept mouse-wheel scroll (including pixel-reporting wheels like Mike's
-// Razer: phase == None && momentumPhase == None, matching gpui-pre-macos),
-// trackpad pan, and Cmd/Ctrl+trackpad scroll BEFORE WebKit dispatches to any
+// Intercept mouse-wheel scroll (including pixel-reporting wheels, such as one
+// smoothed by a tool like Mike's Mikey Mouse: phase == None &&
+// momentumPhase == None, matching gpui-pre-macos), trackpad pan, and
+// Cmd/Ctrl+trackpad scroll BEFORE WebKit dispatches to any
 // child iframe. Only a live HTML card that actually has scrollable content
 // takes plain wheel/trackpad scroll; non-scrollable cards let the wheel zoom
 // the board cleanly instead of chaining into a vertical board pan.
 //
-// Both mouse-wheel spins (within TBWheelLatchGap) and trackpad gestures (+ their
-// momentum phase) latch to the originating card token (or board), dropping
-// leftover notches once the pointer leaves that specific card.
-static const NSTimeInterval TBWheelLatchGap = 0.4;
-// How long after the card's last notch a spin carried off it is still dropped.
-// Dropped notches don't stretch it: Mike, 1 Dec 2026, kept the wheel turning
-// past a card and the board never zoomed until he stopped.
-static const NSTimeInterval TBWheelLeftCardGap = 0.35;
+// A mouse wheel goes by flicks. A smooth-scrolling tool (Mike's Mikey Mouse,
+// on his Razer's notched wheel) sends each flick as a big first step and then
+// a tail that coasts down to nothing over about 0.8 s, every 17 to 40 ms, with
+// no phase to say which is which (recorded 2 Dec 2026: 196, 186, 137 ... 4, 2,
+// 1 px). He wants the flick to
+// stay with what was under the pointer when it started, and a fresh flick to
+// go to what's under the pointer then, even while the last one still coasts.
+// Routing each event alone sent the coasting tail into whatever the pointer
+// crossed; a 0.4 s latch kept a fresh flick on the old target.
+//
+// So an event starts a new flick when it's clearly bigger than the coasting
+// tail it would continue (TBFlickRise x the last size, halving every
+// TBFlickHalfLife, plus TBFlickFloor) once the flick is TBFlickMinAge old
+// (the finger's own steps jump about: -455, -6, -674 in 38 ms; a second
+// flick never came sooner in his recordings), turns the other way, comes after a
+// pause (TBFlickGap), or comes from a notched wheel (no precise deltas: no
+// tail, so every notch is the finger). Anything else is the same flick, and
+// goes where it started: a card's tail keeps scrolling that card after the
+// pointer leaves it, and the board's keeps zooming over a card. Trackpad
+// gestures (+ their momentum phase) latch by their phases instead.
+static const double TBFlickRise = 1.5;
+static const double TBFlickFloor = 8.0;
+static const NSTimeInterval TBFlickHalfLife = 0.07;
+static const NSTimeInterval TBFlickGap = 0.25;
+static const NSTimeInterval TBFlickMinAge = 0.18;
+
+// Hands a flick's event to WebKit as if the pointer were still at `inWindow`
+// (inside the flick's card), so the card's coasting tail keeps scrolling it.
+// Drops the event if the card has moved off that point (WebKit would hand it
+// to the board's own page) or AppKit won't place the copy there.
+- (void)scrollWheel:(NSEvent *)event intoCardAt:(NSPoint)inWindow {
+  if (![[self scrollZoneTokenAtWindowPoint:inWindow ways:_flickWays] isEqualToString:_flickToken ?: @""]) {
+    return;
+  }
+  CGEventRef copy = event.CGEvent ? CGEventCreateCopy(event.CGEvent) : NULL;
+  if (!copy || !self.window) {
+    if (copy) CFRelease(copy);
+    return;
+  }
+  // CGEvent locations are global, top-left of the main display.
+  double mainH = NSMaxY(NSScreen.screens.firstObject.frame);
+  NSPoint onScreen = [self.window convertPointToScreen:inWindow];
+  CGEventSetLocation(copy, CGPointMake(onScreen.x, mainH - onScreen.y));
+  NSEvent *moved = [NSEvent eventWithCGEvent:copy];
+  if (moved && moved.window == nil) {
+    // A windowless event's locationInWindow is its screen point.
+    CGEventSetLocation(copy, CGPointMake(inWindow.x, mainH - inWindow.y));
+    moved = [NSEvent eventWithCGEvent:copy];
+  }
+  CFRelease(copy);
+  if (moved && fabs(moved.locationInWindow.x - inWindow.x) < 1 && fabs(moved.locationInWindow.y - inWindow.y) < 1) {
+    [super scrollWheel:moved];
+  }
+}
 
 // The scrollable card under the event that scrolls the way it asks (1 up and
 // down, 2 sideways, 3 either).
 - (NSString * _Nullable)scrollZoneTokenAtEvent:(NSEvent *)event ways:(NSInteger)ways {
-  NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+  return [self scrollZoneTokenAtWindowPoint:event.locationInWindow ways:ways];
+}
+
+- (NSString * _Nullable)scrollZoneTokenAtWindowPoint:(NSPoint)inWindow ways:(NSInteger)ways {
+  NSPoint pt = [self convertPoint:inWindow fromView:nil];
   NSPoint top = NSMakePoint(pt.x, self.isFlipped ? pt.y : (NSHeight(self.bounds) - pt.y));
   for (TBScrollZone *zone in self.scrollZones) {
     if (NSPointInRect(top, zone.rect) && ([self.scrollableCards[zone.token] integerValue] & ways)) {
@@ -357,34 +413,44 @@ static const NSTimeInterval TBWheelLeftCardGap = 0.35;
   BOOL isWheel = (event.phase == NSEventPhaseNone && event.momentumPhase == NSEventPhaseNone);
   NSEventModifierFlags flags = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
   BOOL zoomMod = (flags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) != 0;
-  // A plain wheel over a scrollable live HTML card scrolls that page, not the board,
-  // and the rest of that spin follows that card's token (TBWheelLatchGap). Leftover
-  // notches after leaving that card are dropped rather than panning or zooming.
+  // A plain wheel flick that starts over a live HTML card that scrolls the
+  // way it turns scrolls that page; anywhere else it zooms the board. Command
+  // or Control zooms wherever it is.
   if (isWheel && !zoomMod) {
-    // A wheel (or Shift-wheel) asks one way; a card that can't go that way zooms the board.
     NSInteger ways = fabs(event.scrollingDeltaX) > fabs(event.scrollingDeltaY) ? 2 : 1;
+    double delta = ways == 2 ? event.scrollingDeltaX : event.scrollingDeltaY;
+    double size = fabs(delta);
+    int sign = delta > 0 ? 1 : (delta < 0 ? -1 : 0);
+    NSTimeInterval gap = event.timestamp - _flickAt;
+    double coasting = _flickOn ? _flickSize * exp2(-fmax(0, gap) / TBFlickHalfLife) : 0;
+    BOOL rises = event.timestamp - _flickStartAt > TBFlickMinAge && size > TBFlickRise * coasting + TBFlickFloor;
+    BOOL fresh = !_flickOn || !event.hasPreciseScrollingDeltas || gap > TBFlickGap || ways != _flickWays ||
+                 (sign != 0 && sign != _flickSign) || rises;
     NSString *overToken = [self scrollZoneTokenAtEvent:event ways:ways];
-    BOOL latched = _wheelAt > 0 && event.timestamp - _wheelAt < TBWheelLatchGap && ways == _wheelWays;
-    if (latched && _wheelToken != nil && ![_wheelToken isEqualToString:overToken ?: @""] &&
-        event.timestamp - _wheelCardAt >= TBWheelLeftCardGap) {
-      latched = NO;
+    if (fresh) {
+      _flickToken = overToken;
+      _flickWays = ways;
+      _flickStartAt = event.timestamp;
     }
-    NSString *targetToken = latched ? _wheelToken : overToken;
-    _wheelAt = event.timestamp;
-    _wheelToken = targetToken;
-    _wheelWays = ways;
-    if (targetToken != nil) {
-      if (overToken != nil && [overToken isEqualToString:targetToken]) {
-        _wheelCardAt = event.timestamp;
+    _flickOn = YES;
+    _flickAt = event.timestamp;
+    // A fresh flick (a turn the other way, say) measures from itself.
+    _flickSize = fresh ? size : fmax(size, coasting);
+    if (sign != 0) {
+      _flickSign = sign;
+    }
+    if (_flickToken != nil) {
+      if (overToken != nil && [overToken isEqualToString:_flickToken]) {
+        _flickCardPoint = event.locationInWindow;
         [super scrollWheel:event];
+      } else {
+        [self scrollWheel:event intoCardAt:_flickCardPoint];
       }
       return;
     }
-  } else if (isWheel) {
-    // Command or Control asks for a zoom wherever it is; the spin stays a zoom.
-    _wheelAt = event.timestamp;
-    _wheelToken = nil;
-    _wheelWays = fabs(event.scrollingDeltaX) > fabs(event.scrollingDeltaY) ? 2 : 1;
+  } else {
+    // Command, Control or a trackpad: the next wheel event starts afresh.
+    _flickOn = NO;
   }
   if (isWheel || zoomMod) {
     double dy = event.scrollingDeltaY;

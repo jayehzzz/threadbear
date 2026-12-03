@@ -5,7 +5,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { tmpDir } from '../helpers/tmp.ts';
 import zlib from 'node:zlib';
-import { ARCHIVES, CodexIntegrity, archiveFileDigests, codexPackageDir } from '../../src/updates/codex-integrity.ts';
+import { ARCHIVES, CodexIntegrity, TarDigests, archiveFileDigests, codexPackageDir, digestArchive } from '../../src/updates/codex-integrity.ts';
 import { installCodexArtifacts, codexProbeEnv, pinnedCodexVersion } from '../../src/updates/codex-artifacts.ts';
 
 const digest = (b: string) => crypto.createHash('sha256').update(b).digest('hex');
@@ -163,4 +163,127 @@ test("the archive reader takes POSIX prefixes and pax sizes, and ignores GNU hea
   // The pax record ("11 size=10\n" is 11 bytes) sets the next entry's size.
   const withPax = tgz([{ name: 'package/PaxHeader', type: 'x', body: '11 size=10\n' }, { name: 'package/b', body }]);
   assert.equal(archiveFileDigests(withPax).get('b'), crypto.createHash('sha256').update(body).digest('hex'));
+});
+
+// A pax record, "<length> key=value\n", its length counting itself.
+function paxRecord(key: string, value: string): string {
+  const rest = ` ${key}=${value}\n`;
+  let n = rest.length;
+  while (String(n).length + rest.length !== n) n = String(n).length + rest.length;
+  return `${n}${rest}`;
+}
+
+test('the archive reader gives the same digests however the tar arrives, and streams a file without holding it', async () => {
+  const long = 'package/' + 'd/'.repeat(80) + 'deep.bin';
+  const big = 'y'.repeat(3000);
+  const gz = tgz([
+    { name: 'package/PaxHeader', type: 'x', body: paxRecord('path', long) },
+    { name: 'package/ignored-by-pax', body: big },
+    { name: 'package/././LongLink', type: 'L', body: 'package/gnu/long-name.txt\0' },
+    { name: 'package/short', body: 'gnu' },
+    { name: 'package/empty', body: '' },
+    { name: 'package/dir/', type: '5' },
+    { name: 'package/dir/a', body: 'a'.repeat(513) },
+  ]);
+  const whole = archiveFileDigests(gz);
+  const raw = zlib.gunzipSync(gz);
+  for (const size of [1, 7, 511, 512, 513, 4096]) {
+    const tar = new TarDigests();
+    for (let i = 0; i < raw.length; i += size) tar.push(raw.subarray(i, i + size));
+    assert.deepEqual([...tar.end()], [...whole], `in pieces of ${size}`);
+  }
+  assert.equal(whole.get(long.slice('package/'.length)), digest(big), 'the pax path names the next entry');
+  assert.equal(whole.get('gnu/long-name.txt'), digest('gnu'));
+  assert.equal(whole.get('dir/a'), digest('a'.repeat(513)));
+  assert.equal(whole.get('empty'), digest(''));
+  const file = path.join(tmpDir(), 'a.tgz');
+  fs.writeFileSync(file, gz);
+  const streamed = await digestArchive(file);
+  assert.equal(streamed.hash, crypto.createHash('sha256').update(gz).digest('hex'));
+  assert.deepEqual([...streamed.files], [...whole]);
+  // Cut short mid-entry, it's refused rather than read as complete.
+  const cut = new TarDigests();
+  cut.push(raw.subarray(0, 512 + 100));
+  assert.throws(() => cut.end(), /Truncated/);
+});
+
+test('a Codex install read ahead (prepare) checks the same, and prepare never throws', async () => {
+  const { folder, pins, binary } = install();
+  const integrity = new CodexIntegrity();
+  await integrity.prepare(folder, pins);
+  assert.equal(integrity.check(folder, pins), true);
+  fs.writeFileSync(binary, 'altered');
+  assert.equal(integrity.check(folder, pins), false);
+  fs.writeFileSync(binary, 'trusted');
+  // A changed archive read ahead is still held to its pin.
+  fs.writeFileSync(path.join(folder, ARCHIVES, 'darwin-arm64.tgz'), tgz([{ name: 'package/vendor/codex', body: 'trusted' }]));
+  await integrity.prepare(folder, pins);
+  assert.equal(integrity.check(folder, pins), false);
+  fs.rmSync(path.join(folder, ARCHIVES), { recursive: true });
+  await integrity.prepare(folder, pins);
+  await integrity.prepare(path.join(folder, 'nowhere'), pins);
+  assert.equal(integrity.check(folder, pins), false);
+});
+
+test('reading ahead never waits on a FIFO, reads no file the archives do not name, and a check fails fast on a broken archive', { skip: process.platform === 'win32' }, async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { folder, pins, binary } = install();
+  const integrity = new CodexIntegrity();
+  // An added file isn't read: prepare stops at the inventory, as check() does.
+  const added = path.join(folder, 'node_modules', 'aaa-added');
+  execFileSync('mkfifo', [added]);
+  const started = Date.now();
+  await integrity.prepare(folder, pins);
+  assert.equal(integrity.check(folder, pins), false);
+  fs.rmSync(added);
+  // A FIFO where the binary should be: no read hangs on it.
+  fs.rmSync(binary);
+  execFileSync('mkfifo', [binary]);
+  await integrity.prepare(folder, pins);
+  assert.equal(integrity.check(folder, pins), false);
+  fs.rmSync(binary);
+  fs.writeFileSync(binary, 'trusted');
+  assert.equal(integrity.check(folder, pins), true);
+  // Nor where an archive should be, nor a check after it.
+  const archive = path.join(folder, ARCHIVES, 'darwin-arm64.tgz');
+  const kept = fs.readFileSync(archive);
+  fs.rmSync(archive);
+  execFileSync('mkfifo', [archive]);
+  await integrity.prepare(folder, pins);
+  assert.equal(integrity.check(folder, pins), false);
+  // Bytes that aren't gzip: the worker's failure comes back at once. Each
+  // archive put back is read again, not answered from the last look.
+  fs.rmSync(archive);
+  fs.writeFileSync(archive, 'not gzip');
+  assert.equal(integrity.check(folder, pins), false);
+  fs.rmSync(archive);
+  fs.writeFileSync(archive, kept);
+  assert.equal(integrity.check(folder, pins), true);
+  assert.ok(Date.now() - started < 20_000, 'nothing waited for the time limit');
+});
+
+test('a planted archive cannot fill memory with names, and a stopped read-ahead still leaves checks working', async () => {
+  assert.throws(() => archiveFileDigests(tgz([{ name: 'package/PaxHeader', type: 'x', body: paxRecord('path', 'package/' + 'n'.repeat(5000)) }, { name: 'package/x', body: 'x' }])), /too long a name/);
+  // Nor with many names each under the limit.
+  const many = Array.from({ length: 1200 }, (_, i) => [{ name: 'package/PaxHeader', type: 'x', body: paxRecord('path', `package/${i}-` + 'n'.repeat(3900)) }, { name: `package/${i}`, body: '' }]).flat();
+  assert.throws(() => archiveFileDigests(tgz(many)), /too many files or too long a name/);
+  const { folder, pins } = install();
+  const integrity = new CodexIntegrity();
+  integrity.stop();
+  await integrity.prepare(folder, pins);
+  assert.equal(integrity.check(folder, pins), true);
+});
+
+// Last: the gate stays installed for the rest of this file.
+test('in box mode, with no worker, the check reads in its own thread', async () => {
+  const { installSpawnGate } = await import('../../src/spawn-gate.ts');
+  installSpawnGate();
+  const { folder, pins, binary } = install();
+  const ahead = new CodexIntegrity();
+  await ahead.prepare(folder, pins);
+  assert.equal(ahead.check(folder, pins), true);
+  const cold = new CodexIntegrity();
+  assert.equal(cold.check(folder, pins), true);
+  fs.writeFileSync(binary, 'altered');
+  assert.equal(cold.check(folder, pins), false);
 });

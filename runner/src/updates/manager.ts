@@ -109,6 +109,8 @@ export function versionFromFolder(binary: string): string | undefined {
 export class CliUpdates {
   private d: CliUpdatesDeps;
   private cfg: Config;
+  // Codex's copies being read ahead (CodexCopies.prepare), which never fails.
+  private preparing: Promise<void> = Promise.resolve();
   private exec: Exec;
   private fetchText: FetchText;
   private env: NodeJS.ProcessEnv;
@@ -163,6 +165,10 @@ export class CliUpdates {
       now: () => d.clock.now(),
       installArtifacts: d.codex.installArtifacts,
     });
+    // Codex's archives read now, while the runner loads its threads, rather
+    // than when the first Codex process starts. prepare never fails.
+    // With updates off the Updates panel still shows the previous copy.
+    if (this.managedCodex()) this.preparing = this.copies.prepare({ current: !this.configOff('codex') });
     // A previous update that was running when the runner stopped didn't
     // finish; say so rather than show it running forever.
     for (const p of PROVIDERS) {
@@ -185,13 +191,21 @@ export class CliUpdates {
 
   stop(): void {
     this.stopped = true;
+    this.copies.stopPreparing();
     for (const t of this.timers.values()) t.cancel();
     this.timers.clear();
   }
 
   // Resolves once nothing is checking or installing (for tests and for a
   // clean shutdown).
+  // Resolves once the read-ahead of Codex's copies is done (it never fails),
+  // so the statuses taken first at a start don't wait on it synchronously.
+  prepared(): Promise<void> {
+    return this.preparing;
+  }
+
   async settled(): Promise<void> {
+    await this.preparing;
     while (this.work.size) await Promise.allSettled([...this.work]);
   }
 

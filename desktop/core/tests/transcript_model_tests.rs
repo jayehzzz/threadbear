@@ -597,6 +597,41 @@ fn testToolOutputDeltaThenResult() {
 }
 
 #[test]
+fn testLiveToolOutputKeepsItsTailInWideCharacters() {
+    // 32 KB of output in fewer than 16,384 characters (CJK is 3 bytes each):
+    // the tail trim counted characters against a byte limit and underflowed.
+    let mut model = from_events(vec![call(1, "c1")]);
+    let chunk = "日".repeat(6_000);
+    for _ in 0..2 {
+        model.apply(vec![event(
+            1,
+            "tool.output.delta",
+            json!({"itemId": "c1", "text": chunk}),
+        )]);
+    }
+    let RowContent::Tool(live) = &model.rows()[0].content else {
+        panic!("a tool")
+    };
+    assert!(!live.live_output.is_empty(), "the peek keeps the tail");
+    assert!(live.live_output.len() <= 32_768);
+    assert!(live.live_output.chars().all(|c| c == '日'));
+    // Plain output still keeps its last 16,384 characters.
+    let mut model = from_events(vec![call(1, "c1")]);
+    for n in 0..5 {
+        model.apply(vec![event(
+            1,
+            "tool.output.delta",
+            json!({"itemId": "c1", "text": format!("{n}").repeat(8_000)}),
+        )]);
+    }
+    let RowContent::Tool(live) = &model.rows()[0].content else {
+        panic!("a tool")
+    };
+    assert_eq!(live.live_output.len(), 16_384);
+    assert!(live.live_output.ends_with(&"4".repeat(8_000)));
+}
+
+#[test]
 fn testPrependOlderPageKeepsIdsAndMergesSplitToolCalls() {
     // The newer page starts with a result whose call is on the older page.
     // (The turn's end is on the newer page too; a page that starts mid-turn

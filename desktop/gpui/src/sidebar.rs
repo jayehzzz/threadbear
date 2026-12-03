@@ -62,6 +62,9 @@ impl Render for SidebarView {
         let Some(app) = self.app.upgrade() else {
             return div().into_any_element();
         };
+        // Whatever it's drawn for (a list read, a remote runner's threads, a
+        // reply settling a change) may have started a row ticking.
+        app.read(cx).sidebar.wake_tick();
         let clear_hitboxes = app.read(cx).sidebar.gestures.clear_hitboxes_marker();
         let focus = app.read(cx).sidebar.focus.clone();
         let content = app.update(cx, |t, cx| t.render_threads_panel(window, cx));
@@ -505,6 +508,10 @@ pub(crate) struct SidebarState {
     /// Where the Inbox's sort button was last drawn, for its menu to hang
     /// from the button, as a macOS pull-down does, wherever the click was.
     sort_button: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    /// Wakes the once-a-second tick from its sleep (`wake_tick`).
+    tick_wake: futures::channel::mpsc::UnboundedSender<()>,
+    /// The tick is asleep: nothing ticks and nothing waits to settle.
+    tick_quiet: Rc<std::cell::Cell<bool>>,
     _tick: Task<()>,
 }
 
@@ -518,17 +525,48 @@ pub(crate) struct Fold {
 
 /// How long a fold takes, as Swift's `.snappy(duration: 0.2)`.
 const FOLD_TIME: std::time::Duration = std::time::Duration::from_millis(200);
+/// How often the sidebar draws again with nothing ticking, so "5m" moves on.
+const QUIET_REDRAW: Duration = Duration::from_secs(20);
 
 impl SidebarState {
+    /// Something may have started ticking (news from the runner, a change
+    /// made here): the tick looks again now, if it was asleep.
+    pub(crate) fn wake_tick(&self) {
+        if self.tick_quiet.replace(false) {
+            let _ = self.tick_wake.unbounded_send(());
+        }
+    }
+
     pub(crate) fn new(cx: &mut Context<Threadbear>) -> Self {
         // Redraws once a second while something ticks (a working row's timer,
-        // a sub-agent's duration), otherwise every 20 s so "5m" moves on.
+        // a sub-agent's duration) or an optimistic change waits to settle,
+        // otherwise every 20 s so "5m" moves on. In between it sleeps rather
+        // than looking each second, so an idle app isn't woken for nothing;
+        // news from the runner or a change made here wakes it (`wake_tick`).
         bind_keys(cx);
+        let (wake, mut woken) = futures::channel::mpsc::unbounded::<()>();
+        let quiet = Rc::new(std::cell::Cell::new(false));
+        let asleep = quiet.clone();
         let tick = cx.spawn(async move |this, cx| {
-            let mut n = 0u32;
+            let mut redrawn = std::time::Instant::now();
             loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                n = n.wrapping_add(1);
+                if asleep.get() {
+                    let left = QUIET_REDRAW.saturating_sub(redrawn.elapsed());
+                    let timer = cx.background_executor().timer(left);
+                    let next = futures::StreamExt::next(&mut woken);
+                    if let futures::future::Either::Right((None, _)) =
+                        futures::future::select(timer, next).await
+                    {
+                        break;
+                    }
+                } else {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                }
+                while woken.try_recv().is_ok() {}
+                let twentieth = redrawn.elapsed() >= QUIET_REDRAW;
+                if twentieth {
+                    redrawn = std::time::Instant::now();
+                }
                 let alive = this.update(cx, |t, cx| {
                     let ticking = t.threads.values().map(|t| &**t).any(|t| {
                         t.busy()
@@ -549,7 +587,6 @@ impl SidebarState {
                             t.notify_panes_summary(&id, cx);
                         }
                     }
-                    let twentieth = n.is_multiple_of(20);
                     if twentieth || ticking || expired_restored {
                         cx.notify();
                     }
@@ -557,9 +594,11 @@ impl SidebarState {
                     if twentieth || expired_restored {
                         t.refresh_dock_badge();
                     }
+                    !ticking && t.pending_updates.is_empty()
                 });
-                if alive.is_err() {
-                    break;
+                match alive {
+                    Ok(quiet) => asleep.set(quiet),
+                    Err(_) => break,
                 }
             }
         });
@@ -589,6 +628,8 @@ impl SidebarState {
             gestures: Default::default(),
             section_drag: Default::default(),
             sort_button: Default::default(),
+            tick_wake: wake,
+            tick_quiet: quiet,
             _tick: tick,
         }
     }
@@ -826,6 +867,8 @@ impl Threadbear {
                         }
                     }
                 }
+                // A confirmed change settles on the sidebar's tick.
+                self.sidebar.wake_tick();
                 self.refresh_dock_badge();
             }
             Err(e) => {
@@ -860,6 +903,8 @@ impl Threadbear {
             (Some(b), Some(a)) => self.pending_updates.begin(b, a, false),
             _ => None,
         };
+        // Its settling is timed by the sidebar's tick.
+        self.sidebar.wake_tick();
         if self.pending_updates.clears_wait_state(id) {
             if let Some(t) = self.threads.get_mut(id).map(std::sync::Arc::make_mut) {
                 // The runner's state is from before the change: the app's own
@@ -1247,6 +1292,8 @@ impl Threadbear {
             (Some(b), Some(a)) => self.pending_updates.begin(b, a, true),
             _ => None,
         };
+        // Its settling is timed by the sidebar's tick.
+        self.sidebar.wake_tick();
         if token.is_some() {
             self.notify_panes_summary(&id, cx);
             self.refresh_dock_badge();
@@ -2894,9 +2941,9 @@ impl Threadbear {
         )
         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
             let menu_rows = this.sort_menu_rows();
-            // As the Swift app's pull-down (a SwiftUI Menu) hangs: its
-            // edge a point left of the button's and 9 below it,
-            // measured off macOS 26's screen (features/tools/menu-shot.ts).
+            // As the Swift app's pull-down (a SwiftUI Menu) hung: its
+            // edge a point left of the button's and 9 below it, measured
+            // off macOS 26's screen (menu-shot.ts, gone with the Swift app).
             let button = this.sidebar.sort_button.get();
             let at = point(button.left() - px(1.), button.bottom() + px(9.));
             this.open_menu(None, menu_rows, at, false, window, cx);
@@ -3056,14 +3103,21 @@ impl Threadbear {
             .as_deref()
             .filter(|_| t.projects.as_ref().is_none_or(|ps| ps.is_empty()))
             .map(|id| (self.runner_icon_symbol(Some(id)), self.runner_place_of(id)));
+        // A project's coordinator wears the Projects list's ring, so it
+        // reads apart from the project's other threads when it reaches Inbox.
+        let coordinator = self
+            .coordinator_for_thread(&t.id)
+            .map(|c| c.state == threadbear_core::coordinators::State::Paused);
         let tile = render_tile(
             t,
             &look,
             behind,
             project_icon,
             runner_tile,
+            coordinator,
             if nested_row { NEST_TILE } else { TILE },
             p,
+            cx,
         );
         let offline = t
             .runner_id
@@ -3767,6 +3821,8 @@ impl Threadbear {
                 "mark": mark,
                 "trailing": tail.text,
                 "tile": tile,
+                // The ring round a coordinator's own tile, and whether it's grey.
+                "ring": self.coordinator_for_thread(&t.id).map(|c| if c.state == threadbear_core::coordinators::State::Paused { "paused" } else { "active" }),
                 "hoverButtons": hovered.then(|| mode.actions().iter().map(|a| self.row_action_tip(*a, t)).collect::<Vec<_>>()),
                 "runner": t.runner_id.as_deref().map(|id| self.runner_place_of(id)),
                 // Laid out within the part of the list that's showing (null
@@ -3993,14 +4049,22 @@ impl Threadbear {
 /// reads as Swift's cut-out does. `runner_tile`: another runner's thread with
 /// no project draws its machine's icon (a little larger, as a Mac mini is a
 /// flat box) in place of the folder, and names it in the tooltip.
+/// `coordinator`: a project coordinator's own thread, `Some(paused)`, gets
+/// the ring round its tile that the Projects list gives its project.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one call site, each argument a separate part of the row's look"
+)]
 fn render_tile(
     t: &ThreadSummary,
     look: &RowLook,
     behind: Hsla,
     project_icon: Option<&ProjectIcon>,
     runner_tile: Option<(&'static str, String)>,
+    coordinator: Option<bool>,
     tile_size: f32,
     p: &Palette,
+    cx: &App,
 ) -> impl IntoElement {
     // A nested thread's tile is smaller than its starter's (mockup sub-A).
     let scaled = move |n: f32| n * tile_size / TILE;
@@ -4008,6 +4072,11 @@ fn render_tile(
     let help = match &runner_tile {
         Some((_, place)) => format!("{place}, in {}", abbreviate_home(&t.cwd)),
         None => rows::tile_help(t),
+    };
+    let help = match coordinator {
+        Some(true) => format!("{help}'s coordinator, paused"),
+        Some(false) => format!("{help}'s coordinator"),
+        None => help,
     };
     let size = px(tile_size);
     let tinted = |content: AnyElement| {
@@ -4162,7 +4231,18 @@ fn render_tile(
                     .bg(behind),
             )
         })
-        .child(div().absolute().left_0().bottom_0().child(face))
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .bottom_0()
+                .child(match coordinator {
+                    Some(paused) => {
+                        crate::projects::coordinator_ringed(face, tile_size, 2., paused, cx)
+                    }
+                    None => face,
+                }),
+        )
         .when_some(mark, |s, m| s.child(m))
 }
 

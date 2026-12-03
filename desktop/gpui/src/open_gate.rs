@@ -473,9 +473,39 @@ fn open_other(url: &str, cx: &mut App) {
         return;
     };
     let url = url.to_owned();
-    ask(policy::link_question(&url, &app), cx, move |cx, _| {
+    ask(link_question(&url, &app), cx, move |cx, _| {
+        // The app it starts now, not only when asked: one that claimed the
+        // scheme while the question was up isn't started on that yes.
+        if !still_opens_in(&url, &app) {
+            refuse(
+                "A different app took over that kind of link while you were deciding, so it wasn't opened. Click it again to see which.".to_owned(),
+                cx,
+            );
+            return;
+        }
         system_open(&url, cx)
     });
+}
+
+#[cfg(target_os = "macos")]
+fn still_opens_in(url: &str, app: &OpeningApp) -> bool {
+    app_for_link(url).is_some_and(|now| now.path == app.path)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn still_opens_in(_url: &str, _app: &str) -> bool {
+    true
+}
+
+/// Where the system can say which app, the question says where it is too.
+#[cfg(target_os = "macos")]
+fn link_question(url: &str, app: &OpeningApp) -> policy::Question {
+    policy::link_question_for(url, app)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn link_question(url: &str, app: &str) -> policy::Question {
+    policy::link_question(url, app)
 }
 
 // ---------------------------------------------------------------- rich text
@@ -1292,14 +1322,23 @@ fn app_for(_file: &Path) -> Option<OpeningApp> {
     None
 }
 
-/// The app a link would start, by name, or None if nothing opens it.
+/// The app a link would start, or None if nothing opens it: named and
+/// placed as the real app, links followed, as `app_for` does for a file.
 #[cfg(target_os = "macos")]
-fn app_for_link(link: &str) -> Option<String> {
+fn app_for_link(link: &str) -> Option<OpeningApp> {
     use objc2_app_kit::NSWorkspace;
     use objc2_foundation::{NSString, NSURL};
     let url = NSURL::URLWithString(&NSString::from_str(link))?;
     let app = NSWorkspace::sharedWorkspace().URLForApplicationToOpenURL(&url)?;
-    describe_app(&app).map(|a| a.name)
+    match app
+        .path()
+        .and_then(|p| policy::real_path(Path::new(&p.to_string())).ok())
+    {
+        Some(real) => describe_app(&NSURL::fileURLWithPath(&NSString::from_str(
+            &real.to_string_lossy(),
+        ))),
+        None => describe_app(&app),
+    }
 }
 
 /// Elsewhere the system can't be asked, so the link's scheme stands for its app.
@@ -1315,7 +1354,14 @@ fn app_for_link(link: &str) -> Option<String> {
 /// will open: Settings › Phone & browser names a browser's sign-in after it
 /// (`DefaultBrowser`). Only asks; nothing opens.
 pub(crate) fn default_browser() -> Option<String> {
-    app_for_link("https://example.com").filter(|_| cfg!(target_os = "macos"))
+    #[cfg(target_os = "macos")]
+    {
+        app_for_link("https://example.com").map(|app| app.name)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
 #[cfg(target_os = "macos")]

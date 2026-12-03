@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { FakeAccounts, makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { describeAt, describeCron, nextRuns, parseCron } from '../../src/cron.ts';
-import { SAVE_RETRY_MS, Scheduler, scheduleMethods, type ScheduleBackend, type StoredSchedule } from '../../src/schedules.ts';
+import { ACTIVATE_GRACE_MS, SAVE_RETRY_MS, Scheduler, scheduleMethods, type ScheduleBackend, type StoredSchedule } from '../../src/schedules.ts';
 import { buildThreadbearTools } from '../../src/threadbear-mcp.ts';
 import { ErrorCode, RpcError } from '../../src/protocol.ts';
 import { nullLogger } from '../../src/log.ts';
@@ -2662,5 +2662,118 @@ test('a manual restricted run carries its caller ceiling even for an owner sched
   h.runner.sendScheduled = (...args) => { ceiling = args[6]; return send(...args); };
   await sched.runNow(sc.id, 'ask');
   assert.equal(ceiling, 'ask', 'a later promotion must hold the queued manual message');
+  sched.stop();
+});
+
+// Daybreak finding 222 (Codex's review of the fix): a thread lowered while
+// the backend's write of its new schedule is out doesn't keep the schedule,
+// and it never runs meanwhile: this runner's own waits for the check, and
+// another runner's goes there paused until it.
+test('a schedule whose maker is lowered while the backend saves it is taken out again, and never runs', async () => {
+  const h = makeHarness();
+  const sched = backendScheduler(h);
+  const b = fakeBackend(h.clock, [LAPTOP, MINI]);
+  const be = b.for('primary', LAPTOP.id);
+  let unblock: (() => void) | undefined;
+  let hold = false;
+  const seen: (boolean | undefined)[] = [];
+  await sched.attach({ ...be, save: async (s) => { await be.save(s); if (hold) { hold = false; seen.push(b.rows.get(s.id)?.paused); await new Promise<void>((r) => { unblock = r; }); } } });
+  await tick();
+  const maker = h.runner.create({ text: 'Maker', accountId: 'claude-3', permissionMode: 'auto' }).thread;
+  // Unchanged, it stays, as asked.
+  const kept = await sched.create({ text: 'Fine', cron: '@daily', permissionMode: 'auto', createdBy: maker.id, creatorMode: 'auto' });
+  assert.equal(sched.find(kept.id).permissionMode, 'auto');
+  assert.equal(b.rows.get(kept.id)!.paused, false);
+  const there = await sched.create({ text: 'There', cron: '@daily', permissionMode: 'auto', createdBy: maker.id, creatorMode: 'auto', runnerId: MINI.id });
+  assert.equal(b.rows.get(there.id)!.paused, false, "another runner's, saved again as asked once checked");
+  // Due now on another runner: its first run waits out the check after the save.
+  const soon = await sched.create({ text: 'Soon', at: new Date(h.clock.now() - 1000).toISOString(), permissionMode: 'auto', createdBy: maker.id, creatorMode: 'auto', runnerId: MINI.id });
+  assert.ok(Date.parse(b.rows.get(soon.id)!.nextRunAt!) >= h.clock.now() + ACTIVATE_GRACE_MS);
+  // Lowered while the backend has it (committed, its answer held), due now.
+  const due = new Date(h.clock.now() - 1000).toISOString();
+  for (const runnerId of [undefined, MINI.id]) {
+    hold = true;
+    const made = sched.create({ text: 'Stale', title: `Stale ${runnerId ?? 'here'}`, at: due, permissionMode: 'auto', createdBy: maker.id, creatorMode: 'auto', ...(runnerId ? { runnerId } : {}) });
+    const rejected = assert.rejects(made, /less access now/);
+    for (let i = 0; i < 10; i++) await tick();
+    h.runner.update({ threadId: maker.id, permissionMode: 'ask' });
+    unblock!();
+    await rejected;
+    await tick();
+    h.runner.update({ threadId: maker.id, permissionMode: 'auto' });
+  }
+  assert.deepEqual(seen, [true, true], 'paused while its maker is checked again');
+  assert.equal(sched.list().some((s) => s.title.startsWith('Stale')), false);
+  assert.equal([...b.rows.values()].some((r) => r.title.startsWith('Stale')), false, 'and not in the backend');
+  assert.equal(h.runner.list().some((t) => t.title.startsWith('Stale')), false, 'and never ran');
+  sched.stop();
+});
+
+test("another runner's new schedule whose maker is lowered while it's resumed is taken out before it can run there", async () => {
+  const h = makeHarness();
+  const sched = backendScheduler(h);
+  const b = fakeBackend(h.clock, [LAPTOP, MINI]);
+  const be = b.for('primary', LAPTOP.id);
+  let unblock: (() => void) | undefined;
+  let resumedAt: string | undefined;
+  await sched.attach({ ...be, save: async (s) => { await be.save(s); if (!s.paused && s.title === 'Remote') { resumedAt = s.nextRunAt; await new Promise<void>((r) => { unblock = r; }); } } });
+  await tick();
+  const maker = h.runner.create({ text: 'Maker', accountId: 'claude-3', permissionMode: 'auto' }).thread;
+  const made = sched.create({ text: 'x', title: 'Remote', at: new Date(h.clock.now() - 1000).toISOString(), permissionMode: 'auto', createdBy: maker.id, creatorMode: 'auto', runnerId: MINI.id });
+  const rejected = assert.rejects(made, /less access now/);
+  for (let i = 0; i < 20 && !unblock; i++) await tick();
+  // Live there now, but not due for a minute.
+  assert.ok(Date.parse(resumedAt!) >= h.clock.now() + ACTIVATE_GRACE_MS);
+  h.runner.update({ threadId: maker.id, permissionMode: 'ask' });
+  unblock!();
+  await rejected;
+  assert.equal([...b.rows.values()].some((r) => r.title === 'Remote'), false);
+  sched.stop();
+});
+
+test('a new schedule left unchecked by a runner that stopped is checked before it runs', async () => {
+  const h = makeHarness();
+  const b = fakeBackend(h.clock, [LAPTOP, MINI]);
+  const maker = h.runner.create({ text: 'Maker', accountId: 'claude-3', permissionMode: 'auto' }).thread;
+  // A runner stopped while two were saved but not checked again: the backend has them live.
+  for (const [title, runnerId] of [['Here', LAPTOP.id], ['There', MINI.id]] as const) {
+    await b.for('primary', LAPTOP.id).save({ id: title, title, text: 'x', at: new Date(h.clock.now() - 1000).toISOString(), nextRunAt: new Date(h.clock.now() - 1000).toISOString(), paused: false, createdAt: new Date(h.clock.now()).toISOString(), updatedAt: new Date(h.clock.now()).toISOString(), runs: 0, cwd: h.home, permissionMode: 'auto', createdBy: maker.id, runnerId, whenText: '' } as StoredSchedule);
+  }
+  fs.writeFileSync(path.join(h.home, 'schedule-activating.json'), JSON.stringify({ Here: { createdBy: maker.id, creatorMode: 'auto' }, There: { createdBy: maker.id, creatorMode: 'auto' } }));
+  h.runner.update({ threadId: maker.id, permissionMode: 'ask' });
+  const sched = backendScheduler(h);
+  await sched.attach(b.for('primary', LAPTOP.id));
+  for (let i = 0; i < 20; i++) await tick();
+  assert.equal(h.runner.list().some((t) => t.title === 'Here'), false, 'never ran');
+  assert.deepEqual([...b.rows.keys()].filter((k) => k === 'Here' || k === 'There'), []);
+  assert.equal(fs.existsSync(path.join(h.home, 'schedule-activating.json')), false);
+  sched.stop();
+});
+
+test('a new schedule left unchecked whose maker still has its access is kept', async () => {
+  const h = makeHarness();
+  const b = fakeBackend(h.clock, [LAPTOP]);
+  const maker = h.runner.create({ text: 'Maker', accountId: 'claude-3', permissionMode: 'auto' }).thread;
+  await b.for('primary', LAPTOP.id).save({ id: 'Kept', title: 'Kept', text: 'x', cron: '@daily', nextRunAt: new Date(h.clock.now() + 3_600_000).toISOString(), paused: false, createdAt: new Date(h.clock.now()).toISOString(), updatedAt: new Date(h.clock.now()).toISOString(), runs: 0, cwd: h.home, permissionMode: 'auto', createdBy: maker.id, runnerId: LAPTOP.id, whenText: '' } as StoredSchedule);
+  fs.writeFileSync(path.join(h.home, 'schedule-activating.json'), JSON.stringify({ Kept: { createdBy: maker.id, creatorMode: 'auto' } }));
+  const sched = backendScheduler(h);
+  await sched.attach(b.for('primary', LAPTOP.id));
+  for (let i = 0; i < 10; i++) await tick();
+  assert.ok(b.rows.has('Kept'));
+  assert.equal(fs.existsSync(path.join(h.home, 'schedule-activating.json')), false);
+  sched.stop();
+});
+
+test('a new schedule still waiting for its maker to be checked again is not run by hand', async () => {
+  const h = makeHarness();
+  const b = fakeBackend(h.clock, [LAPTOP]);
+  const maker = h.runner.create({ text: 'Maker', accountId: 'claude-3', permissionMode: 'auto' }).thread;
+  await b.for('primary', LAPTOP.id).save({ id: 'Pending', title: 'Pending', text: 'x', cron: '@daily', nextRunAt: new Date(h.clock.now() + 3_600_000).toISOString(), paused: false, createdAt: new Date(h.clock.now()).toISOString(), updatedAt: new Date(h.clock.now()).toISOString(), runs: 0, cwd: h.home, permissionMode: 'auto', createdBy: maker.id, runnerId: LAPTOP.id, whenText: '' } as StoredSchedule);
+  fs.writeFileSync(path.join(h.home, 'schedule-activating.json'), JSON.stringify({ Pending: { createdBy: maker.id, creatorMode: 'auto' } }));
+  h.runner.update({ threadId: maker.id, permissionMode: 'ask' });
+  const sched = backendScheduler(h);
+  await sched.attach({ ...b.for('primary', LAPTOP.id) });
+  await assert.rejects(sched.runNow('Pending'));
+  assert.equal(h.runner.list().some((t) => t.title === 'Pending'), false);
   sched.stop();
 });

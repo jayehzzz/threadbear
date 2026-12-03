@@ -359,3 +359,31 @@ test('the data route takes only well-formed requests', () => {
     assert.equal(parseArtifactDataRequest(bad), null, JSON.stringify(bad));
   }
 });
+
+test('the owner\'s watch changes with every row added, changed or removed, and only for the owner (API 125)', async () => {
+  const b = await setup();
+  const { slug } = await publish(b, decl({ rsvps: { access: 'public-write' } }), 'public');
+  const watch = () => call(b.ctx, sync.artifactDataWatch, { key: OWNER, slug });
+  const seen = [JSON.stringify(await watch())];
+  const changed = async () => {
+    const now = JSON.stringify(await watch());
+    assert.notEqual(now, seen.at(-1));
+    seen.push(now);
+  };
+  assert.equal((await visitor(b, slug, { op: 'add', table: 'rsvps', data: { name: 'Ann' } })).ok, true);
+  await changed();
+  const row = (await call(b.ctx, sync.artifactData, { key: OWNER, slug, req: { op: 'list', table: 'rsvps' } })).result.rows[0];
+  // Edits in the same millisecond each count: the table keeps a counter.
+  for (const name of ['Anna', 'Annie']) {
+    await call(b.ctx, sync.artifactData, { key: OWNER, slug, req: { op: 'update', table: 'rsvps', id: row.id, patch: { name } } });
+    await changed();
+  }
+  await call(b.ctx, sync.artifactData, { key: OWNER, slug, req: { op: 'remove', table: 'rsvps', id: row.id } });
+  await changed();
+  // Redeclaring the table counts too.
+  await publish(b, decl({ rsvps: { access: 'public-write', maxRows: 50 } }), 'public');
+  await changed();
+  // A page without tables, or an unknown one, has nothing to follow.
+  assert.deepEqual(await call(b.ctx, sync.artifactDataWatch, { key: OWNER, slug: 'f'.repeat(32) }), []);
+  await assert.rejects(call(b.ctx, sync.artifactDataWatch, { key: 'not-a-key', slug }));
+});

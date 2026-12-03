@@ -1,7 +1,9 @@
 //! The Data view of a hosted page with tables of its own (API 123): the
 //! side pane's Data button swaps the page preview for its saved rows, a tab
 //! per table, newest first, with Export CSV and deleting a row. Read through
-//! the runner's `artifacts.data`, which only the app may call.
+//! the runner's `artifacts.data`, which only the app may call. While the
+//! view is open the runner follows the page live (`artifacts.watchData`,
+//! API 125) and says `artifacts.dataChanged` when its rows change.
 
 use crate::highlights::{Palette, SidePane};
 use crate::push_button::PushButton;
@@ -15,6 +17,9 @@ use serde_json::{json, Value};
 
 /// Rows on screen at once; Load more reads the next page.
 const PAGE: u64 = 100;
+/// How often an open view renews its live watch; the runner lets one go
+/// after three minutes without.
+const WATCH_RENEW: std::time::Duration = std::time::Duration::from_secs(60);
 /// Columns shown when a table doesn't fix its fields.
 const MAX_COLUMNS: usize = 8;
 /// Columns an export takes; any other keys go in one "other" column as JSON,
@@ -53,6 +58,12 @@ pub(crate) struct PageData {
     /// The columns shown, worked out when the rows or the table change
     /// rather than at every frame.
     pub cols: Vec<String>,
+    /// Bumped each time the view opens: the live watch's renewals stop
+    /// when it no longer matches, or the view closed.
+    pub watch: u64,
+    /// The runner said the rows changed while a read was under way: read
+    /// again once it's done, rather than throwing that read away.
+    pub live_pending: bool,
 }
 
 /// The page the Data view stands in for: its name, for an export's file,
@@ -321,6 +332,15 @@ fn access_words(access: &str) -> &'static str {
 }
 
 /// A file in Downloads for an export, not over one that's there.
+/// One opening of one Data view, as the runner's live watch knows it: the
+/// panel's id hashed, as it holds the whole file path and could be long.
+fn watch_view(panel_id: &str, opened: u64, token: u64) -> String {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    panel_id.hash(&mut h);
+    format!("{:016x}#{opened}#{token}", h.finish())
+}
+
 fn export_path(title: &str, table: &str) -> std::path::PathBuf {
     let clean = |s: &str| -> String {
         s.chars()
@@ -412,7 +432,11 @@ impl SidePane {
                         // The copy there now: one put up in place of the one
                         // the rows came from starts the view again.
                         let url = result["url"].as_str().map(str::to_owned);
+                        // Another copy or table than the rows shown: its rows
+                        // are read even when only the counts were asked for.
+                        let mut switched = false;
                         if url.is_some() && url != data.url {
+                            switched = true;
                             data.url = url;
                             data.tables.clear();
                             data.rows.clear();
@@ -429,6 +453,7 @@ impl SidePane {
                         // Another table now, or none: its rows and their
                         // Delete don't carry over.
                         if keep.is_none() {
+                            switched = true;
                             data.rows.clear();
                             data.more = None;
                             data.confirming = None;
@@ -438,7 +463,7 @@ impl SidePane {
                         if !data.has_tables {
                             data.showing = false;
                         }
-                        if then_rows && data.has_tables {
+                        if (then_rows || (switched && data.showing)) && data.has_tables {
                             this.load_page_rows(&panel_id, opened, false, cx);
                             return;
                         }
@@ -449,6 +474,7 @@ impl SidePane {
                         data.error = Some(message);
                     }
                 }
+                this.after_page_load(&panel_id, opened, cx);
                 cx.notify();
             })
             .ok();
@@ -502,6 +528,18 @@ impl SidePane {
                         if more {
                             data.rows.extend(rows);
                         } else {
+                            // A Delete waiting for its second click is for
+                            // the row as it was: gone, or another in its place
+                            // under the same id, and it waits no more.
+                            let confirmed = |rows: &[Row], id: &str| {
+                                rows.iter().find(|r| r.id == id).map(|r| r.created_at)
+                            };
+                            if let Some(id) = data.confirming.clone() {
+                                let was = confirmed(&data.rows, &id);
+                                if was.is_none() || confirmed(&rows, &id) != was {
+                                    data.confirming = None;
+                                }
+                            }
                             data.rows = rows;
                         }
                         data.more = cursor;
@@ -509,6 +547,7 @@ impl SidePane {
                     }
                     Err(message) => data.error = Some(message),
                 }
+                this.after_page_load(&panel_id, opened, cx);
                 cx.notify();
             })
             .ok();
@@ -532,6 +571,132 @@ impl SidePane {
         cx.notify();
         if showing {
             self.load_page_tables(panel_id, opened, true, cx);
+            self.watch_page_data(panel_id, opened, cx);
+        } else if let Some((data, real)) = self.page_data_mut(panel_id, opened) {
+            data.live_pending = false;
+            let view = watch_view(panel_id, opened, data.watch);
+            let stop = crate::call_action(
+                self.client.clone(),
+                "artifacts.watchData",
+                json!({ "path": real, "view": view, "on": false }),
+            );
+            cx.background_spawn(async move {
+                stop.await.ok();
+            })
+            .detach();
+        }
+    }
+
+    /// Asks the runner to follow the page live while this view stays open,
+    /// again every minute, and to stop once it's closed (or the file is).
+    /// Each opening is its own view to the runner, so closing one never
+    /// stops another's. A runner too old to answer leaves Refresh as the
+    /// way to see new rows.
+    fn watch_page_data(&mut self, panel_id: &str, opened: u64, cx: &mut Context<Self>) {
+        let Some((data, real)) = self.page_data_mut(panel_id, opened) else {
+            return;
+        };
+        data.watch += 1;
+        let token = data.watch;
+        let view = watch_view(panel_id, opened, token);
+        let client = self.client.clone();
+        let panel_id = panel_id.to_owned();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let renew = crate::call_action(
+                    client.clone(),
+                    "artifacts.watchData",
+                    json!({ "path": real, "view": view, "on": true }),
+                );
+                renew.await.ok();
+                cx.background_executor().timer(WATCH_RENEW).await;
+                let open = this
+                    .update(cx, |this, _| {
+                        this.page_data_mut(&panel_id, opened)
+                            .is_some_and(|(d, _)| d.showing && d.watch == token)
+                    })
+                    .unwrap_or(false);
+                if !open {
+                    break;
+                }
+            }
+            let stop = crate::call_action(
+                client,
+                "artifacts.watchData",
+                json!({ "path": real, "view": view, "on": false }),
+            );
+            stop.await.ok();
+        })
+        .detach();
+    }
+
+    /// The runner says a page's rows changed: every open Data view of that
+    /// file reads them again. One with older pages loaded keeps them and
+    /// only updates its counts, rather than jumping back to the newest.
+    pub(crate) fn page_data_changed(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.reload_page_data_where(|real| real == path, cx);
+    }
+
+    /// Back on the runner after being away: a change it reported meanwhile
+    /// went nowhere, so every open Data view reads its rows again, and asks
+    /// for its live watch now rather than at its next minute (a restarted
+    /// runner holds none).
+    pub(crate) fn page_data_reconnected(&mut self, cx: &mut Context<Self>) {
+        for (panel_id, opened) in self.reload_page_data_where(|_| true, cx) {
+            self.watch_page_data(&panel_id, opened, cx);
+        }
+    }
+
+    /// Reads the rows again in every open Data view of a file `of` takes,
+    /// and says which views those were.
+    fn reload_page_data_where(
+        &mut self,
+        of: impl Fn(&str) -> bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<(String, u64)> {
+        let views: Vec<(String, u64, bool)> = self
+            .files
+            .open
+            .iter_mut()
+            .filter_map(|(panel_id, open)| {
+                let crate::files::FileBody::Page(page) = &mut open.body else {
+                    return None;
+                };
+                if !of(&page.real) || !page.data.showing {
+                    return None;
+                }
+                // A read under way (Load more, a delete's reload) finishes
+                // first, then this one follows it.
+                if page.data.loading {
+                    page.data.live_pending = true;
+                }
+                Some((panel_id.clone(), open.opened, page.data.loading))
+            })
+            .collect();
+        for (panel_id, opened, loading) in &views {
+            if !loading {
+                self.reload_live(panel_id, *opened, cx);
+            }
+        }
+        views.into_iter().map(|(p, o, _)| (p, o)).collect()
+    }
+
+    fn reload_live(&mut self, panel_id: &str, opened: u64, cx: &mut Context<Self>) {
+        let Some((data, _)) = self.page_data_mut(panel_id, opened) else {
+            return;
+        };
+        data.live_pending = false;
+        let then_rows = data.rows.len() as u64 <= PAGE;
+        self.load_page_tables(panel_id, opened, then_rows, cx);
+    }
+
+    /// After a read: a change the runner reported meanwhile is read now.
+    fn after_page_load(&mut self, panel_id: &str, opened: u64, cx: &mut Context<Self>) {
+        let pending = self
+            .page_data_mut(panel_id, opened)
+            .is_some_and(|(d, _)| d.live_pending && d.showing && !d.loading);
+        if pending {
+            self.reload_live(panel_id, opened, cx);
         }
     }
 
@@ -1048,7 +1213,8 @@ impl SidePane {
 mod tests {
     // Not `super::*`: that brings in gpui's own `test` attribute.
     use super::{
-        csv_field, export_columns, iso_time, to_csv, PageData, Row, Table, MAX_EXPORT_COLUMNS,
+        csv_field, export_columns, iso_time, to_csv, watch_view, PageData, Row, Table,
+        MAX_EXPORT_COLUMNS,
     };
     use serde_json::{json, Value};
 
@@ -1082,6 +1248,15 @@ mod tests {
             .lines()
             .next()
             .is_some_and(|h| h.ends_with(",other,added")));
+    }
+
+    #[test]
+    fn watch_view_stays_short_for_long_paths() {
+        let long = format!("threadbear.file:/{}.html", "a".repeat(4000));
+        let view = watch_view(&long, 7, 3);
+        assert!(view.len() < 64, "{view}");
+        assert_ne!(view, watch_view(&long, 7, 4));
+        assert_ne!(view, watch_view("threadbear.file:/b.html", 7, 3));
     }
 
     #[test]

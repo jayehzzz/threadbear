@@ -448,9 +448,13 @@ object ModelPicker {
 
         val rows = mutableListOf<PickerModelRow>()
         val seen = HashSet<String>()
+        // One row per id too: the sheet keys its rows by id, and two the same crash it.
+        val ids = HashSet<String>()
         fun add(c: PhoneModelChoice, older: Boolean) {
             val fullModel = c.model?.takeIf { it.isNotEmpty() } ?: c.id
-            if (!seen.add(fullModel)) return
+            if (fullModel in seen || c.id in ids) return
+            seen += fullModel
+            ids += c.id
             rows += PickerModelRow(
                 id = c.id,
                 model = fullModel,

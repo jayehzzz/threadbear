@@ -49,6 +49,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -65,6 +66,7 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -615,7 +617,7 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
             clearLocalSyncedPrefs()
         }
         prefs.edit().putString("syncedPrefsDeploymentURL", pairing.deploymentUrl).apply()
-        transport?.close()
+        closeLater(transport)
         val t = ConvexFfiTransport(pairing.deploymentUrl)
         transport = t
         _pairing.value = pairing
@@ -624,6 +626,15 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         _connection.value += 1
         watchdog.connectionStarted(Instant.now(), automatic = automatic)
         askIdentity(b)
+    }
+
+    /**
+     * An old Convex client, closed off the main thread: dropping it can wait
+     * on its own threads, and this runs on resume and on a network change.
+     */
+    private fun closeLater(old: ConvexFfiTransport?) {
+        if (old == null) return
+        scope.launch(Dispatchers.IO) { runCatching { old.close() } }
     }
 
     /** Rebuilds the Convex client in place, keeping current lists on screen until fresh rows arrive. */
@@ -783,12 +794,14 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
     private fun <T> follow(initial: T, read: (PhoneBackend) -> Flow<T>): StateFlow<T> = follow(initial, { }) { b, _ -> read(b) }
 
     /** One whose query depends on the API version: `gate` says which (backendAnd). */
-    private fun <T, K> follow(initial: T, gate: (Int) -> K, read: (PhoneBackend, K) -> Flow<T>): StateFlow<T> =
-        backendAnd(gate).flatMapLatest { (b, k) ->
-            if (b == null) flowOf(initial) else read(b, k).retryWhen { cause, _ ->
+    private fun <T, K> follow(initial: T, gate: (Int) -> K, read: (PhoneBackend, K) -> Flow<T>): StateFlow<T> {
+        val from = RowsFrom()
+        return backendAnd(gate).flatMapLatest { (b, k) ->
+            if (b == null) flowOf(initial) else from.fresh(read(b, k).retryWhen { cause, _ ->
                 if (cause is TransportError.Unauthorized) { report(cause); false } else { delay(2000); true }
-            }.catch { }
+            }.catch { }, pairingEpoch, initial)
         }.stateIn(scope, SharingStarted.WhileSubscribed(5000), initial)
+    }
 
     val inbox: StateFlow<List<PhoneThread>?> = follow(null, { it in 1 until BackendApi.THREAD_CHANGES }) { b, older ->
         (if (older) b.threads(ThreadsView.INBOX) else b.inboxChanges()).onEach { inboxAnswers++ }
@@ -846,9 +859,11 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
     /** A put-away list, only while its heading is open. */
     fun putAway(section: PhoneSection): StateFlow<List<PhoneThread>?> = sectionLists.getOrPut(section) {
         val view = section.view ?: return@getOrPut MutableStateFlow(emptyList())
+        val from = RowsFrom()
         folds.flatMapLatest { f ->
             if (f.isFolded(section)) flowOf(null) else _backend.flatMapLatest { b ->
-                b?.threads(view)?.retryWhen { _, _ -> delay(2000); true }?.catch { } ?: emptyFlow()
+                // No backend (unpaired, or between pairings): loading, not the last server's rows.
+                b?.let { from.fresh(it.threads(view).retryWhen { _, _ -> delay(2000); true }.catch { }, pairingEpoch, null) } ?: flowOf(null)
             }
         }.stateIn(scope, SharingStarted.WhileSubscribed(5000), null)
     }
@@ -907,6 +922,10 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         connect(pairing)
     }
 
+    private companion object {
+        const val PAIR_WAIT_MS = 30_000L
+    }
+
     /** Yes to the request on screen: checked with phone:me before anything is kept. */
     fun acceptPair(shown: PairingRequest) {
         if (pendingPair.value !== shown) return
@@ -915,9 +934,17 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         scope.launch {
             val trial = ConvexFfiTransport(shown.pairing.deploymentUrl)
             try {
-                // The Mac's one-use code, traded for the token (tokens:claim).
-                val pairing = shown.pairing.claimed(trial)
-                val me = PhoneBackend(trial, pairing.token).me()
+                // The Mac's one-use code, traded for the token (tokens:claim). A
+                // server the phone can't reach queues the calls rather than
+                // failing them, which left Pair spinning for good.
+                val (pairing, me) = withTimeoutOrNull(PAIR_WAIT_MS) {
+                    val claimed = shown.pairing.claimed(trial)
+                    claimed to PhoneBackend(trial, claimed.token).me()
+                } ?: run {
+                    closeLater(trial)
+                    note("Couldn't reach ${shown.host}. Check this phone can reach it and try again.")
+                    return@launch
+                }
                 // Another server: the old one stops reaching this phone. The
                 // same server with a new token keeps the registration, which
                 // registerPush moves to the new token.
@@ -926,16 +953,16 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
                 // Nothing on its way to the old pairing is watched on the new one.
                 commands.clear()
                 store.save(pairing)
-                trial.close()
+                closeLater(trial)
                 connect(pairing)
                 setIdentity(me)
                 note("Paired with ${shown.host}")
                 registerPush()
             } catch (e: CancellationException) {
-                trial.close()
+                closeLater(trial)
                 throw e
             } catch (e: Exception) {
-                trial.close()
+                closeLater(trial)
                 report(e)
             } finally {
                 pairingBusy.value = false
@@ -947,6 +974,8 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
 
     /** The push address (Firebase token or UnifiedPush endpoint) the backend has for this phone, once registered (for Notify me). */
     private val _pushToken = MutableStateFlow<String?>(null)
+    /** The last registration failed: the resume check registers again, though there's a token. */
+    @Volatile private var pushRetry = false
     val pushToken: StateFlow<String?> = _pushToken
 
     /**
@@ -962,7 +991,7 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         val b = _backend.value ?: return
         if (!Push.available(appContext) || !Push.permitted(appContext)) return
         // Already registered this run: the resume check costs nothing then.
-        if (fresh == null && _pushToken.value != null) return
+        if (fresh == null && _pushToken.value != null && !pushRetry) return
         if (!Push.sentBy(_identity.value)) return
         val api = apiVersion
         if (fresh?.platform == PushAddress.WEB_PUSH && api < BackendApi.WEB_PUSH) return
@@ -979,6 +1008,7 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
                 try {
                     b.registerDevice(address.token, "production", address.platform, key, address.webPush)
                     if (epoch == pairingEpoch) {
+                        pushRetry = false
                         _pushToken.value = address.token
                         // Settings' Notify me picker shows once there's a token.
                         shell.pushToken.value = address.token
@@ -991,6 +1021,9 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
+                    // A new address (a rotated Firebase token, a new endpoint) the
+                    // backend doesn't have yet: the next resume registers it again.
+                    if (epoch == pairingEpoch) pushRetry = true
                 }
             }
         }
@@ -1063,6 +1096,9 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         Push.pairingChanged(appContext, forget = forget)
         pairingEpoch++
         _connection.value += 1
+        // A refused send's words wait for its thread's page; not another server's.
+        refusedWords.value = emptyMap()
+        refusalsSaid.clear()
         _pushToken.value = null
         shell.pushToken.value = null
         if (forget) scope.launch { pushLock.withLock { Push.forget(appContext) } }
@@ -1081,7 +1117,7 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         clearLocalSyncedPrefs()
         prefs.edit().remove("syncedPrefsDeploymentURL").apply()
         watchdog.reset()
-        transport?.close()
+        closeLater(transport)
         transport = null
         _backend.value = null
         _pairing.value = null
@@ -1281,6 +1317,26 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
 
     fun note(text: String) { _notes.tryEmit(text) }
 
+    /**
+     * Sends whose refusal has been said (ThreadViewModel), so it's said once
+     * though a thread's page can be open twice in the back stack.
+     */
+    private val refusalsSaid = HashSet<String>()
+
+    /**
+     * Words of refused sends, by thread, for the page of that thread in
+     * front to put back in its reply box (ThreadScreen): not a page under
+     * another, which may be the one that heard first.
+     */
+    val refusedWords = MutableStateFlow<Map<String, String>>(emptyMap())
+
+    /** A send the runner refused (after taking it, or before): said once, and its words, if any, given back. Main thread only. */
+    fun refused(threadId: String, commandId: String, why: String?, words: String?) {
+        if (!refusalsSaid.add(commandId)) return
+        note("Didn't go through: ${why ?: "the runner refused it"}")
+        if (!words.isNullOrEmpty()) refusedWords.update { it + (threadId to words) }
+    }
+
     fun report(e: Throwable) {
         if (e is TransportError.Unauthorized) {
             probeJob?.cancel()
@@ -1295,3 +1351,16 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
     }
 }
 
+/**
+ * Which pairing a kept list's rows came from. A list nobody watched at an
+ * Unpair (the inbox, while Settings was open) kept the old server's rows,
+ * as stateIn keeps its last value, and showed them as the new pairing's
+ * until that answered. A reconnect to the same pairing keeps them on
+ * screen, as before.
+ */
+internal class RowsFrom {
+    @Volatile private var pairing = -1
+
+    fun <T> fresh(rows: Flow<T>, now: Int, initial: T): Flow<T> =
+        rows.onEach { pairing = now }.onStart { if (pairing != now) emit(initial) }
+}

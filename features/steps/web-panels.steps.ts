@@ -137,6 +137,23 @@ async function waitOpened(world: ThreadbearWorld, url: string) {
   }
 }
 
+// Through the pins' own script in the page (panel_pins.js), at the middle
+// of the element, once the pins are up.
+When("I pin the note {string} on the panel page's {string}", async function (this: ThreadbearWorld, note: string, selector: string) {
+  const js = `(() => { const p = window.__tbPins; if (!p || !p.active()) return 'not up'; const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return p.pin(r.left + r.width / 2, r.top + r.height / 2, ${JSON.stringify(note)}) ? 'pinned' : 'missed'; })()`;
+  const deadline = Date.now() + 15_000;
+  for (;;) {
+    const out = await this.app.do({ cmd: 'webPanel', do: 'eval', js });
+    if (out.includes('pinned')) return;
+    if (Date.now() > deadline) assert.fail(`couldn't pin: ${out}`);
+    await sleep(150);
+  }
+});
+
+Then('the message box has a picture and {string} and {string}', async function (this: ThreadbearWorld, first: string, second: string) {
+  await this.until('the notes in the box', (d) => (d.composer.images ?? 0) >= 1 && d.composer.text.includes(first) && d.composer.text.includes(second), 15_000);
+});
+
 Then('the link to the other site opened in the browser', async function (this: ThreadbearWorld) {
   await waitOpened(this, `${sites().other}/video`);
 });

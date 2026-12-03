@@ -1,8 +1,9 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { noHooksPath } from './platform.ts';
 import os from 'node:os';
-import fs from 'node:fs';
-import { createHash } from 'node:crypto';
+import fs, { digestOf } from './trusted-fs.ts';
+import { startupEnv } from './startup-env.ts';
+import type { Stats } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -10,7 +11,8 @@ import { fileURLToPath } from 'node:url';
 // guard. Resolve Git from absolute PATH entries, never the working folder.
 export function gitProgram(): string {
   if (process.platform !== 'win32') return 'git';
-  for (const dir of (process.env.PATH ?? process.env.Path ?? '').split(path.delimiter)) {
+  const env = startupEnv();
+  for (const dir of (Object.entries(env).find(([k]) => k.toUpperCase() === 'PATH')?.[1] ?? '').split(path.delimiter)) {
     if (!path.isAbsolute(dir)) continue;
     const file = path.join(dir, 'git.exe');
     try { if (fs.statSync(file).isFile()) return file; } catch { /* Try the next PATH entry. */ }
@@ -25,7 +27,7 @@ export function gitProgram(): string {
 // `git worktree add`. Settings given with -c beat the repo's own, so these
 // turn it off (and the untracked cache, which feeds from it) whatever the
 // folder says. Every git the runner runs in a thread's folder goes through
-// these (docs/protocol/trust.md, "Trusting a folder's patches").
+// these (docs/protocol/trust.md, "Trusting a repo's patches").
 export const UNTRUSTED_GIT_CONFIG: readonly string[] = ['-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false'];
 
 // The arguments for `git -C <dir> ...args` with those settings first.
@@ -36,8 +38,11 @@ export function untrustedGitArgs(dir: string, args: readonly string[]): string[]
 // Keep Git's commit identities and its non-executable discovery ceiling.
 // Other GIT_ variables set when the runner was started from inside a git hook (or by hand) could point git
 // at another repo, or add config (GIT_CONFIG_COUNT, GIT_CONFIG_PARAMETERS)
-// that comes after the -c settings above.
-export function untrustedGitEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+// that comes after the -c settings above. From the environment as it was
+// before any patch ran in the runner (startup-env.ts): patch trust lists
+// files with it, so a patch's PATH or LD_PRELOAD mustn't choose the git
+// that answers (Gemini's review of Daybreak 221).
+export function untrustedGitEnv(base: NodeJS.ProcessEnv = startupEnv()): NodeJS.ProcessEnv {
   const env = { ...base };
   for (const k of Object.keys(env)) if (/^GIT_/i.test(k) && !/^GIT_(?:(AUTHOR|COMMITTER)_(NAME|EMAIL|DATE)|CEILING_DIRECTORIES)$/.test(k)) delete env[k];
   // Git for Windows starts helpers by name (ssh, git merge-file) in the
@@ -486,7 +491,7 @@ function localGitDirs(dirs: readonly string[], word: string, home: string): stri
   for (const base of bases) {
     for (const suffix of ENTER_REPO_SUFFIXES) {
       const at = base + suffix;
-      let st: fs.Stats;
+      let st: Stats;
       try { st = fs.statSync(at); } catch { continue; }
       if (st.isDirectory()) {
         // Joined as a string: path.join would take `link/..` out before the
@@ -819,7 +824,7 @@ function* prepare(dir: string, args: readonly string[], opts: UntrustedGitOption
       if (!at.ok) throw new Error("Cannot find this repository's info/attributes safely.");
       // Only a plain empty file is nothing: a fifo would hang git as it
       // opened it, and a link could point at anything.
-      let st: fs.Stats | undefined;
+      let st: Stats | undefined;
       try { st = fs.lstatSync(path.resolve(dir, at.stdout.trim())); } catch (e) { if (!['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '')) throw e; }
       if (st && (!st.isFile() || (st.size > 0 && fs.readFileSync(path.resolve(dir, at.stdout.trim()), 'utf8') !== NEUTRAL_ATTRIBUTES))) throw new Error("This repository has its own .git/info/attributes, which would change how Threadbear's git merges and writes files; empty or remove it first.");
     }
@@ -995,7 +1000,7 @@ function* objectChecks(roots: readonly string[], history: boolean): Generator<st
       const size = Number(m[3]), end = nl + 1 + size;
       if (!Number.isSafeInteger(size) || end >= bytes.length || bytes[end] !== 10) throw new Error('Truncated release object batch.');
       const data = bytes.subarray(nl + 1, end); pos = end + 1;
-      const got = createHash(expected.length === 40 ? 'sha1' : 'sha256').update(`${m[2]} ${size}\0`).update(data).digest('hex');
+      const got = digestOf(expected.length === 40 ? 'sha1' : 'sha256', `${m[2]} ${size}\0`, data);
       if (got !== expected) throw new Error(`The release object ${expected} does not hash to its ID.`);
       verified.set(expected, m[2]!);
       if (m[2] === 'commit') {
@@ -1051,7 +1056,7 @@ export async function verifiedGitBlob(dir: string, spec: string): Promise<Buffer
     if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(oid)) throw new Error('Invalid verified object ID.');
     const r = await untrustedGit(dir, ['cat-file', type, oid], { bytes: true });
     if (!r.ok || !r.bytes) return undefined;
-    const got = createHash(oid.length === 40 ? 'sha1' : 'sha256').update(`${type} ${r.bytes.length}\0`).update(r.bytes).digest('hex');
+    const got = digestOf(oid.length === 40 ? 'sha1' : 'sha256', `${type} ${r.bytes.length}\0`, r.bytes);
     if (got !== oid) throw new Error(`The release object ${oid} does not hash to its ID.`);
     return r.bytes;
   };
@@ -1109,7 +1114,7 @@ export async function verifyGitCheckout(dir: string, root: string): Promise<void
     const st = fs.lstatSync(file);
     const data = mode === '120000' && st.isSymbolicLink() ? Buffer.from(fs.readlinkSync(file)) : st.isFile() && !st.isSymbolicLink() ? fs.readFileSync(file) : undefined;
     if (!data || ((mode === '120000') !== st.isSymbolicLink() && !(process.platform === 'win32' && mode === '120000' && st.isFile())) || process.platform !== 'win32' && mode !== '120000' && Boolean(st.mode & 0o111) !== (mode === '100755')) throw new Error('The checkout file kind differs from the verified snapshot.');
-    const hash = createHash(id.length === 40 ? 'sha1' : 'sha256').update(`blob ${data.length}\0`).update(data).digest('hex');
+    const hash = digestOf(id.length === 40 ? 'sha1' : 'sha256', `blob ${data.length}\0`, data);
     if (hash !== id) throw new Error(`The checked-out file ${m[4]} differs from the verified snapshot.`);
   }
 }

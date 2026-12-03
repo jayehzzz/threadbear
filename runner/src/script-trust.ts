@@ -1,5 +1,5 @@
 // What a script a patch names runs in turn, so patch trust can hash it
-// (docs/protocol/trust.md, "Trusting a folder's patches").
+// (docs/protocol/trust.md, "Trusting a repo's patches").
 //
 // Hashing only the script a patch names left a hole: a trusted
 // `./setup.sh` that runs `./helper.sh` ran a changed helper with nobody
@@ -31,14 +31,15 @@
 // Not followed: programs on PATH and packages, as installed. What one of
 // those loads from the repo by its own rules (a test runner's tests, a
 // build's config) is past this, as node_modules is for patch files.
-import crypto from 'node:crypto';
 import { IS_WINDOWS, realPathSync, slashes } from './platform.ts';
-import fs from 'node:fs';
+import fs, { digestOf } from './trusted-fs.ts';
+import type { Stats } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isBuiltin } from 'node:module';
 import { bareImport, inNodeModules, linkedPackages, packageFiles } from './tracked-packages.ts';
+import { startupEnv } from './startup-env.ts';
 
 // `outside`: with FollowOptions.outside, the scripts it runs or loads that
 // aren't the repo's, which a schedule's check binds too (patch-trust.ts).
@@ -50,7 +51,12 @@ import { bareImport, inNodeModules, linkedPackages, packageFiles } from './track
 // against another's runs (writeProblem).
 // `writeProblem`: `problem` when it's that (writeProblem), which nobody can
 // approve a schedule's check past.
-export type ScriptReach = { files: string[]; missing: string[]; resolvedBins?: string[]; problem?: string; outside?: { file: string; dirs: string[]; searchPaths?: string[] }[]; refused?: string; writes?: Writes; writeProblem?: string };
+// `checkStateReadProblem`: if this reach relied on `$THREADBEAR_CHECK_STATE`
+// inside `$(cat ...)` / `$(< ...)`, the problem message to restore if another
+// reach in `followOutside` taints or clears `THREADBEAR_CHECK_STATE`.
+// `checkStateTainted`: this reach assigned, cleared or mutated
+// `THREADBEAR_CHECK_STATE` (or assigned a dynamic variable name).
+export type ScriptReach = { files: string[]; missing: string[]; resolvedBins?: string[]; problem?: string; outside?: { file: string; dirs: string[]; searchPaths?: string[] }[]; refused?: string; writes?: Writes; writeProblem?: string; checkStateReadProblem?: string; checkStateTainted?: boolean; hasShellArith?: boolean };
 // `pending`: writes to a path made from variables, settled against every
 // reach's `deps` (a variable a caller sets is the script's to steer too):
 // what each variable's value was made from, `direct` when that's worked
@@ -61,7 +67,7 @@ export type ScriptReach = { files: string[]; missing: string[]; resolvedBins?: s
 // `assignsAny`: a variable whose name is worked out was set.
 // A word as it was written: literal text, and variables (with `alt`, a
 // plain `${x:-alt}` default or `${x:+alt}` word, that it may be instead).
-export type Tpl = (string | { v: string; alt?: string })[];
+export type Tpl = (string | { v: string; alt?: string; sub?: true })[];
 // `values`: what it was set to where that was known; `forms`: the words it
 // was set to where it wasn't.
 export type Deps = { direct: boolean; names: string[]; values?: string[]; forms?: Tpl[] };
@@ -74,7 +80,7 @@ export type Pending = { where: string; direct: boolean; names: string[]; tpl: Tp
 // `programDirs`: for a check followed all the way (FollowOptions.strict),
 // the folders it may run programs from (trustedProgramDirs), none of which
 // it may write in.
-export type Writes = { written: [string, string][]; somewhere?: string; reached: string[]; pending?: Pending[]; deps?: [string, Deps][]; assignsAny?: boolean; exported?: string[]; cleared?: string[]; programDirs?: string[] };
+export type Writes = { written: [string, string][]; somewhere?: string; reached: string[]; pending?: Pending[]; deps?: [string, Deps][]; assignsAny?: boolean; exported?: string[]; cleared?: string[]; programDirs?: string[]; checkState?: boolean };
 
 // The most of one file patch trust reads (a patch, a helper, a script, a
 // config file); it reads one bigger than this not at all, and fails closed.
@@ -272,6 +278,13 @@ export type FollowOptions = {
   // Validate bare-program resolution against the effective PATH even outside
   // full strict mode (e.g. liveCommandProblem).
   checkPath?: boolean;
+  // Schedule checks always run with `THREADBEAR_CHECK_STATE` set by the runner
+  // to a private file inside the runner's data dir (already guarded by
+  // writeRunsAsCode). When true, reading that unmodified variable (or an
+  // unconditional pure alias of it) inside `$(cat ...)` / `$(< ...)` does not
+  // fail closed as an unknown file read; executing, sourcing, or mutating it
+  // still fails closed everywhere.
+  checkState?: boolean;
 };
 
 // A package manager's own entry script, run by path through node.
@@ -428,9 +441,9 @@ export const DIRECT_SHELL_BUILTINS = new Set([
 // commands so a plain shell never reads startup files that mutate PATH.
 export const SHELL_STARTUP_VARS = ['ENV', 'BASH_ENV', 'ZDOTDIR', 'CDPATH', 'FPATH', 'fpath', 'SHELLOPTS', 'BASHOPTS'] as const;
 
-// Captured at module load before any user patch runs, so mutating
-// `crypto.createHash` cannot tamper with executable digests.
-const nativeCreateHash = crypto.createHash;
+// Who the runner runs as, read before any patch could change process.getuid.
+const MY_UID = process.getuid?.();
+const MY_GID = process.getgid?.();
 
 // Fingerprint-cached SHA-256 for user-owned executables resolved via PATH:
 // avoids re-reading unchanged binaries while invalidating on any modification.
@@ -445,16 +458,9 @@ export function hashFileCached(file: string): string | undefined {
   const hit = binHashCache.get(file);
   if (hit && hit.fp === fp) return hit.sha;
   try {
-    const hash = nativeCreateHash('sha256');
-    const fd = fs.openSync(file, 'r');
-    try {
-      const buf = Buffer.alloc(65536);
-      let n: number;
-      while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) hash.update(buf.subarray(0, n));
-    } finally {
-      fs.closeSync(fd);
-    }
-    const sha = hash.digest('hex');
+    // Read whole and hashed at once (trusted-fs.ts digestOf), as no Hash
+    // object can be trusted while a patch shares its classes.
+    const sha = digestOf('sha256', fs.readFileSync(file));
     if (binHashCache.size > 500) binHashCache.clear();
     binHashCache.set(file, { fp, sha });
     return sha;
@@ -500,9 +506,33 @@ export function isCompiledExecutable(file: string): boolean {
   }
 }
 
+// Homebrew's prefixes, whose Cellar holds each formula's real files: what
+// /opt/homebrew/bin/bun links to is /opt/homebrew/Cellar/bun/<version>/bin/bun.
+const HOMEBREW_PREFIXES = ['/opt/homebrew', '/usr/local', '/home/linuxbrew/.linuxbrew'];
+
+// Whether a folder is a Homebrew keg's own bin, <prefix>/Cellar/<formula>/<version>/bin,
+// and nothing deeper. Its prefix's bin is already a trusted program folder,
+// and links there lead here, so a runtime Homebrew installed counts as
+// standard by its real path too (three forks' check-ups, 1 Dec 2026). Only
+// when it's named by that path: a link to it from elsewhere
+// (~/.local/bin/bun) is still hashed (Gemini's review). Never on Windows,
+// where these resolve onto the current drive (C:\opt\homebrew), which any
+// user can make.
+export function isHomebrewKegBin(dir: string): boolean {
+  if (IS_WINDOWS) return false;
+  const key = dirKey(dir);
+  return HOMEBREW_PREFIXES.some((p) => {
+    const cellar = dirKey(path.join(p, 'Cellar'));
+    if (!insideDirKey(key, cellar) || key === cellar) return false;
+    const rest = path.relative(cellar, key).split(path.sep);
+    return rest.length === 3 && rest[2] === 'bin' && rest.every((s) => s !== '' && s !== '.' && s !== '..');
+  });
+}
+
 // Whether `file` is a compiled standard JS runtime binary installed in a
 // well-known runtime install folder (e.g. ~/.nvm/versions/node/*/bin,
-// ~/.bun/bin, ~/.deno/bin, ~/.volta/bin, /opt/homebrew/bin, /usr/local/bin).
+// ~/.bun/bin, ~/.deno/bin, ~/.volta/bin, /opt/homebrew/bin, /usr/local/bin,
+// or the Homebrew keg those link to).
 // Rejects shell script wrappers (even with embedded NUL bytes) and symlink
 // aliases (e.g. ~/.local/bin/node or node -> /bin/sh) (Codex #6 & R2 #8).
 export function isStandardRuntimeBinary(file: string, home: string = os.homedir()): boolean {
@@ -536,7 +566,7 @@ export function isStandardRuntimeBinary(file: string, home: string = os.homedir(
   if (isNodePkgCli) return true;
   if (!isCompiledExecutable(real)) return false;
   if (!STANDARD_RUNTIME_NAMES.test(path.basename(file)) || !STANDARD_RUNTIME_NAMES.test(path.basename(real))) return false;
-  return inAllowed(dir) || inAllowed(realDir);
+  return inAllowed(dir) || inAllowed(realDir) || (isHomebrewKegBin(dir) && isHomebrewKegBin(realDir));
 }
 
 // Rejects symlink aliases where an inert/plain name resolves to a shell,
@@ -571,21 +601,24 @@ function tempDirKeys(): string[] {
 // Whether a POSIX directory or file has unsafe ownership or write permissions
 // (world-writable, owned by another non-root user, or group-writable outside
 // the owner's own private group, root/wheel, or macOS Homebrew's admin group).
-function unsafeStatReason(st: fs.Stats, label: string): string | undefined {
+// The CI settings come from the environment as it was before any patch
+// ran (startup-env.ts), so a patch can't call every folder a tool cache
+// (Gemini's review of Daybreak 221).
+export function unsafeStatReason(st: Stats, label: string, env: Record<string, string | undefined> = startupEnv()): string | undefined {
   if (IS_WINDOWS) return undefined;
   const realKey = dirKey(realOrNearest(label));
   const ciToolCache =
-    process.env.GITHUB_ACTIONS === 'true' &&
-    process.env.RUNNER_ENVIRONMENT === 'github-hosted' &&
+    env.GITHUB_ACTIONS === 'true' &&
+    env.RUNNER_ENVIRONMENT === 'github-hosted' &&
     (insideDirKey(realKey, dirKey('/opt/hostedtoolcache')) ||
       insideDirKey(realKey, dirKey('/opt/pipx_bin')) ||
       insideDirKey(realKey, dirKey('/opt/pipx')) ||
-      (process.env.RUNNER_TOOL_CACHE ? insideDirKey(realKey, dirKey(process.env.RUNNER_TOOL_CACHE)) : false));
+      (env.RUNNER_TOOL_CACHE ? insideDirKey(realKey, dirKey(env.RUNNER_TOOL_CACHE)) : false));
   if ((st.mode & 0o002) !== 0 && !ciToolCache) return `contains world-writable path "${label}"`;
-  const myUid = process.getuid?.();
+  const myUid = MY_UID;
   if (myUid !== undefined && st.uid !== 0 && st.uid !== myUid && !ciToolCache) return `contains path "${label}" owned by another user`;
   if ((st.mode & 0o020) !== 0) {
-    const myGid = process.getgid?.();
+    const myGid = MY_GID;
     const ownPrivateGroup = myUid !== undefined && st.uid === myUid && myGid !== undefined && st.gid === myGid;
     const rootGroup = st.gid === 0;
     const macAdminDir =
@@ -622,7 +655,7 @@ export function inspectPathEntry(
   const keys = [dirKey(dir), dirKey(real)];
   // Check dangling symlinks too: a symlink into the repo or temp that doesn't
   // exist yet can appear later without changing PATH.
-  let lst: fs.Stats | undefined;
+  let lst: Stats | undefined;
   try {
     lst = fs.lstatSync(dir);
   } catch {
@@ -663,6 +696,7 @@ export function inspectPathEntry(
 // user-owned and must be included in trust hashes and Ask/Auto edit coverage.
 export function isSystemOwnedExecutable(file: string, realFile: string): boolean {
   if (IS_WINDOWS) {
+    const env = startupEnv();
     const normalizeWin = (p: string) => {
       const s = windowsSpelling(p);
       const raw = 'path' in s ? s.path : p;
@@ -671,17 +705,17 @@ export function isSystemOwnedExecutable(file: string, realFile: string): boolean
     const normFile = normalizeWin(file);
     const normReal = normalizeWin(realFile);
 
-    const userProfile = (process.env.USERPROFILE || process.env.HOME || '').toLowerCase();
+    const userProfile = (env.USERPROFILE || env.HOME || '').toLowerCase();
     const isUnderUser = (p: string) =>
       Boolean(userProfile && (p === userProfile || p.startsWith(userProfile.endsWith('\\') ? userProfile : userProfile + '\\')));
 
     if (isUnderUser(normFile) || isUnderUser(normReal)) return false;
 
-    const systemRoot = (process.env.SystemRoot || process.env.windir || 'C:\\Windows').toLowerCase();
-    const progFiles = (process.env.ProgramFiles || 'C:\\Program Files').toLowerCase();
-    const progFilesX86 = (process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)').toLowerCase();
-    const progData = (process.env.ProgramData || 'C:\\ProgramData').toLowerCase();
-    const toolCache = (process.env.RUNNER_TOOL_CACHE || process.env.AGENT_TOOLSDIRECTORY || '').toLowerCase();
+    const systemRoot = (env.SystemRoot || env.windir || 'C:\\Windows').toLowerCase();
+    const progFiles = (env.ProgramFiles || 'C:\\Program Files').toLowerCase();
+    const progFilesX86 = (env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)').toLowerCase();
+    const progData = (env.ProgramData || 'C:\\ProgramData').toLowerCase();
+    const toolCache = (env.RUNNER_TOOL_CACHE || env.AGENT_TOOLSDIRECTORY || '').toLowerCase();
 
     const isSystemDir = (p: string) => {
       const isUnder = (dir: string) => Boolean(dir && (p === dir || p.startsWith(dir.endsWith('\\') ? dir : dir + '\\')));
@@ -811,21 +845,55 @@ export function sanitizeExecutionPath(
   return { path: kept.length ? kept.join(path.delimiter) : fallback, stripped };
 }
 
+// Loader settings beyond RISKY_ENV a trust-bound command never starts with:
+// each makes Node, Bun, Python, Ruby, Perl or Java load code it names.
+const LOADER_ENV = new Set([
+  'NODE_OPTIONS', 'NODE_REPL_EXTERNAL_MODULE', 'PYTHONHOME', 'PYTHONUSERBASE', 'PYTHONEXECUTABLE', 'RUBYLIB', 'PERLLIB', 'PERL5DB',
+  'JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS', 'GCONV_PATH', 'LUA_INIT',
+]);
+const RISKY_ENV_UPPER = new Set([...RISKY_ENV, ...SHELL_STARTUP_VARS].map((k) => k.toUpperCase()));
+
+// Whether an environment variable makes a shell, Node or the dynamic loader
+// run other code (Daybreak 221): RISKY_ENV, the shells' startup variables,
+// LOADER_ENV, and any LD_*, DYLD_*, BUN_CONFIG_*, LUA_INIT_* setting or
+// bash's exported functions (BASH_FUNC_*), in any case (Windows reads
+// names without it). Not git's or npm's settings (GIT_SSH_COMMAND): what
+// starts from the runner's own environment (startup-env.ts) keeps yours.
+export function isLoaderEnv(name: string): boolean {
+  const n = name.toUpperCase();
+  return RISKY_ENV_UPPER.has(n) || LOADER_ENV.has(n) || /^(LD_|DYLD_|BUN_CONFIG_|LUA_INIT_|BASH_FUNC_)/.test(n);
+}
+
 // Sanitizes a child process environment for trust-bound automatic execution
 // (schedule checks, trusted hooks, trusted live commands): strips shell
-// startup variables and filters PATH through sanitizeExecutionPath.
+// startup variables and every loader setting (isLoaderEnv, Daybreak 221) and
+// filters PATH through sanitizeExecutionPath.
 export function sanitizeExecutionEnv(
   baseEnv: NodeJS.ProcessEnv | Record<string, string | undefined>,
   opts: { home?: string; top: string },
 ): Record<string, string | undefined> {
   const out: Record<string, string | undefined> = { ...baseEnv };
-  for (const k of SHELL_STARTUP_VARS) delete out[k];
-  const rawPath = out.PATH ?? (IS_WINDOWS ? out.Path : undefined) ?? '';
+  for (const k of Object.keys(out)) if (isLoaderEnv(k)) delete out[k];
+  const rawPath = out.PATH ?? (IS_WINDOWS ? Object.entries(out).find(([k]) => k.toUpperCase() === 'PATH')?.[1] : undefined) ?? '';
   if (IS_WINDOWS) {
     for (const k of Object.keys(out)) if (k.toUpperCase() === 'PATH' && k !== 'PATH') delete out[k];
   }
   out.PATH = sanitizeExecutionPath(rawPath, opts).path;
   return out;
+}
+
+// The environment a command bound to a patch's hash starts with (hooks,
+// actions, worktree setup and teardown, live commands): the runner's own as
+// it was before any patch's code ran (startup-env.ts), with what `extra`
+// adds for the thread on top, sanitized (Daybreak 221). `extra` is handed
+// that environment's PATH (`Path` and the like on Windows).
+export function trustBoundEnv(
+  extra: (runnerPath: string) => Record<string, string | undefined>,
+  opts: { home?: string; top: string },
+): Record<string, string | undefined> {
+  const base = startupEnv();
+  const runnerPath = (IS_WINDOWS ? Object.entries(base).find(([k]) => k.toUpperCase() === 'PATH')?.[1] : base.PATH) ?? '';
+  return sanitizeExecutionEnv({ ...base, ...extra(runnerPath) }, opts);
 }
 
 export function trustedProgramDirs(home: string, top: string, runnerPath: string = process.env.PATH ?? ''): Set<string> {
@@ -844,7 +912,7 @@ export function trustedProgramDirs(home: string, top: string, runnerPath: string
 // Whether a path is a symbolic link, or a folder with one in it (a few
 // thousand entries at most; past that, as if it had).
 function holdsLink(p: string, budget = { n: 2000 }): boolean {
-  let st: fs.Stats;
+  let st: Stats;
   try {
     st = fs.lstatSync(p);
   } catch {
@@ -966,6 +1034,7 @@ class Lexer {
   // Command substitutions outside any command's words (in a here-doc, a
   // ${x:-$(cmd)}): they run too.
   extra: { src: string; line: number }[] = [];
+  hasArith = false;
   private heredocs: { delim: string; strip: boolean; quoted: boolean }[] = [];
   private s: string;
   constructor(s: string, line = 1) {
@@ -1012,6 +1081,7 @@ class Lexer {
       this.toks.push({ t: 'word', w: { parts: [{ k: 'sub', src, line }], line } });
       return true;
     }
+    if (op === '(' && s[this.i + 1] === '(') this.hasArith = true;
     this.i += op.length;
     if (!REDIRS.has(op)) {
       this.toks.push({ t: 'op', op, line });
@@ -1063,6 +1133,7 @@ class Lexer {
         l.i++;
       }
     }
+    if (l.hasArith) this.hasArith = true;
     this.extra.push(...l.extra);
   }
 
@@ -1157,7 +1228,26 @@ class Lexer {
     const line = this.line;
     const n = s[this.i + 1];
     if (n === '(' && s[this.i + 2] === '(') {
+      this.hasArith = true;
       const inner = this.balanced(this.i + 1);
+      this.collectSubs(inner, line);
+      return { k: 'arith' };
+    }
+    if (n === '[') {
+      // Deprecated bash/zsh `$[ ... ]` arithmetic expansion.
+      this.hasArith = true;
+      let depth = 0;
+      let j = this.i + 1;
+      for (; j < s.length; j++) {
+        const c = s[j];
+        if (c === '\\') j++;
+        else if (c === '[') depth++;
+        else if (c === ']' && --depth === 0) break;
+        else if (c === '\n') this.line++;
+      }
+      if (j >= s.length) throw new Error(`an unclosed $[ on line ${line}`);
+      const inner = s.slice(this.i + 2, j);
+      this.i = j + 1;
       this.collectSubs(inner, line);
       return { k: 'arith' };
     }
@@ -1178,6 +1268,7 @@ class Lexer {
       const m = /^([A-Za-z_][A-Za-z0-9_]*|[0-9]+|[@*#?$!-])(\[[^\]]*\])?/.exec(inner);
       const name = m ? m[1]! + (m[2] ?? '') : '';
       const op = m ? inner.slice(m[0].length) : inner;
+      if (m?.[2] || (!m && inner.startsWith('(')) || (m && /^:[^-=?+]/.test(op))) this.hasArith = true;
       if (/[`$]/.test(op)) this.collectSubs(op, line);
       return { k: 'var', name, op };
     }
@@ -1265,23 +1356,40 @@ function bareOf(w: Word): string | undefined {
 // `notAtStart`: a redirect, or a word the shell doesn't read as its own
 // (`{{`, `}}`), came before its command's name, after which `case` or `[[`
 // is a program's name, not the shell's syntax.
-type Simple = { words: Word[]; redirs: { op: string; target?: Word }[]; line: number; arrays: Word[]; notAtStart?: boolean };
+// `unconditional`: at top level of the script (not inside a control block,
+// subshell, function body, or conditional/pipe operator), so a standalone
+// `state="${THREADBEAR_CHECK_STATE:-...}"` assignment always executes.
+type Simple = { words: Word[]; redirs: { op: string; target?: Word }[]; line: number; arrays: Word[]; notAtStart?: boolean; unconditional?: boolean };
 
 const RESERVED = new Set(['if', 'then', 'else', 'elif', 'fi', 'do', 'done', 'while', 'until', '{', '}', '!', 'time', '}}', '{{']);
 // The reserved words after which the shell still reads `case` and `[[` as
 // its own: `{{ [[ x || sh y.sh` runs a program called {{, then y.sh.
 const OPENERS = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'until', '{', '!', 'time']);
+const BLOCK_OPENERS = new Set(['if', 'for', 'while', 'until', 'select', '{']);
+const BLOCK_CLOSERS = new Set(['fi', 'done', '}']);
 
 // Simple commands from tokens, with `case` patterns, `[[ ]]` and `x=(...)`
 // kept from looking like commands of their own.
 function simpleCommands(toks: Tok[]): Simple[] {
   const out: Simple[] = [];
   let cur: Simple = { words: [], redirs: [], line: 0, arrays: [] };
+  let blockDepth = 0;
+  let condOp = false;
+  let afterCondOp = false;
+  let fnNext = false;
+  let curUnconditional = true;
   const end = () => {
-    if (cur.words.length || cur.redirs.length || cur.arrays.length) out.push(cur);
+    const had = Boolean(cur.words.length || cur.redirs.length || cur.arrays.length);
+    const isBareFnHeader = cur.words.length === 2 && bareOf(cur.words[0]!) === 'function' && !cur.notAtStart;
+    if (had) {
+      if (curUnconditional && blockDepth === 0 && cases.length === 0 && !condOp && !fnNext) cur.unconditional = true;
+      out.push(cur);
+    }
     cur = { words: [], redirs: [], line: 0, arrays: [] };
     leadAt = -1;
     leadIsCase = false;
+    if (had && fnNext && blockDepth === 0 && !isBareFnHeader) fnNext = false;
+    curUnconditional = blockDepth === 0 && cases.length === 0 && !condOp && !fnNext;
   };
   const cases: ('pat' | 'body')[] = [];
   let inTest = false;
@@ -1321,10 +1429,53 @@ function simpleCommands(toks: Tok[]): Simple[] {
         }
         continue;
       }
+      if (t.op !== '\n') afterCondOp = false;
+      // `name ()` or `function name ()`: function definition header, not a subshell.
+      const isFnHeader = cur.words.length === 1 || (cur.words.length === 2 && bareOf(cur.words[0]!) === 'function' && !cur.notAtStart);
+      if (t.op === '(' && isFnHeader && toks[k + 1]?.t === 'op' && (toks[k + 1] as { op: string }).op === ')') {
+        curUnconditional = false;
+        end();
+        fnNext = true;
+        curUnconditional = false;
+        k++;
+        continue;
+      }
+      if (t.op === '&&' || t.op === '||' || t.op === '|' || t.op === '|&') {
+        curUnconditional = false;
+        end();
+        condOp = true;
+        afterCondOp = true;
+        curUnconditional = false;
+        continue;
+      }
+      if (t.op === '&') {
+        // Background command runs in a subshell; never unconditional in the parent shell.
+        curUnconditional = false;
+        end();
+        condOp = false;
+        continue;
+      }
+      if (t.op === '(') {
+        curUnconditional = false;
+        end();
+        blockDepth++;
+        continue;
+      }
+      if (t.op === ')') {
+        curUnconditional = false;
+        end();
+        if (blockDepth > 0) blockDepth--;
+        continue;
+      }
       end();
+      if (t.op === ';' || (t.op === '\n' && !afterCondOp)) {
+        condOp = false;
+        curUnconditional = blockDepth === 0 && cases.length === 0 && !condOp && !fnNext;
+      }
       if ((t.op === ';;' || t.op === ';&' || t.op === ';;&') && cases.at(-1) === 'body') cases[cases.length - 1] = 'pat';
       continue;
     }
+    afterCondOp = false;
     if (t.t === 'redir') {
       if (inTest) {
         if (t.target) push(t.target);
@@ -1340,8 +1491,30 @@ function simpleCommands(toks: Tok[]): Simple[] {
     const at = lead();
     if (at < 0 && bare === 'esac' && cases.length) {
       cases.pop();
+      curUnconditional = false;
       end();
       continue;
+    }
+    // `function name { ... }` (ksh/zsh): `{` follows `function name`, so open a block.
+    if (bare === '{' && cur.words.length === 2 && bareOf(cur.words[0]!) === 'function' && !cur.notAtStart) {
+      curUnconditional = false;
+      end();
+      blockDepth++;
+      fnNext = false;
+      curUnconditional = false;
+      continue;
+    }
+    if (at < 0 && bare !== undefined && !cur.notAtStart) {
+      if (BLOCK_OPENERS.has(bare)) {
+        blockDepth++;
+        curUnconditional = false;
+      } else if (BLOCK_CLOSERS.has(bare)) {
+        if (blockDepth > 0) blockDepth--;
+        curUnconditional = false;
+      } else if (bare === 'function' || bare === 'coproc' || bare === 'case' || bare === 'then' || bare === 'else' || bare === 'elif' || bare === 'do') {
+        curUnconditional = false;
+        if (bare === 'function') fnNext = true;
+      }
     }
     // After a redirect or `{{`, `[[` is a program's name, and what follows
     // is commands of its own (`>f [[ x || sh y.sh`).
@@ -1350,6 +1523,7 @@ function simpleCommands(toks: Tok[]): Simple[] {
     push(t.w);
     const first = lead();
     if (first >= 0 && leadIsCase && cur.words.length === first + 3 && bare === 'in') {
+      curUnconditional = false;
       end();
       cases.push('pat');
     }
@@ -1372,6 +1546,9 @@ type Ctx = {
   // Run by bash, zsh or ksh for sure, which read `[[` as their own: dash
   // (a Linux sh) runs a program by that name, and what's after its `||`.
   cond?: boolean;
+  // Variable names unconditionally assigned a pure `$THREADBEAR_CHECK_STATE`
+  // expression in this shell scope (when FollowOptions.checkState is true).
+  checkStateVars?: Set<string>;
 };
 
 // The shells that have `[[`, by the name they run as.
@@ -1471,6 +1648,16 @@ class Reach {
   private cleared = new Set<string>();
   private deps = new Map<string, Deps>();
   private assignsAny = false;
+  // Schedule-check reads of `$THREADBEAR_CHECK_STATE` (or pure unconditional
+  // aliases of it) inside `$(cat ...)` / `$(< ...)`, verified at settleWrites
+  // against every assignment, unset, clear, and arithmetic/expansion mutation.
+  private taintedCheckStateVars = new Set<string>();
+  private checkStateAliasOf = new Map<string, Set<string>>();
+  private checkStateReads: { varName: string; problem: string }[] = [];
+  private scannedShellCode: string[] = [];
+  checkStateReadProblem?: string;
+  checkStateTainted = false;
+  hasShellArith = false;
   private home: string;
   private searchPath: string;
   private o: FollowOptions;
@@ -1556,7 +1743,7 @@ class Reach {
       return;
     }
     const real = found;
-    let st: fs.Stats;
+    let st: Stats;
     try {
       st = fs.statSync(real);
     } catch {
@@ -1779,7 +1966,7 @@ class Reach {
   // would resolve it through that: the nearest one up has this `name` and an
   // `exports` (Node's self-reference), so it loads a file of the repo's no
   // lookup in node_modules finds, as a pull renaming a package can arrange
-  // (patches' own imports are refused the same way, verified-imports.ts).
+  // (a patch may import only builtins and its own .threadbear files, patch-imports.ts).
   // Read and noticed, not hashed: an install writes package.json too.
   private ownPackage(fromDir: string, spec: string): string | undefined {
     if (inNodeModules(path.relative(this.o.top, fromDir))) return undefined;
@@ -2061,6 +2248,7 @@ class Reach {
     // plain assignment: in an expansion (`${x:-${PATH:=/tmp}}`, zsh's
     // `${~PATH:=/tmp}`), in arithmetic (`$((PATH=1))`, `a[PATH=1]`) or by let.
     const joined = code.replace(/\\\n/g, '');
+    if (this.o.checkState) this.scannedShellCode.push(joined);
     if (this.o.strict && (PATH_EXPAND_SET.test(joined) || PATH_ARITH_SET.test(joined))) return this.fail(ctx, undefined, "sets PATH (or a table of what command names run) in an expansion, arithmetic or let, which patch trust doesn't follow.");
     const msys = IS_WINDOWS ? MSYS_SET.exec(code) : null;
     if (msys) return this.fail(ctx, undefined, `sets ${/MSYS2?_\w+/.exec(msys[0])?.[0] ?? 'an MSYS variable'}, which changes how Git Bash hands paths to programs, so patch trust can't tell which file one names.`);
@@ -2114,9 +2302,44 @@ class Reach {
   }
 
   private shellBody(text: string, lexed: Lexer, ctx: Ctx): void {
+    if (lexed.hasArith) this.hasShellArith = true;
     this.namedIn(text, ctx.file, ctx);
-    for (const x of lexed.extra) this.shell(x.src, { ...ctx, inSub: true }, x.line);
-    for (const cmd of simpleCommands(lexed.toks)) {
+    const cmds = simpleCommands(lexed.toks);
+    // Unconditional top-level pure aliases of `$THREADBEAR_CHECK_STATE`
+    // (e.g. `state="${THREADBEAR_CHECK_STATE:-/tmp/x.state}"`) on earlier
+    // lines must be visible to command substitutions inside `$(( ... ))` /
+    // here-docs (`lexed.extra`), which run before `cmds` below.
+    const earlyCheckAliases: { name: string; line: number }[] = [];
+    if (this.o.checkState && !ctx.inSub) {
+      const seen = new Set<string>(ctx.checkStateVars);
+      for (const cmd of cmds) {
+        const asList = cmd.words.map((w) => this.assignment(w));
+        const standalone = Boolean(cmd.unconditional && !cmd.redirs.length && !cmd.arrays.length && cmd.words.length && asList.every(Boolean));
+        if (!standalone) {
+          for (const a of asList) if (a) seen.delete(a.name);
+          continue;
+        }
+        for (const a of asList) {
+          if (!a) continue;
+          if (a.append || a.indexed || a.name === 'THREADBEAR_CHECK_STATE') {
+            seen.delete(a.name);
+            continue;
+          }
+          const expr = this.checkStateExpr(a.value, { ...ctx, checkStateVars: seen }, false);
+          if (expr) {
+            seen.add(a.name);
+            earlyCheckAliases.push({ name: a.name, line: cmd.line });
+          } else {
+            seen.delete(a.name);
+          }
+        }
+      }
+    }
+    for (const x of lexed.extra) {
+      const extraVars = earlyCheckAliases.length ? new Set([...(ctx.checkStateVars ?? []), ...earlyCheckAliases.filter((a) => a.line < x.line).map((a) => a.name)]) : ctx.checkStateVars;
+      this.shell(x.src, { ...ctx, inSub: true, ...(extraVars ? { checkStateVars: extraVars } : {}) }, x.line);
+    }
+    for (const cmd of cmds) {
       // Past a problem, nothing more is followed, but what the rest writes
       // still counts: `go() { sh new.sh; }; cp payload.dat new.sh; go`
       // stopped at the missing new.sh before it saw the copy (Gemini's
@@ -2124,6 +2347,51 @@ class Reach {
       if (this.problem) this.writesOnly(cmd, ctx);
       else this.command(cmd, ctx);
     }
+  }
+
+  // Recognizes a word that purely expands the runner's `$THREADBEAR_CHECK_STATE`
+  // (or an unconditional pure alias of it in `ctx.checkStateVars`), optionally
+  // with a plain literal default (`${THREADBEAR_CHECK_STATE:-/tmp/x.state}`).
+  // `requireQuoted`: true at read sites (`$(cat "$v")`, `$(< "$v")`) so a space
+  // in the runner data dir (e.g. `~/Library/Application Support/...`) cannot
+  // split the expansion into relative paths.
+  private checkStateExpr(w: Word, ctx: Ctx, requireQuoted: boolean): { varName: string; fallback?: string } | undefined {
+    if (!this.o.checkState || w.parts.length !== 1) return undefined;
+    const p = w.parts[0]!;
+    if (p.k !== 'var') return undefined;
+    if (requireQuoted && !p.q) return undefined;
+    if (p.name === 'THREADBEAR_CHECK_STATE') {
+      if (p.op === '') return { varName: 'THREADBEAR_CHECK_STATE' };
+      const m = /^:?-(.*)$/s.exec(p.op);
+      if (!m || /[$`]/.test(m[1]!)) return undefined;
+      const d = plainDefault(m[1]!);
+      if (!d || /[*?[]|[\u0000-\u001f\u007f]/.test(d)) return undefined;
+      return { varName: 'THREADBEAR_CHECK_STATE', fallback: d };
+    }
+    if (p.op === '' && ctx.checkStateVars?.has(p.name)) return { varName: p.name };
+    return undefined;
+  }
+
+  private isCheckStateRead(w: Word, ctx: Ctx, line: number, what: string): boolean {
+    const expr = this.checkStateExpr(w, ctx, true);
+    if (!expr) return false;
+    if (expr.fallback) {
+      this.named({ parts: [{ k: 'lit', s: expr.fallback, q: true }], line }, ctx);
+      if (this.problem) return false;
+    }
+    this.checkStateReads.push({
+      varName: expr.varName,
+      problem: `${ctx.label}${line ? ` line ${line}` : ''} reads a file it works out as it runs (${what}), which patch trust can't follow.`,
+    });
+    return true;
+  }
+
+  private findMutatedVars(targets: Set<string>): Set<string> {
+    const out = new Set<string>();
+    for (const code of this.scannedShellCode) {
+      for (const v of mutatedVarsInShell(code, targets)) out.add(v);
+    }
+    return out;
   }
 
   // The values a word can have, or undefined when it's worked out as it runs.
@@ -2259,11 +2527,27 @@ class Reach {
     for (const p of w.parts) if (p.k === 'sub') this.shell(p.src, { ...ctx, inSub: true }, p.line);
   }
 
-  private assign(name: string, value: Word | undefined, append: boolean, ctx: Ctx, line: number): void {
+  private assign(name: string, value: Word | undefined, append: boolean, ctx: Ctx, line: number, standaloneUnconditional = false): void {
     const vals = value ? this.values(value, ctx) : [''];
     // A plain `$(mktemp)` is a new file in the temp folder, nobody's to steer.
     const temp = !append && value?.parts.length === 1 && value.parts[0]!.k === 'sub' && PLAIN_MKTEMP.test(value.parts[0]!.src);
     this.dependsOn(name, temp ? { direct: false, names: [], values: [path.join(os.tmpdir(), 'mktemp')] } : vals ? { direct: false, names: [], values: vals } : this.depsOf(value!, ctx));
+    if (name === 'THREADBEAR_CHECK_STATE') {
+      this.taintedCheckStateVars.add(name);
+      ctx.checkStateVars?.delete(name);
+    } else if (this.o.checkState) {
+      const expr = !append && standaloneUnconditional && !ctx.inSub && value ? this.checkStateExpr(value, ctx, false) : undefined;
+      if (expr) {
+        if (expr.fallback) this.named({ parts: [{ k: 'lit', s: expr.fallback, q: true }], line }, ctx);
+        (ctx.checkStateVars ??= new Set()).add(name);
+        let parents = this.checkStateAliasOf.get(name);
+        if (!parents) this.checkStateAliasOf.set(name, (parents = new Set()));
+        parents.add(expr.varName);
+      } else {
+        this.taintedCheckStateVars.add(name);
+        ctx.checkStateVars?.delete(name);
+      }
+    }
     if (RISKY_ENV.has(name)) return this.fail(ctx, line, `sets ${name}, which makes other code load, so patch trust can't follow what runs.`);
     if (name !== 'PATH' && name !== 'path' && name !== 'NODE_OPTIONS' && this.unfollowableVar(name, ctx, line)) return;
     // Node strips the quotes round each of its words (`'"--import=x"'`).
@@ -2394,7 +2678,7 @@ class Reach {
   }
 
   // Splits `NAME=value` off a word, or undefined.
-  private assignment(w: Word): { name: string; append: boolean; value: Word } | undefined {
+  private assignment(w: Word): { name: string; append: boolean; indexed: boolean; value: Word } | undefined {
     const first = w.parts[0];
     if (!first || first.k !== 'lit' || first.q) return undefined;
     // The name and = may be split over parts when the lexer reads char by char.
@@ -2414,7 +2698,7 @@ class Reach {
         if (!m) return undefined;
         const rest = text.slice(m[0].length);
         const parts: Part[] = [...(rest ? [{ k: 'lit' as const, s: rest, q: false }] : []), ...w.parts.slice(k + 1)];
-        return { name: m[1]!, append: m[3] === '+', value: { parts, line: w.line } };
+        return { name: m[1]!, append: m[3] === '+', indexed: Boolean(m[2]), value: { parts, line: w.line } };
       }
       if ((plus && p.s) || !/^[A-Za-z0-9_[\]]*\+?$/.test(p.s)) return undefined;
       plus = p.s.endsWith('+');
@@ -2464,7 +2748,9 @@ class Reach {
       if (r.op.endsWith('!')) this.wrote(this.values(r.target, ctx)?.map((v) => `!${v}`), r.target, ctx, line);
       if (r.op === '<' || r.op === '<>') {
         const v = this.values(r.target, ctx);
-        if (!v && ctx.inSub) return this.fail(ctx, line, 'reads a file it works out as it runs (`$(< ...)`), which patch trust can\'t follow.');
+        if (!v && ctx.inSub && !(r.op === '<' && !cmd.words.length && this.isCheckStateRead(r.target, ctx, line, '`$(< ...)`'))) {
+          return this.fail(ctx, line, 'reads a file it works out as it runs (`$(< ...)`), which patch trust can\'t follow.');
+        }
         if (loads) for (const p of (v ?? []).flatMap((x) => this.abs(x, ctx) ?? [])) this.follow(p, 'load', ctx, line);
         else this.named(r.target, ctx);
       }
@@ -2487,11 +2773,13 @@ class Reach {
     // Followed all the way, IFS only empty, or for a `read` it's handed to:
     // otherwise it changes how every unquoted word splits.
     const lead = words.findIndex((w) => !this.assignment(w));
+    const standaloneUnconditional = Boolean(cmd.unconditional && !cmd.redirs.length && !cmd.arrays.length && lead < 0 && words.length > 0);
     this.ifsForRead = lead >= 0 && bareOf(words[lead]!) === 'read';
     for (; k < words.length; k++) {
       const a = this.assignment(words[k]!);
       if (!a) break;
-      this.assign(a.name, a.value, a.append, ctx, line);
+      if (a.indexed) this.hasShellArith = true;
+      this.assign(a.name, a.value, a.append, ctx, line, standaloneUnconditional && !a.indexed);
       if (this.problem) return;
     }
     this.ifsForRead = false;
@@ -2562,6 +2850,27 @@ class Reach {
     // was followed with the command, and a case's patterns as `:`'s words.
     // Only bare and at the command's start: `"[["`, `Case`, `x=1 [[`,
     // `>f [[` or `env [[` runs a program by that name.
+    const testCmd = atStart && bareOf(head) === '[[' ? '[[' : (name === '[' || name === 'test' ? name : undefined);
+    if (testCmd) {
+      const testArgs = testCmd === '[[' && bareOf(args.at(-1) ?? { parts: [], line }) === ']]'
+        ? args.slice(0, -1)
+        : testCmd === '[' && bareOf(args.at(-1) ?? { parts: [], line }) === ']'
+          ? args.slice(0, -1)
+          : args;
+      const resolved = testArgs.map((w) => this.str(w, ctx));
+      const arithOp = testCmd === '[[' ? /^-(eq|ne|lt|le|gt|ge|v|R)$/ : /^-(eq|ne|lt|le|gt|ge)$/;
+      const safeOp = /^(!|\(|\)|-a|-o|&&|\|\||=|==|!=|<|>|=~|-[nzefdrwxshLpbcugkOSGtN])$/;
+      const hasArithTest = resolved.some((v, idx) => {
+        if (v !== undefined) return arithOp.test(v);
+        if (resolved.length <= 1) return false;
+        const prev = idx > 0 ? resolved[idx - 1] : undefined;
+        const next = idx + 1 < resolved.length ? resolved[idx + 1] : undefined;
+        // An unknown operand adjacent to a known safe string/file operator is just a data operand;
+        // an unknown word in operator position could expand to -eq/-gt/-v at runtime.
+        return !((prev !== undefined && safeOp.test(prev)) || (next !== undefined && safeOp.test(next)));
+      });
+      if (hasArithTest) this.hasShellArith = true;
+    }
     const keyword = this.o.strict && atStart ? bareOf(head) : undefined;
     if (keyword === 'case') return;
     if (keyword === '[[' && !ctx.cond) return this.fail(ctx, line, "uses [[ ]], which only bash, zsh and ksh have (to sh it's a program by that name), so patch trust can't follow it. Give the script a #!/bin/bash line, or use [ ].");
@@ -2752,21 +3061,39 @@ class Reach {
       return;
     }
     // zsh's and ksh's `set -A name ...` sets an array, `path` among them.
-    if (name === 'set' && this.o.strict && args.some((w) => /^[-+][a-zA-Z]*A/.test(this.str(w, ctx) ?? ''))) return this.fail(ctx, line, "sets an array with set -A, which patch trust doesn't follow.");
+    if (name === 'set' && args.some((w) => /^[-+][a-zA-Z]*A/.test(this.str(w, ctx) ?? ''))) {
+      if (this.o.strict) return this.fail(ctx, line, "sets an array with set -A, which patch trust doesn't follow.");
+      this.assignsAny = true;
+    }
     if (name === 'unset') {
+      let optsDone = false;
       for (const w of args) {
         const v = this.str(w, ctx);
         if (v === undefined) return this.fail(ctx, line, "unsets a variable whose name patch trust can't read.");
+        if (!optsDone && v === '--') {
+          optsDone = true;
+          continue;
+        }
+        if (!optsDone && v.startsWith('-')) continue;
+        const base = baseVarName(v);
+        if (v.includes('[')) this.hasShellArith = true;
         // With no PATH some shells look in the current folder.
-        if (this.o.strict && /^(PATH|path)$/.test(v)) return this.fail(ctx, line, `unsets ${v}, after which a shell may run a program from the folder it's in.`);
-        if (!v.startsWith('-') && this.unfollowableVar(v, ctx, line)) return;
-        if (!v.startsWith('-') && /^[A-Za-z_]\w*$/.test(v)) {
-          ctx.vars.set(v, ['']);
-          this.dependsOn(v, { direct: false, names: [], values: [''] });
+        if (this.o.strict && base && /^(PATH|path)$/.test(base)) return this.fail(ctx, line, `unsets ${base}, after which a shell may run a program from the folder it's in.`);
+        if (base && this.unfollowableVar(v, ctx, line)) return;
+        if (base) {
+          if (v.includes('[') || base === 'THREADBEAR_CHECK_STATE' || ctx.checkStateVars?.has(base)) {
+            this.setsUnknown(v, ctx);
+          } else {
+            ctx.vars.set(base, ['']);
+            this.taintedCheckStateVars.add(base);
+            ctx.checkStateVars?.delete(base);
+            this.dependsOn(base, { direct: false, names: [], values: [''] });
+          }
         }
       }
     }
     // let's expressions assign by their text, so one worked out as it runs could set anything.
+    if (name === 'let') this.hasShellArith = true;
     if (name === 'let' && args.some((w) => w.parts.some((p) => p.k !== 'lit'))) return this.fail(ctx, line, "runs let with an expression worked out as it runs, which could set a variable patch trust can't name.");
     if (name === 'let') for (const w of args) for (const m of (litOf(w) ?? '').matchAll(/([A-Za-z_]\w*)\s*(?:[-+*/%^|&]|<<|>>)?=(?!=)|([A-Za-z_]\w*)\s*(?:\+\+|--)|(?:\+\+|--)\s*([A-Za-z_]\w*)/g)) this.setsUnknown((m[1] ?? m[2] ?? m[3])!, ctx);
     if (name === 'printf') {
@@ -2780,12 +3107,16 @@ class Reach {
       if (v && this.setUnread(v, ctx, line)) return;
       if (v) this.setsUnknown(v, ctx);
     }
-    if (name === 'export' || name === 'local' || name === 'declare' || name === 'typeset' || name === 'readonly' || name === 'integer') {
+    if (name === 'export' || name === 'local' || name === 'declare' || name === 'typeset' || name === 'readonly' || name === 'integer' || name === 'float') {
       // A name reference makes a later assignment to one name write
       // another (declare -n d=HOME; d=x), which isn't followed.
       if (name !== 'export' && args.some((w) => /^[-+][a-zA-Z]*n/.test(litOf(w) ?? ''))) return this.fail(ctx, line, `makes a name reference (${name} -n), which patch trust doesn't follow.`);
+      if (name === 'integer' || name === 'float' || args.some((w) => /^[-+][a-zA-Z]*[iFE]/.test(this.str(w, ctx) ?? ''))) this.hasShellArith = true;
       // zsh's `typeset -T PATH dirs` ties PATH to another array, which then sets it.
-      if (this.o.strict && args.some((w) => /^[-+][a-zA-Z]*T/.test(litOf(w) ?? ''))) return this.fail(ctx, line, `ties a variable to another (${name} -T), which patch trust doesn't follow.`);
+      if (args.some((w) => /^[-+][a-zA-Z]*T/.test(litOf(w) ?? ''))) {
+        if (this.o.strict) return this.fail(ctx, line, `ties a variable to another (${name} -T), which patch trust doesn't follow.`);
+        this.assignsAny = true;
+      }
       // `export "$x"` with x='PATH=/tmp' sets PATH all the same: followed
       // all the way, each value it can have is an assignment like any other.
       if (this.o.strict) {
@@ -2796,6 +3127,7 @@ class Reach {
           for (const v of vals) {
             const m = /^([A-Za-z_]\w*)(\[[^\]]*\])?(\+?)=(.*)$/s.exec(v);
             if (!m) continue;
+            if (m[2]) this.hasShellArith = true;
             if (this.unfollowableVar(m[1]!, ctx, line)) return;
             this.assign(m[1]!, { parts: [{ k: 'lit', s: m[4]!, q: true }], line }, m[3] === '+', ctx, line);
             if (this.problem) return;
@@ -2803,14 +3135,31 @@ class Reach {
         }
       }
       const exports = name === 'export' || args.some((w) => /^-[a-zA-Z]*x/.test(litOf(w) ?? ''));
+      const shadowsBare = name === 'local' || name === 'declare' || name === 'typeset' || name === 'integer' || name === 'float';
+      let optsDone = false;
       for (const w of args) {
         const as = this.assignment(w);
         if (exports) {
           const n = as?.name ?? /^([A-Za-z_]\w*)/.exec(this.str(w, ctx) ?? '')?.[1];
           if (n) this.exported.add(n);
         }
-        if (as) this.assign(as.name, as.value, as.append, ctx, line);
-        else if (this.quotedAssignment(w, ctx, line)) return;
+        if (as) {
+          if (as.indexed) this.hasShellArith = true;
+          this.assign(as.name, as.value, as.append, ctx, line);
+        } else {
+          if (this.quotedAssignment(w, ctx, line)) return;
+          if (shadowsBare) {
+            const s = this.str(w, ctx);
+            if (s === undefined) {
+              this.assignsAny = true;
+            } else if (!optsDone && s === '--') {
+              optsDone = true;
+            } else if (optsDone || (!s.startsWith('-') && !s.startsWith('+'))) {
+              const base = baseVarName(s);
+              if (base) this.setsUnknown(base, ctx);
+            }
+          }
+        }
       }
       return;
     }
@@ -2823,11 +3172,15 @@ class Reach {
       return;
     }
     if (name === 'for' || name === 'select') {
-      // zsh takes several names (`for a b in ...`).
+      // zsh takes several names (`for a b in ...`), in both strict and non-strict mode.
       for (let i = 0; i < args.length; i++) {
         const v = a(i);
-        if (v === 'in' || (i > 0 && !this.o.strict)) break;
-        if (v === undefined && this.o.strict) return this.fail(ctx, line, `runs ${name} with a name worked out as it runs, which could set a variable patch trust can't name.`);
+        if (v === 'in' || v === 'do') break;
+        if (v === undefined) {
+          if (this.o.strict) return this.fail(ctx, line, `runs ${name} with a name worked out as it runs, which could set a variable patch trust can't name.`);
+          this.assignsAny = true;
+          break;
+        }
         if (!v || !/^[A-Za-z_]\w*$/.test(v)) break;
         if (this.setUnread(v, ctx, line)) return;
         this.setsUnknown(v, ctx);
@@ -2838,20 +3191,31 @@ class Reach {
       for (const w of args) {
         // zsh's and ksh's `read 'name?prompt'` sets name.
         const v = this.str(w, ctx)?.replace(/\?.*$/s, '');
-        if (v === undefined && this.o.strict) return this.fail(ctx, line, `runs ${name} with a word worked out as it runs, which could set a variable patch trust can't name.`);
-        if (v && /^[A-Za-z_]\w*(?:\[.*\])?$/s.test(v) && this.setUnread(v, ctx, line)) return;
-        if (v && /^[A-Za-z_]\w*$/.test(v)) {
-          this.setsUnknown(v, ctx);
+        if (v === undefined) {
+          if (this.o.strict) return this.fail(ctx, line, `runs ${name} with a word worked out as it runs, which could set a variable patch trust can't name.`);
+          this.assignsAny = true;
+          continue;
         }
+        const base = baseVarName(v);
+        if (base && v.includes('[')) this.hasShellArith = true;
+        if (base && this.setUnread(v, ctx, line)) return;
+        if (base) this.setsUnknown(base, ctx);
       }
+      if (name === 'read') this.setsUnknown('REPLY', ctx);
+      if (name === 'mapfile' || name === 'readarray') this.setsUnknown('MAPFILE', ctx);
       if (name === 'getopts' && args[1]) {
-        this.setsUnknown(this.str(args[1], ctx) ?? '', ctx);
+        const g = this.str(args[1], ctx);
+        if (g === undefined) this.assignsAny = true;
+        else this.setsUnknown(g, ctx);
       }
       return;
     }
     if (name === 'function') return;
     if (ctx.inSub && name === 'cat') {
-      if (args.some((w) => !this.values(w, ctx))) return this.fail(ctx, line, 'reads a file it works out as it runs (`$(cat ...)`), which patch trust can\'t follow.');
+      const shadowed = this.functions.has('cat') || this.definedFns.has('cat');
+      if (args.some((w) => !this.values(w, ctx) && (shadowed || !this.isCheckStateRead(w, ctx, line, '`$(cat ...)`')))) {
+        return this.fail(ctx, line, 'reads a file it works out as it runs (`$(cat ...)`), which patch trust can\'t follow.');
+      }
       return;
     }
     // Wrappers: what they run is checked the same way.
@@ -2918,8 +3282,12 @@ class Reach {
   // A variable set to something worked out as it runs: whatever it held is forgotten.
   private setsUnknown(name: string, ctx: Ctx): void {
     if (!name) return;
-    ctx.vars.set(name, undefined);
-    this.dependsOn(name, { direct: true, names: [] });
+    if (name.includes('[')) this.hasShellArith = true;
+    const base = baseVarName(name) ?? name;
+    ctx.vars.set(base, undefined);
+    this.taintedCheckStateVars.add(base);
+    ctx.checkStateVars?.delete(base);
+    this.dependsOn(base, { direct: true, names: [] });
   }
 
   // A positional's name, or a variable's, as Deps keys them; undefined for
@@ -2950,11 +3318,13 @@ class Reach {
       else if (p.name === '?') return undefined;
       else if (/^[$!-]$/.test(p.name)) out.push('');
       else {
+        const sub = p.name.includes('[');
         const v = this.depName(p.name.replace(/\[.*$/s, ''), ctx);
         if (v === undefined) return undefined;
-        if (p.op === '') out.push({ v });
+        const part = sub ? { v, sub: true as const } : { v };
+        if (p.op === '') out.push(part);
         else if (/[$`]/.test(p.op)) return undefined;
-        else if (/^:?[-=]/.test(p.op)) out.push({ v, alt: plainDefault(p.op.replace(/^:?[-=]/, '')) });
+        else if (/^:?[-=]/.test(p.op)) out.push({ ...part, alt: plainDefault(p.op.replace(/^:?[-=]/, '')) });
         else if (/^:?\+/.test(p.op)) out.push({ v: '', alt: plainDefault(p.op.replace(/^:?\+/, '')) });
         else return undefined;
       }
@@ -3307,6 +3677,44 @@ class Reach {
   // Fails when it writes something it runs (Daybreak 153), once all of it
   // has been followed.
   settleWrites(): void {
+    // Verify any schedule-check `$THREADBEAR_CHECK_STATE` reads against every
+    // assignment, unset, env clear, or arithmetic/expansion mutation anywhere
+    // in the script (including later lines in a loop or function).
+    if (this.o.checkState) {
+      const targets = new Set<string>(['THREADBEAR_CHECK_STATE', ...this.deps.keys()]);
+      for (const r of this.checkStateReads) targets.add(r.varName);
+      for (const v of this.findMutatedVars(targets)) {
+        this.taintedCheckStateVars.add(v);
+        this.dependsOn(v, { direct: true, names: [] });
+      }
+      const globalTaint =
+        this.assignsAny ||
+        this.cleared.has('*') ||
+        this.cleared.has('THREADBEAR_CHECK_STATE') ||
+        this.taintedCheckStateVars.has('THREADBEAR_CHECK_STATE');
+      if (globalTaint) this.checkStateTainted = true;
+      const isVarTainted = (rootName: string): boolean => {
+        const seen = new Set<string>();
+        const stack = [rootName];
+        while (stack.length) {
+          const cur = stack.pop()!;
+          if (seen.has(cur)) continue;
+          seen.add(cur);
+          if (this.cleared.has(cur) || this.taintedCheckStateVars.has(cur)) return true;
+          const parents = this.checkStateAliasOf.get(cur);
+          if (parents) for (const p of parents) stack.push(p);
+        }
+        return false;
+      };
+      for (const r of this.checkStateReads) {
+        const localTaint =
+          globalTaint ||
+          this.hasShellArith ||
+          (r.varName !== 'THREADBEAR_CHECK_STATE' && isVarTainted(r.varName));
+        if (localTaint) this.problem ??= r.problem;
+        else this.checkStateReadProblem ??= r.problem;
+      }
+    }
     // Over a problem found first, as that's often the run of a file the
     // check writes (`cp p run.sh; sh run.sh` with no run.sh yet), and an
     // owner's check that can't be followed is still approved, bound only
@@ -3329,6 +3737,7 @@ class Reach {
       cleared: [...this.cleared],
       ...(this.assignsAny ? { assignsAny: true } : {}),
       ...(this.o.strict ? { programDirs: programHomes(this.home, this.o.top) } : {}),
+      ...(this.o.checkState && !this.checkStateTainted ? { checkState: true } : {}),
     };
   }
 
@@ -3372,9 +3781,12 @@ class Reach {
         const at = val(['-a']);
         const opts = args.slice(0, at);
         // -c clears the environment (losing PATH and Windows NoDefaultCurrentDirectoryInExePath).
-        if ((IS_WINDOWS || this.o.strict) && opts.some((w) => /^-[a-z]*c/.test(this.str(w, ctx) ?? ''))) {
-          this.fail(ctx, line, "runs `exec -c`, which clears the environment (including PATH), so patch trust doesn't follow it.");
-          return { words: [], extra: false };
+        if (opts.some((w) => /^-[a-z]*c/.test(this.str(w, ctx) ?? ''))) {
+          this.cleared.add('*');
+          if (IS_WINDOWS || this.o.strict) {
+            this.fail(ctx, line, "runs `exec -c`, which clears the environment (including PATH), so patch trust doesn't follow it.");
+            return { words: [], extra: false };
+          }
         }
         // -l or `-a -...` prepends `-` to argv[0], starting a login shell.
         if (this.ownRules) {
@@ -3537,7 +3949,7 @@ class Reach {
           // `env 'X=1' cmd` is an assignment too, after its quotes come off
           // (Gemini's review): it was taken for the command's name.
           const quoted = /^([A-Za-z_]\w*)=(.*)$/s.exec(s);
-          if (!as && quoted) as = { name: quoted[1]!, append: false, value: { parts: [{ k: 'lit', s: quoted[2]!, q: true }], line } };
+          if (!as && quoted) as = { name: quoted[1]!, append: false, indexed: false, value: { parts: [{ k: 'lit', s: quoted[2]!, q: true }], line } };
           if (!as && this.quotedAssignment(args[i]!, ctx, line)) return { words: [], extra: false };
           if (!as) break;
           this.assign(as.name, as.value, as.append, { ...ctx, vars: envVars }, line);
@@ -4433,7 +4845,7 @@ export function readsInput(p: string): boolean {
   } catch {
     // not there, or a link to nowhere
   }
-  let st: fs.Stats;
+  let st: Stats;
   try {
     st = fs.statSync(p);
   } catch {
@@ -4513,8 +4925,8 @@ function mayRun(p: string): boolean {
   return !ext || RUNNABLE_EXT.includes(ext);
 }
 
-function sha256(data: Buffer): string {
-  return crypto.createHash('sha256').update(data).digest('hex');
+function sha256(data: Buffer | string): string {
+  return digestOf('sha256', data);
 }
 
 function isDir(p: string): boolean {
@@ -4580,7 +4992,19 @@ export function reachOf(file: string, opts: FollowOptions): ScriptReach {
     // A bug here mustn't let the script through: it fails closed.
     r.problem ??= `couldn't be followed (${(e as Error).message}).`;
   }
-  return { files: [...r.files], missing: [...r.missing], ...(r.resolvedBins.size ? { resolvedBins: [...r.resolvedBins] } : {}), ...(r.problem ? { problem: r.problem } : {}), ...(r.refused ? { refused: r.refused } : {}), ...outsideOf(r), writes: r.writes(), ...(r.writeFailed ? { writeProblem: r.writeFailed } : {}) };
+  return {
+    files: [...r.files],
+    missing: [...r.missing],
+    ...(r.resolvedBins.size ? { resolvedBins: [...r.resolvedBins] } : {}),
+    ...(r.problem ? { problem: r.problem } : {}),
+    ...(r.refused ? { refused: r.refused } : {}),
+    ...outsideOf(r),
+    writes: r.writes(),
+    ...(r.writeFailed ? { writeProblem: r.writeFailed } : {}),
+    ...(r.checkStateReadProblem ? { checkStateReadProblem: r.checkStateReadProblem } : {}),
+    ...(r.checkStateTainted ? { checkStateTainted: true } : {}),
+    ...(r.hasShellArith ? { hasShellArith: true } : {}),
+  };
 }
 
 // The same for a command a patch writes (an action's `run`, a live
@@ -4596,7 +5020,19 @@ export function reachOfCommand(command: string, label: string, opts: FollowOptio
   } catch (e) {
     r.problem ??= `couldn't be followed (${(e as Error).message}).`;
   }
-  return { files: [...r.files], missing: [...r.missing], ...(r.resolvedBins.size ? { resolvedBins: [...r.resolvedBins] } : {}), ...(r.problem ? { problem: r.problem } : {}), ...(r.refused ? { refused: r.refused } : {}), ...outsideOf(r), writes: r.writes(), ...(r.writeFailed ? { writeProblem: r.writeFailed } : {}) };
+  return {
+    files: [...r.files],
+    missing: [...r.missing],
+    ...(r.resolvedBins.size ? { resolvedBins: [...r.resolvedBins] } : {}),
+    ...(r.problem ? { problem: r.problem } : {}),
+    ...(r.refused ? { refused: r.refused } : {}),
+    ...outsideOf(r),
+    writes: r.writes(),
+    ...(r.writeFailed ? { writeProblem: r.writeFailed } : {}),
+    ...(r.checkStateReadProblem ? { checkStateReadProblem: r.checkStateReadProblem } : {}),
+    ...(r.checkStateTainted ? { checkStateTainted: true } : {}),
+    ...(r.hasShellArith ? { hasShellArith: true } : {}),
+  };
 }
 
 function outsideOf(r: Reach): { outside?: { file: string; dirs: string[]; searchPaths?: string[] }[] } {
@@ -4635,39 +5071,95 @@ export function writeProblem(w: Writes, top: string): { problem: string; definit
     tainted.set(n, t);
     return t;
   };
+  const CHECK_STATE = '\0THREADBEAR_CHECK_STATE\0';
+  const OVERFLOW = '\0OVERFLOW\0';
+  const checkStateIntact = Boolean(w.checkState && !w.assignsAny && !deps.has('THREADBEAR_CHECK_STATE') && !cleared.has('*') && !cleared.has('THREADBEAR_CHECK_STATE'));
+  // Cycle-safe, unbounded check for whether a template transitively references
+  // `$THREADBEAR_CHECK_STATE`, so deep alias chains (>6 hops) still fail closed.
+  const mentionsCheckState = (tpl: Tpl): boolean => {
+    const seen = new Set<string>();
+    const visit = (t: Tpl): boolean => {
+      for (const part of t) {
+        if (typeof part === 'string' || !part.v) continue;
+        if (part.v === 'THREADBEAR_CHECK_STATE') return true;
+        if (seen.has(part.v)) continue;
+        seen.add(part.v);
+        const d = deps.get(part.v);
+        if (d?.names.includes('THREADBEAR_CHECK_STATE')) return true;
+        if (d?.forms?.some(visit)) return true;
+      }
+      return false;
+    };
+    return visit(tpl);
+  };
   // What a variable may hold: what it was set to, the words it was set to
   // spelled out in turn, or nothing (unset: the runner's own, or empty).
   const valuesOf = (n: string, depth: number): string[] => {
     const d = deps.get(n);
     // $HOME nothing followed sets is the runner's own home.
-    if (!d || depth > 6) {
-      if (n === 'HOME' && !d) return [os.homedir(), ''];
+    if (!d) {
+      if (n === 'HOME') return [os.homedir(), ''];
       // Followed all the way, one the runner has set may name a folder
       // programs run from (`$NVM_BIN/cat`), so it's checked as it stands.
-      const own = !d && w.programDirs ? process.env[n] : undefined;
+      const own = w.programDirs ? process.env[n] : undefined;
       return own ? ['', own] : [''];
     }
+    if (depth > 6) return [OVERFLOW];
     // Empty too: a shell it starts doesn't have a variable it didn't
     // export, `env -u` takes one away, `shift` empties a positional.
     const empty = n.startsWith('#args:') || !exported.has(n) || cleared.has(n) || cleared.has('*') ? [''] : [];
-    return [...empty, ...(d.values ?? []), ...(d.forms ?? []).flatMap((f) => expand(f, depth + 1))].slice(0, 32);
+    const all = [...new Set([...empty, ...(d.values ?? []), ...(d.forms ?? []).flatMap((f) => expand(f, depth + 1))])];
+    return all.length > 32 ? [...all.slice(0, 31), OVERFLOW] : all;
   };
   const expand = (t: Tpl, depth: number): string[] => {
     let outs = [''];
     for (const p of t) {
-      const opts = typeof p === 'string' ? [p] : [...(p.v ? valuesOf(p.v, depth) : ['']), ...(p.alt !== undefined ? [p.alt] : [])];
-      outs = [...new Set(outs.flatMap((o) => opts.map((x) => o + x)))].slice(0, 64);
+      let opts: string[];
+      if (typeof p === 'string') {
+        opts = [p];
+      } else if (checkStateIntact && p.v === 'THREADBEAR_CHECK_STATE') {
+        // `$THREADBEAR_CHECK_STATE` is set by the runner to a private file in
+        // `schedule-checks/`. A subscript like `${THREADBEAR_CHECK_STATE[1]}`
+        // expands to `''` (or `[0]` to the scalar value), so include both.
+        opts = p.sub ? ['', CHECK_STATE] : [CHECK_STATE];
+        if (p.alt !== undefined) opts.push(p.alt);
+      } else {
+        const base = p.v ? valuesOf(p.v, depth) : [''];
+        opts = [...(p.sub ? ['', ...base] : base), ...(p.alt !== undefined ? [p.alt] : [])];
+      }
+      const next = [...new Set(outs.flatMap((o) => opts.map((x) => o + x)))];
+      outs = next.length > 64 ? [...next.slice(0, 63), OVERFLOW] : next;
     }
     return outs;
   };
+  const isSafeCheckStatePath = (v: string): boolean => {
+    if (!v.startsWith(CHECK_STATE)) return false;
+    const suffix = v.slice(CHECK_STATE.length);
+    if (suffix.includes(CHECK_STATE)) return false;
+    return suffix === '' || (/^[A-Za-z0-9._-]+$/.test(suffix) && !suffix.includes('..'));
+  };
   let somewhere = w.somewhere;
+  let checkStateEscape: string | undefined;
   const written = [...w.written];
   for (const p of w.pending ?? []) {
     if (w.assignsAny || p.direct || p.names.some(isTainted)) {
       somewhere ??= p.where;
       continue;
     }
+    const touchesCheckState = checkStateIntact && mentionsCheckState(p.tpl);
     for (const v of expand(p.tpl, 0)) {
+      if (v.includes(OVERFLOW)) {
+        somewhere ??= p.where;
+        if (touchesCheckState) {
+          checkStateEscape ??= `${p.where} writes a path derived from $THREADBEAR_CHECK_STATE that leaves the state file, so patch trust can't follow what it overwrites.`;
+        }
+        continue;
+      }
+      if (v.includes(CHECK_STATE)) {
+        if (isSafeCheckStatePath(v)) continue;
+        checkStateEscape ??= `${p.where} writes a path derived from $THREADBEAR_CHECK_STATE that leaves the state file, so patch trust can't follow what it overwrites.`;
+        continue;
+      }
       if (!v || v.length > 4096) continue;
       if (/[*?[]/.test(v) || (p.flag && v.startsWith('-'))) somewhere ??= p.where;
       // A folder can't be written over by a redirect or a file's write, and
@@ -4684,7 +5176,7 @@ export function writeProblem(w: Writes, top: string): { problem: string; definit
       }
     }
   }
-  if (!written.length && !somewhere) return undefined;
+  if (!written.length && !somewhere && !checkStateEscape) return undefined;
   // Followed all the way, nothing written in a folder programs run from,
   // nor that folder itself or one above it: `cp /bin/sh ~/.local/bin/cat;
   // cat data.txt`. Anywhere it can't tell could be one.
@@ -4716,9 +5208,10 @@ export function writeProblem(w: Writes, top: string): { problem: string; definit
     if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || !(inTop.startsWith('..') || path.isAbsolute(inTop))) continue;
     if (rel.split(path.sep).some((x) => x.startsWith('.')) || /^Library[\\/](LaunchAgents|Preferences|Application Support)/.test(rel)) return { problem: `${where} writes ${f}, a file in your home folder that shells and tools read as they start, so patch trust can't follow what runs after it.`, definite: false };
   }
-  if (!w.reached.length) return undefined;
+  if (!w.reached.length) return checkStateEscape ? { problem: checkStateEscape, definite: false } : undefined;
   const definite = definiteWrite(written, w.reached, top);
   if (definite) return { problem: definite, definite: true };
+  if (checkStateEscape) return { problem: checkStateEscape, definite: false };
   if (somewhere) return { problem: `${somewhere} writes files where it works out as it runs (or where its data says), which could be ones it runs, so patch trust can't follow what runs after it.`, definite: false };
   return undefined;
 }
@@ -4802,4 +5295,153 @@ export function awkWritesFile(prog: string): boolean {
     if (c !== ' ' && c !== '\t') prev = c;
   }
   return false;
+}
+
+function baseVarName(v: string): string | undefined {
+  const m = /^([A-Za-z_]\w*)(?:\[.*\])?$/s.exec(v);
+  return m?.[1];
+}
+
+function isIdentStart(c: string): boolean {
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c === '_';
+}
+
+function isIdentChar(c: string): boolean {
+  return isIdentStart(c) || (c >= '0' && c <= '9');
+}
+
+// Linear single-pass scan for arithmetic or parameter-expansion mutations of
+// any variable in `targets` (handles multiline `(( ... ))` and avoids regex
+// backtracking on repeated `${` sequences).
+function mutatedVarsInShell(code: string, targets: Set<string>): Set<string> {
+  const hit = new Set<string>();
+  if (!targets.size || !code) return hit;
+  let expandDepth = 0;
+  let arithDepth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let i = 0;
+  const n = code.length;
+  const skipSubscript = (pos: number): { pos: number; hasSub: boolean; overflow: boolean } => {
+    if (pos < n && code[pos] === '[') {
+      let depth = 1;
+      let j = pos + 1;
+      const limit = Math.min(n, pos + 128);
+      while (j < limit && depth > 0) {
+        if (code[j] === '\\') j += 2;
+        else {
+          if (code[j] === '[') depth++;
+          else if (code[j] === ']') depth--;
+          j++;
+        }
+      }
+      if (depth === 0) return { pos: j, hasSub: true, overflow: false };
+      return { pos, hasSub: true, overflow: true };
+    }
+    return { pos, hasSub: false, overflow: false };
+  };
+  while (i < n) {
+    const c = code[i]!;
+    if (inSingle) {
+      if (c === "'") inSingle = false;
+      i++;
+      continue;
+    }
+    if (c === '\\') {
+      i += 2;
+      continue;
+    }
+    if (c === '"') {
+      inDouble = !inDouble;
+      i++;
+      continue;
+    }
+    if (!inDouble && c === "'") {
+      inSingle = true;
+      i++;
+      continue;
+    }
+    if (c === '$' && code[i + 1] === '{') {
+      expandDepth++;
+      i += 2;
+      continue;
+    }
+    if (c === '}' && expandDepth > 0) {
+      expandDepth--;
+      i++;
+      continue;
+    }
+    if (c === '$' && code[i + 1] === '(' && code[i + 2] === '(') {
+      arithDepth++;
+      i += 3;
+      continue;
+    }
+    if (!inDouble && c === '(' && code[i + 1] === '(') {
+      arithDepth++;
+      i += 2;
+      continue;
+    }
+    if (c === ')' && code[i + 1] === ')' && arithDepth > 0) {
+      arithDepth--;
+      i += 2;
+      continue;
+    }
+    if (isIdentStart(c)) {
+      const start = i;
+      i++;
+      while (i < n && isIdentChar(code[i]!)) i++;
+      const ident = code.slice(start, i);
+      if (!targets.has(ident)) continue;
+      const prev = start > 0 ? code[start - 1]! : '';
+      if (prev === '$') continue;
+      if (arithDepth === 0 && (prev === '-' || prev === '+' || prev === '/' || prev === '.' || prev === ':')) continue;
+      let p = start - 1;
+      while (p >= 0 && (code[p] === ' ' || code[p] === '\t' || code[p] === '\n')) p--;
+      const prevNonSpace = p >= 0 ? code[p]! : '';
+      if (arithDepth > 0 && p >= 1 && ((code[p] === '+' && code[p - 1] === '+') || (code[p] === '-' && code[p - 1] === '-'))) {
+        hit.add(ident);
+        continue;
+      }
+      const { pos: afterSub, hasSub, overflow } = skipSubscript(i);
+      if (overflow) {
+        hit.add(ident);
+        continue;
+      }
+      if (expandDepth > 0) {
+        if ((code[afterSub] === ':' && code[afterSub + 1] === '=') || (code[afterSub] === '=' && code[afterSub + 1] !== '=')) {
+          hit.add(ident);
+          continue;
+        }
+      }
+      let j = afterSub;
+      while (j < n && (code[j] === ' ' || code[j] === '\t')) j++;
+      const ch = code[j] ?? '';
+      const ch2 = code[j + 1] ?? '';
+      const ch3 = code[j + 2] ?? '';
+      const isPostfixInc = (ch === '+' && ch2 === '+') || (ch === '-' && ch2 === '-');
+      const isCompoundAssign =
+        (ch === ':' && ch2 === '=') ||
+        (ch !== '' && '+-*/%^|&'.includes(ch) && ch2 === '=') ||
+        (((ch === '<' && ch2 === '<') || (ch === '>' && ch2 === '>')) && ch3 === '=');
+      const isPlainEq = ch === '=' && ch2 !== '=' && ch2 !== '~';
+      if (isPostfixInc || isCompoundAssign) {
+        hit.add(ident);
+        continue;
+      }
+      if (isPlainEq) {
+        if (
+          ident === 'THREADBEAR_CHECK_STATE' ||
+          arithDepth > 0 ||
+          hasSub ||
+          j > afterSub ||
+          (prevNonSpace !== '' && '[,?:+-*/%^<>=~('.includes(prevNonSpace))
+        ) {
+          hit.add(ident);
+        }
+      }
+      continue;
+    }
+    i++;
+  }
+  return hit;
 }

@@ -11,7 +11,10 @@ export default async function* passedFiles(source) {
   const passed = new Set();
   const failed = new Set();
   for await (const event of source) {
-    const file = event.data?.file;
+    // The test file, for a test a helper it imports defines too (whose own
+    // `file` is the helper): one of those failing fails the test file, and
+    // node sends no test:fail for the file itself then (Codex's review).
+    const file = event.data?.entryFile ?? event.data?.file;
     if (!file) continue;
     if (event.type === 'test:pass' && (event.data.skip !== undefined || event.data.todo !== undefined)) failed.add(file);
     else if (event.type === 'test:pass') passed.add(file);

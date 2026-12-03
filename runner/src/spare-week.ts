@@ -31,6 +31,7 @@ import type { Logger } from './log.ts';
 import type { Account, Pool, UsageWindow } from './protocol.ts';
 import type { HistoryRow, Sample } from './usage-history.ts';
 import type { Runner } from './runner.ts';
+import { atomicWriteFileSync } from './fsutil.ts';
 
 export const LOOKAHEAD_H = 24; // starts saying so this long before a reset
 export const LAST_CALL_H = 8; // a second nudge this close to it
@@ -267,8 +268,7 @@ export class SpareWeek {
   }
 
   private write(s: State): void {
-    fs.mkdirSync(path.dirname(this.file()), { recursive: true });
-    fs.writeFileSync(this.file(), JSON.stringify(s, null, 2) + '\n');
+    atomicWriteFileSync(this.file(), JSON.stringify(s, null, 2) + '\n');
   }
 
   start(): void {

@@ -15,6 +15,7 @@ import com.mikerosoft.threadbear.kit.SecretAnswer
 import com.mikerosoft.threadbear.kit.SecretSeal
 import com.mikerosoft.threadbear.kit.CommandKey
 import com.mikerosoft.threadbear.kit.CommandState
+import com.mikerosoft.threadbear.kit.CommandStatus
 import com.mikerosoft.threadbear.kit.MarkSeenGate
 import com.mikerosoft.threadbear.kit.MessageHistory
 import com.mikerosoft.threadbear.kit.MessageImage
@@ -212,13 +213,18 @@ class ThreadViewModel(private val model: AppModel, val threadId: String) : ViewM
 
     /**
      * Sends what's typed. It shows straight away under the transcript, then
-     * as the backend's waiting row, then as the message itself.
+     * as the backend's waiting row, then as the message itself. [onFailed]
+     * is a send the backend never got; [cardBack] is one it got that the
+     * runner then refused or that was cancelled, and [wordsBack] puts a
+     * refused one's words back in the reply box (AppModel.refused).
      */
     fun send(
         text: String,
         answers: List<AskAnswer> = emptyList(),
         photos: List<PickedPhoto> = emptyList(),
         onSent: () -> Unit = {},
+        cardBack: () -> Unit = {},
+        wordsBack: Boolean = false,
         onFailed: (String) -> Unit,
     ) {
         val pairingEpoch = model.currentPairingEpoch
@@ -245,7 +251,11 @@ class ThreadViewModel(private val model: AppModel, val threadId: String) : ViewM
                 sent(photos)
                 onSent()
                 locals.update { list -> list.map { if (it.key == key) it.copy(commandId = id) else it } }
-                watch(key, id, pairingEpoch)
+                ownSends += id
+                watch(key, id, pairingEpoch) { note ->
+                    cardBack()
+                    if (note != "Cancelled") model.refused(threadId, id, note, words.takeIf { wordsBack })
+                }
             } catch (e: CancellationException) {
                 // Left the thread mid-send: not a failure to report.
                 throw e
@@ -309,40 +319,75 @@ class ThreadViewModel(private val model: AppModel, val threadId: String) : ViewM
         val asks = thread.asks ?: return
         val answers = AskAnswer.answers(asks, picks).map { it.second }
         if (answers.isEmpty() && extra.isBlank()) return
-        answeredAsks.value = thread.asksSeq
-        send(AskAnswer.message(asks, picks, extra), answers, onFailed = { answeredAsks.value = null; onFailed(extra) })
+        val seq = thread.asksSeq
+        answeredAsks.value = seq
+        // Refused: the card comes back (unless another's been answered since).
+        val back = { answeredAsks.compareAndSet(seq, null); Unit }
+        send(AskAnswer.message(asks, picks, extra), answers, cardBack = back, onFailed = { back(); onFailed(extra) })
     }
 
     fun sendFollowUps(followUps: List<String>, lastSeq: Int?) {
         if (followUps.isEmpty()) return
         answeredDone.value = lastSeq
-        send(AskAnswer.followUpMessage(followUps), onFailed = { answeredDone.value = null })
+        val back = { answeredDone.compareAndSet(lastSeq, null); Unit }
+        send(AskAnswer.followUpMessage(followUps), cardBack = back, onFailed = { back() })
     }
 
-    /** Until the runner has it: a refusal says why and gives the words back. */
-    private suspend fun watch(key: Long, commandId: String, pairingEpoch: Int) {
-        val status = try {
-            model.backend.flatMapLatest { b ->
-                if (b == null || model.currentPairingEpoch != pairingEpoch) flowOf(null)
-                else b.command(commandId).retryWhen { cause, _ -> cause !is TransportError.Unauthorized && run { delay(2000); true } }
-            }.first { it == null || it.state != CommandState.PENDING }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            null
-        }
-        if (status?.state == CommandState.FAILED) {
-            // Refused: a card it answered comes back.
-            answeredAsks.value = null
-            answeredDone.value = null
-        }
-        if (status?.state == CommandState.FAILED && status.note != "Cancelled") {
-            model.note("Didn't go through: ${status.note ?: "the runner refused it"}")
-        } else if (status != null) {
-            // The waiting list or the transcript has it by now.
-            delay(1500)
-        }
+    /**
+     * Until the runner has it, then until it's done: [refused] gets the note
+     * of a send that failed, whether before the runner took it or after (a
+     * photo it couldn't fetch, the thread gone), as the iPhone's settle().
+     */
+    private suspend fun watch(key: Long, commandId: String, pairingEpoch: Int, refused: (note: String?) -> Unit) {
+        val first = commandUntil(commandId, pairingEpoch) { it.state != CommandState.PENDING }
+        // The waiting list or the transcript has it by now.
+        if (first != null && first.state != CommandState.FAILED) delay(1500)
         locals.update { list -> list.filterNot { it.key == key } }
+        val last = if (first?.state == CommandState.TAKEN) {
+            commandUntil(commandId, pairingEpoch) { it.state == CommandState.DONE || it.state == CommandState.FAILED }
+        } else first
+        if (last?.state == CommandState.FAILED) refused(last.note)
+    }
+
+    /** Sends from this page, which its own [watch] follows to the end. */
+    private val ownSends = HashSet<String>()
+    /** The waiting list last seen, and the pairing it was for (followWaiting). */
+    private var waitingSeen: Pair<Int, List<WaitingSend>>? = null
+
+    /**
+     * While the page is up: a send that leaves the waiting list is read once
+     * more for how it ended (the iPhone's followWaiting and settle). One the
+     * runner took and then refused says why and gives its words back. This
+     * is for sends no watch of this page follows: made before it opened (the
+     * thread left and opened again mid-send). A cancel from here ends as
+     * "Cancelled", which says nothing; one that lost the race to the runner
+     * is a refusal like any other.
+     */
+    suspend fun followWaiting(): Nothing {
+        waiting.collect { list ->
+            val pairingEpoch = model.currentPairingEpoch
+            val left = waitingSeen?.takeIf { it.first == pairingEpoch }?.second.orEmpty().filter { old ->
+                list.none { it.commandId == old.commandId } && old.commandId !in ownSends
+            }
+            waitingSeen = pairingEpoch to list
+            // On the page's own scope: the page going out of sight mid-read mustn't lose it.
+            for (send in left) viewModelScope.launch {
+                val status = commandUntil(send.commandId, pairingEpoch) { it.state == CommandState.DONE || it.state == CommandState.FAILED }
+                if (status?.state == CommandState.FAILED && status.note != "Cancelled") model.refused(threadId, send.commandId, status.note, send.text)
+            }
+        }
+    }
+
+    /** The command's first status that [until] takes, or null once it's gone, unpaired or unreadable. */
+    private suspend fun commandUntil(commandId: String, pairingEpoch: Int, until: (CommandStatus) -> Boolean): CommandStatus? = try {
+        model.backend.flatMapLatest { b ->
+            if (b == null || model.currentPairingEpoch != pairingEpoch) flowOf(null)
+            else b.command(commandId).retryWhen { cause, _ -> cause !is TransportError.Unauthorized && run { delay(2000); true } }
+        }.first { it == null || until(it) }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
     }
 
     val cancelling = MutableStateFlow<Set<String>>(emptySet())

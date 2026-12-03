@@ -345,6 +345,7 @@ export class MemorySync {
   private running = false;
   private timer?: { unref?: () => void };
   private stopped = false;
+  private chained = false;
   private fullSaid = false;
 
   constructor(deps: MemorySyncDeps) {
@@ -366,10 +367,13 @@ export class MemorySync {
   }
 
   // From sync's heartbeat once the backend has API 84, again and again: the
-  // first call starts the minute timer.
+  // first call starts the minute timer. Only the first: during a pass there's
+  // no timer, and starting another then made a second chain of passes, one
+  // more each time a heartbeat landed in one.
   attach(backend: MemoryBackend): void {
     this.backend = backend;
-    if (this.timer || this.stopped) return;
+    if (this.chained || this.stopped) return;
+    this.chained = true;
     this.schedule(1000);
   }
 

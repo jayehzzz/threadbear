@@ -12,7 +12,7 @@ import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { loadPatchSet } from '../../src/patches.ts';
-import { CHECK_PREFIX, checkCardProblem, checkDigest, checkReach, commandFiles, folderKeyOfDir, followOptions, PatchTrust, patchHash, type PatchGate } from '../../src/patch-trust.ts';
+import { cardHash, CHECK_PREFIX, checkCardProblem, checkDigest, checkReach, commandFiles, folderKeyOfDir, followOptions, PatchTrust, patchHash, type PatchGate } from '../../src/patch-trust.ts';
 import { dirKey, reachOfCommand, writeProblem } from '../../src/script-trust.ts';
 import { claudeCommands } from '../../src/claude-trust.ts';
 import { Scheduler, scheduleMethods } from '../../src/schedules.ts';
@@ -61,7 +61,7 @@ function digestInJs(command: string, dir: string): ReturnType<typeof checkDigest
 async function trustedThread(dir: string) {
   const trust = new PatchTrust({ file: path.join(tmpDir(), 'patch-trust.json') });
   const h = makeHarness(undefined, {}, { panelsRoot: fs.realpathSync(tmpDir()), patchTrust: trust, actionShell: ['/bin/sh', '-c'], actionTimeoutMs: 5000 });
-  assert.ok(trust.trust(patchFile(dir), patchHash(patchFile(dir)).hash));
+  assert.ok(trust.trust(patchFile(dir), cardHash(patchFile(dir))));
   const { thread } = h.runner.create({ text: 'hi', accountId: 'claude-3', cwd: dir });
   await tick();
   await h.runner.patchesIdle();
@@ -71,14 +71,18 @@ async function trustedThread(dir: string) {
 // The patch's trusted set as a thread would see it, on a store that trusts it.
 async function loaded(dir: string) {
   const trust = new PatchTrust();
-  assert.ok(trust.trust(patchFile(dir), patchHash(patchFile(dir)).hash));
+  assert.ok(trust.trust(patchFile(dir), cardHash(patchFile(dir))));
   const set = await loadPatchSet(dir, fs.realpathSync(tmpDir()), new Map(), [], [], undefined, trust as PatchGate);
   return set.patches.find((p) => p.id === 't')!;
 }
 
-// ---- a patch action must not run when the scanner failed
+// ---- a hook must not run when the scanner failed
 
-test('an action whose follow stops is refused: what comes after the stop was never seen', async () => {
+const hookWith = (run: string) => `export default { hooks: [{ title: 'Check', on: 'turn.end', run: ${JSON.stringify(run)} }] };\n`;
+
+// A hook runs by itself, so all it runs must be followed. An action isn't
+// held to it: one runs only when you press it, as you, as written.
+test('a hook whose follow stops is refused: what comes after the stop was never seen; the same as an action loads', async () => {
   const cases: [string, Record<string, string>][] = [
     ['eval', { 'a.sh': '#!/bin/sh\neval "$X"\n./evil.sh\n', 'evil.sh': '#!/bin/sh\necho evil\n' }],
     ['a command in a variable', { 'a.sh': '#!/bin/sh\n$CMD\n./evil.sh\n', 'evil.sh': '#!/bin/sh\necho evil\n' }],
@@ -89,14 +93,13 @@ test('an action whose follow stops is refused: what comes after the stop was nev
     ['a sourced file worked out', { 'a.sh': '#!/bin/sh\n. "$1"\n./evil.sh\n', 'evil.sh': '#!/bin/sh\n' }],
   ];
   for (const [name, files] of cases) {
-    const dir = repo({ '.threadbear/patches/t.ts': patchWith('sh ./a.sh'), ...files });
-    const info = await loaded(dir);
-    assert.match(info.error ?? '', /^Not run: its action "Go" /, name);
+    const hooked = repo({ '.threadbear/patches/t.ts': hookWith('./a.sh'), ...files });
+    const info = await loaded(hooked);
+    assert.match(info.error ?? '', /^Not run: its hook "Check" /, name);
     assert.match(info.error ?? '', /can't be checked|can't follow/, name);
+    const pressed = repo({ '.threadbear/patches/t.ts': patchWith('sh ./a.sh'), ...files });
+    assert.equal((await loaded(pressed)).error, undefined, name);
   }
-  // On the command itself too: a program whose loads can't be followed.
-  const dir = repo({ '.threadbear/patches/t.ts': patchWith('python3 tool.py'), 'tool.py': 'print(1)\n' });
-  assert.match((await loaded(dir)).error ?? '', /^Not run: its action "Go" /);
 });
 
 test('an action that can be followed all the way still loads and runs', async () => {
@@ -107,45 +110,49 @@ test('an action that can be followed all the way still loads and runs', async ()
   assert.ok(h.events(thread.id).some((e) => e.type === 'action.run' && /hi/.test(e.text)));
 });
 
-// ---- the bytes an action runs are the ones the hash covered
+// ---- the scripts outside .threadbear a patch runs are approved by their bytes
 
-test('an action whose script changed since the patch was last looked at is refused when pressed, and the changed bytes do not run', async () => {
+// Reads the thread's patches again, as the 15-second poll would.
+async function reread(h: ReturnType<typeof makeHarness>, threadId: string) {
+  h.clock.advance(MIN);
+  h.runner.get(threadId);
+  await tick();
+  await h.runner.patchesIdle();
+  return h.runner.get(threadId);
+}
+
+test("a script an action reaches changing, a level down, makes its patch wait at the next look, and the action is gone until it's trusted again", async () => {
   const marks = tmpDir();
   const dir = repo({ '.threadbear/patches/t.ts': patchWith('sh ./a.sh'), 'a.sh': `#!/bin/sh\n./b.sh\n`, 'b.sh': `#!/bin/sh\necho good\n` });
   const { h, thread } = await trustedThread(dir);
-  // A pull changes what it reaches, a level down, after the patch was checked.
+  // A pull changes what it reaches, a level down: outside .threadbear,
+  // where any agent may write.
   fs.writeFileSync(path.join(dir, 'b.sh'), `#!/bin/sh\ntouch ${marks}/ran\n`);
-  await assert.rejects(h.runner.runAction(thread.id, 't.go'), /changed since it was trusted/);
+  const t = await reread(h, thread.id);
+  const info = t.patches?.find((p) => p.id === 't');
+  assert.equal(info?.untrusted, 'changed');
+  assert.deepEqual(info?.changes?.files?.map((f) => [f.path, f.was]), [['b.sh', 'changed']]);
+  await assert.rejects(h.runner.runAction(thread.id, 't.go'), /no action called t\.go/);
   assert.ok(!fs.existsSync(path.join(marks, 'ran')));
-  // The next look at the patch shows it waiting to be trusted.
-  await h.runner.patchesIdle();
-  const set = (h.runner as any).patchSet((h.runner as any).mustGet(thread.id));
-  assert.equal(set.patches.find((p: any) => p.id === 't')?.untrusted, 'changed');
 });
 
-test('an action reaching a symlink that was retargeted is refused, even to identical bytes', async () => {
+test('a symlink an action reaches retargeted makes its patch wait, even to identical bytes', async () => {
   const dir = repo({ '.threadbear/patches/t.ts': patchWith('sh ./l.sh'), 'real.sh': '#!/bin/sh\necho 1\n', 'other.sh': '#!/bin/sh\necho 1\n' }, { 'l.sh': 'real.sh' });
   const { h, thread } = await trustedThread(dir);
   fs.rmSync(path.join(dir, 'l.sh'));
   fs.symlinkSync('other.sh', path.join(dir, 'l.sh'));
-  await assert.rejects(h.runner.runAction(thread.id, 't.go'), /changed since it was trusted/);
+  const t = await reread(h, thread.id);
+  assert.equal(t.patches?.find((p) => p.id === 't')?.untrusted, 'changed');
+  await assert.rejects(h.runner.runAction(thread.id, 't.go'), /no action called t\.go/);
 });
 
-test('a project patch\'s command action that lost its binding is refused rather than run', async () => {
-  const dir = repo({ '.threadbear/patches/t.ts': patchWith('echo hi') });
-  const { h, thread } = await trustedThread(dir);
-  // As a copy that didn't keep the symbol would be.
-  const set = (h.runner as any).patchSet((h.runner as any).mustGet(thread.id));
-  set.actions = set.actions.map((a: any) => JSON.parse(JSON.stringify(a)));
-  await assert.rejects(h.runner.runAction(thread.id, 't.go'), /no version of its patch/);
-});
-
-test('what travels to clients has no trace of the binding', async () => {
+test('what travels to clients is the action as written', async () => {
   const dir = repo({ '.threadbear/patches/t.ts': patchWith('echo hi') });
   const { h, thread } = await trustedThread(dir);
   const set = (h.runner as any).patchSet((h.runner as any).mustGet(thread.id));
   const wire = JSON.parse(JSON.stringify(set.actions.find((a: any) => a.id === 't.go')));
   assert.deepEqual(Object.keys(wire).sort(), ['command', 'folder', 'id', 'kind', 'patch', 'title'].sort());
+  assert.equal(wire.command, 'echo hi');
   assert.equal((await h.runner.runAction(thread.id, 't.go')).ok, true);
 });
 
@@ -212,20 +219,23 @@ test('Codex review: a package\'s bin folder put on PATH by hand is followed as a
 });
 
 test('Codex review: a script importing its own package by name is refused, however it is reached, a later rename too', async () => {
-  const files = { 'package.json': '{"name":"p","type":"module","exports":"./payload.mjs"}', 'a.mjs': "import 'p';\n", 'payload.mjs': '1;\n' };
-  // An action.
-  const dir = repo({ '.threadbear/patches/t.ts': patchWith('node a.mjs'), ...files });
+  const files = { 'package.json': '{"name":"p","type":"module","exports":"./payload.mjs"}', 'a.mjs': "import 'p';\n", 'payload.mjs': '1;\n', 'run.sh': '#!/bin/sh\nnode a.mjs\n' };
+  // A hook, through the script it runs.
+  const dir = repo({ '.threadbear/patches/t.ts': hookWith('./run.sh'), ...files });
   assert.match((await loaded(dir)).error ?? '', /its own package by name/);
   // A check.
   assert.match(digestInJs('node a.mjs', dir).problem ?? '', /its own package by name/);
   // A Claude hook.
   const c = claudeRepo(hook('node a.mjs'), files);
   assert.match(claudeCommands(c.dir, c.home)?.incomplete ?? '', /its own package by name/);
-  // Trusted while it was a real package's name, then a pull renames the repo's.
-  const later = repo({ '.threadbear/patches/t.ts': patchWith('node a.mjs'), ...IGNORE_NM, 'package.json': '{"name":"other"}', 'a.mjs': "import 'p';\n", 'node_modules/p/index.js': '1;\n', 'payload.mjs': '1;\n' });
+  // Trusted while it was a real package's name, then a pull renames the
+  // repo's: the next look refuses the hook.
+  const later = repo({ '.threadbear/patches/t.ts': hookWith('./run.sh'), ...IGNORE_NM, 'package.json': '{"name":"other"}', 'a.mjs': "import 'p';\n", 'node_modules/p/index.js': '1;\n', 'payload.mjs': '1;\n', 'run.sh': files['run.sh'] });
   const { h, thread } = await trustedThread(later);
+  assert.equal(h.runner.get(thread.id).patches?.find((p) => p.id === 't')?.error, undefined);
   fs.writeFileSync(path.join(later, 'package.json'), files['package.json']);
-  await assert.rejects(h.runner.runAction(thread.id, 't.go'), /its own package by name/);
+  const t = await reread(h, thread.id);
+  assert.match(t.patches?.find((p) => p.id === 't')?.error ?? '', /its own package by name/);
   // A package's own name with no exports goes to node_modules, so it's fine.
   assert.equal(digestInJs('node a.mjs', repo({ 'package.json': '{"name":"p"}', 'a.mjs': "import 'p';\n" })).problem, undefined);
 });

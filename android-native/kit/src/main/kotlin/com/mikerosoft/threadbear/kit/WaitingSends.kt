@@ -14,12 +14,33 @@ object WaitingSends {
             if (send.state != CommandState.TAKEN) return@filter true
             val sentAt = Instant.ofEpochMilli(send.createdAt.toLong()).minusSeconds(5)
             val words = mirrored(send)
-            val i = arrived.indexOfFirst { it.at >= sentAt && it.text == words }
+            val i = arrived.indexOfFirst { it.at >= sentAt && landed(send, words, it.text) }
             if (i < 0) return@filter true
             arrived.removeAt(i)
             false
         }
     }
+
+    /**
+     * Whether `text` is the transcript's copy of `send`. Its videos are the
+     * runner's: each `[Video N]` (or the "[1 video]" line) becomes the saved
+     * file's backticked path there (media.ts placeVideoPaths), so a video
+     * send is matched on its words around them and one path a video
+     * (WaitingSends.swift's landed, R10).
+     */
+    internal fun landed(send: WaitingSend, words: String, text: String): Boolean {
+        val videos = send.videos ?: 0
+        if (videos <= 0) return text == words
+        // Paths his own words already had (a file named in the message) aren't videos.
+        fun paths(s: String) = VIDEO_PATH.findAll(s).count()
+        return paths(text) == paths(words) + videos && wordsAround(text) == wordsAround(words)
+    }
+
+    private val VIDEO_PATH = Regex("""`[^`\n]*\.(?:mp4|mov)`""")
+    private val VIDEO_MARK = Regex("""\[Video \d{1,3}\]|\[\d+ videos?\]""")
+
+    private fun wordsAround(text: String): String =
+        text.replace(VIDEO_PATH, " ").replace(VIDEO_MARK, " ").split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ")
 
     /** The send's words as the transcript will have them. */
     fun mirrored(send: WaitingSend): String {

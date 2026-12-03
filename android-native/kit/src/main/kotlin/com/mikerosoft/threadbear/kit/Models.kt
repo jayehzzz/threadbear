@@ -439,6 +439,8 @@ data class PhoneMessage(
     val at: Instant,
     /** A Plan first plan in full (backend API 72): drawn as a plan card, never folded into the turn's working. */
     val plan: Boolean = false,
+    /** What became of that plan: "go" or "revise" (backend API 76), null while it waits. */
+    val planDecision: String? = null,
     /** Why the runner sent its own message, in a few words (backend API 98): "Codex answered". */
     val wakeReason: String? = null,
     /** The asks answered by this user message (backend API 89). */
@@ -466,6 +468,7 @@ data class PhoneMessage(
             },
             at = o.needDate("at"),
             plan = o.bool("plan") ?: false,
+            planDecision = o.str("planDecision"),
             wakeReason = o.str("wakeReason"),
             answers = o.arr("answers")?.lossy { val a = it as JsonObject; AskAnswer(a.needStr("action"), a.needStr("answer")) },
         )
@@ -782,8 +785,9 @@ data class CommandStatus(
             },
             note = o.str("note"),
             threadId = o.str("threadId"),
+            // One per name: the palette keys its rows by name, and two the same would crash it.
             commands = o.arr("result")?.let { list ->
-                runCatching { list.map { SlashCommand.read(it as JsonObject) } }.getOrNull()
+                runCatching { list.map { SlashCommand.read(it as JsonObject) }.distinctBy { it.name } }.getOrNull()
             },
             designReviews = DesignReviewResult.fromResult(o["result"]),
         )

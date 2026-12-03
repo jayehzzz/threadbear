@@ -621,6 +621,9 @@ public struct PhoneMessage: Codable, Sendable, Hashable, Identifiable {
     /// A Plan first plan in full (backend API 72): drawn as a plan card that
     /// opens the whole plan, never folded into the turn's working.
     public var plan: Bool
+    /// What became of that plan: "go" or "revise" (backend API 76), absent
+    /// while it waits.
+    public var planDecision: String?
     /// Which turn it's from (backend API 26), as a turn the CLI started by
     /// itself has no message to mark where it starts. Absent on older rows.
     public var turn: String?
@@ -640,7 +643,7 @@ public struct PhoneMessage: Codable, Sendable, Hashable, Identifiable {
     public var wakeReason: String?
     @FlexibleDate public var at: Date
 
-    public init(seq: Int, role: Role, text: String, origin: String? = nil, toolKind: String? = nil, summary: Bool = false, plan: Bool = false, turn: String? = nil, wokeBy: [WokeTask]? = nil, buttons: [MessageButton]? = nil, answers: [AskAnswer]? = nil, wakeReason: String? = nil, at: Date) {
+    public init(seq: Int, role: Role, text: String, origin: String? = nil, toolKind: String? = nil, summary: Bool = false, plan: Bool = false, planDecision: String? = nil, turn: String? = nil, wokeBy: [WokeTask]? = nil, buttons: [MessageButton]? = nil, answers: [AskAnswer]? = nil, wakeReason: String? = nil, at: Date) {
         self.seq = seq
         self.role = role
         self.text = text
@@ -648,6 +651,7 @@ public struct PhoneMessage: Codable, Sendable, Hashable, Identifiable {
         self.toolKind = toolKind
         self.summary = summary
         self.plan = plan
+        self.planDecision = planDecision
         self.turn = turn
         self.wokeBy = wokeBy
         self.buttons = buttons
@@ -656,7 +660,7 @@ public struct PhoneMessage: Codable, Sendable, Hashable, Identifiable {
         self._at = FlexibleDate(wrappedValue: at)
     }
 
-    private enum Keys: String, CodingKey { case seq, role, text, origin, toolKind, summary, plan, turn, wokeBy, buttons, answers, wakeReason, at }
+    private enum Keys: String, CodingKey { case seq, role, text, origin, toolKind, summary, plan, planDecision, turn, wokeBy, buttons, answers, wakeReason, at }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -671,6 +675,7 @@ public struct PhoneMessage: Codable, Sendable, Hashable, Identifiable {
         toolKind = try c.decodeIfPresent(String.self, forKey: .toolKind)
         summary = (try? c.decodeIfPresent(Bool.self, forKey: .summary)).flatMap { $0 } ?? false
         plan = (try? c.decodeIfPresent(Bool.self, forKey: .plan)).flatMap { $0 } ?? false
+        planDecision = (try? c.decodeIfPresent(String.self, forKey: .planDecision)).flatMap { $0 }
         turn = try? c.decodeIfPresent(String.self, forKey: .turn)
         wokeBy = (try? c.decodeIfPresent([WokeTask].self, forKey: .wokeBy)).flatMap { $0 }
         buttons = (try? c.decodeIfPresent([MessageButton].self, forKey: .buttons)).flatMap { $0 }
@@ -688,6 +693,7 @@ public struct PhoneMessage: Codable, Sendable, Hashable, Identifiable {
         try c.encodeIfPresent(toolKind, forKey: .toolKind)
         if summary { try c.encode(true, forKey: .summary) }
         if plan { try c.encode(true, forKey: .plan) }
+        try c.encodeIfPresent(planDecision, forKey: .planDecision)
         try c.encodeIfPresent(turn, forKey: .turn)
         try c.encodeIfPresent(wokeBy, forKey: .wokeBy)
         try c.encodeIfPresent(buttons, forKey: .buttons)
@@ -1043,7 +1049,7 @@ public enum BackendCompatibility {
     /// The newest backend API this app knows. From 2 a thread's messages come
     /// from phone:messages (every message and tool line, paged in Convex);
     /// an older backend still gets phone:thread and the runner's paging.
-    public static let currentAPIVersion = 118
+    public static let currentAPIVersion = 124
     public static let messagePagesAPIVersion = 2
     /// From 79 phone:messages gives a login's notes to an app that asks.
     public static let loginNotesAPIVersion = 79
@@ -1140,6 +1146,9 @@ public enum BackendCompatibility {
     /// From 118 cross-device user preferences sync through Convex
     /// (`phone:userPrefs`, `phone:setUserPrefs`).
     public static let userPrefsAPIVersion = 118
+    /// From 124 a project's tasks and open questions (`phone:projectTasks`,
+    /// `phone:setTaskState`), on the project sheet.
+    public static let projectTasksAPIVersion = 124
 
     /// The line to show, or nil when the backend is fine.
     public static func problem(_ identity: PhoneIdentity) -> String? {

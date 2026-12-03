@@ -37,15 +37,16 @@ other, and the app never connects to another Mac.
 - **Thread ids.** A thread id is 1 to 64 letters, digits, `-` and `_` (a
   runner makes UUIDs). The backend lets a runner key make a thread or a
   sidebar row only under an id of that shape (`isThreadId`), and the
-  runner's `remoteThreads.list` and `remoteThreads.updated`, both Mac apps'
-  sidebars and a move leave out any other, as the apps put ids into a
+  runner's `remoteThreads.list` and `remoteThreads.updated`, the desktop
+  app's sidebar and a move leave out any other, as the apps put ids into a
   shell line (Copy debug info) and a reply's thread chips. The main key's
   own ids aren't checked by the backend.
 - **Watching the others.** The runner subscribes to
   `sync:otherRunnersThreads` (every runner but itself, with its threads)
   and gives the result to clients as `remoteThreads.list` and
   `remoteThreads.updated`. It watches only while a Mac app is connected
-  (`hello`'s client `threadbear-mac`), and for two minutes after the last
+  (`hello`'s client `threadbear-desktop`, or an old Swift app's
+  `threadbear-mac`), and for two minutes after the last
   one goes, since every re-run reads all the other runners' rows; a
   `remoteThreads.list` starts the watch at once, and the answer follows as
   `remoteThreads.updated`. Until then the list is what was last heard.
@@ -113,7 +114,9 @@ type VirtualRunner = { id: string, name: string, provider: string }
 type RemoteThread = { runnerId: string, threadId: string, title, cwd,
   accountId, poolId?: string, provider, model?, status: ThreadStatus, needsYou: boolean,
   unread: boolean, preview, createdAt, lastActivityAt, snoozedUntil?,
-  archivedAt?, coordinatorProjectId?: string }
+  archivedAt?, coordinatorProjectId?: string,
+  starredAt?, startedBy?, asked?, keywords?, permissionMode?, waitState?, moving?,
+  modelInUse?, effort?, effortInUse? }
 ```
 
 - **The direct link** (13 Nov 2026, gone). Until then the app could
@@ -159,7 +162,8 @@ only way the app opens another runner's thread.
   open approval, question or secret on the row is placed at `8p+1`, `p`
   being its event's seq (`pendingApproval.seq`, API 44; from an older
   runner, with none, at `8m+3` after the newest row `m` held when it was
-  first seen), and its `approval.resolved` one after it once the row no
+  first seen, as is one whose seq isn't a whole number from 0 to 2^49 or
+  is a held row's own), and its `approval.resolved` one after it once the row no
   longer has it (with the decision if it was answered from this Mac). A
   `threads.subscribe` takes optional `relaySeen: [first, last][]`, sorted,
   disjoint inclusive ranges of the persisted relay seqs this subscriber
@@ -387,10 +391,13 @@ another runner's accounts or shared pools.
   methods on the allow-list (`convex/relay.ts` `CALLS`, checked again by
   the runner) can be called, and none that answers with file contents or
   tool output.
+- `threads.delete` (backend API 119), for a virtual runner's thread only (its box is gone once
+  it's archived, so the backend deletes its save, any kept box and its
+  rows).
 - **Everything else** about another runner's thread (editing a message,
-  highlights, patches and panels, reviews, explain, hibernate-when, a
-  sub-agent, ticking an ask, changing its login or model) is `-32000`
-  saying to do it on that Mac.
+  highlights, patches and panels, reviews, explain, a sub-agent, ticking an
+  ask, changing its folder, pool or mode) is `-32000` saying to do it on
+  that Mac.
 
 ## Asking another runner
 

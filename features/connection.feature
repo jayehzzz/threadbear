@@ -38,7 +38,7 @@ Feature: Staying connected to the runner
   # A read starting again as the runner comes back goes back to the spinner, as
   # Try again does: the failure used to stay up, Try again and all, until the
   # new read answered, and pressing it then read the thread twice (21 Nov).
-  @thread.loadfailure @thread.loading @swift-pending
+  @thread.loadfailure @thread.loading
   Scenario: A thread that couldn't be read shows the spinner while the runner's return reads it again
     Given the thread "Morning brief" can't be read once
     When I open the thread "Morning brief", which fails to load
@@ -64,7 +64,7 @@ Feature: Staying connected to the runner
     And the transcript shows my message "Check the backups once you're back" just once
     And the reply streams in and the thread goes back to idle
 
-  @transcript.pending @swift-pending
+  @transcript.pending
   Scenario: A new thread sent while the runner restarts waits for it and opens once it's back
     When I start a new thread
     And the runner restarts and is gone for 5 seconds
@@ -139,7 +139,7 @@ Feature: Staying connected to the runner
 
   # The Swift app warns at once; Mike asked for a few seconds' grace (12 Nov),
   # as this Mac's runner is usually back by then.
-  @banner.connection @swift-pending
+  @banner.connection
   Scenario: A runner that goes without a word is mentioned only after a few seconds, in plain words
     When the runner goes away without a word for 12 seconds
     And the app has lost the runner

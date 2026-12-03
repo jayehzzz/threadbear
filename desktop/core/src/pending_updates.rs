@@ -1250,6 +1250,11 @@ impl PendingUpdates {
         restored
     }
 
+    /// Nothing pending, settling or held for any thread.
+    pub fn is_empty(&self) -> bool {
+        self.by_thread.is_empty()
+    }
+
     pub fn has_settling(&self) -> bool {
         self.by_thread
             .values()

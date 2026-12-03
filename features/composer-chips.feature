@@ -36,7 +36,7 @@ Feature: The chips under the message box
   # Return in the search picks the first model it lists (the Swift search's
   # onSubmit). The Swift app does this, but its automation, frozen since 12
   # Nov, can't type in the popover's search, so it's pending there.
-  @composer.modelpicker @swift-pending
+  @composer.modelpicker
   Scenario: Return in the model picker's search picks the first match
     When I open the model picker
     And I search the model picker for "opus" and press Return
@@ -58,7 +58,7 @@ Feature: The chips under the message box
 
   # Pool strip across the top, provider rail down the left, models on the right
   # (Mike's pick, Option A, 26 Nov): the Swift app is frozen.
-  @composer.modelpicker @swift-pending
+  @composer.modelpicker
   Scenario: Picking a pool, then a provider, then a model switches the thread
     When I open the model picker
     And I click "Pool: Personal" in the model picker
@@ -68,7 +68,7 @@ Feature: The chips under the message box
 
   # Starred models live under the ★ tab at the top of the provider rail
   # (Mike's pick, Option A, 29 Nov): the Swift app is frozen.
-  @composer.modelpicker @swift-pending
+  @composer.modelpicker
   Scenario: Starring models collects them under the Starred tab in the provider rail
     When I open the model picker
     And I click "Star: Opus 5.5" in the model picker
@@ -87,7 +87,7 @@ Feature: The chips under the message box
 
   # Logins not in any pool get a "No pool" tab at the end of the pool strip
   # (Mike's pick, Option A, 26 Nov): the Swift app is frozen.
-  @composer.modelpicker @swift-pending
+  @composer.modelpicker
   Scenario: The No pool tab lets a thread pick models on logins outside any pool
     Given the runner also has logins outside any pool
     When I open the model picker
@@ -115,7 +115,7 @@ Feature: The chips under the message box
 
   # Per-model effort levels on Gemini and OpenCode, and no effort bar on a
   # model that omits them when sibling models list them (26 Nov): Swift is frozen.
-  @composer.modelpicker @swift-pending
+  @composer.modelpicker
   Scenario: The model picker shows each Gemini and OpenCode model's effort levels, and hides them when a model has none
     Given the runner also has a Gemini login and an OpenCode login
     When I open the model picker
@@ -144,7 +144,7 @@ Feature: The chips under the message box
 
   # The Login line under the effort levels (Mike's pick, 12 Nov): the Swift
   # app is frozen with its "Pinned to … · Unpin" line, so these are GPUI's.
-  @composer.modelpicker @swift-pending
+  @composer.modelpicker
   Scenario: A thread pinned to a login says so in the model picker, and Auto hands it back to a pool
     When I open the thread "Compare SQLite and plain files for the runner"
     Then the "model" menu has a row "# Pinned to alex+3"
@@ -155,7 +155,7 @@ Feature: The chips under the message box
     And the "model" menu has a row "--- Login: Auto"
     And the "model" menu has a row "[x] Auto - The pool picks"
 
-  @composer.modelpicker @swift-pending
+  @composer.modelpicker
   Scenario: A pool thread's Login line says Auto, and picking a login pins the thread to it
     Then the "model" menu has a row "--- Login: Auto"
     And the "model" menu has a row "[x] Auto - The pool picks, and moves on when one runs out"
@@ -166,7 +166,7 @@ Feature: The chips under the message box
     And the "model" menu has a row "[x] alex+3"
     And the "model" menu has a row "# Pinned to alex+3"
 
-  @composer.modelpicker @swift-pending
+  @composer.modelpicker
   Scenario: A pool with 10 logins collapses inline pills to one row and expands with +N
     Given the Claude pool has 10 logins
     When I open the model picker
@@ -181,7 +181,7 @@ Feature: The chips under the message box
   # spins and takes no clicks until the runner has made it (the every-click
   # rule). The Swift app spins them too (ComposerChip.busy), but its dump,
   # frozen since 12 Nov, doesn't say so.
-  @composer.modelpicker @swift-pending
+  @composer.modelpicker
   Scenario: The model chip spins until a pool change lands
     Given the runner takes its time to change threads
     When I open the thread "Compare SQLite and plain files for the runner"
@@ -189,7 +189,7 @@ Feature: The chips under the message box
     Then the composer's "model" chip is spinning
     And soon no chip in the composer is spinning
 
-  @composer.plus @swift-pending
+  @composer.plus
   Scenario: "+" spins until a folder change lands
     Given the runner takes its time to change threads
     When I pick another folder from the "+" menu
@@ -199,7 +199,7 @@ Feature: The chips under the message box
 
   # A thread in a narrow panel: the chips' titles give way, ending "…", and
   # Send stays inside the box. The Swift dump has no "chipsFit".
-  @composer.modelpicker @swift-pending
+  @composer.modelpicker
   Scenario: In a narrow box the chips shrink to fit, and Send stays inside it
     When I open the thread "Compare SQLite and plain files for the runner"
     And the window is 560 points wide
@@ -224,12 +224,12 @@ Feature: The chips under the message box
 
   # The arrow beside Send and its quick times are the GPUI app's; the Swift
   # app is frozen.
-  @composer.schedulefromsend @swift-pending
+  @composer.schedulefromsend
   Scenario: The arrow beside Send offers quick times to send the message later
     When I open the Send later menu beside Send
     Then the Send later menu offers "Send tomorrow at 9 am…" and a time for when tokens reset
 
-  @composer.schedulefromsend @swift-pending
+  @composer.schedulefromsend
   Scenario: Send tomorrow opens the schedule editor on Once, at 9 tomorrow morning
     When I type "Check the backups tomorrow" in the composer
     Then right-clicking Send offers "Send tomorrow at 9 am… | Schedule…"
@@ -239,14 +239,14 @@ Feature: The chips under the message box
 
   # Morning brief is on the Claude pool, whose alex+4 is out of room until
   # its 5-hour window resets; the others have room or old readings.
-  @composer.schedulefromsend @swift-pending
+  @composer.schedulefromsend
   Scenario: Send when tokens reset waits for the pool's first login back, plus a minute
     When I type "Run the checks after my allowance resets" in the composer
     And I choose when tokens reset from Send's right-click
     Then the schedule editor is open on a new schedule that sends "Run the checks after my allowance resets"
     And the schedule is set to send once, a minute after "claude-4"'s 5-hour window resets
 
-  @composer.schedulefromsend @swift-pending
+  @composer.schedulefromsend
   Scenario: A quick time from the new-thread box saves a schedule that starts a new thread
     When I start a new thread
     And I type "Review tomorrow's build" in the composer
@@ -295,7 +295,7 @@ Feature: The chips under the message box
     And the composer holds 2 pictures
     Then clicking the thumbnail of picture 1 opens picture 1 of 2
 
-  @composer.chiphover @swift-pending
+  @composer.chiphover
   Scenario: Many pictures wrap onto more rows, and the last one can still be opened
     When the window is 1000 points wide
     And I paste the picture into the composer 8 times
@@ -305,7 +305,7 @@ Feature: The chips under the message box
   # The × over a thumbnail is an edit ⌘Z takes back, and the chip it brings
   # back has to bring its picture: it came back empty, and the message then
   # went without the picture (Codex's review of the ⌘Z fix, 18 Nov).
-  @composer.picturechips @swift-pending
+  @composer.picturechips
   Scenario: Undoing a picture's × brings the picture back with its chip
     When I type "Look at this" in the composer
     And I paste the picture into the composer

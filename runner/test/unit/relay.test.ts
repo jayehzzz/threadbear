@@ -1475,6 +1475,33 @@ test('rows with a bad seq are left out of a page, a tail and the events, and the
   assert.deepEqual(published.map((e) => `${e.seq}:${e.type}`), ['160:turn.started', '161:user.message']);
 });
 
+// R15 (2 Dec 2026): the card's own seq on a thread row (pendingApproval.seq)
+// is a runner key's to write too. Neither a bad one nor a row's own seq
+// (whose event it would take, hiding that message) may place the card: it
+// goes where an older runner's card without a seq goes, after the newest row.
+test("an open card's seq that isn't one, or is a row's, places it as an older runner's would", async () => {
+  const card = (seq?: number) => ({ runnerId: 'mac-mini', status: 'waiting', pendingApproval: { approvalId: 'ap1', kind: 'approval' as const, ...(seq === undefined ? {} : { seq }), name: 'Bash', title: 'Run', options: ['allow', 'deny'] } });
+  const shown = async (seq?: number) => {
+    const h = harness({ row: () => card(seq) });
+    const page = (await h.relay.call(T, 'threads.events', { threadId: T, limit: 200 })) as { events: { seq: number; type: string }[] };
+    return page.events.map((e) => `${e.seq}:${e.type}`);
+  };
+  const older = await shown(undefined);
+  assert.ok(older.includes(`${14 * SCALE + 3}:approval.requested`), older.join(' '));
+  for (const bad of [...BAD_SEQS, 0, 12, 14]) assert.deepEqual(await shown(bad), older, String(bad));
+  // A good one still goes where it says.
+  assert.ok((await shown(13)).includes(`${13 * SCALE + 1}:approval.requested`));
+  // Nor another card's (Gemini's review): the second would be dropped as
+  // a seq already given.
+  const h = harness({ row: () => card(13) });
+  await h.relay.call(T, 'threads.events', { threadId: T, limit: 200 });
+  await h.relay.call(T, 'threads.subscribe', { threadId: T, afterSeq: 0 });
+  h.subs.get('relay:remoteThread')![0]!.onUpdate({ ...card(13), pendingApproval: { ...card(13).pendingApproval, approvalId: 'ap2' } });
+  const page = (await h.relay.call(T, 'threads.events', { threadId: T, limit: 200 })) as { events: { seq: number; type: string }[] };
+  const cards = page.events.filter((e) => e.type === 'approval.requested').map((e) => e.seq);
+  assert.equal(new Set(cards).size, 2, cards.join(' '));
+});
+
 // Pictures in another runner's messages (backend API 87, 17 Nov 2026): one
 // pasted on the MacBook into a Mac mini thread reached the Mac mini and
 // showed on the MacBook as a message with no picture. That runner puts its

@@ -712,6 +712,42 @@ test("flushAll waits for a flush already going, runs its own to the end, and fai
   await sync.stop();
 });
 
+test('flushAll waiting on a flush when the sync stops fails, rather than spinning for good', async () => {
+  const h = makeHarness();
+  const t = h.runner.create({ text: 'hi', cwd: h.cfg.defaults.cwd, accountId: 'claude-main' }).thread;
+  let release!: () => void;
+  let gate: Promise<void> | undefined;
+  const sync = new ConvexSync({
+    config: { enabled: true, url: URL, name: 'box', runnerId: 'box0thread01' },
+    key: BOX_KEY,
+    runner: h.runner,
+    version: '0.1.0+test',
+    startedAt: '2026-11-19T00:00:00.000Z',
+    clock: h.clock,
+    log: nullLogger,
+    post: onlyBoxCalls(async (_kind, fn) => {
+      if (fn === 'sync:heartbeat') return { apiVersion: 89 };
+      if (fn === 'sync:upsertThreads' && gate) await gate;
+      return null;
+    }),
+    box: { superseded: () => {} },
+  });
+  sync.start();
+  await sync.flushNow();
+  gate = new Promise((r) => (release = r));
+  h.runner.update({ threadId: t.id, title: 'one' });
+  void sync.flushNow();
+  await tick();
+  const all = sync.flushAll();
+  await tick(10);
+  // The sync stops (the box's key refused, a handover) while it waits.
+  const stopped = sync.stop();
+  gate = undefined;
+  release();
+  await assert.rejects(all, /sync/);
+  await stopped;
+});
+
 test("the provider's baseline is kept in box.json, and what else writes box.json keeps it", () => {
   const home = tmpDir('tb-box-home-');
   writeBoxSecrets(home, secretsFor('https://github.com/x/proj.git'));

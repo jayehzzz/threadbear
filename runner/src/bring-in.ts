@@ -23,6 +23,7 @@ import path from 'node:path';
 import type { Clock } from './clock.ts';
 import type { Logger } from './log.ts';
 import type { UpstreamRelease, UpstreamStatus } from './upstream.ts';
+import { atomicWriteFileSync } from './fsutil.ts';
 
 export const DEFAULT_BRING_IN_DAYS = 5;
 const DAY_MS = 24 * 60 * 60_000;
@@ -85,8 +86,7 @@ export class BringIn {
   }
 
   private write(s: State): void {
-    fs.mkdirSync(path.dirname(this.file()), { recursive: true });
-    fs.writeFileSync(this.file(), JSON.stringify(s, null, 2) + '\n');
+    atomicWriteFileSync(this.file(), JSON.stringify(s, null, 2) + '\n');
   }
 
   // After each release check (upstream.ts onChecked). Returns what it did,

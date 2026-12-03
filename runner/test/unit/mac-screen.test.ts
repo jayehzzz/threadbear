@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { makeHarness, tick } from '../helpers/fakes.ts';
 import { nullLogger } from '../../src/log.ts';
-import { LOOK_MS, MacScreen, TELL_AFTER_MS, IS_DIALOG, canOpen, parseDialogCount, realProbe, type ScreenProbe } from '../../src/mac-screen.ts';
+import { LOOK_MS, MacScreen, TELL_AFTER_MS, IS_DIALOG, canOpen, hasAppIn, parseDialogCount, realProbe, type ScreenProbe } from '../../src/mac-screen.ts';
 
 class FakeProbe implements ScreenProbe {
   count: number | undefined = 0;
@@ -300,4 +300,18 @@ test('only UserNotificationCenter windows shown at the size of a dialog count', 
 test('the real probe runs on this Mac', { skip: process.platform !== 'darwin' }, async () => {
   const n = await realProbe().dialogs();
   assert.equal(typeof n, 'number');
+});
+
+test('a Mac with the desktop app (Threadbear GPUI.app) or the old one counts as having the app', () => {
+  const apps = fs.mkdtempSync(path.join(os.tmpdir(), 'mac-screen-apps-'));
+  try {
+    assert.equal(hasAppIn([apps]), false);
+    fs.mkdirSync(path.join(apps, 'Threadbear GPUI.app'));
+    assert.equal(hasAppIn([apps]), true);
+    fs.rmdirSync(path.join(apps, 'Threadbear GPUI.app'));
+    fs.mkdirSync(path.join(apps, 'Threadbear.app'));
+    assert.equal(hasAppIn([path.join(apps, 'none'), apps]), true);
+  } finally {
+    fs.rmSync(apps, { recursive: true, force: true });
+  }
 });

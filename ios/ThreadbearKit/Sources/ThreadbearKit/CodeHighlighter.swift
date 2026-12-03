@@ -739,61 +739,64 @@ struct Lexer {
     /// or a bare string (bare ones are strings on the Mac too), up to a
     /// comment.
     mutating func yamlValue(end: Int) {
-        var k = nextNonSpace(from: i)
-        i = k
-        guard k < end else { return }
-        let c = u[k]
-        if c == ascii("\"") || c == ascii("'") {
-            string(c == ascii("\"") ? "\"" : "'", raw: c == ascii("'"), multiline: false)
-            comment(upTo: end)
-            return
-        }
-        if c == ascii("[") || c == ascii("{") {
-            // A flow list or map: its items, one at a time.
-            while i < end {
-                let d = u[i]
-                if d == ascii("\"") || d == ascii("'") {
-                    string(d == ascii("\"") ? "\"" : "'", raw: d == ascii("'"), multiline: false)
-                } else if d == ascii("#"), isSpace(at(i - 1)) {
-                    mark(i, end, .comment)
-                    i = end
-                } else if isWordChar(d) || d == ascii("-") || d == ascii(".") {
-                    let s = i
-                    while i < end, ![ascii(","), ascii("]"), ascii("}"), ascii(":")].contains(u[i]) { i += 1 }
-                    var e = i
-                    while e > s, isSpace(u[e - 1]) { e -= 1 }
-                    if at(i) == ascii(":") {
-                        mark(s, e, .tag)
-                    } else {
-                        mark(s, e, scalarToken(text(s, e)))
-                    }
-                } else {
-                    i += 1
-                }
-            }
-            return
-        }
-        if c == ascii("|") || c == ascii(">") || c == ascii("&") || c == ascii("*") || c == ascii("!") {
-            // Block scalar markers, anchors, aliases and tags.
-            k = i
-            while k < end, !isSpace(u[k]) { k += 1 }
-            mark(i, k, c == ascii("!") ? .type : .keyword)
+        // Marker after marker in a loop: a call each went thousands deep on
+        // a line of `& & & …` (a 16,000-character block on the main thread).
+        while true {
+            var k = nextNonSpace(from: i)
             i = k
-            yamlValue(end: end)
-            return
-        }
-        if c == ascii("#") {
+            guard k < end else { return }
+            let c = u[k]
+            if c == ascii("\"") || c == ascii("'") {
+                string(c == ascii("\"") ? "\"" : "'", raw: c == ascii("'"), multiline: false)
+                comment(upTo: end)
+                return
+            }
+            if c == ascii("[") || c == ascii("{") {
+                // A flow list or map: its items, one at a time.
+                while i < end {
+                    let d = u[i]
+                    if d == ascii("\"") || d == ascii("'") {
+                        string(d == ascii("\"") ? "\"" : "'", raw: d == ascii("'"), multiline: false)
+                    } else if d == ascii("#"), isSpace(at(i - 1)) {
+                        mark(i, end, .comment)
+                        i = end
+                    } else if isWordChar(d) || d == ascii("-") || d == ascii(".") {
+                        let s = i
+                        while i < end, ![ascii(","), ascii("]"), ascii("}"), ascii(":")].contains(u[i]) { i += 1 }
+                        var e = i
+                        while e > s, isSpace(u[e - 1]) { e -= 1 }
+                        if at(i) == ascii(":") {
+                            mark(s, e, .tag)
+                        } else {
+                            mark(s, e, scalarToken(text(s, e)))
+                        }
+                    } else {
+                        i += 1
+                    }
+                }
+                return
+            }
+            if c == ascii("|") || c == ascii(">") || c == ascii("&") || c == ascii("*") || c == ascii("!") {
+                // Block scalar markers, anchors, aliases and tags.
+                k = i
+                while k < end, !isSpace(u[k]) { k += 1 }
+                mark(i, k, c == ascii("!") ? .type : .keyword)
+                i = k
+                continue
+            }
+            if c == ascii("#") {
+                comment(upTo: end)
+                return
+            }
+            // Up to a " #" comment.
+            var e = k
+            while e < end, !(u[e] == ascii("#") && isSpace(at(e - 1))) { e += 1 }
+            var valueEnd = e
+            while valueEnd > k, isSpace(u[valueEnd - 1]) { valueEnd -= 1 }
+            mark(k, valueEnd, scalarToken(text(k, valueEnd)))
+            i = e
             comment(upTo: end)
-            return
         }
-        // Up to a " #" comment.
-        var e = k
-        while e < end, !(u[e] == ascii("#") && isSpace(at(e - 1))) { e += 1 }
-        var valueEnd = e
-        while valueEnd > k, isSpace(u[valueEnd - 1]) { valueEnd -= 1 }
-        mark(k, valueEnd, scalarToken(text(k, valueEnd)))
-        i = e
-        comment(upTo: end)
     }
 
     func scalarToken(_ value: String) -> CodeToken {

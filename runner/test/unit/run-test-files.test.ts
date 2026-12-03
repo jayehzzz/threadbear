@@ -132,3 +132,72 @@ test('a test filter in NODE_OPTIONS stops it, rather than leaving files out', (t
   assert.equal(r.status, 2, r.stdout + r.stderr);
   assert.match(r.stderr, /NODE_OPTIONS/);
 });
+
+// tb land's check (check.sh --quick) stops at the first file that fails,
+// rather than finishing the rest: a 2 s failure was reported after 52
+// minutes (1 Dec 2026). check.sh then runs that file again alone, and the
+// files that hadn't finished after it if it passes there. Idea and first
+// version: Ville Lahdenvuo-Malta's fork.
+test('--fail-fast stops at the first failing file and writes which failed, which tests, and which never finished', (t) => {
+  const f = files(t, { a: '', b: "throw new Error('b broke');", c: '', d: '' });
+  const report = path.join(f.dir, 'stopped.json');
+  const r = f.run(`--fail-fast=${report}`, 'test/*.test.mjs');
+  assert.equal(r.status, 1, r.out);
+  assert.deepEqual(r.log, ['a', 'b'], 'c and d never start');
+  assert.deepEqual(JSON.parse(fs.readFileSync(report, 'utf8')), {
+    failed: ['test/b.test.mjs'], tests: ['b'], unfinished: ['test/c.test.mjs', 'test/d.test.mjs'],
+  });
+  // Nothing failed: no report, and every file ran. A todo that fails isn't
+  // a failure, as node --test has it.
+  fs.rmSync(report);
+  fs.writeFileSync(path.join(f.dir, 'test', 'todo.test.mjs'), "import { test } from 'node:test';\ntest('later', { todo: true }, () => { throw new Error('not yet'); });\n");
+  const ok = f.run(`--fail-fast=${report}`, 'test/todo.test.mjs', 'test/a.test.mjs', 'test/c.test.mjs');
+  assert.equal(ok.status, 0, ok.out);
+  assert.deepEqual(ok.log, ['a', 'c']);
+  assert.ok(!fs.existsSync(report));
+  // With no file to write to, it's a mistake, not a run without it.
+  const bare = f.run('--fail-fast=', 'test/a.test.mjs');
+  assert.equal(bare.status, 2, bare.out);
+  assert.deepEqual(bare.log, []);
+});
+
+test('a file that failed in the last run goes first in the next, before new and long ones, until it passes', (t) => {
+  const f = files(t, { a: '', b: "if (!process.env.FIXED) throw new Error('b broke');", c: '', d: '' });
+  const times = path.join(f.dir, 'times');
+  fs.writeFileSync(times, '900 test/a.test.mjs\n5 test/b.test.mjs\n10 test/c.test.mjs\n');
+  const broke = f.run(`--times=${times}`, 'test/*.test.mjs');
+  assert.equal(broke.status, 1, broke.out);
+  assert.deepEqual(broke.log, ['d', 'a', 'c', 'b'], 'new, then longest first');
+  assert.equal(fs.readFileSync(`${times}.failed`, 'utf8'), 'test/b.test.mjs\n');
+  // Not run this time: still first next time.
+  assert.equal(f.run(`--times=${times}`, 'test/a.test.mjs').status, 0);
+  assert.equal(fs.readFileSync(`${times}.failed`, 'utf8'), 'test/b.test.mjs\n');
+  process.env.FIXED = '1';
+  t.after(() => delete process.env.FIXED);
+  const fixed = f.run(`--times=${times}`, 'test/*.test.mjs');
+  assert.equal(fixed.status, 0, fixed.out);
+  assert.equal(fixed.log[0], 'b');
+  // Passed: no longer put first.
+  assert.equal(fs.readFileSync(`${times}.failed`, 'utf8'), '');
+});
+
+// Codex's review: a test defined in a helper the file imports reports the
+// helper as its file (and the test file as entryFile). It counts against the
+// test file: run alone, the helper does nothing, and recorded as passed, the
+// test file would be skipped next time with that test still failing.
+test('a failing test defined in a helper counts against the test file that imports it', (t) => {
+  const f = files(t, {});
+  fs.writeFileSync(path.join(f.dir, 'test', 'shared.mjs'), "import { test } from 'node:test';\ntest('shared', () => { throw new Error('shared broke'); });\n");
+  fs.writeFileSync(path.join(f.dir, 'test', 'uses.test.mjs'), "import { test } from 'node:test';\nimport './shared.mjs';\ntest('own', () => {});\n");
+  const report = path.join(f.dir, 'stopped.json');
+  const failed = path.join(f.dir, 'failed');
+  const passed = path.join(f.dir, 'passed');
+  const r = f.run(`--fail-fast=${report}`,
+    `--test-reporter=${path.join(helpers, 'failed-files-reporter.mjs')}`, `--test-reporter-destination=${failed}`,
+    `--test-reporter=${path.join(helpers, 'passed-files-reporter.mjs')}`, `--test-reporter-destination=${passed}`,
+    'test/uses.test.mjs');
+  assert.equal(r.status, 1, r.out);
+  assert.deepEqual(JSON.parse(fs.readFileSync(report, 'utf8')).failed, ['test/uses.test.mjs']);
+  assert.deepEqual(fs.readFileSync(failed, 'utf8').trim().split('\n').map((p) => path.basename(p)), ['uses.test.mjs']);
+  assert.ok(!fs.readFileSync(passed, 'utf8').includes('uses.test.mjs'), fs.readFileSync(passed, 'utf8'));
+});

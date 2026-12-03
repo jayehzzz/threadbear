@@ -98,14 +98,14 @@ Feature: Other runners' threads
   # Its picture is a path on mac-mini: asked of the runner, which gets a
   # picture pasted there from the backend (API 87), never whatever this Mac
   # has at that path.
-  @transcript.images @remote-threads @swift-pending
+  @transcript.images @remote-threads
   Scenario: Another Mac's pasted picture comes from that Mac
     When I open the thread "Check the photo library backup"
     Then the pictures of my message say "picture"
 
   # A click on it opens the viewer, as one of this Mac's does (Mike, 18 Nov:
   # it showed, but a click on it opened nothing).
-  @transcript.images @remote-threads @swift-pending
+  @transcript.images @remote-threads
   Scenario: A click on another Mac's picture shows it in the viewer
     When I open the thread "Check the photo library backup"
     And the pictures of my message say "picture"
@@ -114,7 +114,7 @@ Feature: Other runners' threads
 
   # Its chip names the same file on mac-mini: pressed, it opens that Mac's
   # picture in the viewer, never this Mac's file at that path (Codex, 12 Nov).
-  @rich.picturechips @remote-threads @swift-pending
+  @rich.picturechips @remote-threads
   Scenario: Another Mac's picture chip opens that Mac's picture
     When I open the thread "Check the photo library backup"
     Then pressing the picture chip in my message opens picture 1 of 1 "backblaze.png"
@@ -129,7 +129,7 @@ Feature: Other runners' threads
 
   # Its chip still opens the viewer, which says it couldn't show it rather
   # than "Loading…" for ever (Codex, 18 Nov).
-  @rich.picturechips @remote-threads @swift-pending
+  @rich.picturechips @remote-threads
   Scenario: Another Mac's picture chip says when the picture couldn't be got
     Given mac-mini's pasted pictures were never put up
     When I open the thread "Check the photo library backup"
@@ -159,7 +159,7 @@ Feature: Other runners' threads
   # There's no folder picker for another Mac, so Other… asks for its path
   # (`typeRemoteFolder`). The Swift app has it under "+" › Folder, and its
   # automation, frozen since 12 Nov, can't open that dialog.
-  @composer.runner @remote-threads @swift-pending
+  @composer.runner @remote-threads
   Scenario: A new thread on another machine can start in a folder typed in
     When I start a new thread
     And I pick "mac-mini" from the "runner" menu
@@ -192,7 +192,7 @@ Feature: Other runners' threads
   # The machine chip under the box: where the thread is, and a menu to move
   # it, as Capy's "Cloud ▸ Move to a device" (Mike, 17 Nov). The Swift app
   # is frozen and has only the row's Move to.
-  @sidebar.move @remote-threads @swift-pending
+  @sidebar.move @remote-threads
   Scenario: The machine chip under the box moves the thread
     Given a move would leave nothing behind
     When I open the thread "Morning brief"
@@ -205,7 +205,7 @@ Feature: Other runners' threads
   # for a second, then went with the box open again while his Mac's
   # runner asked where it would go, and came back once the move began: the
   # row coming in meanwhile, without the move, took the app's guess away.
-  @sidebar.move @remote-threads @swift-pending
+  @sidebar.move @remote-threads
   Scenario: The box stays locked while the runner works out where the thread would go
     Given a move would leave nothing behind
     And the runner is slow to say where a thread would go
@@ -222,7 +222,7 @@ Feature: Other runners' threads
   # Codex's review of that fix: Cancel Move while the runner was still
   # looking reached a runner with no move to cancel, and the move started
   # anyway once the look came back.
-  @sidebar.move @remote-threads @swift-pending
+  @sidebar.move @remote-threads
   Scenario: Cancel Move while the runner is still looking stops the move
     Given a move would leave nothing behind
     And the runner is slow to say where a thread would go

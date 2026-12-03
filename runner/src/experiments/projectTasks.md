@@ -18,3 +18,5 @@ Every project gets its own list of tasks and open questions, like a small Linear
 ## Taking it out
 
 Remove the store, its wiring in `main.ts`, the two tools, the librarian's questions, the desktop views and this file. Keep the Convex table and functions until no runner calls them, then drop them in a later backend version. tasks.json in the data dir can be deleted.
+
+Each project coordinator's Tasks board is copied into its project's tasks once (`runner/src/coordinator-board-move.ts`), and coordinators keep the shared list with `list_tasks` and `update_tasks`; the board's own task actions point there. Turning the experiment off brings the board back as it was when moved.

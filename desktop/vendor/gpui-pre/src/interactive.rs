@@ -554,7 +554,8 @@ pub enum ScrollSource {
     Touch,
     /// A mouse's wheel. Some report smooth pixel deltas, as a trackpad does
     /// ([`ScrollDelta::precise`] is true), but unlike a trackpad they come
-    /// with no gesture phase and no momentum: Mike's Razer, 23 Nov.
+    /// with no gesture phase and no momentum: Mike's Razer through his Mikey
+    /// Mouse smooth-scrolling tool, 23 Nov.
     /// (Threadbear's addition; macOS only.)
     Wheel,
     /// Trackpad or Magic Mouse coasting momentum after the fingers lift

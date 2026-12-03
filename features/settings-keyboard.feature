@@ -85,7 +85,7 @@ Feature: Settings › Keyboard
 
   # The Swift page keeps its search in the view's own state, out of the
   # script's reach.
-  @settings.keyboard @swift-pending
+  @settings.keyboard
   Scenario: The search finds commands by name, menu or key
     When I open Settings on "keyboard"
     And I search the keys for "zoom"

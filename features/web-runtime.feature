@@ -12,7 +12,7 @@ Feature: The web runtime
   Background:
     Given the app is connected to a runner with the demo threads
 
-  @foundation.webruntime @swift-pending @web-runtime @web-runtime-fresh
+  @foundation.webruntime @web-runtime @web-runtime-fresh
   Scenario: Installing the web runtime, then drawing a page with it
     Then the web runtime isn't installed
     When I install the web runtime
@@ -24,7 +24,7 @@ Feature: The web runtime
   # and a refused start can't be tried again in that process, so every web
   # panel said "didn't start" until a restart (16 Nov). A start waits for
   # whoever has the profile to let go.
-  @foundation.webruntime @swift-pending @web-runtime
+  @foundation.webruntime @web-runtime
   Scenario: Chromium waits for another copy of the app to let go of its profile
     Given I install the web runtime
     And another process has the web runtime's profile
@@ -33,13 +33,13 @@ Feature: The web runtime
     When that process quits
     Then the web runtime draws a page with no window
 
-  @foundation.webruntime @swift-pending @web-prompt
+  @foundation.webruntime @web-prompt
   Scenario: A download that isn't the pinned build is never unpacked
     When I install the web runtime from a file that isn't the pinned build
     Then the web runtime says the download didn't match the pinned build
     And the web runtime isn't installed
 
-  @foundation.webruntime @swift-pending @web-prompt
+  @foundation.webruntime @web-prompt
   Scenario: Settings says where the web runtime has got to
     When I open Settings
     Then Settings says the web runtime is "Not installed"

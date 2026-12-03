@@ -8,7 +8,7 @@ A box on a virtual runner (docs/virtual-runners.md, `convex/boxes.ts`) runs
 one thread as an ordinary runner, on a **box key** (`tbb_` and 64 hex
 characters): a third kind of key, beside the owner key and runner keys,
 for one `runnerId` *and* one thread. It isn't a `runnerKeys` row and
-doesn't count toward their three: the thread's `boxes` row keeps its
+doesn't count toward their four: the thread's `boxes` row keeps its
 SHA-256 (`boxKeyHash`).
 
 - **Getting one.** The provider starts the box with a boot token (`tbt_`
@@ -18,7 +18,7 @@ SHA-256 (`boxKeyHash`).
   repo, save, login }`: the box key, the login's cloud token, the thread's key
   for sealing its saves (base64, 32 bytes), the repo the owner fixed
   (`origin` without credentials, `subfolder`, `baseBranch`), the last
-  save's URL, or null, and the login the box runs on (as its cloud token
+  save (`{ url, at, bytes }`, or null), and the login the box runs on (as its cloud token
   is kept, an email), which a token login can't read from `.claude.json`.
   With `boxKeyHash` (the SHA-256, in hex, of a box key the box made itself,
   as the runner's box mode does) that hash is the box's key and no `boxKey`
@@ -110,11 +110,12 @@ SHA-256 (`boxKeyHash`).
   Mike with a card, as from any runner key. An upload URL it asks for
   dies when its key is replaced.
 - **When it stops working.** The box's state machine (`convex/boxMachine.ts`)
-  clears the hash when the box is lost (no heartbeat for 5 minutes, or the
-  provider says so, in any state, waking included), when the provider
+  clears the hash when the box is lost (the provider says so, in any state,
+  waking included; five minutes with no heartbeat only marks it unreachable
+  and asks the provider), when the provider
   makes a new box for the thread, and when it fails, is archived or
   deleted; a key whose row is
-  `destroying`, `gone` or `failed` is refused whatever the row holds. A
+  `destroying`, `gone`, `expired` or `failed` is refused whatever the row holds. A
   box that sleeps on a paused machine keeps its key, so it can resume.
 - **Heartbeats.** A box's `heartbeat` marks its `runners` row `box: {
   serviceId }`, renews the box's lease (`boxes.lastHeartbeatAt`) and
@@ -301,7 +302,7 @@ the machine stops.
   HEAD hasn't (force-added, so an ignored one comes too): what's saved is
   the files as they really are), in a move's
   archive (`move-pack.ts`) with a `box.json` naming the thread. At most
-  100,000 files and 128 MB unpacked, the limits a restore holds it to,
+  4,096 files and 128 MB unpacked, the limits a restore holds it to,
   checked from the sizes on disk before anything is read, and
   it's read back as a restore will read it before anything is uploaded:
   over a limit or unreadable, the command fails and the thread carries on. Sealed

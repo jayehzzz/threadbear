@@ -15,13 +15,13 @@ Feature: The review as a canvas
     Given the app is connected to a runner with the demo threads
     When I open the thread "Compare account picker designs"
 
-  @review.canvas @swift-pending
+  @review.canvas
   Scenario: The review opens as a board, on the agent's lead and the first option
     When I open the review
     Then the review is a board on stop 1 of 7
     And the board has 3 of the agent's notes, showing
 
-  @review.canvas @swift-pending
+  @review.canvas
   Scenario: Next flies through every picture in the agent's order, then everything
     When I open the review
     And I press "Next (→)" in the review
@@ -29,13 +29,13 @@ Feature: The review as a canvas
     When I press "See everything (0)" in the review
     Then the review is a board on stop 7 of 7
 
-  @review.canvas @swift-pending
+  @review.canvas
   Scenario: The notes switch hides the agent's notes
     When I open the review
     And I press "Hide the agent's notes (N)" in the review
     Then the board's notes are hidden
 
-  @review.canvas @swift-pending
+  @review.canvas
   Scenario: A part circled on a picture is a chip in the reply and goes to the agent
     When I open the review
     And I circle a part of option A's picture on the board
@@ -44,7 +44,7 @@ Feature: The review as a canvas
 
   # Mike, 23 Nov: a click in the reply box under its first line left no
   # cursor and no blue edge, as the window took the keys straight back.
-  @review.canvas @swift-pending
+  @review.canvas
   Scenario: A click anywhere in the reply box puts the cursor in it
     When I open the review
     And I click low in the review's reply box
@@ -52,7 +52,7 @@ Feature: The review as a canvas
 
   # Videos and sounds play inline on the HTML board with centered play controls
   # (no top pills), one at a time.
-  @review.canvas @review.media @swift-pending @windows-pending @linux-pending
+  @review.canvas @review.media @windows-pending @linux-pending
   Scenario: A clip plays where it sits on the board
     Given the agent shows options with several shots each
     When I open that review
@@ -62,7 +62,7 @@ Feature: The review as a canvas
     When I stop media on the board
     Then nothing plays on the board
 
-  @review.canvas @review.media @swift-pending @windows-pending @linux-pending
+  @review.canvas @review.media @windows-pending @linux-pending
   Scenario: A sound plays where it sits on the board
     Given the agent shows options with several shots each
     When I open that review
@@ -72,7 +72,7 @@ Feature: The review as a canvas
     When I stop media on the board
     Then nothing plays on the board
 
-  @review.canvas @review.nav @swift-pending
+  @review.canvas @review.nav
   Scenario: The board visits every page before the next option
     Given the agent shows options with several shots each
     When I open that review
@@ -87,7 +87,7 @@ Feature: The review as a canvas
     When I press "Back (←)" in the review
     Then the board frames option "A", shot 3
 
-  @review.canvas @review.nav @swift-pending
+  @review.canvas @review.nav
   Scenario: Arrow keys move between pages and options on the board
     Given the agent shows options with several shots each
     When I open that review
@@ -99,7 +99,7 @@ Feature: The review as a canvas
     When I press the "escape" key in the review
     Then the review is a board on stop 11 of 11
 
-  @review.canvas @review.media @swift-pending @windows-pending @linux-pending
+  @review.canvas @review.media @windows-pending @linux-pending
   Scenario: Live HTML renders immediately without top pills and marking switches tools cleanly
     Given the agent shows options with several shots each
     When I open that review
@@ -111,7 +111,7 @@ Feature: The review as a canvas
   # Mike, 30 Nov 2026: a mouse wheel over a scrollable live HTML option should
   # scroll that page, not zoom or pan the board. Command-wheel still zooms there,
   # and so does the plain wheel once a marking tool hands the pointer to the board.
-  @review.canvas @review.media @swift-pending @windows-pending @linux-pending @real-screen
+  @review.canvas @review.media @windows-pending @linux-pending @real-screen
   Scenario: A mouse wheel over scrollable live HTML scrolls the page, not the board
     Given the agent shows a scrollable HTML option
     When I open that review
@@ -129,7 +129,7 @@ Feature: The review as a canvas
   # Mike, 1 Dec 2026: a wheel over a scrollable card did nothing until he
   # clicked in it. The wheel goes through the window's own dispatch here, so
   # it runs without the real screen, and checks the page itself moved.
-  @review.canvas @review.media @swift-pending @windows-pending @linux-pending
+  @review.canvas @review.media @windows-pending @linux-pending
   Scenario: A mouse wheel over scrollable live HTML scrolls its page with nothing clicked
     Given the agent shows a scrollable HTML option
     When I open that review
@@ -141,7 +141,7 @@ Feature: The review as a canvas
 
   # 1 Dec 2026: a page a little wider than its card scrolls only sideways, and
   # an up-and-down wheel over it vanished instead of zooming the board.
-  @review.canvas @review.media @swift-pending @windows-pending @linux-pending
+  @review.canvas @review.media @windows-pending @linux-pending
   Scenario Outline: A mouse wheel over live HTML that can't scroll its way zooms the board
     Given the agent shows an HTML option <page>
     When I open that review
@@ -155,34 +155,66 @@ Feature: The review as a canvas
       | that fits its card         |
       | that only scrolls sideways |
 
-  # Mike, 30 Nov 2026: scrolling a page and moving out quickly zoomed the
-  # board with the scroll's last notches. A spin stays where it started, and
-  # only a new one (after a pause) beside the page zooms.
-  @review.canvas @review.media @swift-pending @windows-pending @linux-pending @real-screen
-  Scenario: A wheel spin that starts over scrollable live HTML keeps scrolling it after the pointer leaves
+  # Mike, 2 Dec 2026: the wheel goes by whatever is under the pointer at each
+  # notch. Earlier a spin stayed where it started, so carrying it onto a page
+  # kept zooming and carrying it off kept the board still.
+  @review.canvas @review.media @windows-pending @linux-pending @real-screen
+  Scenario: A wheel carried off scrollable live HTML zooms the board straight away
     Given the agent shows a scrollable HTML option
     When I open that review
     And the board flies to option "B", shot 2
     Then HTML option "B", shot 2 is live on the board
     When I spin the mouse wheel over the middle of the board and carry on beside it
-    Then the board kept its zoom
-    When I turn the mouse wheel beside the middle of the board
-    Then the board zoomed
+    Then HTML option "B", shot 2 scrolled its own page
+    And the board zoomed
 
-  # Mike, 1 Dec 2026: he scrolled a page, kept the wheel turning as he moved
-  # off it, and the board never zoomed until he stopped and clicked.
-  @review.canvas @review.media @swift-pending @windows-pending @linux-pending @real-screen
-  Scenario: A wheel kept turning after leaving scrollable live HTML soon zooms the board
+  @review.canvas @review.media @windows-pending @linux-pending @real-screen
+  Scenario: A wheel carried onto scrollable live HTML scrolls it straight away
     Given the agent shows a scrollable HTML option
     When I open that review
     And the board flies to option "B", shot 2
     Then HTML option "B", shot 2 is live on the board
-    When I spin the mouse wheel over the middle of the board and keep turning it beside it
+    When I spin the mouse wheel beside the middle of the board and carry on over it
     Then the board zoomed
+    And HTML option "B", shot 2 scrolled its own page
+
+  # Mike, 2 Dec 2026: his wheel's flick, smoothed by his Mikey Mouse tool,
+  # coasts on for most of a second after his finger stops. The coasting stays
+  # with what the flick began over, and a fresh flick goes to what's under the
+  # pointer then, even mid-coast.
+  @review.canvas @review.media @windows-pending @linux-pending @real-screen
+  Scenario: A wheel flick that begins on the board keeps zooming it as the pointer coasts onto scrollable live HTML
+    Given the agent shows a scrollable HTML option
+    When I open that review
+    And the board flies to option "B", shot 2
+    Then HTML option "B", shot 2 is live on the board
+    When I flick the wheel on the board beside the card and move onto the card as it coasts
+    Then the board zoomed
+    And HTML option "B", shot 2 kept its own page where it was
+
+  @review.canvas @review.media @windows-pending @linux-pending @real-screen
+  Scenario: A fresh wheel flick over scrollable live HTML scrolls it while the board's flick still coasts
+    Given the agent shows a scrollable HTML option
+    When I open that review
+    And the board flies to option "B", shot 2
+    Then HTML option "B", shot 2 is live on the board
+    When I flick the wheel on the board beside the card, move onto the card and flick again
+    Then the board zoomed
+    And HTML option "B", shot 2 scrolled its own page
+
+  @review.canvas @review.media @windows-pending @linux-pending @real-screen
+  Scenario: A wheel flick that begins on scrollable live HTML keeps scrolling it as the pointer coasts off
+    Given the agent shows a scrollable HTML option
+    When I open that review
+    And the board flies to option "B", shot 2
+    Then HTML option "B", shot 2 is live on the board
+    When I flick the wheel on the card and move off it as it coasts
+    Then HTML option "B", shot 2 scrolled its own page
+    And the board kept its zoom
 
   # Mike, 1 Dec 2026: a mouse wheel over a non-scrollable HTML option must zoom
   # the board rather than chaining into a vertical board pan.
-  @review.canvas @review.media @swift-pending @windows-pending @linux-pending @real-screen
+  @review.canvas @review.media @windows-pending @linux-pending @real-screen
   Scenario: A mouse wheel over non-scrollable live HTML zooms the board
     Given the agent shows an HTML option that fits its card
     When I open that review
@@ -191,14 +223,14 @@ Feature: The review as a canvas
     When I turn the mouse wheel over the middle of the board
     Then the board zoomed
 
-  @review.canvas @review.media @swift-pending
+  @review.canvas @review.media
   Scenario: Double-clicking HTML only looks closer and keeps its marks
     Given the agent shows options with several shots each
     When I open that review
     And I double-click HTML option "B", shot 2 on the board
     Then nothing plays on the board
 
-  @review.canvas @review.media @swift-pending @windows-pending @linux-pending
+  @review.canvas @review.media @windows-pending @linux-pending
   Scenario: A changed HTML file revokes live serving with a persistent dismissible media notice
     Given the agent shows options with several shots each
     When I open that review

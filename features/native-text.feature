@@ -10,7 +10,7 @@ Feature: The Mac's text services use the current selection
     Given the app is connected to a runner with the demo threads
     When I open the thread "Morning brief"
 
-  @rich.textservices @swift-pending @windows-pending @linux-pending @real-screen
+  @rich.textservices @windows-pending @linux-pending @real-screen
   Scenario: A native Service receives Unicode and returns one undoable edit
     When I select "café 🐾" for a Mac Service
     Then the native Service receives "café 🐾"
@@ -20,7 +20,7 @@ Feature: The Mac's text services use the current selection
     When I undo the Service edit
     Then the composer says "café 🐾"
 
-  @rich.textservices @swift-pending @windows-pending @linux-pending @real-screen
+  @rich.textservices @windows-pending @linux-pending @real-screen
   Scenario: A late answer cannot overwrite a later draft
     When I select "original words" for a Mac Service
     Then the native Service receives "original words"
@@ -28,14 +28,14 @@ Feature: The Mac's text services use the current selection
     And the native Service returns "wrong answer"
     Then the composer says "later draft"
 
-  @rich.textservices @swift-pending @windows-pending @linux-pending @real-screen
+  @rich.textservices @windows-pending @linux-pending @real-screen
   Scenario: A send-only Service cannot replace words
     When I select "read these words" for a Mac Service
     Then a send-only native Service receives "read these words"
     And the native Service cannot return another answer
     And the composer says "read these words"
 
-  @rich.textservices @swift-pending
+  @rich.textservices
   Scenario: The Terminal's keyboard focus suppresses an older reply selection
     Given the thread "Morning brief" works in a folder of its own
     When a reply saying "older reply words" streams in
@@ -45,7 +45,7 @@ Feature: The Mac's text services use the current selection
     Then no reply words are offered to system text services
     And the Terminal keeps the Mac Look Up shortcut
 
-  @rich.textservices @swift-pending @windows-pending @linux-pending @real-screen
+  @rich.textservices @windows-pending @linux-pending @real-screen
   Scenario: A reply replacement clears the system Services snapshot without a focus change
     When a reply saying "old words to be replaced" streams in
     And I mouse-select "old words to be replaced" in the reply
@@ -53,7 +53,7 @@ Feature: The Mac's text services use the current selection
     When that reply is replaced with "a different reply"
     Then the automatic Services snapshot has no old reply words
 
-  @rich.textservices @swift-pending @windows-pending @linux-pending @real-screen
+  @rich.textservices @windows-pending @linux-pending @real-screen
   Scenario: The Look Up shortcut reaches the focused message box
     When I select "dictionary" for a Mac Service
     And I use the Mac Look Up shortcut

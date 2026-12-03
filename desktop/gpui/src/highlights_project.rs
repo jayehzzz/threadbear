@@ -1,19 +1,22 @@
 // A project's inline brief in a normal thread's Highlights: its heading (icon,
 // title, folded summary, Coordinator jump and ⓘ membership popover), its live
 // state, open questions and tasks (coordinator tasks/decisions plus other open
-// threads' Needs you asks), other open threads, compact inline links, and its
-// Notion board when present.
-use crate::highlights::{icon, tipped, MenuAction, MenuItem, Palette, SidePane, LEADING, TRAILING};
+// threads' Needs you asks), other open threads and compact inline links.
+use crate::highlights::{
+    icon, tipped, tipped_as, MenuAction, MenuItem, Palette, SidePane, LEADING, TRAILING,
+};
+use crate::project_tasks::TaskUndo;
 use crate::{call, style};
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, StyledExt as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 // Shadows gpui's px, so sizes here follow the app's zoom (style.rs).
 use crate::style::px;
 use crate::tips::Tip as _;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use threadbear_core::chrono::{DateTime, Local};
 use threadbear_core::highlights::{
@@ -23,6 +26,7 @@ use threadbear_core::inbox::{Project, ThreadSummary};
 use threadbear_core::project_brief::{
     self, BriefItem, BriefTarget, BriefThread, BriefUrgency, ProjectBrief,
 };
+use threadbear_core::project_tasks::{thread_live, ProjectTask, ThreadLive};
 use threadbear_core::sidebar as side;
 
 /// Ephemeral per-thread expansion state for inline project briefs.
@@ -36,6 +40,10 @@ pub(crate) struct ProjectBriefUi {
     pub(crate) all_items: HashSet<String>,
     /// Projects whose Open threads list is expanded past `THREAD_LIMIT`.
     pub(crate) all_threads: HashSet<String>,
+    /// Standalone project task or question unfolded inline in Highlights.
+    pub(crate) expanded_task: Option<String>,
+    /// Optional resolution-note inputs for unfolded questions, keyed by task id.
+    pub(crate) answer_inputs: HashMap<String, (Entity<InputState>, Subscription)>,
 }
 
 impl ProjectBriefUi {
@@ -44,6 +52,8 @@ impl ProjectBriefUi {
         self.state_open.clear();
         self.all_items.clear();
         self.all_threads.clear();
+        self.expanded_task = None;
+        self.answer_inputs.clear();
     }
 }
 
@@ -236,13 +246,19 @@ impl SidePane {
         primary: bool,
         thread: &ThreadSummary,
         p: Palette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let project_id = row.project.id.clone();
         let key = fold::project(&project_id);
         let clock = side::local_now();
         let brief = self.project_brief_for(&project_id, thread, &clock, cx);
-        let foldable = brief.has_card_content(row.project.links.len());
+        let has_undo = self
+            .app
+            .upgrade()
+            .and_then(|app| app.read(cx).task_undo_for(&project_id).cloned())
+            .is_some();
+        let foldable = brief.has_card_content(row.project.links.len()) || has_undo;
         let folded = foldable && self.is_project_folded(&key, primary);
         let summary = brief.collapsed_summary(row.project.links.len());
 
@@ -260,7 +276,7 @@ impl SidePane {
         ));
 
         if !folded && foldable {
-            list = list.child(self.render_project_brief_card(row, &brief, p, cx));
+            list = list.child(self.render_project_brief_card(row, &brief, p, window, cx));
         }
         list.into_any_element()
     }
@@ -418,18 +434,23 @@ impl SidePane {
     }
 
     fn render_project_brief_card(
-        &self,
+        &mut self,
         row: &ProjectRow,
         brief: &ProjectBrief,
         p: Palette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let undo = self
+            .app
+            .upgrade()
+            .and_then(|app| app.read(cx).task_undo_for(&row.project.id).cloned());
         let mut sections: Vec<AnyElement> = Vec::new();
         if let Some(state_el) = self.render_brief_state(&row.project.id, brief, p, cx) {
             sections.push(state_el);
         }
-        if !brief.items.is_empty() {
-            sections.push(self.render_brief_items(row, brief, p, cx));
+        if !brief.items.is_empty() || undo.is_some() {
+            sections.push(self.render_brief_items(row, brief, undo.as_ref(), p, window, cx));
         }
         if !brief.open_threads.is_empty() {
             sections.push(self.render_brief_threads(&row.project.id, brief, p, cx));
@@ -536,16 +557,54 @@ impl SidePane {
         )
     }
 
+    fn ensure_brief_answer_input(
+        &mut self,
+        project_id: &str,
+        task_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        if let Some((input, _)) = self.project_briefs.answer_inputs.get(task_id) {
+            return input.clone();
+        }
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Resolution note (optional)"));
+        let pid = project_id.to_owned();
+        let tid = task_id.to_owned();
+        let sub = cx.subscribe_in(&input, window, move |this, input, event, window, cx| {
+            if let InputEvent::PressEnter { .. } = event {
+                let note = input.read(cx).value().to_string();
+                input.update(cx, |s, cx| s.set_value("", window, cx));
+                this.project_briefs.expanded_task = None;
+                if let Some(app) = this.app.upgrade() {
+                    app.update(cx, |app, cx| {
+                        if let Some(task) = app.task_for(&pid, &tid) {
+                            app.resolve_task(&task, Some(note), cx);
+                        }
+                    });
+                }
+                cx.notify();
+            }
+        });
+        self.project_briefs
+            .answer_inputs
+            .insert(task_id.to_owned(), (input.clone(), sub));
+        input
+    }
+
     fn render_brief_items(
-        &self,
+        &mut self,
         row: &ProjectRow,
         brief: &ProjectBrief,
+        undo: Option<&TaskUndo>,
         p: Palette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let project_id = row.project.id.clone();
         let all_open = self.project_briefs.all_items.contains(&project_id);
         let (shown, more) = brief.shown_items(all_open);
+        let shown: Vec<BriefItem> = shown.to_vec();
 
         let mut header = h_flex()
             .w_full()
@@ -638,6 +697,7 @@ impl SidePane {
                 item,
                 show_top_rule,
                 p,
+                window,
                 cx,
             ));
             prev_urgent = urgent;
@@ -671,6 +731,10 @@ impl SidePane {
             );
         }
 
+        if let Some(undo) = undo {
+            rows = rows.child(self.render_brief_task_undo(&project_id, undo, p, cx));
+        }
+
         v_flex()
             .w_full()
             .gap(px(5.))
@@ -679,13 +743,86 @@ impl SidePane {
             .into_any_element()
     }
 
-    fn render_brief_item_row(
+    fn render_brief_task_undo(
         &self,
+        project_id: &str,
+        undo: &TaskUndo,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let link = style::link_text(cx);
+        let hover = p.hover;
+        h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(8.))
+            .mt(px(4.))
+            .px(px(8.))
+            .py(px(5.))
+            .rounded(px(6.))
+            .bg(style::primary_opacity(cx, 0.04))
+            .border_1()
+            .border_color(brief_card_border(cx))
+            .text_size(px(11.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(p.secondary)
+                    .child(undo.summary.clone()),
+            )
+            .child(
+                tipped(
+                    div()
+                        .id(SharedString::from(format!("hl-task-undo-{project_id}")))
+                        .cursor_pointer()
+                        .font_semibold()
+                        .text_color(link)
+                        .hover(|s| s.underline())
+                        .child("Undo"),
+                    "Put the task back as it was",
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if let Some(app) = this.app.upgrade() {
+                        app.update(cx, |app, cx| app.undo_task_change(cx));
+                    }
+                })),
+            )
+            .child(
+                tipped(
+                    div()
+                        .id(SharedString::from(format!(
+                            "hl-task-undo-close-{project_id}"
+                        )))
+                        .cursor_pointer()
+                        .px(px(3.))
+                        .rounded(px(4.))
+                        .hover(move |s| s.bg(hover))
+                        .child(icon("xmark", 9.5, p.faint)),
+                    "Dismiss undo notice",
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if let Some(app) = this.app.upgrade() {
+                        app.update(cx, |app, cx| app.dismiss_task_undo(cx));
+                    }
+                })),
+            )
+            .into_any_element()
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "row renderer takes project identity, item, rule flag, palette and window directly"
+    )]
+    fn render_brief_item_row(
+        &mut self,
         project_id: &str,
         project_title: &str,
         item: &BriefItem,
         top_rule: bool,
         p: Palette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let urgent = item.urgency == BriefUrgency::NeedsYou;
@@ -695,6 +832,22 @@ impl SidePane {
             BriefUrgency::Ready => (style::added_text(cx), style::added_text(cx)),
             BriefUrgency::Waiting => (p.faint, p.faint),
         };
+        let standalone_task: Option<ProjectTask> = match &item.target {
+            BriefTarget::ProjectTask {
+                project_id: pid,
+                task_id,
+                live_needs_you: false,
+                ..
+            } => self
+                .app
+                .upgrade()
+                .and_then(|app| app.read(cx).task_for(pid, task_id)),
+            _ => None,
+        };
+        let is_expanded = standalone_task
+            .as_ref()
+            .is_some_and(|t| self.project_briefs.expanded_task.as_deref() == Some(t.id.as_str()));
+
         let open = match &item.target {
             BriefTarget::CoordinatorTask { .. } => "Click to open it in Tasks".to_owned(),
             BriefTarget::CoordinatorHome { .. } => {
@@ -702,9 +855,18 @@ impl SidePane {
             }
             BriefTarget::Thread { .. } => "Click to open its thread".to_owned(),
             BriefTarget::ProjectTask {
-                thread_id: Some(_), ..
-            } => "Click to open the thread working on it".to_owned(),
-            BriefTarget::ProjectTask { .. } => format!("Click to open {project_title}'s tasks"),
+                live_needs_you: true,
+                ..
+            } => "Click to open its thread".to_owned(),
+            BriefTarget::ProjectTask { .. } => {
+                if is_expanded {
+                    "Click to collapse".to_owned()
+                } else if item.question {
+                    "Click to resolve, discuss or drop".to_owned()
+                } else {
+                    "Click for details, discuss or drop".to_owned()
+                }
+            }
         };
         // The row is the title on one line; the rest is on hover.
         let tip = match &item.note {
@@ -730,32 +892,44 @@ impl SidePane {
             _ => None,
         };
         let hover_bg = if urgent { amber_row_hover(cx) } else { p.hover };
+        let row_group = SharedString::from(format!("hl-proj-grp-{project_id}-{}", item.id));
+        let quick_group = row_group.clone();
 
-        let mut el = h_flex()
+        let mut header_row = h_flex()
             .id(SharedString::from(format!(
                 "hl-proj-item-{project_id}-{}",
                 item.id
             )))
+            .group(row_group)
             .items_center()
             .gap(px(8.))
-            .rounded(px(6.))
             .cursor_pointer()
-            .when(urgent, |s| {
-                s.bg(amber_row_bg(cx))
-                    .border_1()
-                    .border_color(amber_row_border(cx))
-                    .mx(px(-4.))
-                    .mb(px(4.))
+            .when(!is_expanded, |s| {
+                s.rounded(px(6.))
+                    .when(urgent, |s| {
+                        s.bg(amber_row_bg(cx))
+                            .border_1()
+                            .border_color(amber_row_border(cx))
+                            .mx(px(-4.))
+                            .mb(px(4.))
+                            .px(px(8.))
+                            .py(px(7.))
+                    })
+                    .when(!urgent, |s| {
+                        s.mx(px(-6.)).px(px(6.)).py(px(6.)).when(top_rule, |s| {
+                            s.border_t_1()
+                                .border_color(style::primary_opacity(cx, 0.045))
+                        })
+                    })
+                    .hover(move |s| s.bg(hover_bg))
+            })
+            .when(is_expanded, |s| {
+                s.w_full()
                     .px(px(8.))
                     .py(px(7.))
+                    .rounded_t(px(6.))
+                    .hover(move |s| s.bg(hover_bg))
             })
-            .when(!urgent, |s| {
-                s.mx(px(-6.)).px(px(6.)).py(px(6.)).when(top_rule, |s| {
-                    s.border_t_1()
-                        .border_color(style::primary_opacity(cx, 0.045))
-                })
-            })
-            .hover(move |s| s.bg(hover_bg))
             .child(mark)
             .child(
                 div()
@@ -765,50 +939,39 @@ impl SidePane {
                     .line_height(px(16.))
                     .font_medium()
                     .text_color(p.fg)
-                    .truncate()
+                    .when(!is_expanded, |s| s.truncate())
                     .child(item.title.clone()),
-            )
-            .child(
+            );
+
+        if let (false, Some(task)) = (is_expanded, standalone_task.as_ref()) {
+            header_row = header_row
+                .child(self.render_brief_quick_actions(task, quick_group, p, cx))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.))
+                        .when(urgent, |s| s.font_medium())
+                        .text_color(tag_color)
+                        .child(item.tag.clone()),
+                );
+        } else if !is_expanded {
+            header_row = header_row.child(
                 div()
                     .flex_none()
                     .text_size(px(11.))
                     .when(urgent, |s| s.font_medium())
                     .text_color(tag_color)
                     .child(item.tag.clone()),
-            )
+            );
+        }
+
+        let mut el = header_row
             .tip(tip)
             .test_support()
             .role(Role::Button)
             .aria_label(SharedString::from(item.title.clone()))
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                let Some(app) = this.app.upgrade() else {
-                    return;
-                };
-                match &target_click {
-                    BriefTarget::CoordinatorTask {
-                        project_id,
-                        task_id,
-                    } => {
-                        app.update(cx, |app, cx| {
-                            app.open_project_coordinator_tasks(project_id, Some(task_id), cx)
-                        });
-                    }
-                    BriefTarget::CoordinatorHome { project_id } => {
-                        app.update(cx, |app, cx| {
-                            app.open_project_coordinator_home(project_id, cx)
-                        });
-                    }
-                    BriefTarget::Thread { thread_id }
-                    | BriefTarget::ProjectTask {
-                        thread_id: Some(thread_id),
-                        ..
-                    } => {
-                        app.update(cx, |app, cx| app.open(thread_id.clone(), window, cx));
-                    }
-                    BriefTarget::ProjectTask { project_id, .. } => {
-                        app.update(cx, |app, cx| app.open_project_page(project_id, cx));
-                    }
-                }
+                this.handle_brief_item_click(&target_click, window, cx);
             }));
 
         if let Some(menu_id) = menu_thread {
@@ -821,7 +984,380 @@ impl SidePane {
             );
         }
 
-        el.into_any_element()
+        let Some(task) = standalone_task.filter(|_| is_expanded) else {
+            return el.into_any_element();
+        };
+
+        let body = self.render_brief_task_drawer(project_id, &task, p, window, cx);
+        let (card_bg, card_border) = if urgent {
+            (amber_row_bg(cx), amber_row_border(cx))
+        } else {
+            (style::primary_opacity(cx, 0.03), brief_card_border(cx))
+        };
+
+        v_flex()
+            .w_full()
+            .mx(px(-4.))
+            .mb(px(6.))
+            .rounded(px(7.))
+            .bg(card_bg)
+            .border_1()
+            .border_color(card_border)
+            .child(el)
+            .child(body)
+            .into_any_element()
+    }
+
+    fn handle_brief_item_click(
+        &mut self,
+        target: &BriefTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(app) = self.app.upgrade() else {
+            return;
+        };
+        match target {
+            BriefTarget::CoordinatorTask {
+                project_id,
+                task_id,
+            } => {
+                app.update(cx, |app, cx| {
+                    app.open_project_coordinator_tasks(project_id, Some(task_id), cx)
+                });
+            }
+            BriefTarget::CoordinatorHome { project_id } => {
+                app.update(cx, |app, cx| {
+                    app.open_project_coordinator_home(project_id, cx)
+                });
+            }
+            BriefTarget::Thread { thread_id }
+            | BriefTarget::ProjectTask {
+                thread_id: Some(thread_id),
+                live_needs_you: true,
+                ..
+            } => {
+                app.update(cx, |app, cx| app.open(thread_id.clone(), window, cx));
+            }
+            BriefTarget::ProjectTask { task_id, .. } => {
+                if self.project_briefs.expanded_task.as_deref() == Some(task_id.as_str()) {
+                    self.project_briefs.expanded_task = None;
+                } else {
+                    self.project_briefs.expanded_task = Some(task_id.clone());
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn render_brief_quick_actions(
+        &self,
+        task: &ProjectTask,
+        quick_group: SharedString,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let resolve_task = task.clone();
+        let drop_task = task.clone();
+        let quick_hover = p.hover;
+        let added_color = style::added_text(cx);
+        let removed_color = style::removed_text(cx);
+        h_flex()
+            .flex_none()
+            .items_center()
+            .gap(px(2.))
+            .invisible()
+            .group_hover(quick_group, |d| d.visible())
+            .child(
+                tipped(
+                    div()
+                        .id(SharedString::from(format!("hl-qok-{}", task.id)))
+                        .size(px(18.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .hover(move |s| s.bg(quick_hover))
+                        .child(icon("checkmark", 10.5, added_color)),
+                    if task.is_question() {
+                        "Mark resolved"
+                    } else {
+                        "Mark done"
+                    },
+                )
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(app) = this.app.upgrade() {
+                        app.update(cx, |app, cx| {
+                            app.resolve_task(&resolve_task, None, cx);
+                        });
+                    }
+                })),
+            )
+            .child(
+                tipped(
+                    div()
+                        .id(SharedString::from(format!("hl-qdrop-{}", task.id)))
+                        .size(px(18.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .hover(move |s| s.bg(quick_hover))
+                        .child(icon("xmark", 10., removed_color)),
+                    if task.is_question() {
+                        "Drop question"
+                    } else {
+                        "Drop task"
+                    },
+                )
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(app) = this.app.upgrade() {
+                        app.update(cx, |app, cx| app.drop_task(&drop_task, cx));
+                    }
+                })),
+            )
+            .into_any_element()
+    }
+
+    fn render_brief_task_drawer(
+        &mut self,
+        project_id: &str,
+        task: &ProjectTask,
+        p: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let hover = p.hover;
+        let link_color = style::link_text(cx);
+        let source_thread = self.app.upgrade().and_then(|app| {
+            let app = app.read(cx);
+            let now_ms = crate::now_ms();
+            task.thread_ids.iter().rev().find_map(|id| {
+                app.threads.get(id).map(|t| {
+                    let status = if t.is_archived() {
+                        "archived"
+                    } else if t.snoozed(now_ms) && !t.waiting_on_work() {
+                        "snoozed"
+                    } else {
+                        match thread_live(t) {
+                            ThreadLive::Running => "Running",
+                            ThreadLive::NeedsYou => "Needs you",
+                            ThreadLive::Idle => "idle",
+                        }
+                    };
+                    (t.id.clone(), t.title.clone(), status)
+                })
+            })
+        });
+
+        let mut body = v_flex()
+            .w_full()
+            .gap(px(7.))
+            .pl(px(26.))
+            .pr(px(10.))
+            .pb(px(9.));
+
+        if let Some(details) = task
+            .details
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            body = body.child(
+                div()
+                    .w_full()
+                    .text_size(px(11.5))
+                    .line_height(px(16.))
+                    .text_color(p.secondary)
+                    .child(details.to_owned()),
+            );
+        }
+
+        if let Some((open_id, title, status)) = source_thread {
+            body = body.child(
+                h_flex().child(
+                    tipped(
+                        h_flex()
+                            .id(SharedString::from(format!("hl-task-src-{}", task.id)))
+                            .max_w_full()
+                            .gap(px(4.))
+                            .items_center()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(style::primary_opacity(cx, 0.045))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover))
+                            .child(icon("arrow.up.forward", 9.5, link_color))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(link_color)
+                                    .child(format!("{title} · {status}")),
+                            ),
+                        format!("Open {title}"),
+                    )
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, window, cx| {
+                            if let Some(app) = this.app.upgrade() {
+                                app.update(cx, |app, cx| app.open(open_id.clone(), window, cx));
+                            }
+                        },
+                    )),
+                ),
+            );
+        }
+
+        let answer_input = if task.is_question() {
+            let input = self.ensure_brief_answer_input(project_id, &task.id, window, cx);
+            body = body.child(
+                tipped_as(
+                    div().id(SharedString::from(format!("hl-task-ans-{}", task.id))),
+                    "Optional resolution note; press Return to resolve",
+                    Role::GenericContainer,
+                )
+                .child(Input::new(&input).small()),
+            );
+            Some(input)
+        } else {
+            None
+        };
+
+        let actions = self.render_brief_drawer_actions(project_id, task, answer_input, p, cx);
+        body.child(actions).into_any_element()
+    }
+
+    fn render_brief_drawer_actions(
+        &self,
+        project_id: &str,
+        task: &ProjectTask,
+        resolve_input: Option<Entity<InputState>>,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let hover = p.hover;
+        let removed_color = style::removed_text(cx);
+        let discussing = self
+            .app
+            .upgrade()
+            .is_some_and(|app| app.read(cx).is_discussing_task(&task.id));
+        let primary_bg = if task.is_question() {
+            style::needs_you(cx)
+        } else {
+            style::accent(cx)
+        };
+        let primary_fg = style::text_on_fill(primary_bg);
+        let resolve_task = task.clone();
+        let discuss_task = task.clone();
+        let discuss_pid = project_id.to_owned();
+        let drop_task = task.clone();
+
+        h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                tipped(
+                    div()
+                        .id(SharedString::from(format!("hl-task-resolve-{}", task.id)))
+                        .px(px(9.))
+                        .py(px(4.))
+                        .rounded(px(5.))
+                        .bg(primary_bg)
+                        .text_color(primary_fg)
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .font_semibold()
+                        .child(if task.is_question() {
+                            "Resolve"
+                        } else {
+                            "Done"
+                        }),
+                    if task.is_question() {
+                        "Mark resolved with the note above"
+                    } else {
+                        "Mark task done"
+                    },
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    let note = resolve_input.as_ref().map(|inp| {
+                        let val = inp.read(cx).value().to_string();
+                        inp.update(cx, |s, cx| s.set_value("", window, cx));
+                        val
+                    });
+                    this.project_briefs.expanded_task = None;
+                    if let Some(app) = this.app.upgrade() {
+                        app.update(cx, |app, cx| app.resolve_task(&resolve_task, note, cx));
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                tipped(
+                    div()
+                        .id(SharedString::from(format!("hl-task-discuss-{}", task.id)))
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(5.))
+                        .bg(style::button_fill(cx))
+                        .text_size(px(11.))
+                        .font_medium()
+                        .text_color(p.fg)
+                        .when(!discussing, |s| {
+                            s.cursor_pointer().hover(move |s| s.bg(hover))
+                        })
+                        .when(discussing, |s| s.opacity(0.6))
+                        .child(if discussing { "Starting…" } else { "Discuss" }),
+                    format!(
+                        "Start a thread to work through #{} and close it when settled",
+                        task.number
+                    ),
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.project_briefs.expanded_task = None;
+                    if let Some(app) = this.app.upgrade() {
+                        app.update(cx, |app, cx| {
+                            app.discuss_project_task(&discuss_pid, &discuss_task, window, cx);
+                        });
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(div().flex_1())
+            .child(
+                tipped(
+                    div()
+                        .id(SharedString::from(format!("hl-task-drop-{}", task.id)))
+                        .px(px(6.))
+                        .py(px(4.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .text_color(p.faint)
+                        .hover(move |s| s.bg(hover).text_color(removed_color))
+                        .child("Drop"),
+                    if task.is_question() {
+                        "Drop this question without resolving it"
+                    } else {
+                        "Drop this task"
+                    },
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.project_briefs.expanded_task = None;
+                    if let Some(app) = this.app.upgrade() {
+                        app.update(cx, |app, cx| app.drop_task(&drop_task, cx));
+                    }
+                    cx.notify();
+                })),
+            )
+            .into_any_element()
     }
 
     fn render_brief_threads(
@@ -1138,6 +1674,7 @@ impl SidePane {
             "rows": rows,
             "hasCoordinator": brief.has_coordinator,
             "coordinatorOpenTasks": brief.coordinator_open_tasks,
+            "projectTasksOpen": brief.project_tasks_open,
             "state": if folded { None } else { brief.state.clone() },
             "stateUpdated": if folded { None } else { brief.state_updated.clone() },
             "collapsedSummary": brief.collapsed_summary(row.project.links.len()),

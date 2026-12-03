@@ -389,3 +389,30 @@ test('older draining handlers cannot forward unbound schedule mutations', async 
     assert.equal(calls, 3);
   } finally { old.close(); patched.close(); await server.close(); }
 });
+
+// Daybreak findings 219 and 222: an older draining runner sends no
+// creatorMode and no brief ceiling, so its creations and brief changes wait.
+test('older draining handlers cannot forward creations or brief changes without their authority', async () => {
+  const h = makeHarness();
+  const token = 'test-token';
+  let calls = 0;
+  const count = () => { calls++; return {}; };
+  const methods = { 'threads.create': count, 'schedules.create': count, 'drain.projects': count };
+  const server = new RpcServer({ host: '127.0.0.1', port: 0, token, runner: h.runner, log: nullLogger, methods, callerOf: async () => ({ kind: 'owner', pids: [4242] }), isDrainingPid: (pid) => pid === 4242 });
+  const { port } = await server.listen();
+  const old = await RunnerClient.connect(`ws://127.0.0.1:${port}/rpc`, token);
+  const patched = await RunnerClient.connect(`ws://127.0.0.1:${port}/rpc`, token);
+  const calling: [string, Record<string, unknown>][] = [['schedules.create', { text: 'x' }], ['drain.projects', { op: 'update', args: [] }], ['drain.projects', { op: 'editNotes', args: [] }], ['drain.projects', { op: 'appendNote', args: [] }], ['drain.projects', { op: 'create', args: [] }]];
+  try {
+    await old.call('hello', { client: 'threadbear-drain', threadMutationGuard: 1, scheduleMutationGuard: 1 });
+    for (const [method, p] of calling) await assert.rejects(old.call(method, p), /older runner/);
+    await assert.rejects(old.call('threads.create', { text: 'x', accountId: 'claude-3' }), /older runner/);
+    assert.equal(h.runner.list().length, 0);
+    // Reads and links are still fine.
+    await old.call('drain.projects', { op: 'find', args: ['x'] });
+    assert.equal(calls, 1);
+    await patched.call('hello', { client: 'threadbear-drain', threadMutationGuard: 1, scheduleMutationGuard: 1, creationGuard: 1 });
+    for (const [method, p] of calling) await patched.call(method, p);
+    assert.equal(calls, 1 + calling.length);
+  } finally { old.close(); patched.close(); await server.close(); }
+});

@@ -293,6 +293,13 @@ export interface AgentSession {
   // message hands it over with the refusal; where it cannot (ACP), the runner
   // keeps the logical turn open and sends the message as the next prompt.
   unreadMessage?(): boolean;
+  // The ids of the messages it has taken but not yet put to its agent in a
+  // turn, which will start at whatever mode it has by then: Codex holds one
+  // that comes while it starts, ACP one that comes during a turn, Claude's
+  // CLI one it queues behind a response it's still writing. The runner
+  // doesn't raise the thread above such a message's ceiling meanwhile
+  // (runner/ceiling.ts).
+  unstarted?(): string[];
   // Moves the session to another folder from its next turn, in the same
   // native session. Only on adapters with movesFolders.
   setCwd?(cwd: string): Promise<void>;

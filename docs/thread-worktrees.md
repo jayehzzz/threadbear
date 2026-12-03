@@ -16,7 +16,7 @@ export default {
   worktree: {
     // Run in the new worktree before the first turn. Optional. One
     // script in the repo and plain words, as it runs by itself
-    // (docs/protocol/trust.md, "Trusting a folder's patches").
+    // (docs/protocol/trust.md, "Trusting a repo's patches").
     setup: "./scripts/setup.sh",
     // Run by `tb land` before main moves. Optional; a failure stops it.
     check: "./check.sh --quick",
@@ -59,7 +59,7 @@ for a folder inside an opted-in repo:
    It's the worktree's own copy of the patch that's read, and only when
    that copy (with the scripts it names, as they are in the worktree) is
    trusted; otherwise a note says the setup was skipped (docs/protocol/trust.md,
-   "Trusting a folder's patches").
+   "Trusting a repo's patches").
 4. The record keeps `worktree: { repo, mainCheckout, path, branch, base }`
    (`base` is main's commit when it was made); the summary carries
    `worktree?: { branch, mainCheckout }` so the app can show it.
@@ -502,13 +502,13 @@ So a failed check says what failed, and that alone is run on each landing:
   is nobody's failure: nothing is run alone or halved, the holder's
   `tb land` stops with the hosts' lines, and the rest go on in the line.
 - Main runs it first, with every step it names run whether or not
-  anything changed (`THREADBEAR_CHECK_ALL`, check.sh's `--all`: the Swift
-  steps never run on main with nothing changed, and a skip is no pass).
+  anything changed (`THREADBEAR_CHECK_ALL`, check.sh's `--all`: the iPhone
+  kit and deploy tests never run on main with nothing changed, and a skip is no pass).
   Only the steps main passes are run on the landings; one main fails by
   itself blames nobody, and when main passes none of them, or skipped
   one anyway, the group is halved as before. Each landing's own run is as
   check.sh would make it, so a step that runs only for what it changed
-  (the Swift mock tests for the mock) runs only on the landings that
+  (the iPhone kit's tests for `ios/`) runs only on the landings that
   change it, and passes on the rest.
 - A fix (`--despite-red`) in the group, or as the holder, is looked for
   the same way: what main fails by itself is never blamed on anyone, and
@@ -634,7 +634,9 @@ ok    runner unit tests      94s  (skipped 301 test files that passed with what 
 - Beside them, `test-times` holds how long each runner unit test file took
   last, and the next run starts the longest first (`node --test` starts
   them by name, and a long file late in the alphabet held the run up). A
-  file's time only orders the run: it never skips anything.
+  file's time only orders the run: it never skips anything. Before them
+  all go the files that failed last time (`test-times.failed`), until they
+  pass.
 
 A runner unit test file reaches about 248 files on median (down from ~592
 before `release.ts`/`restart.ts`/`patches.ts` false edges and `tmp.ts` /
@@ -771,7 +773,8 @@ as an APFS clone, still rebuilt everything: 297 s), so every new worktree
 paid 5 to 10 minutes for its first app build, more with other threads
 compiling at once.
 
-So a patch can list its build caches:
+So a patch can list its build caches (these were the Swift app's, deleted on
+2 Dec 2026):
 
 ```ts
 worktree: { setup: "...", check: "...", keep: ["app/.build", "dock/.build"] },

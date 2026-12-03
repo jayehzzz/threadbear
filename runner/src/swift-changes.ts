@@ -29,6 +29,7 @@ import path from 'node:path';
 import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
 import { gitAsync, repoKey } from './upstream.ts';
+import { atomicWriteFileSync } from './fsutil.ts';
 
 const MIKES_REPO = 'github.com/mikecann/threadbear';
 // What of app/ the GPUI app used, so a fork's change there isn't one to
@@ -171,8 +172,7 @@ export class SwiftChanges {
   }
 
   private write(s: State): void {
-    fs.mkdirSync(path.dirname(this.file()), { recursive: true });
-    fs.writeFileSync(this.file(), JSON.stringify(s, null, 2) + '\n');
+    atomicWriteFileSync(this.file(), JSON.stringify(s, null, 2) + '\n');
   }
 
   status(): SwiftChangesStatus {

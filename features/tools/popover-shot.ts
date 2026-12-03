@@ -1,20 +1,19 @@
 // Pictures of a composer chip's popover (the model picker, the login picker,
-// the context ring's) in both apps, for checking one against the Swift one.
-// The Swift app's popover is a window of its own, taken by its number; the
-// GPUI app's is drawn in its main window, which is taken whole.
+// the context ring's) in the GPUI app. It's drawn in the main window, which is
+// taken whole.
 //
 //   node features/tools/popover-shot.ts <out folder> <thread title> <menu> ['<json command>' ...]
 //
 // `menu` is model, account or context, as `composer-menu` takes them. Commands
 // after it run once the thread's open, before the popover does, each as the
-// apps' automation takes them, or {"sleep":500}. TB_APPEARANCE sets the look;
-// `@remote-threads`' threads need TB_REMOTE_THREADS=1. Needs both apps built
-// and a desktop, so on Tinker Desk (compare.ts's header says how).
-import { execFileSync } from 'node:child_process';
+// app's automation takes them, or {"sleep":500}. TB_APPEARANCE sets the look;
+// `@remote-threads`' threads need TB_REMOTE_THREADS=1. Needs the app built
+// with automation and a desktop, so on Tinker Desk:
+//
+//   desktop/scripts/remote.sh tinker-desk --desk -- bash -c '(cd desktop && cargo build -p threadbear-gpui --features automation | tail -1) && node features/tools/popover-shot.ts <out folder> <thread title> <menu> ...'
 import fs from 'node:fs';
 import path from 'node:path';
 import { GpuiDriver } from '../support/gpui.ts';
-import { SwiftDriver } from '../support/swift.ts';
 import { sleep, type Driver } from '../support/driver.ts';
 import { ensurePerfLock } from './perf-lock.ts';
 
@@ -26,7 +25,7 @@ const out = path.resolve(outArg);
 fs.mkdirSync(out, { recursive: true });
 if (process.env.TB_REMOTE_THREADS) process.env.TB_MOCK_REMOTE = '1';
 
-async function shoot(name: 'swift' | 'gpui', app: Driver): Promise<void> {
+async function shoot(name: 'gpui', app: Driver): Promise<void> {
   await app.start();
   try {
     let id = '';
@@ -44,19 +43,16 @@ async function shoot(name: 'swift' | 'gpui', app: Driver): Promise<void> {
       if (typeof step.sleep === 'number') await sleep(step.sleep);
       else await app.do(step);
     }
-    const said = await app.do({ cmd: 'composer-menu', menu, show: true });
+    await app.do({ cmd: 'composer-menu', menu, show: true });
     // A breakdown or a picker that reads from the runner, a moment to come.
     await sleep(1500);
     const file = path.join(out, `${menu}-${name}.png`);
-    const window = /ok window (\d+)/.exec(said)?.[1];
-    if (name === 'swift' && window && window !== '0') execFileSync('screencapture', ['-x', '-o', `-l${window}`, file]);
-    else await app.shot(file);
+    await app.shot(file);
     console.log(`${name}: ${file}`);
   } finally {
     await app.stop();
   }
 }
 
-await shoot('swift', new SwiftDriver());
 await shoot('gpui', new GpuiDriver());
 process.exit(0);

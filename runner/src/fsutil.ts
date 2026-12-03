@@ -159,3 +159,132 @@ function pidAlive(pid: number): boolean {
     return (e as NodeJS.ErrnoException).code === 'EPERM';
   }
 }
+
+// The runner's own folders (main.ts sets them at start). A sandboxed agent
+// may not read secrets/ but can read what the runner copies for it, and a
+// path it names can be swapped for a link after any check on the name: so a
+// copy is refused when the file opened is one of the secrets, however it was
+// reached (R15, Gemini's review).
+let guarded: { secrets: string[]; home: string[] } = { secrets: [], home: [] };
+export function guardRunnerPaths(paths: { secrets: string[]; home: string[] }): void {
+  guarded = paths;
+}
+
+// Whether an open file (its fstat) is one in the runner's secrets folders.
+export function isRunnerSecret(st: fs.Stats): boolean {
+  const walk = (dir: string, depth: number): boolean => {
+    let names: string[];
+    try {
+      names = fs.readdirSync(dir);
+    } catch {
+      return false;
+    }
+    for (const name of names) {
+      let s: fs.Stats;
+      try {
+        s = fs.lstatSync(path.join(dir, name));
+      } catch {
+        continue;
+      }
+      if (s.isFile() && s.dev === st.dev && s.ino === st.ino) return true;
+      if (s.isDirectory() && depth > 0 && walk(path.join(dir, name), depth - 1)) return true;
+    }
+    return false;
+  };
+  return guarded.secrets.some((d) => walk(d, 2));
+}
+
+// Whether file (or the nearest folder of it that's there) is in the runner's
+// own folder, its real place.
+export function inRunnerHome(file: string): boolean {
+  // The disk's own spelling (Windows' long names, not 8.3), one Unicode form.
+  const fold = (p: string) => (process.platform === 'win32' || process.platform === 'darwin' ? p.normalize('NFC').toLowerCase() : p);
+  let at = path.resolve(file);
+  for (;;) {
+    try {
+      const real = fold(fs.realpathSync.native(at));
+      const homes = guarded.home.flatMap((h) => {
+        try {
+          return [h, fs.realpathSync.native(h)];
+        } catch {
+          return [h];
+        }
+      });
+      return homes.some((h) => {
+        const home = fold(h);
+        return real === home || real.startsWith(home.endsWith(path.sep) ? home : home + path.sep);
+      });
+    } catch (e) {
+      // Only a folder that isn't there yet is looked past; anything else
+      // can't be told apart from the runner's, so it counts as it.
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') return true;
+      const up = path.dirname(at);
+      if (up === at) return false;
+      at = up;
+    }
+  }
+}
+
+// Opens a file to read only if, once open, it's a plain file of at most max
+// bytes, and not one of the runner's secrets (isRunnerSecret). A path an agent named can be swapped between a stat and an open
+// for a named pipe (the open would block the runner) or /dev/zero (a read
+// that never ends), so the open doesn't block and the checks are on the
+// open file itself (R15). Null when it isn't one; the caller closes fd.
+export function openRegular(file: string, max = Number.MAX_SAFE_INTEGER): { fd: number; size: number } | null {
+  let fd: number;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+  } catch {
+    return null;
+  }
+  try {
+    const st = fs.fstatSync(fd);
+    if (st.isFile() && st.size <= max && !isRunnerSecret(st)) return { fd, size: st.size };
+  } catch {
+    // not one
+  }
+  fs.closeSync(fd);
+  return null;
+}
+
+// A plain file's bytes (openRegular), at most the size it had when opened.
+export function readRegular(file: string, max?: number): Buffer | null {
+  const r = openRegular(file, max);
+  if (!r) return null;
+  try {
+    const buf = Buffer.alloc(r.size);
+    let got = 0;
+    while (got < r.size) {
+      const n = fs.readSync(r.fd, buf, got, r.size - got, got);
+      if (n <= 0) break;
+      got += n;
+    }
+    return buf.subarray(0, got);
+  } finally {
+    fs.closeSync(r.fd);
+  }
+}
+
+// Copies a plain file (openRegular) to dest, at most the size it had when
+// opened. Throws when src isn't one.
+export function copyRegular(src: string, dest: string, max?: number): void {
+  const r = openRegular(src, max);
+  if (!r) throw new Error(`Not a file that can be copied: ${path.basename(src)}`);
+  try {
+    const out = fs.openSync(dest, 'w');
+    try {
+      const buf = Buffer.allocUnsafe(Math.min(r.size, 1024 * 1024) || 1);
+      for (let done = 0; done < r.size; ) {
+        const n = fs.readSync(r.fd, buf, 0, Math.min(buf.length, r.size - done), done);
+        if (n <= 0) break;
+        for (let put = 0; put < n; ) put += fs.writeSync(out, buf, put, n - put);
+        done += n;
+      }
+    } finally {
+      fs.closeSync(out);
+    }
+  } finally {
+    fs.closeSync(r.fd);
+  }
+}

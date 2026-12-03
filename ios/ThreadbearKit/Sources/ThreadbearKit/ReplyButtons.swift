@@ -40,11 +40,22 @@ public enum ReplyButtons {
     public static func trailing(in text: String) -> (text: String, links: [Link]) {
         var rest = Substring(text)
         var links: [Link] = []
-        while let match = rest.wholeMatch(of: /(?s)(.*?)[\s,;·|]*\[([^\]\n]+)\]\(button:([a-z0-9]{8})\)[\s.,;·|]*/) {
+        while endsInButton(rest), let match = rest.wholeMatch(of: /(?s)(.*?)[\s,;·|]*\[([^\]\n]+)\]\(button:([a-z0-9]{8})\)[\s.,;·|]*/) {
             links.insert(Link(id: String(match.output.3), title: String(match.output.2)), at: 0)
             rest = match.output.1
         }
         return (String(rest).trimmingCharacters(in: .whitespaces), links)
+    }
+
+    /// Whether `text` can end in a button link, looked at from its end: the
+    /// match above tries every start, which took seconds on the main thread
+    /// for a long paragraph of `[` or `|` with no button in it. (Text made to
+    /// end in one while defeating the match can still take a while.)
+    static func endsInButton(_ text: Substring) -> Bool {
+        let tail = text.unicodeScalars.reversed().drop { $0.properties.isWhitespace || ".,;·|".unicodeScalars.contains($0) }
+        var last = String.UnicodeScalarView()
+        last.append(contentsOf: tail.prefix(18).reversed())
+        return tail.first == ")" && String(last).hasPrefix("](button:")
     }
 
     /// The text with every button link whose id isn't in `known` as just its

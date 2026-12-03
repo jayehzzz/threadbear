@@ -1154,9 +1154,6 @@
         "answers.count": 1,
         "answers.0.action": "Merge it?",
         "answers.0.answer": "Merge"
-      },
-      "differs": {
-        "android": "Android's PhoneMessage has no answers (API 89): his answer shows as plain text, not question over pick. Not ported yet."
       }
     },
     {

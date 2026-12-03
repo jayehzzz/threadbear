@@ -759,7 +759,7 @@ test("aliases: the brief follows them, one added later merges without a restart,
   assert.equal(vault.read('repos/~-dev-old-app/topics/o.md'), undefined);
   assert.match(vault.read('repos/~-dev-app/MEMORY.md')!, /topics\/o\.md/);
   // A thread still in the old folder is briefed from the new one.
-  assert.match(vault.briefFor({ cwd: path.join(home, 'dev', 'old-app'), home, projectIds: [] })!, /Repo Memory \(~-dev-app\)[\s\S]*old memory/);
+  assert.match(vault.briefFor({ cwd: path.join(home, 'dev', 'old-app'), home, projectIds: [] })!, /Repo Memory \(~-dev-app: repos\/~-dev-app\/MEMORY\.md\)[\s\S]*old memory/);
   assert.equal(vault.repoFolderFor(path.join(home, 'dev', 'old-app'), home), '~-dev-app');
 
   const loop = vaultAliasFolders({ '~/a': '~/b', '~/b': '~/c', '~/c': '~/a', '~/d': '~/a', '~/e': '~/f' }, path.resolve('/Users/alex'));

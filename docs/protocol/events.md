@@ -102,8 +102,7 @@ navigation or printing. Buttons, tabs, toggles and local state work offline.
 Only one card runs per comparison window. Stop, a marking tool, a change of
 review, closing the window or leaving valid canvas bounds destroys its view
 and restores the original snapshot. The top tools and Stop stay outside the
-native overlay. This explicit action is available independently of the
-`livePages` experiment (which still gates pages in transcript replies).
+native overlay. Live pages are standard (since 1 Dec 2026), with no experiment to gate them.
 The stage's ordinary page preview keeps scripts off.
 The iPhone opens delivered HTML media full screen in its existing sealed
 live-pages sandbox. The website keeps snapshots: browser iframes cannot
@@ -116,7 +115,7 @@ music badge, never playing by itself. Paths can be absolute, home-relative or
 relative to the thread's folder. An option's shots are `path` then
 `shots`, or `shots` alone; it needs at least one. Limit: 12 options, 8
 shots each and 40 in all, each image at most 25 MB, video 200 MB, sound
-100 MB and page 5 MB (videos, sounds and pages 500 MB in all), nonempty unique option
+100 MB and page 10 MB (videos, sounds and pages 500 MB in all), nonempty unique option
 IDs and titles, title/note at most 200/4000 characters, `url` http or https.
 Draft notes are at most 4000 characters per option and the reply 8000;
 unknown option IDs, picks of reference options and `none` with picks are
@@ -301,12 +300,12 @@ Backend API 106 adds the comparison board. Each shot can carry the agent's
 `marks` (`[{ kind, box, note?, ink }]`, as on the shot, with `ink` filled
 in as `yellow` when the agent gave none) and `media`, an opaque source
 named like a still's, for a video (`video/mp4`, `video/quicktime`) or
-sound (`audio/mpeg`, `audio/mp4`, `audio/aac`, `audio/wav`) of at most
+sound (`audio/mpeg`, `audio/mp4`, `audio/aac`, `audio/wav`) or a single HTML page (`text/html`, shot `kind: "page"`) of at most
 10 MB in the review's own folder. The runner sends `media` only to a
 backend of 106 or later, and uploads those files with the stills, as reply
 pictures at seq 0 (`sync:addReplyImage` takes the sound types only for a
 seq 0 row with a `review:` src); the phone fetches them with
-`phone:reviewImages` (up to 80 sources a call). A page never goes. The
+`phone:reviewImages` (up to 80 sources a call). The
 answer's draft can carry the phone's own `marks`, `[{ n, kind: circle |
 highlight | pin, optionId, shot, box, storageId? }]`, at most 20, each box
 fractions 0..1; `storageId` is the mark's cut-out (a JPEG the phone
@@ -510,7 +509,7 @@ Persisted event types (stored in `events.ndjson`, returned by `threads.events`):
 | `tool.call` | `itemId`, `name` (raw tool name), `kind` (`command` \| `read` \| `edit` \| `write` \| `search` \| `web` \| `mcp` \| `task` \| `todo` \| `image` \| `other`; `image` is image generation), `title` (one line, e.g. "npm test" or "Edit src/a.ts"), `input` (object, large strings truncated to 16 KB) |
 | `tool.result` | `itemId` (matches the call), `ok`, `text` (truncated to 64 KB), `truncated`, `blobPath?`, `images: ImageRef[]` |
 
-| `edit.diff` | `itemId`, `path`, `hunks: {oldStart, oldLines, newStart, newLines, lines: string[]}[]` (lines start with " ", "-" or "+"); sent after `tool.call` for Edit/MultiEdit/Write when the runner can compute it. One event per file: a tool that changes several files (a Codex patch) has one per path. A later `edit.diff` with the same `itemId` and `path` replaces that file's diff; a new path adds one |
+| `edit.diff` | `itemId`, `path`, `hunks: {oldStart, oldLines, newStart, newLines, lines: string[]}[]` (lines start with " ", "-" or "+"); sent after `tool.call` for Edit/MultiEdit/Write when the runner can compute it. One event per file: a tool that changes several files (a Codex patch) has one per path. A later `edit.diff` with the same `itemId` and `path` replaces that file's diff; a new path adds one. `moved: true` on one that came with a thread from another runner (its paths are that machine's): shown, never undone here |
 | `approval.requested` | `approvalId`, `itemId?` (absent for a subagent's tools, which have no `tool.call`), `name`, `title`, `input` (a command, and every argument of an MCP tool or a file edit, whole: a call with one longer than 16 KB is refused with no card; other strings cut as in `tool.call`), `options: ("allow" \| "allowAlways" \| "deny")[]`, `reason?` (why it's asking, when Claude's CLI says: Auto's safety check couldn't clear the call, a rule or a hook asks; never the permission mode itself. Clients show it under the title. A call the CLI refuses without a card, such as one Auto's check stops, is a `system.note` saying why, when it gives a reason). A subagent's card (no `itemId`) needs no turn: it can come with no `turnId`, and it outlives the turn it came in ("A subagent's card") |
 | `question.requested` | `approvalId`, `itemId?` (absent for a subagent's), `questions: {question, header?, multiSelect, options: {label, description?}[]}[]` |
 | `secret.requested` | `approvalId`, `itemId?`, `label`, `reason`, `placeholder?`: an agent's `ask_secret` (Secrets). Answered with `secrets.answer`, never `approvals.respond` |

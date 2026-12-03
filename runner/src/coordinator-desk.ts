@@ -11,6 +11,9 @@ const runSchema = z.object({
   status: z.enum(runStates),
   summary: z.string().optional(),
   brief: z.string(),
+  // The coordinator's saved mode as it sent the brief: the most access
+  // the helper may have when the brief, or a carry-on of it, reaches its agent.
+  ceiling: z.enum(['ask', 'auto', 'full', 'plan']).optional(),
   updatedAt: z.string(),
   // Registry only (not in the view): an interrupted run a runner stop cut
   // off, for the next runner to carry on by itself (`update`: a handover or a

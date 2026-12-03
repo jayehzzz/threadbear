@@ -36,10 +36,13 @@ Feature: Driving a private preview of the app
   # moved caught the move's first frame: the Usage panel's column missing or
   # empty (20 Nov). Linux's windows can't render to an image yet
   # (render_to_image isn't there in gpui's Linux platform); the frozen Swift
-  # app shoots the screen instead.
-  @system.testharness @linux-pending @swift-pending
+  # app shoots the screen instead. The tiles come a moment after the panel
+  # opens (`usage.stats`), and with a slow runner they weren't there yet to
+  # be looked for (bug hunt, 1 Dec), so the move waits for them.
+  @system.testharness @linux-pending
   Scenario: A screenshot straight after a panel moves shows the panel drawn
     When I click the honey pot in the activity bar
+    And the Usage panel's tiles are "Today, Last hour, 7 days", each with a number
     And I move the "usage" panel to the "right" edge
     And I take a screenshot straight away
     Then the screenshot shows the Usage tile "Tokens in the last 60 minutes" drawn where the panel has it

@@ -53,19 +53,21 @@ test('deltas are coalesced, carry the last seq, and inProgress shows the partial
   const { thread } = create(h);
   const s = h.adapter.last;
   s.init();
+  const deltas = () => h.events(thread.id).filter((e) => e.type === 'assistant.text.delta');
   s.delta('m1:0', 'Hel');
+  assert.deepEqual(deltas().map((d) => d.text), ['Hel'], 'the first delta goes at once');
   s.delta('m1:0', 'lo ');
   s.delta('m1:0', 'there');
-  assert.equal(h.events(thread.id).filter((e) => e.type === 'assistant.text.delta').length, 0, 'nothing sent before the flush interval');
+  assert.equal(deltas().length, 1, 'the next ones wait for the flush interval');
   const page = h.runner.events(thread.id);
   assert.deepEqual(page.inProgress, [{ itemId: 'm1:0', type: 'assistant.text', text: 'Hello there' }]);
-  const deltas = h.events(thread.id).filter((e) => e.type === 'assistant.text.delta');
-  assert.equal(deltas.length, 1, 'events() flushed one coalesced delta');
-  assert.equal(deltas[0].text, 'Hello there');
-  assert.equal(deltas[0].seq, 2);
+  assert.equal(deltas().length, 2, 'events() flushed one coalesced delta');
+  assert.equal(deltas()[1].text, 'lo there');
+  assert.equal(deltas()[1].seq, 2);
   s.delta('m1:0', '!');
+  assert.equal(deltas().length, 2, 'events() flushing counts as a send');
   h.clock.advance(40);
-  assert.equal(h.events(thread.id).filter((e) => e.type === 'assistant.text.delta').length, 2);
+  assert.equal(deltas().length, 3);
   s.text('m1:0', 'Hello there!');
   assert.deepEqual(h.runner.events(thread.id).inProgress, []);
   s.result('completed', 0.01);
@@ -84,6 +86,38 @@ test('deltas are coalesced, carry the last seq, and inProgress shows the partial
   assert.equal(t.needsYou, true);
   assert.equal(t.costUsd, 0.01);
   assert.equal(h.runner.markSeen(thread.id, t.lastSeq).thread.needsYou, false);
+});
+
+test('deltas are leading and trailing: at once after a quiet interval, then at most one flush per 33 ms', () => {
+  const h = makeHarness();
+  const { thread } = create(h);
+  const s = h.adapter.last;
+  s.init();
+  const sent = () => h.events(thread.id).filter((e) => e.type === 'assistant.text.delta').map((e) => e.text);
+  s.delta('m1:0', 'a');
+  assert.deepEqual(sent(), ['a'], 'the first word is sent with no wait');
+  h.clock.advance(10);
+  s.delta('m1:0', 'b');
+  h.clock.advance(5);
+  s.delta('m1:0', 'c');
+  h.clock.advance(17);
+  assert.deepEqual(sent(), ['a'], 'inside the interval they wait');
+  h.clock.advance(1);
+  assert.deepEqual(sent(), ['a', 'bc'], '33 ms after the last send, not after the first wait');
+  h.clock.advance(5);
+  s.delta('m1:0', 'd');
+  h.clock.advance(27);
+  assert.deepEqual(sent(), ['a', 'bc']);
+  h.clock.advance(1);
+  assert.deepEqual(sent(), ['a', 'bc', 'd']);
+  // A quiet spell (a tool running): the next item's first delta goes at once.
+  s.text('m1:0', 'abcd');
+  h.clock.advance(500);
+  s.delta('m2:0', 'e');
+  assert.deepEqual(sent(), ['a', 'bc', 'd', 'e']);
+  s.text('m2:0', 'e');
+  s.result();
+  assert.deepEqual(checkSequence(h.events(thread.id)), []);
 });
 
 test('seq replay: events pages and subscribe backlog have no gaps', () => {

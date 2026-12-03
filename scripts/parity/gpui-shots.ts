@@ -17,6 +17,10 @@ await ensurePerfLock();
 
 const [seedFile, out] = process.argv.slice(2);
 const seed = JSON.parse(fs.readFileSync(seedFile, 'utf8')) as { threads: { name: string; threadId: string; shows: string[] }[] };
+// Every string in the app's dump, keys and values, as the app holds them.
+const strings = (v: unknown): string[] =>
+  typeof v === 'string' ? [v] : v && typeof v === 'object' ? Object.entries(v).flatMap(([k, x]) => [k, ...strings(x)]) : [];
+
 const app = new GpuiDriver();
 const results: { name: string; file: string; missing: string[] }[] = [];
 try {
@@ -29,8 +33,12 @@ try {
     for (let tries = 0; tries < 20 && missing.length; tries++) {
       try {
         await app.do({ cmd: 'open', id: t.threadId });
-        dump = JSON.stringify(await app.dump());
-        missing = t.shows.filter((w) => !dump.includes(w));
+        const raw = await app.dump();
+        dump = JSON.stringify(raw);
+        // Against the dump's own strings, not its JSON: a word with a quote
+        // in it is \" there, and a rule the agent proposed never matched (2 Dec).
+        const text = strings(raw).join('\n');
+        missing = t.shows.filter((w) => !text.includes(w));
       } catch {}
       if (missing.length) await sleep(1000);
     }

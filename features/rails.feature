@@ -50,7 +50,7 @@ Feature: The rails down the window's edges
     Then the activity bar's "Updates" button has the grey dot
 
   # The frozen Swift app keeps its grey dot (AGENTS.md, "The GPUI port").
-  @rail.dots @swift-pending
+  @rail.dots
   Scenario: The Updates icon shows the next version coming and ready without a click
     When the app has no update on its way
     Then the Updates icon shows "nothing"

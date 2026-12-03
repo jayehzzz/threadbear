@@ -160,9 +160,13 @@ class ShellModel(private val app: AppModel, context: Context, private val scope:
     }
 
     /** The put-away lists a search looks through too, only while one's on. */
-    private fun putAwayForSearch(view: ThreadsView): StateFlow<List<PhoneThread>> = app.backend.flatMapLatest { b ->
-        b?.threads(view)?.retryWhen { _, _ -> delay(2000); true }?.catch { } ?: flowOf(emptyList())
-    }.stateIn(scope, SharingStarted.WhileSubscribed(5000), emptyList())
+    private fun putAwayForSearch(view: ThreadsView): StateFlow<List<PhoneThread>> {
+        val from = RowsFrom()
+        return app.backend.flatMapLatest { b ->
+            b?.let { from.fresh(it.threads(view).retryWhen { _, _ -> delay(2000); true }.catch { }, app.currentPairingEpoch, emptyList()) }
+                ?: flowOf(emptyList())
+        }.stateIn(scope, SharingStarted.WhileSubscribed(5000), emptyList())
+    }
 
     val searchHibernating = putAwayForSearch(ThreadsView.HIBERNATING)
     val searchArchived = putAwayForSearch(ThreadsView.DEN)
@@ -179,6 +183,11 @@ class ShellModel(private val app: AppModel, context: Context, private val scope:
     private var latestStart: String? = null
     /** A thread that started soon after it was asked for, for the inbox to open. */
     val justStarted = MutableStateFlow<String?>(null)
+    /**
+     * Until when [justStarted] still opens: heard while the app's in the
+     * background, it's only looked at when the app comes back, maybe hours on.
+     */
+    @Volatile var justStartedUntil: Instant = Instant.MIN
     /** A failed start, for New thread to open again as it was: words, photos, runner, model and effort. */
     val retryDraft = MutableStateFlow<NewThreadDraft?>(null)
     /** Each start's screen as it was, by its command id, for trying again. */
@@ -245,7 +254,10 @@ class ShellModel(private val app: AppModel, context: Context, private val scope:
                 starting.update { list -> list.filter { it.id != id } }
                 startingJobs.remove(id)
                 drafts.remove(id)?.photos?.forEach { it.deleteLocalFile() }
-                if (id == latestStart && Instant.now() < row.startedAt.plus(StartingThread.OPENS_WITHIN)) justStarted.value = o.threadId
+                if (id == latestStart && Instant.now() < row.startedAt.plus(StartingThread.OPENS_WITHIN)) {
+                    justStartedUntil = row.startedAt.plus(StartingThread.OPENS_WITHIN)
+                    justStarted.value = o.threadId
+                }
                 true
             }
             is StartingThread.Outcome.Failed -> {

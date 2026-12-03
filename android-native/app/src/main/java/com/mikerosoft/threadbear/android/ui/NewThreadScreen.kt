@@ -234,7 +234,7 @@ fun NewThreadScreen(close: () -> Unit) {
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(colors.surfaceContainer).padding(start = 16.dp, end = 8.dp, top = 14.dp, bottom = 6.dp)) {
                 PhotoField(
                     box, "What should it do?", TextFieldLineLimits.MultiLine(4, 12),
-                    onPasteImages = if (photosOn) ({ uris -> box.add(uris.map { PhotoDecoding.fromUri(context, it, imagesOnly = true) }, model, scope) }) else null,
+                    onPasteImages = if (photosOn) ({ uris -> box.add(uris.map { PhotoDecoding.fromUri(context, it, imagesOnly = true) }, model) }) else null,
                     modifier = Modifier.padding(end = 8.dp),
                     readOnly = busy,
                     fieldModifier = Modifier.focusRequester(focus),

@@ -1,20 +1,18 @@
-# Builds the Mac app and the iPhone app with Xcode 26, the oldest Xcode the
+# Builds the iPhone app with Xcode 26, the oldest Xcode the
 # README and INSTALL promise. Mike's Macs only have a newer Xcode, so nothing
 # else here would notice: on 6 Nov 2026 main stopped building on Xcode 26
 # (an API only in the macOS 27 SDK, and a closure Swift 6.3 typed
 # differently) and the people installing it after the launch video found
 # out first (PR #1).
 #
-# The Mac app builds with the oldest and the newest Xcode 26 the runner image
-# has, as the two can break in different ways. The iPhone app builds with
-# the newest only: the image has the iOS platform installed for its newest
-# Xcode and not the older ones. Nothing is signed, run or uploaded.
+# The iPhone app builds with the newest Xcode 26 only: the image has the iOS
+# platform installed for its newest Xcode and not the older ones. Nothing is
+# signed, run or uploaded. (It built the Swift Mac app too, with the oldest
+# and newest Xcode 26, until that was deleted on 2 Dec 2026.)
 #
 # Free, as runner.yml is: a public repo on GitHub's standard runners. It only
 # runs when something it builds changed, so a runner-only change spends no
-# macOS minutes. Everything both builds read is under app/, dock/, ios/ and
-# shared/ (the Mac app links to Sentry's package in ios/SentryBinary, three
-# of ThreadbearKit's Swift files, and its art, Pele and icon in shared/), so a
+# macOS minutes. Everything the build reads is under ios/ and shared/, so a
 # new path outside those belongs here too.
 #
 # When its last run on main failed (or a job ran into its timeout), tb
@@ -32,16 +30,12 @@ on:
   push:
     branches: [main]
     paths:
-      - 'app/**'
-      - 'dock/**'
       - 'ios/**'
       - 'shared/**'
       - '.github/workflows/xcode-26.yml'
   pull_request:
     # The same list as push's, kept in step by hand.
     paths:
-      - 'app/**'
-      - 'dock/**'
       - 'ios/**'
       - 'shared/**'
       - '.github/workflows/xcode-26.yml'
@@ -69,11 +63,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        app: [mac, iphone]
-        xcode: [oldest, newest]
-        exclude:
-          - app: iphone
-            xcode: oldest
+        app: [iphone]
+        xcode: [newest]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
@@ -94,7 +85,7 @@ jobs:
           path: |
             ~/Library/Caches/org.swift.swiftpm
             ~/ios-source-packages
-          key: spm-${{ matrix.app }}-${{ matrix.xcode }}-${{ hashFiles('app/Package.resolved', 'ios/ThreadbearKit/Package.resolved', 'app/**/Package.swift', 'dock/Package.swift', 'ios/**/Package.swift') }}
+          key: spm-${{ matrix.app }}-${{ matrix.xcode }}-${{ hashFiles('ios/ThreadbearKit/Package.resolved', 'ios/**/Package.swift') }}
           restore-keys: |
             spm-${{ matrix.app }}-${{ matrix.xcode }}-
             spm-${{ matrix.app }}-
@@ -115,12 +106,8 @@ jobs:
         # answer 504 now and then, and a minute later they work.
         run: |
           for try in 1 2 3; do
-            if [ "${{ matrix.app }}" = mac ]; then
-              (cd app && swift package resolve) && exit 0
-            else
-              (cd ios && xcodebuild -resolvePackageDependencies -project Threadbear.xcodeproj -scheme Threadbear \
-                -clonedSourcePackagesDirPath "$HOME/ios-source-packages") && exit 0
-            fi
+            (cd ios && xcodebuild -resolvePackageDependencies -project Threadbear.xcodeproj -scheme Threadbear \
+              -clonedSourcePackagesDirPath "$HOME/ios-source-packages") && exit 0
             [ "$try" = 3 ] || { echo "Fetching failed (try $try of 3); again in a minute."; sleep 60; }
           done
           exit 1
@@ -134,14 +121,7 @@ jobs:
             ~/ios-source-packages
           key: ${{ steps.spm.outputs.cache-primary-key }}
 
-      - name: Build the Mac app
-        if: matrix.app == 'mac'
-        working-directory: app
-        # Release, as app/install.sh builds it (app/build-app.sh).
-        run: swift build -c release --product Threadbear
-
       - name: Build the iPhone app
-        if: matrix.app == 'iphone'
         working-directory: ios
         # For a phone, as ios/scripts/install-phone.sh builds it: Convex's
         # prebuilt library has no Intel simulator slice, so a generic

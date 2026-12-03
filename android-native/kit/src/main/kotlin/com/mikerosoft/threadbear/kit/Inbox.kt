@@ -160,9 +160,14 @@ data class InboxSections(
             broken = t.status == ThreadStatus.ERROR || t.status == ThreadStatus.STOPPED,
         )
 
-        /** Stuck on a card only Mike can answer: the runner's card state, or before it the card or status. */
+        /**
+         * Stuck on a card only Mike can answer: the card or status, or the
+         * runner's card state. A card left open while it hibernates is still
+         * one (wait-states.json), so opening it doesn't mark it read
+         * (Inbox.swift's shouldMarkSeen).
+         */
         fun needsAnswer(t: PhoneThread) =
-            t.waitState?.let { it == WaitState.CARD } ?: (t.pendingApproval != null || t.status == ThreadStatus.WAITING)
+            t.pendingApproval != null || t.status == ThreadStatus.WAITING || t.waitState == WaitState.CARD
 
         /**
          * Whether opening or viewing this thread has unread or attention state

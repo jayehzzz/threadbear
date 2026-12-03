@@ -5,7 +5,7 @@ description: New emails wake the threads waiting on them, reach the threads they
 by: Mike
 when: Every few minutes
 color: #3f63c4
-experiment: mailWatch
+feature: mailWatch
 runsFrom: Email
 ---
 
@@ -18,7 +18,7 @@ find the thread and go tell it.
 Now Threadbear looks at my new emails every few minutes and wakes the thread
 that was waiting, or passes the email to the thread it's about. Anything else
 that looks like it needs me goes on a short list twice a day, and newsletters,
-receipts and notifications are left alone.
+receipts, CI build alerts and other notifications are left alone.
 
 ## What it sets up
 
@@ -58,9 +58,10 @@ Options: Thanks | Check sooner
 The runner holds no mail login. It runs a command of the user's that prints
 their new emails, so this setup is mostly making that command.
 
-1. Ask the user where their email is (Gmail, iCloud, Fastmail, a work account)
-   and how often to look (default every 5 minutes), and whether they want the
-   twice-daily list and at what times (default 9:00 and 16:00).
+1. Ask the user where their email is (Gmail, iCloud, Fastmail, a work account,
+   or a Connectors gateway if they run PlugBear) and how often to look (default
+   every 5 minutes), and whether they want the twice-daily list and at what
+   times (default 9:00 and 16:00).
 2. Write the command in this folder: a small script that prints a JSON list of
    new emails, each with `id`, `from`, `subject` and the start of its `text`
    (and optionally `date`, `url`, `account`). It gets `THREADBEAR_MAIL_STATE`,
@@ -70,9 +71,10 @@ their new emails, so this setup is mostly making that command.
    password in the script or a file. Run it once and show the user what it
    prints.
 3. Put the settings under `mailWatch` in the runner's `runner.json` (in its
-   data folder): `command` (the script's full path), and `everyMinutes`,
-   `digestAt` if they changed them. Leave `decisions` out, so it never acts
-   on an email by itself; tell the user it can, if they name files of standing
-   decisions.
+   data folder), merging into any existing `mailWatch` object: `command` (the
+   script's full path), `enabled: true` once the user has confirmed their setup
+   (unless they asked to leave it paused), and `everyMinutes`, `digestAt` if
+   they changed them. Leave `decisions` out, so it never acts on an email by
+   itself; tell the user it can, if they name files of standing decisions.
 4. Tell them it's on, and that the sender, subject and first 1,500 characters
    of each new email go to a small model to be sorted.

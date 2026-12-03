@@ -1865,7 +1865,115 @@ test('end_turn asks once for a card with answers to be read as the user will, in
     toolCall(o.s, 'e1', END_TURN, step);
     const fine = await endTurnOf(other, o.thread.id, oneReply)(step);
     assert.equal(fine.error, false, fine.text);
+
+    // A card that links a show_options review is still skipped.
+    const rev = makeHarness();
+    const r = start(rev);
+    r.s.text('m1', 'Two mockups ready.');
+    const reviewCard = oneReply
+      ? { asks: [{ question: 'Which layout?', options: [{ label: 'A' }, { label: 'B' }], links: [{ title: 'Compare them', url: 'review:abc-123' }] }] }
+      : { summary: ['Two mockups ready.'], asks: [{ action: 'Which layout?', why: 'Compare them.', options: ['A', 'B'], links: [{ title: 'Compare them', url: 'review:abc-123' }] }] };
+    toolCall(r.s, 'e1', END_TURN, reviewCard);
+    const revOk = await endTurnOf(rev, r.thread.id, oneReply)(reviewCard);
+    assert.equal(revOk.error, false, revOk.text);
   }
+});
+
+test('end_turn asks once for done-card next rows to be read as the user will, in both forms', async () => {
+  const forms = [
+    {
+      oneReply: true,
+      withNext: { headline: 'Checked the card', needs: 'nothing', next: ['Draft a Slack message to David Winer to move Convex evals off my Ramp card'] },
+      emptyNext: { headline: 'All done', needs: 'nothing', next: [] },
+      blankNext: { headline: 'All done', needs: 'nothing', next: ['   '] },
+      noNext: { headline: 'All done', needs: 'nothing' },
+    },
+    {
+      oneReply: false,
+      withNext: { summary: ['Checked the card.'], needs: 'nothing', next: ['Draft a Slack message to David Winer to move Convex evals off my Ramp card'] },
+      emptyNext: { summary: ['All done.'], needs: 'nothing', next: [] },
+      blankNext: { summary: ['All done.'], needs: 'nothing', next: ['   '] },
+      noNext: { summary: ['All done.'], needs: 'nothing' },
+    },
+  ];
+  const endTurnOf = (h: ReturnType<typeof makeHarness>, id: string, oneReply: boolean, plainCardNote?: boolean) => {
+    const t = buildThreadbearTools(h.runner, id, Date.now, undefined, undefined, undefined, { oneReply: () => oneReply, plainCardNote, sleep: async () => undefined }).find((x) => x.name === 'end_turn')!;
+    return async (args: Record<string, unknown>) => {
+      const r = (await t.handler(args as never, {})) as { content: { text: string }[]; isError?: boolean };
+      return { text: r.content.map((c) => c.text).join('\n'), error: Boolean(r.isError) };
+    };
+  };
+  for (const { oneReply, withNext, emptyNext, blankNext, noNext } of forms) {
+    const h = makeHarness();
+    const { thread, s } = start(h);
+    s.text('m1', 'Checked the billing setup.');
+    const endTurn = endTurnOf(h, thread.id, oneReply);
+    toolCall(s, 'e1', END_TURN, withNext);
+    const refused = await endTurn(withNext);
+    assert.equal(refused.error, true);
+    assert.ok(refused.text.startsWith(PLAIN_CARD_NUDGE), refused.text);
+    assert.match(refused.text, /follow-up rows/);
+    s.out({ kind: 'event', event: { type: 'tool.result', itemId: 'e1', ok: false, text: refused.text, truncated: false, images: [] } });
+    // Once a turn: called again as it was (or reworded), the done card stands.
+    toolCall(s, 'e2', END_TURN, withNext);
+    const taken = await endTurn(withNext);
+    assert.equal(taken.error, false, taken.text);
+
+    // Empty, whitespace-only, or omitted `next` rows never trigger the nudge.
+    for (const plain of [emptyNext, blankNext, noNext]) {
+      const other = makeHarness();
+      const o = start(other);
+      o.s.text('m1', 'Done.');
+      toolCall(o.s, 'e1', END_TURN, plain);
+      const fine = await endTurnOf(other, o.thread.id, oneReply)(plain);
+      assert.equal(fine.error, false, fine.text);
+    }
+
+    // plainCardNote: false suppresses the next-row nudge too.
+    const off = makeHarness();
+    const f = start(off);
+    f.s.text('m1', 'Done.');
+    toolCall(f.s, 'e1', END_TURN, withNext);
+    const quiet = await endTurnOf(off, f.thread.id, oneReply, false)(withNext);
+    assert.equal(quiet.error, false, quiet.text);
+  }
+});
+
+test('end_turn runs projectStepNote before plainCard on done-card next rows so switching to an option card still gets checked', async () => {
+  const h = makeHarness();
+  const { thread, s } = start(h);
+  const proj = { id: 'p1', title: 'Quiet inbox', state: 'Next: tune the scoring rules', archived: false };
+  const control = Object.assign(Object.create(h.runner), {
+    get: (id: string) => ({ ...h.runner.get(id), projects: id === thread.id ? [{ id: proj.id, title: proj.title }] : [] }),
+  });
+  const projects = {
+    list: () => [proj],
+    get: () => ({ project: proj, threads: [], notes: [] }),
+    // The record, which the note reads as this thread is told it (Brief ceilings).
+    find: () => ({ ...proj, folders: [], goals: '', notes: '' }),
+    create: () => proj,
+    update: () => proj,
+  } as unknown as Parameters<typeof buildThreadbearTools>[4];
+  const t = buildThreadbearTools(control, thread.id, Date.now, undefined, projects, undefined, { oneReply: () => true, sleep: async () => undefined }).find((x) => x.name === 'end_turn')!;
+  const callEnd = async (itemId: string, args: Record<string, unknown>) => {
+    toolCall(s, itemId, END_TURN, args);
+    const r = (await t.handler(args as never, {})) as { content: { text: string }[]; isError?: boolean };
+    const out = { text: r.content.map((c) => c.text).join('\n'), error: Boolean(r.isError) };
+    s.out({ kind: 'event', event: { type: 'tool.result', itemId, ok: !out.error, text: out.text, truncated: false, images: [] } });
+    return out;
+  };
+  const doneWithNext = { headline: 'Done', needs: 'nothing', next: ['Tune Quiet inbox'] };
+  const first = await callEnd('e1', doneWithNext);
+  assert.equal(first.error, true);
+  assert.match(first.text, /part of a project that isn't finished/, 'projectStepNote runs first');
+  // Agent switches to an option card; plainCard is still available for the new option card.
+  const optionCard = { headline: 'Tune Quiet inbox?', asks: [{ question: 'How should we tune Quiet inbox?', options: [{ label: 'Protect scorecards' }, { label: 'Leave as is' }] }] };
+  const second = await callEnd('e2', optionCard);
+  assert.equal(second.error, true);
+  assert.ok(second.text.startsWith(PLAIN_CARD_NUDGE), second.text);
+  assert.match(second.text, /each question and button/);
+  const third = await callEnd('e3', optionCard);
+  assert.equal(third.error, false, third.text);
 });
 
 test('end_turn refuses an ask written outside asks, naming where it goes (thread f0dd80e2, 19 Nov)', async () => {

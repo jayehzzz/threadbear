@@ -1,0 +1,21 @@
+{
+  "release": "2026-12-02",
+  "highlights": [],
+  "added": [],
+  "changed": [
+    "Typed letters and streamed replies show up on screen a little sooner.",
+    "The app sits idle without waking itself up all the time, which is kinder to your battery.",
+    "⌘Q and ⌘H work with Settings in front, and Quit asks first from a review window too.",
+    "⇧⌘A and ⌘. act on the thread panel you're typing in, and Stop shows Stopping until it has."
+  ],
+  "fixed": [
+    "Opening a very large file in the side pane no longer drops the connection to the runner.",
+    "Find in a thread no longer freezes while a reply streams in.",
+    "Closing the picture viewer lets you type again straight away.",
+    "After a move fails or is cancelled, your next message sends at once.",
+    "A running command with very wide output no longer empties its live peek.",
+    "Big pictures on shared pages load on slow phone connections, and Copy says when it couldn't copy.",
+    "On iPhone, a long paragraph can no longer stall a thread, and a video stops saying Sending once it's sent.",
+    "Security: an agent kept to its folder can no longer get the runner's secrets copied where it can read them, or have undo or the editor write outside its folder, and a limited thread can no longer steer a Full thread through a project brief."
+  ]
+}

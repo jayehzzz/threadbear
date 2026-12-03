@@ -26,7 +26,7 @@ Feature: Editing a message
   # Cancelling an edit puts back the box's words and its undo history, so ⌘Z
   # still brings back a draft cleared before the pencil was pressed (Codex's
   # review of the ⌘Z fix, 18 Nov).
-  @transcript.edit @composer.editing @swift-pending
+  @transcript.edit @composer.editing
   Scenario: After cancelling an edit, ⌘Z still goes back through what was typed before
     When I open the thread "Morning brief"
     And I type "A draft I want back" in the composer

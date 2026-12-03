@@ -53,7 +53,7 @@ Feature: The window and its panels
 
   # ⌘0 itself is GPUI-only: a scripted Swift app's Actual Size item keeps its
   # greyed-out state from the last time the menu was opened.
-  @foundation.zoom @swift-pending
+  @foundation.zoom
   Scenario: ⌘0 puts the zoom back to Actual Size
     When I set the zoom to 125 percent
     And I press "0" with "cmd"

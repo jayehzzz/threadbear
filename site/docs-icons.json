@@ -13,6 +13,7 @@
   "experiments": "flask",
   "connectors": "plugs-connected",
   "agent-plugins": "plugs-connected",
+  "email-watcher": "envelope",
   "macos-prompts": "warning-circle",
   "phone-and-browser": "device-mobile",
   "self-hosting": "hard-drives",

@@ -866,7 +866,7 @@ impl SidePane {
             } else if patch.source == "claude" {
                 "Let this folder's Claude Code hooks, status line and MCP servers run on your Mac, and its environment settings (which can change where Claude sends your messages) and permission rules apply, from your next message. Open the files below to read them first."
             } else {
-                "Load this patch and let its code run on your Mac from now on. Open the file below to read it first."
+                "Trust this repo's patches: they load and run on your Mac from now on, and so do later versions your edits or a pull bring, like an installed extension. Open the files below to read them first."
             };
             let trust_patch = patch.clone();
             let thread_id = thread.id.clone();
@@ -1762,7 +1762,7 @@ fn trust_tip(waiting: &[PatchInfo]) -> String {
     if waiting.iter().any(|p| p.source == "claude") {
         "This folder has Claude Code hooks, environment settings or patch files that haven't been used, because you haven't trusted them yet. Each can run code on your Mac. Open Patches to read and trust them".to_owned()
     } else {
-        "This folder has patch files that haven't run, because you haven't trusted them yet. A patch is code that runs on your Mac. Open Patches to read and trust them".to_owned()
+        "This repo has patch files that haven't run, because you haven't trusted its patches yet. A patch is code that runs on your Mac. Open Patches to read them and trust the repo".to_owned()
     }
 }
 

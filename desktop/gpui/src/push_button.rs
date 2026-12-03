@@ -4,7 +4,7 @@
 // look and black at 8% in the light one, with no edge or shadow, so it takes
 // on what's behind it (on the yellow connection bar it's a lighter or darker
 // yellow, not a grey box), as AppKit's does. Measured against the Swift app's
-// pictures (features/tools/pixel-overlay.swift): 80 wide for "Try again",
+// pictures (features/tools/pixel-overlay.swift, since deleted): 80 wide for "Try again",
 // #2e2e2e on #1c1c1c, #ebebeb on white, #474231 on the dark bar's #38321f.
 use crate::spinner::Spinner;
 use crate::style::{self, px};

@@ -33,7 +33,7 @@ Feature: The Runners panel
 
   # The Swift app's cards move by a real drag, which its scripts can't make
   # without the real pointer (AGENTS.md, "Tests that need the real screen").
-  @runners.panel @swift-pending
+  @runners.panel
   Scenario: Dragging a runner's card changes the order
     When I open the Runners panel
     And I drag "mac-mini" onto "laptop" in the Runners panel
@@ -44,7 +44,7 @@ Feature: The Runners panel
   # code it ends on comes back from the clipboard. The Swift app is frozen
   # and never had it. At CI's Mac window size the login's buttons are below
   # the panel's fold, so a press scrolls to them as a person would.
-  @runners.panel @swift-pending
+  @runners.panel
   Scenario: A year-long token for another runner's login
     Given the window is 1024 by 675 points
     When I open the Runners panel
@@ -65,7 +65,7 @@ Feature: The Runners panel
   # up to date; off takes them back off. The click shows at once and takes no
   # more clicks until this Mac's runner says how it went. The Swift app is
   # frozen and never had it.
-  @runners.panel @swift-pending
+  @runners.panel
   Scenario: Using this Mac's Claude logins on another runner
     Given the window is 1024 by 675 points
     And the runner holds shared logins

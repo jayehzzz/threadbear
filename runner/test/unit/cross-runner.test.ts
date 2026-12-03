@@ -40,7 +40,7 @@ function realDirIn(dirs: Set<string>) {
 }
 const realDir = realDirIn(DIRS);
 
-function fake(opts: { owner: boolean; loseClaimAnswer?: number; loseHandBackAnswer?: boolean; releaseStart?: CrossRunnerDeps['releaseStart']; self?: { id: string; name: string }; failCreate?: Error; failThere?: unknown; failRespond?: Error; runners?: RunnerRef[]; beforeOpen?: () => void; confirmStart?: CrossRunnerDeps['confirmStart'] }) {
+function fake(opts: { owner: boolean; savedMode?: CrossRunnerDeps['savedMode']; loseClaimAnswer?: number; loseHandBackAnswer?: boolean; releaseStart?: CrossRunnerDeps['releaseStart']; self?: { id: string; name: string }; failCreate?: Error; failThere?: unknown; failRespond?: Error; runners?: RunnerRef[]; beforeOpen?: () => void; confirmStart?: CrossRunnerDeps['confirmStart'] }) {
   const log: string[] = [];
   // This fake's own disk, so a test can make a folder appear.
   const dirs = new Set(DIRS);
@@ -112,6 +112,7 @@ function fake(opts: { owner: boolean; loseClaimAnswer?: number; loseHandBackAnsw
     },
     home: () => HOME,
     realDir: realDirIn(dirs),
+    ...(opts.savedMode ? { savedMode: opts.savedMode } : {}),
   };
   return { cross: new CrossRunner(deps), log, rows, dirs, setOpen: (id: string | undefined) => (open = id), check: () => cardCheck!(), settle: (a: RequestAnswer) => settle!(a), input: () => cardInput };
 }
@@ -578,4 +579,22 @@ test('a lost claim is handed back if the live request can no longer confirm it',
   await assert.rejects(f.cross.answer(row.threadId, row.requestId, true, undefined, fingerprint(row)), /has closed/);
   assert.equal(f.rows.get(row.requestId)?.state, 'pending');
   assert.equal(f.log.some((line) => line.startsWith('here') || line.startsWith('there')), false);
+});
+
+// Daybreak finding 222: an Auto thread lowered while the runners were looked
+// up starts nothing on the other Mac, which can't tell; one at the mode it
+// asked at still starts.
+test('on the main Mac: a thread lowered since it asked starts nothing there', async () => {
+  let mode: 'auto' | 'ask' = 'auto';
+  const f = fake({ owner: true, savedMode: () => mode });
+  assert.match((await f.cross.start('t1', { runner: 'cloud box', text: 'hi', permissionMode: 'auto', askerMode: 'auto' }))!, /Started thread new-there/);
+  mode = 'ask';
+  await assert.rejects(f.cross.start('t1', { runner: 'cloud box', text: 'again', permissionMode: 'auto', askerMode: 'auto' }), /less access now/);
+  assert.equal(f.log.filter((l) => l.startsWith('there ')).length, 1);
+});
+
+test('on the main Mac: a thread deleted since it asked starts nothing there', async () => {
+  const f = fake({ owner: true, savedMode: () => undefined });
+  await assert.rejects(f.cross.start('gone', { runner: 'cloud box', text: 'hi', permissionMode: 'auto', askerMode: 'auto' }), /less access now/);
+  assert.equal(f.log.length, 0);
 });

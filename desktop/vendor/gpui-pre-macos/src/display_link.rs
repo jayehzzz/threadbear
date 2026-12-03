@@ -1,8 +1,19 @@
 //! Frame pacing for macOS windows.
 //!
-//! On macOS 14 and later a window is paced by a `CAMetalDisplayLink` on its
-//! layer ([`gpui_apple::display_link::MetalFrameSource`]). Earlier systems use
-//! the shared `CVDisplayLink` registry described below ([`WindowFrameSource`]).
+//! Every window is paced by the shared `CVDisplayLink` registry described
+//! below ([`WindowFrameSource`]).
+//!
+//! Threadbear: upstream paces windows on macOS 14 and later with a
+//! `CAMetalDisplayLink` (gpui-pre-apple's `MetalFrameSource`), whose
+//! drawables are for a presentation two refreshes ahead (Apple's default
+//! `preferredFrameLatency`; 1 measured no different). A `CVDisplayLink` tick
+//! draws into the layer's `nextDrawable` and presents it as soon as it's
+//! done, which put a typed letter on the glass about a refresh sooner. A
+//! view's `CADisplayLink` drew the same way but held keys back about 10 ms
+//! before AppKit handed them over (docs/gpui-port/perf-typing.md). A window
+//! with nothing to draw pauses its subscription (`Ticks`), and a display
+//! whose windows are all paused stops its link, as the Metal link paused, so
+//! an idle window wakes nothing.
 //!
 //! CVDisplayLink has no safe teardown: `CVDisplayLinkStop` merely flags the
 //! link's io thread to exit "soon" and returns immediately, and there is no
@@ -28,9 +39,9 @@
 //! * Each window owns one dispatch source for the life of the window. On
 //!   window close it is removed from the registry under the lock (making it
 //!   unreachable from the callback), cancelled, and genuinely released.
-//! * A display's link runs iff it has subscribers; windows never start or
-//!   stop links directly, so interleaved starts/stops of windows sharing a
-//!   display cannot conflict.
+//! * A display's link runs iff it has subscribers that aren't paused;
+//!   windows never start or stop links directly, so interleaved starts/stops
+//!   of windows sharing a display cannot conflict.
 //!
 //! One tradeoff of immortal entries: a link created for a given
 //! `CGDirectDisplayID` is reused forever, including after the display is
@@ -58,17 +69,22 @@ use crate::main_thread_marker;
 use anyhow::Result;
 use core_graphics::display::CGDirectDisplayID;
 use dispatch2::{
-    _dispatch_source_type_data_add, DispatchObject, DispatchQueue, DispatchRetained, DispatchSource,
+    _dispatch_source_type_data_add, DispatchObject, DispatchQueue, DispatchRetained,
+    DispatchSource, DispatchTime,
 };
 use gpui::{FrameRequestSource, PlatformFrameSignal};
-use gpui_apple::display_link::MetalFrameSource;
 use gpui_util::ResultExt;
 use scheduler::Instant;
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, btree_map},
     ffi::c_void,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    mem,
+    rc::Rc,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -92,12 +108,19 @@ struct DisplayEntry {
     link: sys::DisplayLink,
     running: bool,
     subscribers: Vec<DisplayLinkSubscriber>,
+    /// Threadbear: a start CoreVideo refused is to be tried again
+    /// (`retry_start`).
+    retrying: bool,
 }
 
 struct DisplayLinkSubscriber {
     id: SubscriberId,
     frame_requests: DispatchRetained<DispatchSource>,
     signal: Arc<PlatformFrameSignal>,
+    /// Threadbear: set while its window has nothing to draw (`CvTicks`), so
+    /// ticks skip it; a display whose subscribers are all paused stops its
+    /// link.
+    paused: Arc<AtomicBool>,
 }
 
 // SAFETY: Both fields wrapping raw pointers are refcounted handles to
@@ -152,6 +175,9 @@ unsafe extern "C" fn display_link_output_callback(
     let registry = lock_registry();
     if let Some(entry) = registry.displays.get(&display_id) {
         for subscriber in &entry.subscribers {
+            if subscriber.paused.load(Ordering::Acquire) {
+                continue;
+            }
             if let Some(signal_at) = signal_at {
                 subscriber
                     .signal
@@ -193,6 +219,7 @@ fn subscribe(
     display_id: CGDirectDisplayID,
     frame_requests: DispatchRetained<DispatchSource>,
     signal: Arc<PlatformFrameSignal>,
+    paused: Arc<AtomicBool>,
 ) -> Result<SubscriberId> {
     debug_assert_main_thread();
 
@@ -210,7 +237,7 @@ fn subscribe(
         None
     };
 
-    let (subscriber_id, link_to_start) = {
+    let subscriber_id = {
         let mut registry = lock_registry();
         let registry = &mut *registry;
         let subscriber_id = SubscriberId(registry.next_subscriber_id);
@@ -224,6 +251,7 @@ fn subscribe(
                 link,
                 running: false,
                 subscribers: Vec::new(),
+                retrying: false,
             }),
             (btree_map::Entry::Vacant(_), None) => {
                 // Entries are never removed, so an entry observed above cannot
@@ -235,81 +263,159 @@ fn subscribe(
             id: subscriber_id,
             frame_requests,
             signal,
+            paused,
         });
-        let link_to_start = if entry.running {
-            None
-        } else {
-            entry.running = true;
-            // Clone the refcounted handle so the CVDisplayLinkStart call can
-            // happen after the lock is released.
-            Some(entry.link.clone())
-        };
-        (subscriber_id, link_to_start)
+        subscriber_id
     };
-
-    if let Some(mut link) = link_to_start {
-        if let Err(error) = unsafe { link.start() } {
-            let mut registry = lock_registry();
-            if let Some(entry) = registry.displays.get_mut(&display_id) {
-                entry.running = false;
-                entry.subscribers.retain(|subscriber| {
-                    if subscriber.id == subscriber_id {
-                        subscriber.signal.take();
-                        false
-                    } else {
-                        true
-                    }
-                });
-            }
-            return Err(error);
-        }
-    }
-
+    // Threadbear: started, or tried again shortly if CoreVideo refuses, as a
+    // resumed window's is (`follow_paused`); the subscription stays either
+    // way, so the window isn't left with no ticks and no way to get them.
+    follow_paused(display_id);
     Ok(subscriber_id)
 }
 
 fn unsubscribe(display_id: CGDirectDisplayID, subscriber_id: SubscriberId) {
     debug_assert_main_thread();
 
-    let link_to_stop = {
+    if let Some(entry) = lock_registry().displays.get_mut(&display_id) {
+        entry
+            .subscribers
+            .retain(|subscriber| subscriber.id != subscriber_id);
+    }
+    // Stopped if no subscriber wants ticks now. A final output callback can
+    // still fire after that; it finds no subscribers for this display, or
+    // only paused ones, and does nothing.
+    follow_paused(display_id);
+}
+
+impl DisplayEntry {
+    /// No subscriber wants ticks: none at all, or every one paused.
+    fn all_paused(&self) -> bool {
+        self.subscribers
+            .iter()
+            .all(|subscriber| subscriber.paused.load(Ordering::Acquire))
+    }
+}
+
+/// Threadbear: after a subscriber of `display_id` paused or resumed, runs the
+/// display's link iff some subscriber wants ticks, so an idle window wakes
+/// nothing, not even the link's io thread. A link CoreVideo won't start is
+/// tried again shortly, as a window waiting for ticks gets no other wake
+/// while it stays dirty (Codex's and Gemini's review); one that won't stop is
+/// still counted as running.
+fn follow_paused(display_id: CGDirectDisplayID) {
+    debug_assert_main_thread();
+    let (mut link, start) = {
         let mut registry = lock_registry();
         let Some(entry) = registry.displays.get_mut(&display_id) else {
             return;
         };
-        entry
-            .subscribers
-            .retain(|subscriber| subscriber.id != subscriber_id);
-        if entry.subscribers.is_empty() && entry.running {
-            entry.running = false;
-            Some(entry.link.clone())
-        } else {
-            None
+        let want = !entry.all_paused();
+        if want == entry.running {
+            return;
         }
+        entry.running = want;
+        (entry.link.clone(), want)
     };
-
-    if let Some(mut link) = link_to_stop {
-        // A final output callback can still fire after this returns; it finds
-        // no subscribers for this display and does nothing.
-        unsafe { link.stop().log_err() };
+    // Outside the registry lock; see the lock ordering note above.
+    let ok = if start {
+        unsafe { link.start() }.log_err().is_some()
+    } else {
+        unsafe { link.stop() }.log_err().is_some()
+    };
+    if ok {
+        return;
+    }
+    if let Some(entry) = lock_registry().displays.get_mut(&display_id) {
+        entry.running = !start;
+    }
+    if start {
+        retry_start(display_id);
     }
 }
 
-/// A window's `CAMetalDisplayLink`, shared with GPUI's frame waker so that a
-/// wake reaches the current link without taking the window's lock.
-///
-/// The link pauses after any update in which GPUI neither drew, presented,
-/// nor asked for another frame, so an idle window acquires no drawables. GPUI
-/// decides when frames are needed (including presenting after high-rate
-/// input); this only stops the link between those decisions.
-#[derive(Default)]
-pub struct MetalFrames {
-    source: RefCell<Option<MetalFrameSource>>,
-    /// Whether GPUI asked for a frame since the current update began.
-    woken: Cell<bool>,
+/// `follow_paused` again in `START_RETRY`, once per display however many
+/// windows ask meanwhile.
+fn retry_start(display_id: CGDirectDisplayID) {
+    {
+        let mut registry = lock_registry();
+        let Some(entry) = registry.displays.get_mut(&display_id) else {
+            return;
+        };
+        if mem::replace(&mut entry.retrying, true) {
+            return;
+        }
+    }
+    let retry = move || {
+        if let Some(entry) = lock_registry().displays.get_mut(&display_id) {
+            entry.retrying = false;
+        }
+        follow_paused(display_id);
+    };
+    let scheduled = match DispatchTime::try_from(START_RETRY) {
+        Ok(when) => DispatchQueue::main().after(when, retry).is_ok(),
+        Err(()) => false,
+    };
+    if !scheduled {
+        log::error!("couldn't schedule a display link start retry");
+        if let Some(entry) = lock_registry().displays.get_mut(&display_id) {
+            entry.retrying = false;
+        }
+    }
 }
 
-impl MetalFrames {
-    pub fn replace(&self, source: Option<MetalFrameSource>) {
+/// How long after CoreVideo refused to start a display's link it's asked again.
+const START_RETRY: Duration = Duration::from_millis(100);
+
+/// Threadbear: a window's `CVDisplayLink` subscription as `Ticks` sees it,
+/// pausing and resuming without the window's lock.
+struct CvTicks {
+    paused: Arc<AtomicBool>,
+    display: Rc<Cell<Option<CGDirectDisplayID>>>,
+}
+
+impl CvTicks {
+    fn set_paused(&self, paused: bool) {
+        if self.paused.swap(paused, Ordering::AcqRel) == paused {
+            return;
+        }
+        if let Some(display_id) = self.display.get() {
+            follow_paused(display_id);
+        }
+    }
+}
+
+/// A window's ticks, shared with GPUI's frame waker so that a wake reaches
+/// the current subscription without taking the window's lock.
+///
+/// The subscription pauses after any tick in which GPUI neither drew,
+/// presented, nor asked for another frame, so an idle window gets no ticks.
+/// GPUI decides when frames are needed (including presenting after
+/// high-rate input); this only stops the ticks between those decisions.
+#[derive(Default)]
+pub struct Ticks {
+    source: RefCell<Option<CvTicks>>,
+    /// Whether GPUI asked for a frame since the current tick began.
+    woken: Cell<bool>,
+    /// How many times GPUI has asked for a frame, so a key can tell whether
+    /// it was the one that asked (`take_input_frame`).
+    wakes: Cell<u64>,
+    /// Whether the last tick drew, so its frame may still be on its way to
+    /// the screen (`take_input_frame`).
+    last_drew: Cell<bool>,
+    /// Whether a key has had a frame of its own since the current tick began
+    /// (`take_input_frame`).
+    input_drawn: Cell<bool>,
+}
+
+impl Ticks {
+    /// No subscription to pause or resume: the window's ticks have stopped
+    /// (occluded, closing, or about to start again).
+    pub fn detach(&self) {
+        self.replace(None);
+    }
+
+    fn replace(&self, source: Option<CvTicks>) {
         *self.source.borrow_mut() = source;
     }
 
@@ -319,6 +425,7 @@ impl MetalFrames {
 
     pub fn wake(&self) {
         self.woken.set(true);
+        self.wakes.set(self.wakes.get().wrapping_add(1));
         // A source being replaced starts unpaused, so skipping it is safe.
         if let Ok(source) = self.source.try_borrow()
             && let Some(source) = source.as_ref()
@@ -329,16 +436,53 @@ impl MetalFrames {
 
     pub fn begin_frame(&self) {
         self.woken.set(false);
+        self.input_drawn.set(false);
     }
 
-    /// Ends an update, pausing the link if GPUI neither used its drawable nor
-    /// asked for another frame while it ran. Returns whether it paused.
-    pub fn end_frame(&self, used_drawable: bool) -> bool {
-        let pause = !used_drawable && !self.woken.get();
+    /// Ends a tick, pausing the link if GPUI neither drew nor asked for
+    /// another frame while it ran. Returns whether it paused.
+    pub fn end_frame(&self, drew: bool) -> bool {
+        self.last_drew.set(drew);
+        let pause = !drew && !self.woken.get();
+        if pause {
+            // A key handled across a nested run loop, whose ticks ran and
+            // paused, mustn't leave the next key waiting for a tick.
+            self.input_drawn.set(false);
+        }
         if pause && let Some(source) = self.source.borrow().as_ref() {
             source.set_paused(true);
         }
         pause
+    }
+
+    /// `wakes` as a key starts, for `take_input_frame` once it's handled.
+    pub fn wakes(&self) -> u64 {
+        self.wakes.get()
+    }
+
+    /// Whether a key just handled should have its frame drawn now rather
+    /// than at the next tick (up to a refresh later): it changed something
+    /// (GPUI woke the window while it was handled, `wakes_before` being
+    /// `wakes()` as it started), the window is subscribed, the last tick drew
+    /// nothing, and no key has had a frame since it. A frame drawn between
+    /// ticks while they draw (a reply streaming in, a spinner turning) joins
+    /// the screen's queue behind the tick's, and every frame after it showed
+    /// a refresh later: letting a key draw whenever both of the last two
+    /// ticks hadn't put a streaming window's 95th percentile 6 to 25 ms
+    /// later (docs/gpui-port/perf-typing.md). Notes that it has.
+    pub fn take_input_frame(&self, wakes_before: u64) -> bool {
+        self.take_input_frame_with(wakes_before, self.is_attached())
+    }
+
+    fn take_input_frame_with(&self, wakes_before: u64, attached: bool) -> bool {
+        let take = self.wakes.get() != wakes_before
+            && attached
+            && !self.last_drew.get()
+            && !self.input_drawn.get();
+        if take {
+            self.input_drawn.set(true);
+        }
+        take
     }
 }
 
@@ -349,6 +493,10 @@ pub struct WindowFrameSource {
     frame_requests: DispatchRetained<DispatchSource>,
     registration: Option<(CGDirectDisplayID, SubscriberId)>,
     signal: Arc<PlatformFrameSignal>,
+    /// Threadbear: whether the window's paused (`CvTicks`), and the display
+    /// it's subscribed to, shared with its `Ticks`.
+    paused: Arc<AtomicBool>,
+    display: Rc<Cell<Option<CGDirectDisplayID>>>,
 }
 
 impl WindowFrameSource {
@@ -371,14 +519,29 @@ impl WindowFrameSource {
             frame_requests,
             registration: None,
             signal: Arc::new(PlatformFrameSignal::new()),
+            paused: Arc::new(AtomicBool::new(false)),
+            display: Rc::new(Cell::new(None)),
         }
     }
 
-    pub fn start(&mut self, display_id: CGDirectDisplayID) -> Result<()> {
+    /// Subscribes to `display_id`'s ticks, unpaused, and hands `frames` the
+    /// subscription to pause when there's nothing to draw.
+    pub fn start(&mut self, display_id: CGDirectDisplayID, frames: &Ticks) -> Result<()> {
         self.stop();
-        let subscriber_id =
-            subscribe(display_id, self.frame_requests.clone(), self.signal.clone())?;
+        frames.replace(None);
+        self.paused.store(false, Ordering::Release);
+        let subscriber_id = subscribe(
+            display_id,
+            self.frame_requests.clone(),
+            self.signal.clone(),
+            self.paused.clone(),
+        )?;
         self.registration = Some((display_id, subscriber_id));
+        self.display.set(Some(display_id));
+        frames.replace(Some(CvTicks {
+            paused: self.paused.clone(),
+            display: self.display.clone(),
+        }));
         Ok(())
     }
 
@@ -387,6 +550,7 @@ impl WindowFrameSource {
     }
 
     pub fn stop(&mut self) {
+        self.display.set(None);
         if let Some((display_id, subscriber_id)) = self.registration.take() {
             unsubscribe(display_id, subscriber_id);
         }
@@ -498,6 +662,11 @@ mod sys {
     pub const kCVSMPTETimeValid: CVSMPTETimeFlags = 1 << 0;
     pub const kCVSMPTETimeRunning: CVSMPTETimeFlags = 1 << 1;
 
+    // CVReturn.h. Threadbear: starting a running link and stopping a stopped
+    // one aren't failures (`follow_paused` counts links itself).
+    pub const kCVReturnDisplayLinkAlreadyRunning: i32 = -6671;
+    pub const kCVReturnDisplayLinkNotRunning: i32 = -6672;
+
     pub type CVDisplayLinkOutputCallback = unsafe extern "C" fn(
         display_link_out: *mut CVDisplayLink,
         // A pointer to the current timestamp. This represents the timestamp when the callback is called.
@@ -569,7 +738,12 @@ mod sys {
         pub unsafe fn start(&mut self) -> Result<()> {
             unsafe {
                 let code = CVDisplayLinkStart(self);
-                anyhow::ensure!(code == 0, "could not start display link, code: {}", code);
+                // Threadbear: one already running is started.
+                anyhow::ensure!(
+                    code == 0 || code == kCVReturnDisplayLinkAlreadyRunning,
+                    "could not start display link, code: {}",
+                    code
+                );
                 Ok(())
             }
         }
@@ -578,7 +752,12 @@ mod sys {
         pub unsafe fn stop(&mut self) -> Result<()> {
             unsafe {
                 let code = CVDisplayLinkStop(self);
-                anyhow::ensure!(code == 0, "could not stop display link, code: {}", code);
+                // Threadbear: one not running (CoreVideo stopped it) is stopped.
+                anyhow::ensure!(
+                    code == 0 || code == kCVReturnDisplayLinkNotRunning,
+                    "could not stop display link, code: {}",
+                    code
+                );
                 Ok(())
             }
         }
@@ -588,12 +767,13 @@ mod sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_apple::display_link::MetalFrameSource;
     use objc2::AnyThread;
     use objc2_quartz_core::CAMetalDisplayLink;
 
     #[test]
-    fn metal_frames_pause_only_when_gpui_neither_draws_nor_asks_again() {
-        let frames = MetalFrames::default();
+    fn ticks_pause_only_when_gpui_neither_draws_nor_asks_again() {
+        let frames = Ticks::default();
 
         frames.begin_frame();
         assert!(
@@ -617,6 +797,55 @@ mod tests {
 
         frames.begin_frame();
         assert!(frames.end_frame(false), "an idle update pauses the link");
+    }
+
+    #[test]
+    fn a_key_gets_a_frame_of_its_own_only_after_a_tick_that_drew_nothing() {
+        let frames = Ticks::default();
+        // A key handled: `wakes` before it, and whether it woke the window.
+        let key = |wakes: bool, attached: bool| {
+            let before = frames.wakes();
+            if wakes {
+                frames.wake();
+            }
+            frames.take_input_frame_with(before, attached)
+        };
+        frames.begin_frame();
+        frames.end_frame(false);
+        assert!(
+            !key(false, true),
+            "a key that changed nothing draws nothing"
+        );
+        frames.wake();
+        assert!(
+            !key(false, true),
+            "nor one after something else asked for a frame: the tick has that"
+        );
+        assert!(
+            !key(true, false),
+            "not subscribed (occluded): the next tick draws it"
+        );
+        frames.begin_frame();
+        frames.end_frame(false);
+        assert!(key(true, true), "a key that changed something draws now");
+        assert!(
+            !key(true, true),
+            "the next key before the tick waits for it"
+        );
+
+        // Ticks drawing, as while a reply streams in: the ticks have it.
+        frames.begin_frame();
+        frames.end_frame(true);
+        assert!(
+            !key(true, true),
+            "a frame between ticks that each draw would queue behind theirs"
+        );
+        frames.begin_frame();
+        frames.end_frame(false);
+        assert!(
+            key(true, true),
+            "once a tick draws nothing, keys draw at once again"
+        );
     }
 
     #[test]

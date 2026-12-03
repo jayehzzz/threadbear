@@ -66,6 +66,21 @@ export function sentences(md: string): string {
   return lines.map((l, i) => (i < lines.length - 1 && !/[.!?:…]$/.test(l) ? `${l}.` : l)).join(' ');
 }
 
+// A message a schedule sent, as the card the Mac and the phones draw (rows.rs
+// schedule_message_row, ScheduledHeader.swift): a clock and the schedule's
+// name and when on top, or "Sent by a schedule" when it has no header line.
+export function scheduleCard(m: { role: string; origin?: string; text: string }): { label: string; body: string } | undefined {
+  if (m.role !== 'user' || m.origin !== 'schedule') return undefined;
+  const nl = m.text.indexOf('\n');
+  const first = (nl < 0 ? m.text : m.text.slice(0, nl)).trim();
+  const lead = '[Scheduled: "';
+  const split = first.lastIndexOf('", ');
+  if (!first.startsWith(lead) || !first.endsWith(']') || split < lead.length) return { label: 'Sent by a schedule', body: m.text.trim() };
+  const name = first.slice(lead.length, split) || 'Untitled';
+  const when = first.slice(split + 3, -1);
+  return { label: when ? `${name} · ${when}` : name, body: nl < 0 ? '' : m.text.slice(nl + 1).trim() };
+}
+
 // The line a message starts with when a schedule or an agent sent it, not
 // Mike (runner/src/protocol.ts AGENT_MESSAGE_PREFIX and schedules.ts; the
 // apps' AgentHeader): a word for who sent it, and the message without it.

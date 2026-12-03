@@ -17,6 +17,10 @@ use std::path::Path;
 /// Long enough that no ordinary busy moment gets sampled, short enough that
 /// the sample is done before anyone reaches for Force Quit.
 pub const STALL_AFTER_MS: u64 = 4_000;
+/// How often the watch thread looks, and sends a beat when none is out: each
+/// beat wakes the watch thread twice and the main thread once, so not every
+/// second. A stall is still caught at `STALL_AFTER_MS`, a multiple of it.
+pub const TICK: std::time::Duration = std::time::Duration::from_secs(2);
 pub const SAMPLE_SECONDS: u32 = 3;
 /// What the next launch reports. Shorter ones stay in the folder.
 pub const REPORT_AFTER_SECONDS: f64 = 15.;
@@ -113,7 +117,7 @@ pub enum Tick {
 }
 
 impl Beats {
-    /// Once a second. `name` is the new stall's file name, asked for only
+    /// Every `TICK`. `name` is the new stall's file name, asked for only
     /// when there is one.
     pub fn tick(&mut self, now: u64, name: impl FnOnce() -> String) -> Tick {
         let Some(posted) = self.posted_at else {

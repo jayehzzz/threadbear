@@ -81,6 +81,7 @@ struct ThreadView: View {
     @State private var designReviewShown: DesignReviewTarget?
     @State private var designReviewDrafts: [String: DesignReviewDraft] = [:]
     @Environment(\.pushThread) private var pushThread
+    @State private var projectShown: ProjectTarget?
     static let firstPage = 80
     static let morePerPage = 200
 
@@ -101,13 +102,26 @@ struct ThreadView: View {
             if let thread = detail?.thread {
                 // The Mac's header: the project's icon (or a folder) before the title.
                 ToolbarItem(placement: .principal) {
-                    HStack(spacing: 6) {
+                    let header = HStack(spacing: 6) {
                         ProjectIconView(project: thread.projects?.first.flatMap { model.project($0.id, runnerId: thread.runnerId) }, title: thread.projects?.first?.title, size: 20)
                         Text(model.title(of: thread))
                             .font(.headline)
                             .lineLimit(1)
                     }
-                    .accessibilityElement(children: .combine)
+                    // Its project's State and tasks (ProjectSheet.swift).
+                    if model.hasProjectTasks, let p = thread.projects?.first {
+                        Button { projectShown = ProjectTarget(runnerId: thread.runnerId, projectId: p.id) } label: {
+                            HStack(spacing: 3) {
+                                header
+                                Image(systemName: "chevron.down").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityHint("Shows \(p.title)'s State and tasks")
+                    } else {
+                        header.accessibilityElement(children: .combine)
+                    }
                 }
                 if model.hasDesignReviews && (thread.pendingReviews ?? 0) > 0 {
                     ToolbarItem(placement: .topBarTrailing) {
@@ -124,6 +138,9 @@ struct ThreadView: View {
         }
         .hibernateDialog(for: $hibernateTarget, leaving: { dismiss() })
         .renameDialog(for: $renameTarget)
+        .sheet(item: $projectShown) { target in
+            ProjectSheet(target: target) { pushThread($0) }
+        }
         .sheet(isPresented: $shareShown) {
             // The live row, so the sheet follows the runner's answer.
             if let thread = detail?.thread { ShareThreadSheet(thread: model.shown(thread)) }

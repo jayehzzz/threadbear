@@ -9,7 +9,8 @@
 // every presented frame however much of it was drawn from the last one: a
 // marker painted by the app misses a frame that only redraws the sidebar, as
 // the views around it are replayed rather than painted (Codex's review).
-// Presses come from the journal's input dispatches too.
+// Presses and keys come from the journal's input dispatches too (keys for
+// typing-perf.ts).
 //
 // It only records between the automation's `input-probe` with `start` and
 // the next one; outside those, `input` reads a flag and returns.
@@ -105,7 +106,11 @@ mod journal {
                 }
         };
         let drained = reader.collect_unseen();
-        let (mut presented, mut presses) = (Vec::<i64>::new(), Vec::<(i64, i64)>::new());
+        let (mut presented, mut presses, mut keys) = (
+            Vec::<i64>::new(),
+            Vec::<(i64, i64)>::new(),
+            Vec::<(i64, i64)>::new(),
+        );
         for entry in &drained.entries {
             match entry {
                 ForegroundJournalEntry::Boundary(IntervalBoundary::Presented(p)) => {
@@ -115,6 +120,11 @@ mod journal {
                     if i.kind == "mouse_down" =>
                 {
                     presses.push((ns(i.start), ns(i.end)))
+                }
+                ForegroundJournalEntry::Event(ForegroundEvent::Input(i))
+                    if i.kind == "key_down" =>
+                {
+                    keys.push((ns(i.start), ns(i.end)))
                 }
                 _ => {}
             }
@@ -128,11 +138,13 @@ mod journal {
             .into_iter()
             .map(|(what, x, y, at)| json!({ "what": what, "x": x, "y": y, "handledNs": at, "presentedNs": after(at as i64) }))
             .collect();
-        let presses: Vec<Value> = presses
-            .into_iter()
-            .map(|(start, end)| json!({ "dispatchedNs": start, "presentedNs": after(end) }))
-            .collect();
-        json!({ "hovers": hovers, "presses": presses, "frames": presented.len(), "lost": drained.lost, "mainCpuMs": (cpu_ns - base_cpu) as f64 / 1e6 })
+        let dispatched = |list: Vec<(i64, i64)>| -> Vec<Value> {
+            list.into_iter()
+                .map(|(start, end)| json!({ "dispatchedNs": start, "presentedNs": after(end) }))
+                .collect()
+        };
+        let (presses, keys) = (dispatched(presses), dispatched(keys));
+        json!({ "hovers": hovers, "presses": presses, "keys": keys, "frames": presented.len(), "lost": drained.lost, "mainCpuMs": (cpu_ns - base_cpu) as f64 / 1e6 })
     }
 }
 

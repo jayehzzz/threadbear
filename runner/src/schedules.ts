@@ -29,6 +29,7 @@ import { CronError, checkZone, describeAt, describeCron, localZone, nextRun, nex
 import { cutSafely, firstLineSafely } from './safe-cut.ts';
 import { CEILING_REFUSED, ceilingMode, lowerMode } from './runner/ceiling.ts';
 import { raises } from './threadbear-mcp.ts';
+import { LOWERED_SINCE } from './access.ts';
 import { scheduleAuthority, storedScheduleAuthority } from './schedule-authority.ts';
 
 // What a check printed, carried by a run: kept (when it was kept) and the
@@ -118,6 +119,10 @@ const sameRun = (a: Schedule['lastRun'], b: NonNullable<Schedule['lastRun']>) =>
 // Still not recorded after this long, it's said as a warning (it reaches
 // Sentry); a blip that a retry gets past is only logged.
 const UNRECORDED_WARN_MS = 30 * 60_000;
+// A thread's new schedule for another runner runs no sooner than this after
+// it's made (create): time for its maker to be checked once more after the
+// save that lets that runner run it.
+export const ACTIVATE_GRACE_MS = 60_000;
 
 // A runner the backend hasn't heard from for this long shows as offline,
 // as on the phone.
@@ -154,6 +159,12 @@ export type CreateScheduleParams = {
   checkTimeoutSecs?: number;
   paused?: boolean;
   createdBy?: string;
+  // The saved mode `createdBy` had when the call was allowed (the RPC
+  // gate's, or schedule_message's caller). Checked again just before the
+  // schedule is saved: a thread lowered while the call waited makes nothing
+  // (Daybreak finding 222). Left out, nothing is checked (Mike's, the
+  // runner's own).
+  creatorMode?: PermissionMode;
   // Another runner's id or name (runners.list); absent, this one.
   runnerId?: string;
   // For one that sends to a thread: the most access that thread may have
@@ -269,6 +280,12 @@ export class Scheduler {
   // backend's rows after it had shown them. The runner drops any of their
   // messages still queued before a turn starts (Runner.scheduleDeleted).
   private deleted = new Set<string>();
+  // Thread-made schedules saved to the backend whose maker isn't checked
+  // again yet: never run until it is (create). Kept in
+  // schedule-activating.json too, so a restart, or the runner taking over
+  // from this one, checks them before running one (settleActivating).
+  private activating = new Map<string, { createdBy: string; creatorMode: PermissionMode; here?: true }>();
+  private activatingLoaded = false;
   // Schedule checks (schedule-check.ts).
   private home: string;
   private check: (p: { command: string; cwd: string; home: string; scheduleId: string; timeoutMs?: number }) => Promise<CheckResult>;
@@ -514,7 +531,9 @@ export class Scheduler {
   // (runner/ceiling.ts, legacyCeiling). One that's gone counts as Ask.
   ceilingById(scheduleId: string): PermissionMode {
     const rec = this.items.get(scheduleId);
-    return rec?.threadId ? this.ceilingOf(rec) : rec ? 'full' : 'ask';
+    if (!rec) return 'ask';
+    // A new-thread schedule's: the mode it starts its thread at (new-threads.ts, startCeiling).
+    return rec.threadId ? this.ceilingOf(rec) : ceilingMode(rec.permissionMode ?? this.runner.cfg?.defaults?.permissionMode ?? 'full');
   }
 
   // A schedule's ceiling as kept here, or one from before bound now.
@@ -582,6 +601,96 @@ export class Scheduler {
     } catch {
       return 'ask';
     }
+  }
+
+  // A schedule a thread makes is allowed at the mode it had as it asked
+  // (CreateScheduleParams.creatorMode). Lowered since, while the call waited
+  // on a folder, a card or the backend, it's refused (Daybreak finding 222).
+  // One deleted meanwhile, or that a draining runner has and doesn't say
+  // the mode of, counts as Ask.
+  private checkCreator(createdBy: string | undefined, creatorMode: PermissionMode | undefined): void {
+    if (!createdBy || creatorMode === undefined) return;
+    if (raises(ceilingMode(creatorMode), this.savedMode(createdBy) ?? 'ask')) throw new RpcError(ErrorCode.notAllowed, LOWERED_SINCE);
+  }
+
+  // After a thread's schedule is saved: its maker lowered meanwhile, it
+  // doesn't stay, as a schedule packed meanwhile doesn't. One that can't be
+  // deleted is paused here and in the backend (best effort), never left to run.
+  private async stillAllowed(rec: ScheduleRecord, p: Pick<CreateScheduleParams, 'createdBy' | 'creatorMode'>): Promise<void> {
+    try {
+      this.checkCreator(p.createdBy, p.creatorMode);
+    } catch (e) {
+      await this.revoke(rec);
+      throw e;
+    }
+  }
+
+  private get activatingFile(): string {
+    return path.join(this.home, 'schedule-activating.json');
+  }
+
+  private loadActivating(): void {
+    if (this.activatingLoaded) return;
+    this.activatingLoaded = true;
+    const saved = readJsonSync<Record<string, { createdBy?: unknown; creatorMode?: unknown }>>(this.activatingFile) ?? {};
+    for (const [id, a] of Object.entries(saved)) {
+      if (!this.activating.has(id) && typeof a?.createdBy === 'string') this.activating.set(id, { createdBy: a.createdBy, creatorMode: ceilingParam(a.creatorMode) ?? 'ask' });
+    }
+  }
+
+  private markActivating(id: string, a: { createdBy: string; creatorMode: PermissionMode; here?: true } | undefined): void {
+    this.loadActivating();
+    if (a) this.activating.set(id, a);
+    else this.activating.delete(id);
+    try {
+      const all = Object.fromEntries([...this.activating].map(([k, v]) => [k, { createdBy: v.createdBy, creatorMode: v.creatorMode }]));
+      if (Object.keys(all).length) atomicWriteFileSync(this.activatingFile, JSON.stringify(all));
+      else fs.rmSync(this.activatingFile, { force: true });
+    } catch (e) {
+      this.log.warn("couldn't save schedule-activating.json", { error: String((e as Error)?.message ?? e) });
+    }
+  }
+
+  // Whether a schedule is still waiting for its maker's check (create). One
+  // left by a process that stopped before it checked is checked here: kept
+  // if its maker still has the access it was made with, taken out if not.
+  private stillActivating(rec: ScheduleRecord): boolean {
+    this.loadActivating();
+    const a = this.activating.get(rec.id);
+    if (!a) return false;
+    if (a.here) return true;
+    try {
+      this.checkCreator(a.createdBy, a.creatorMode);
+      this.markActivating(rec.id, undefined);
+      return false;
+    } catch {
+      this.markActivating(rec.id, { ...a, here: true });
+      void this.revoke(rec).finally(() => this.markActivating(rec.id, undefined));
+      return true;
+    }
+  }
+
+  // Its next run no sooner than `t`: a one-off's time moves to then, a
+  // repeating one's next run is the first after it.
+  private notBefore(rec: ScheduleRecord, t: number): void {
+    if (!rec.nextRunAt || Date.parse(rec.nextRunAt) >= t) return;
+    if (rec.at) {
+      rec.at = rec.nextRunAt = new Date(t).toISOString();
+      return;
+    }
+    const next = nextRun(parseCron(rec.cron!), t, rec.timezone ?? this.zone());
+    if (next !== undefined) rec.nextRunAt = new Date(next).toISOString();
+  }
+
+  // A thread's new schedule that mustn't stay: deleted, or if that fails,
+  // paused here and (best effort) in the backend, never left to run.
+  private async revoke(rec: ScheduleRecord): Promise<void> {
+    await this.deleteRecord(rec).catch(async () => {
+      const left: ScheduleRecord = { ...(this.items.get(rec.id) ?? rec), paused: true };
+      this.plan(left);
+      this.items.set(left.id, left);
+      await this.put(left).catch(() => undefined);
+    });
   }
 
   // What a thread's agent may do now. One that can't be known here (on a
@@ -866,6 +975,12 @@ export class Scheduler {
   }
 
   // An id or a name from runners.list, as an id.
+  // Whether a runner id or name is this runner's.
+  isHere(idOrName: string): boolean {
+    const want = idOrName.trim();
+    return want === this.self.id || want.toLowerCase() === this.self.name.toLowerCase();
+  }
+
   private async resolveRunner(idOrName: string): Promise<string> {
     const want = idOrName.trim();
     if (want === this.self.id || want.toLowerCase() === this.self.name.toLowerCase()) return this.self.id;
@@ -1063,11 +1178,50 @@ export class Scheduler {
     if (p.checkTimeoutSecs !== undefined) rec.checkTimeoutSecs = checkedTimeout(p.checkTimeoutSecs);
     if (p.createdBy) rec.createdBy = p.createdBy;
     if (this.mode === 'backend') rec.runnerId = runnerId;
+    // The thread that asked still has the access the call was allowed
+    // with, or nothing is made: checked with no await before the write
+    // starts, and again once the backend has it (below).
+    this.checkCreator(p.createdBy, p.creatorMode);
+    // A thread's schedule in the backend isn't run before its maker is
+    // checked again once the backend has it (Daybreak finding 222): it goes
+    // there paused first, so a lost answer or a restart leaves it paused,
+    // then as asked once checked; this runner's own are skipped until the
+    // check after that (`activating`).
+    const checkAfter = this.mode === 'backend' && p.creatorMode !== undefined;
+    const pausedFirst = checkAfter && !rec.paused;
+    if (pausedFirst) rec.paused = true;
     this.plan(rec);
     if (!away) this.approveCheck(rec, p.checkCard);
     // Before it's saved, so its first run can't come without it.
     if (rec.threadId) this.setCeiling(rec, p.ceiling ?? (p.createdBy === undefined ? 'full' : p.createdBy === rec.threadId ? (this.savedMode(rec.threadId) ?? 'ask') : 'ask'));
-    await this.put(rec);
+    if (checkAfter) this.markActivating(rec.id, { createdBy: p.createdBy ?? '', creatorMode: p.creatorMode!, here: true });
+    try {
+      // Saved or not, as far as this runner can tell: taken out again.
+      await this.put(rec).catch(async (e: unknown) => {
+        if (checkAfter) await this.revoke(rec);
+        throw e;
+      });
+      await this.stillAllowed(rec, p);
+      if (pausedFirst) {
+        const live: ScheduleRecord = { ...rec, paused: false };
+        this.plan(live);
+        // Another runner runs it as soon as it has it, and can't check its
+        // maker: its first run is ACTIVATE_GRACE_MS out at the soonest, by
+        // when the check after the save (below) has taken it out if its
+        // maker was lowered while that save was out.
+        if (away) this.notBefore(live, this.clock.now() + ACTIVATE_GRACE_MS);
+        // Not resumed there: it doesn't stay paused for nobody to find.
+        await this.put(live).catch(async (e: unknown) => {
+          await this.revoke(live);
+          throw e;
+        });
+        // Checked again, and taken out if its maker was lowered while that
+        // write was out.
+        await this.stillAllowed(live, p);
+      }
+    } finally {
+      if (checkAfter) this.markActivating(rec.id, undefined);
+    }
     // Packed while the save was out: it isn't in the bundle, so it doesn't stay.
     if (rec.threadId && this.mine(rec)) {
       try {
@@ -1295,6 +1449,8 @@ export class Scheduler {
   private async runNowOnce(scheduleId: string, by: PermissionMode, expectedAuthority?: string): Promise<{ schedule: Schedule; threadId?: string; turnId?: string; queued?: boolean }> {
     const rec = this.mustGet(scheduleId);
     if (this.mine(rec) && this.frozenForMove(rec.threadId)) throw new RpcError(ErrorCode.busy, 'That thread is moving to another runner; this runs once the move is done.');
+    // Still being made: its maker isn't checked again yet (create).
+    if (this.stillActivating(rec)) throw new RpcError(ErrorCode.busy, "That schedule is still being made; run it once it's saved.");
     if (!this.mine(rec)) {
       const at = this.iso();
       const ok = await this.mustHaveBackend()
@@ -1545,6 +1701,13 @@ export class Scheduler {
 
   private tick(): void {
     if (this.refuse) return;
+    // Left by a process that stopped before it checked them, another
+    // runner's included (that one can't check them): settled now.
+    this.loadActivating();
+    for (const [id, a] of this.activating) {
+      const rec = this.items.get(id);
+      if (!a.here && rec) this.stillActivating(rec);
+    }
     if (this.mode === 'backend') {
       void this.backendTick();
       return;
@@ -1558,7 +1721,7 @@ export class Scheduler {
     this.bindAllOld();
     for (const rec of [...this.items.values()]) {
       if (rec.paused || !rec.nextRunAt || Date.parse(rec.nextRunAt) > now) continue;
-      if (this.checking.has(rec.id) || this.frozenForMove(rec.threadId)) continue;
+      if (this.checking.has(rec.id) || this.frozenForMove(rec.threadId) || this.stillActivating(rec)) continue;
       // Keep a run in flight through its send too: a handover's RPC is
       // asynchronous, and a new tick mustn't send the same local slot again.
       this.checking.add(rec.id);
@@ -1644,7 +1807,7 @@ export class Scheduler {
           await this.runRequested(backend, rec);
         }
         if (rec.paused || !rec.nextRunAt || Date.parse(rec.nextRunAt) > now) continue;
-        if (this.frozenForMove(rec.threadId)) continue;
+        if (this.frozenForMove(rec.threadId) || this.stillActivating(rec)) continue;
         if (this.slotRan(rec.id, rec.nextRunAt) || this.ranElsewhere(rec.id, (r) => r.slot === rec.nextRunAt)) continue;
         const due = rec.nextRunAt;
         const claimed = await backend.claim(rec.id, 'due', due).catch((e) => {
@@ -1744,6 +1907,8 @@ export class Scheduler {
     const request = row.runRequestedAt!;
     // An old backend cannot bind this request: leave it for an explicit rerun.
     if (!row.runRequestedAuthority || !row.runRequestedBy) return;
+    // Still being made here: left until its maker is checked again (create).
+    if (this.stillActivating(row)) return;
     if (this.ranElsewhere(row.id, (r) => r.request === request)) return;
     const claimed = await backend.claim(row.id, 'request', request).catch(() => false);
     if (!claimed || this.stopped) return;
@@ -2384,6 +2549,7 @@ export function scheduleMethods(s: Scheduler): Record<string, (p: Record<string,
         checkTimeoutSecs: num(p, 'checkTimeoutSecs'),
         paused: bool(p, 'paused'),
         createdBy: str(p, 'createdBy'),
+        ...(p.creatorMode !== undefined ? { creatorMode: ceilingParam(p.creatorMode) ?? 'ask' } : {}),
         runnerId: str(p, 'runnerId'),
         // The RPC gate sets it for a thread's own key; the app and tb answer
         // to nobody.

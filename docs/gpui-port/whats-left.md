@@ -1,5 +1,8 @@
 # What's left before the GPUI app can replace the Swift one
 
+History: the GPUI app did replace it, and the Swift app was deleted on 2 Dec
+2026. What follows is the list as it was worked through.
+
 The GPUI app's gaps against the Swift app, in plain words, for going through
 one by one. It comes from a read of both apps' code on 11 Nov 2026 (the
 catalogue's rows are in `features.md`, with the ids in brackets here), less

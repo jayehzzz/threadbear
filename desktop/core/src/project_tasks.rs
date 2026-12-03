@@ -139,10 +139,15 @@ impl ProjectTask {
             _ => {}
         }
         let lives: Vec<ThreadLive> = self.thread_ids.iter().filter_map(|id| thread(id)).collect();
-        if self.is_question()
-            || matches!(self.owner, Some(Owner::You))
-            || lives.contains(&ThreadLive::NeedsYou)
-        {
+        if lives.contains(&ThreadLive::NeedsYou) {
+            return Status::NeedsYou;
+        }
+        // A question whose linked thread is actively running is being worked
+        // on, so don't keep nagging the user as NeedsYou until it stops.
+        if self.is_question() && lives.contains(&ThreadLive::Running) {
+            return Status::Doing;
+        }
+        if self.is_question() || matches!(self.owner, Some(Owner::You)) {
             return Status::NeedsYou;
         }
         if self.state == State::Doing || lives.contains(&ThreadLive::Running) {
@@ -155,8 +160,13 @@ impl ProjectTask {
     }
 }
 
-/// What a thread is doing, for its tasks' status.
+/// What a thread is doing, for its tasks' status. An archived thread is no
+/// longer an active Needs-you thread, so questions pointing to it stay
+/// standalone instead of jumping into the archive.
 pub fn thread_live(thread: &crate::inbox::ThreadSummary) -> ThreadLive {
+    if thread.is_archived() {
+        return ThreadLive::Idle;
+    }
     if thread.on_card() || thread.waiting_on_mike() || thread.review_waiting() {
         ThreadLive::NeedsYou
     } else if thread.busy() || thread.working_in_background() {
@@ -312,6 +322,18 @@ mod tests {
             task("t_r", 4, "todo", json!({ "threadIds": ["th_run"] })),
             task("t_w", 5, "waiting", json!({})),
             task("t_d", 6, "done", json!({ "type": "question" })),
+            task(
+                "t_qr",
+                7,
+                "todo",
+                json!({ "type": "question", "threadIds": ["th_run"] })
+            ),
+            task(
+                "t_qw",
+                8,
+                "todo",
+                json!({ "type": "question", "threadIds": ["th_wait"] })
+            ),
         ]));
         let live = |id: &str| match id {
             "th_wait" => Some(ThreadLive::NeedsYou),
@@ -327,7 +349,9 @@ mod tests {
                 Status::NeedsYou,
                 Status::Doing,
                 Status::Waiting,
-                Status::Done
+                Status::Done,
+                Status::Doing,
+                Status::NeedsYou,
             ]
         );
     }

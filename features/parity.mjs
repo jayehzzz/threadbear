@@ -2,7 +2,7 @@
 //
 //   node parity.mjs [reports folder]
 //
-// Each machine's run leaves reports/<app>-<os>.json. This reads those, the tags
+// Each machine's run leaves reports/gpui-<os>.json. This reads those, the tags
 // in the .feature files and the rows of docs/gpui-port/features.md, and rewrites
 // the table between the markers in docs/gpui-port/PARITY.md.
 import fs from 'node:fs';
@@ -11,11 +11,11 @@ import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const reports = path.resolve(process.argv[2] ?? path.join(here, 'reports'));
+// The GPUI app on each system (the Swift app's column went with it, 2 Dec 2026).
 const columns = [
-  { key: 'swift-mac', title: 'Swift', app: 'swift' },
-  { key: 'gpui-mac', title: 'Mac', app: 'gpui' },
-  { key: 'gpui-windows', title: 'Windows', app: 'gpui' },
-  { key: 'gpui-linux', title: 'Linux', app: 'gpui' },
+  { key: 'gpui-mac', title: 'Mac', os: 'mac' },
+  { key: 'gpui-windows', title: 'Windows', os: 'windows' },
+  { key: 'gpui-linux', title: 'Linux', os: 'linux' },
 ];
 
 // The rows, in features.md's order, under their headings.
@@ -68,9 +68,8 @@ function cell(column, row) {
   let seen = false;
   let pending = false;
   for (const s of covering) {
-    // @linux-pending and the like: the GPUI app on that system only.
-    const os = column.app === 'gpui' ? column.key.slice('gpui-'.length) : undefined;
-    if (s.tags.includes(`${column.app}-pending`) || (os && s.tags.includes(`${os}-pending`)) || s.tags.includes('manual')) {
+    // @gpui-pending: not done anywhere; @linux-pending and the like: not on that system.
+    if (s.tags.includes('gpui-pending') || s.tags.includes(`${column.os}-pending`) || s.tags.includes('manual')) {
       pending = true;
       continue;
     }

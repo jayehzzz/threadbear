@@ -222,6 +222,15 @@ private class MarkdownParser(
     val listIndents = mutableListOf<Int>()
     /** A wrapped line belongs to the list item above it, until a blank line. */
     var lastWasListItem = false
+    /** The words of the list item at [growingAt] while wrapped lines are added to it. */
+    var growing: StringBuilder? = null
+    var growingAt = -1
+
+    fun putBackItem() {
+        val text = growing ?: return
+        growing = null
+        (blocks.getOrNull(growingAt) as? MarkdownBlock.ListItem)?.let { blocks[growingAt] = it.copy(text = text.toString()) }
+    }
 
     fun run(): List<MarkdownBlock> {
         while (i < lines.size) {
@@ -330,7 +339,15 @@ private class MarkdownParser(
             if (last is MarkdownBlock.ListItem && paragraph.isEmpty() && (lastWasListItem || indent >= 2)) {
                 val joiner = if (lastWasListItem) " " else "\n\n"
                 val (words, images) = wordsAndImages(line)
-                if (words.isNotEmpty()) blocks[blocks.size - 1] = last.copy(text = last.text + joiner + words)
+                if (words.isNotEmpty()) {
+                    // Added to in place and put back once it's done: a new string
+                    // for every wrapped line copied it all each time, quadratic on
+                    // a long item (as MarkdownBlocks.swift, 7 Nov 2026).
+                    val at = blocks.size - 1
+                    val text = growing?.takeIf { growingAt == at } ?: run { putBackItem(); StringBuilder(last.text).also { growing = it; growingAt = at } }
+                    text.append(joiner).append(words)
+                }
+                if (images.isNotEmpty()) putBackItem()
                 blocks += images
                 lastWasListItem = true
                 i++
@@ -341,6 +358,7 @@ private class MarkdownParser(
             i++
         }
         flush()
+        putBackItem()
         return blocks
     }
 

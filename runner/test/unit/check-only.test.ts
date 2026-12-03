@@ -5,8 +5,7 @@
 // rather than halve the group one whole check at a time (worktrees.ts,
 // findBroken; docs/thread-worktrees.md, "Finding who broke a group").
 //
-// The real check.sh in a throwaway checkout whose steps are stand-ins, as
-// check-mock-swift-tests.test.ts does it.
+// The real check.sh in a throwaway checkout whose steps are stand-ins.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -29,7 +28,6 @@ function checkout(webTest = 'true') {
   };
   const copy = (rel: string, mode?: number) => put(rel, fs.readFileSync(path.join(repo, rel), 'utf8'), mode);
   copy('check.sh', 0o755);
-  copy('scripts/swift-freeze.sh', 0o755);
   copy('runner/scripts/find-node.sh');
   copy('scripts/limit-step.mjs');
   copy('runner/test/helpers/failed-files-reporter.mjs');
@@ -39,7 +37,6 @@ function checkout(webTest = 'true') {
   put('runner/test/unit/ok.test.ts', PASSES);
   put('package.json', JSON.stringify({ scripts: { 'convex:typecheck': 'true', 'web:typecheck': 'true', 'web:test': webTest, lint: 'true', 'lint:files': 'true' } }));
   put('node_modules/.keep', '');
-  put('app/Tools/ok.mjs', '');
   put('mock-runner/ok.mjs', '');
   put('mock-runner/node_modules/.keep', '');
   put('desktop/.keep', '');

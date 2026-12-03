@@ -61,6 +61,10 @@ would do) and waits for it, whatever the CLI's rules or Auto's classifier
 said about the tool: `update_thread` or `update_schedule` setting a mode
 above the target's (`ask` < `auto` < `full`), `create_thread` or a
 `new_thread` `schedule_message` with a mode above the caller's,
+`create_thread` or a `new_thread` `schedule_message` on another runner with
+a mode above Ask (that runner can't check the caller again once it has the
+request, so a lowering meanwhile couldn't stop it; a thread's own key is
+refused the same),
 `send_message`, `move_thread`, `schedule_message` or `update_thread`'s
 `title` to a thread with more access than the caller (a title reaches its
 agent and others', as in list_threads; `tb` refuses the
@@ -75,14 +79,32 @@ project as `{ title, id }` in its input, separately from any proposed new
 has now (`Runner.accessOf`): its mode, or more while a turn that had more is
 still running, as a Codex turn keeps the mode it started with. Setting the
 mode a thread or schedule already has is left out of the write, so it can't
-raise it back if it lands after the mode was lowered. Without a `permissionMode`, a thread such a
+raise it back if it lands after the mode was lowered. `schedule_message`,
+`create_thread` and `update_project` read the caller's mode again just
+before they make or change anything, and a caller lowered while one waited
+(on a folder, a card, a login) is refused; the schedule and the thread
+carry the mode the call was allowed at to the scheduler and the runner,
+which check it once more as they save, and a thread started on another
+runner is checked just before the request goes (Daybreak finding 222). With
+schedules in the backend, a thread's new schedule is checked again once the
+backend has it, and deleted if its maker was lowered meanwhile: it goes
+there paused, is resumed only after that check, and is checked once more
+after the resume (this runner doesn't run it until then; one for another
+runner has its first run a minute out at the soonest, so that check comes
+first). A save that fails takes it out again, or leaves it paused. Until
+that last check it's in `schedule-activating.json`, so a runner that
+restarts or takes over checks it before running it, and Run now and a run
+asked for from another runner wait for it too. An
+`update_project` with no card still sets the brief's ceiling to the
+caller's mode, so a thread raised later isn't told it at the start of its
+sessions (projects.md, "Brief ceilings"). Without a `permissionMode`, a thread such a
 caller starts or schedules gets the caller's mode, not `full`. A folder on a card is where it
 really leads, links followed, and that's the folder used; one that leads
 elsewhere by the time Mike answers is refused (full access callers keep
 the path as written). `join_project`'s card shows the project's whole
-brief (title, folders, goals, state, notes, Notion board and its cards, links), and one
+brief (title, folders, goals, state, notes, links), and one
 that changed while the card was up is refused; `update_project` asks for
-the Notion board and links too. A project with a folder that's a link can't
+links too. A project with a folder that's a link can't
 be joined to such a thread this way at all, as the link can be pointed
 elsewhere after the card; Mike can do it himself. A message's sender line is
 on its card, one line, and goes as shown. A card shows every argument of the call whole, never a
@@ -177,4 +199,9 @@ of the requested update.
 The same serialization protects restricted delete/run requests and binds the target
 thread's current authority. A draining runner advertises `scheduleMutationGuard: 1`
 in its owner hello before forwarding schedule mutations; older drains wait until
-their current turn finishes instead of forwarding an unbound permission decision.
+their current turn finishes instead of forwarding an unbound permission decision. It
+advertises `creationGuard: 1` too, before forwarding `threads.create`,
+`schedules.create` (both with `creatorMode`) or a `drain.projects`
+`create`, `update`, `editNotes` or `appendNote` (with the brief's
+`ceiling`); an older drain is refused those, so a kept turn on it can't make a
+thread or schedule past a lowering, or change a brief with no ceiling.

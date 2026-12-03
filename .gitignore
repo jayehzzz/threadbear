@@ -8,6 +8,7 @@ dist/
 .env.*
 .DS_Store
 .fixtures/
+.stories/
 __pycache__/
 
 # iOS app (ios/)
