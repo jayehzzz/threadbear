@@ -546,6 +546,10 @@ still `-32602`.)
 | `runner.notice` | `{ level: "info" \| "warning" \| "error", message }`. Also sent straight after the `hello` result for things the client missed (startup problems, a missing `claude` binary) |
 | `runner.updates` | `{ updates: RunnerUpdates }` sent to every connected client when the runner's own update state changes (below). Replaces the one from `hello` |
 
+Codex reports the `[features].multi_agent` deprecation as a `configWarning`.
+The runner keeps it as a `system.note` in the Codex thread, like other
+deprecations. Other Codex configuration warnings also send a `runner.notice`
+at warning level once per message per runner run.
 
 Claude Ask/Auto sessions on macOS and Linux require the CLI's OS sandbox for shell
 commands: `failIfUnavailable`, no unsandboxed escape, and a read/write denial for the

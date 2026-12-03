@@ -102,7 +102,7 @@ export type CodexAdapterDeps = {
   codexMainDir?: string;
   // Section B's CodexNormalizer unless a test passes its own.
   normalizer?: NormalizerFactory;
-  // A runner.notice warning (configWarning: a broken config.toml).
+  // A runner.notice warning for Codex configuration problems.
   onNotice?: (text: string) => void;
   // More developer instructions for a new thread with tools, read at its
   // start (RICH_BLOCKS_LINE, which the in-process server has in its own
@@ -1016,7 +1016,9 @@ export class CodexSession implements AgentSession {
     if (method === 'account/rateLimits/updated') return this.toNormalizer(method, this.rateLimits.update(p));
     if (method === 'configWarning') {
       const text = [p.summary, p.details].filter((x) => typeof x === 'string' && x).join(': ');
-      if (text) this.hooks.notice(`Codex config: ${text}`);
+      // Codex 0.172 sends this deprecation as configWarning. Like
+      // deprecationNotice, it belongs in the session's notes.
+      if (text && !text.startsWith('`[features].multi_agent` is deprecated.')) this.hooks.notice(`Codex config: ${text}`);
     }
     this.toNormalizer(method, p);
   }

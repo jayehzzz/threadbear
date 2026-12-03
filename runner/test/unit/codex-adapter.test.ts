@@ -905,14 +905,16 @@ test('a child whose spawn was missed is found by rootTurnId, or by thread/read',
   assert.deepEqual(ids, ['th-1', 'child-a', 'child-b']);
 });
 
-test('notifications with no thread id belong to the session; configWarning is a runner notice once', async () => {
+test('threadless notifications reach the session; config problems get one runner notice and the multi-agent deprecation stays in the thread', async () => {
   const notices: string[] = [];
   const h = await open({ deps: { onNotice: (t) => notices.push(t) } });
+  const multiAgentDeprecation = '`[features].multi_agent` is deprecated. It still controls the V1 fallback. `[agents].enabled = false` disables subagent tools even when the model selects a subagent version, unless `[features].multi_agent_v2` is enabled.';
   // The start-up read is answered by hand, after a newer update (the order
   // that used to let the older reading win).
   const readAnswer = h.conn.auto.get('account/rateLimits/read')!;
   h.conn.auto.delete('account/rateLimits/read');
   h.conn.notify('configWarning', { summary: 'bad key in config.toml', details: 'line 3' });
+  h.conn.notify('configWarning', { summary: multiAgentDeprecation, details: null });
   await started(h);
   const read = await h.conn.request('account/rateLimits/read');
   h.conn.notify('warning', { threadId: null, message: 'something' });
@@ -925,8 +927,9 @@ test('notifications with no thread id belong to the session; configWarning is a 
   for (const m of ['configWarning', 'warning', 'deprecationNotice']) assert.ok(methods.includes(m), m);
   const last = h.norm.calls.filter((c) => c.method === 'account/rateLimits/updated').at(-1)!.params as { rateLimits: { primary: { usedPercent: number } }; ordinaryUsageAllowed: boolean };
   assert.equal(last.rateLimits.primary.usedPercent, 9);
-  assert.deepEqual(notices, ['Codex config: bad key in config.toml: line 3']);
   await h.session.end();
+  assert.ok(h.rec.notes().includes(multiAgentDeprecation));
+  assert.deepEqual(notices, ['Codex config: bad key in config.toml: line 3']);
   // The same warning from another session isn't noticed again.
   const again = await open({ adapter: h.adapter });
   again.conn.notify('configWarning', { summary: 'bad key in config.toml', details: 'line 3' });
