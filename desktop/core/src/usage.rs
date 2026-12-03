@@ -2230,7 +2230,7 @@ impl Meter {
         let five_hour = self.is_five_hour();
         let span = if five_hour { 5 * HOUR } else { WEEK };
         let reset = self.resets_at.filter(|r| *r > now);
-        let to = reset.unwrap_or(now);
+        let to = reset.map_or(now, |r| r.min(now + 4 * WEEK));
         let from = if five_hour {
             self.five_hour_from(now)
         } else {
@@ -2240,21 +2240,7 @@ impl Meter {
         let runs = runs_window(&self.samples, self.remaining, from, window_start, now);
         let pace = self.pace.filter(|_| reset.is_some());
         let ahead = pace
-            .map(|p| {
-                vec![
-                    Sample {
-                        at: now,
-                        remaining: self.remaining,
-                    },
-                    p.runs_out_at.map_or(
-                        Sample {
-                            at: to,
-                            remaining: p.left_at_reset.unwrap_or(self.remaining),
-                        },
-                        |at| Sample { at, remaining: 0. },
-                    ),
-                ]
-            })
+            .map(|p| self.forecast_line(p, now, to, zone))
             .unwrap_or_default();
         let (grid_lines, labels) = if five_hour {
             let mut h = hour_start(from, zone);
@@ -2316,39 +2302,7 @@ impl Meter {
             .collect();
         let pace = self.pace.filter(|_| reset.is_some());
         let ahead = pace
-            .map(|p| {
-                let end = p.runs_out_at.map_or(
-                    Sample {
-                        at: to,
-                        remaining: p.left_at_reset.unwrap_or(self.remaining),
-                    },
-                    |at| Sample { at, remaining: 0. },
-                );
-                let mut line = vec![Sample {
-                    at: now,
-                    remaining: self.remaining,
-                }];
-                // With quiet weekends it bends where a weekend starts or
-                // ends: down through the week, flat (or nearly) across it.
-                if let Some(share) = p.weekends {
-                    let per_hour = p.rate / 24.;
-                    let mut left = self.remaining;
-                    let pieces = day_pieces(now, end.at, zone);
-                    for pair in pieces.windows(2) {
-                        let [(a, b), (next, _)] = pair else { continue };
-                        let gone = per_hour * weight(*a, share, zone) * (b - a) as f64;
-                        left = (left - gone / HOUR as f64).max(0.);
-                        if is_weekend(*next, zone) != is_weekend(*a, zone) {
-                            line.push(Sample {
-                                at: *b,
-                                remaining: left,
-                            });
-                        }
-                    }
-                }
-                line.push(end);
-                line
-            })
+            .map(|p| self.forecast_line(p, now, to, zone))
             .unwrap_or_default();
         WeekChart {
             from,
@@ -2364,6 +2318,39 @@ impl Meter {
             midnights: midnights(from, to, zone),
             noons,
         }
+    }
+
+    fn forecast_line<Tz: TimeZone>(&self, pace: Pace, now: i64, to: i64, zone: &Tz) -> Vec<Sample> {
+        let end = pace.runs_out_at.map_or(
+            Sample {
+                at: to,
+                remaining: pace.left_at_reset.unwrap_or(self.remaining),
+            },
+            |at| Sample { at, remaining: 0. },
+        );
+        let mut line = vec![Sample {
+            at: now,
+            remaining: self.remaining,
+        }];
+        // Bend the forecast when a quiet weekend starts or ends.
+        if let Some(share) = pace.weekends {
+            let per_hour = pace.rate / 24.;
+            let mut left = self.remaining;
+            let pieces = day_pieces(now, end.at, zone);
+            for pair in pieces.windows(2) {
+                let [(a, b), (next, _)] = pair else { continue };
+                let gone = per_hour * weight(*a, share, zone) * (b - a) as f64;
+                left = (left - gone / HOUR as f64).max(0.);
+                if is_weekend(*next, zone) != is_weekend(*a, zone) {
+                    line.push(Sample {
+                        at: *b,
+                        remaining: left,
+                    });
+                }
+            }
+        }
+        line.push(end);
+        line
     }
 }
 
@@ -3667,11 +3654,12 @@ pub fn runways_named<Tz: TimeZone>(
         } else {
             Vec::new()
         };
+        let weekends = stats.and_then(|s| quiet_weekends(s.hours(&account.id), now, zone));
         for window in main_windows(&u).into_iter().chain(extra) {
             let samples = stats.map_or(&[][..], |s| {
                 s.samples(&account.id, &window.kind, Some(&window.title))
             });
-            let meter = Meter::new(window, samples, u.stale, now, zone);
+            let meter = Meter::new(window, samples, weekends, u.stale, now, zone);
             let urgent = meter.remaining < 1.
                 || meter.short
                 || meter
@@ -3774,11 +3762,12 @@ pub fn runways_named<Tz: TimeZone>(
                 .read_at
                 .filter(|at| u.stale || now - at > OLD_READING_MS)
                 .map(|at| format!("From {}", when(at, now, zone)));
+            let weekends = stats.and_then(|s| quiet_weekends(s.hours(&account.id), now, zone));
             for window in main_windows(&u).into_iter().take(3) {
                 let samples = stats.map_or(&[][..], |s| {
                     s.samples(&account.id, &window.kind, Some(&window.title))
                 });
-                let meter = Meter::new(window, samples, u.stale, now, zone);
+                let meter = Meter::new(window, samples, weekends, u.stale, now, zone);
                 let id = format!("{}:{}:{}", account.id, meter.kind, meter.title);
                 let group_id = format!("{}:{}", account.id, base_group_title(&meter.title));
                 let window_badge = if meter.is_five_hour() {
@@ -5024,6 +5013,18 @@ mod tests {
         // Every day alike: a straight line, now to the reset.
         let plain = Meter::new(&w, &[], None, false, now, &z).week_chart(now, &z);
         assert_eq!(plain.ahead.len(), 2);
+    }
+
+    #[test]
+    fn the_quota_forecast_draws_the_same_quiet_weekend_as_the_week_chart() {
+        let z = zone();
+        let now = at_on(30, 12, 0);
+        let w = weekly(40., at_on(26, 12, 0) + 7 * DAY);
+        let meter = Meter::new(&w, &[], Some(0.), false, now, &z);
+        assert_eq!(
+            meter.burn_chart(now, &z).ahead,
+            meter.week_chart(now, &z).ahead
+        );
     }
 
     #[test]
@@ -6342,7 +6343,7 @@ mod tests {
                 remaining: 95.5,
             },
         ];
-        let m5 = Meter::new(&w5, &samples5, false, now, &z);
+        let m5 = Meter::new(&w5, &samples5, None, false, now, &z);
         assert!(m5.has_burn_chart(now));
         assert_eq!(m5.verdict.as_ref().map(|v| v.tone), Some(Tone::Spare));
         assert!(m5.verdict.as_ref().unwrap().text.contains("Lasts to 1 pm"));
@@ -6364,7 +6365,7 @@ mod tests {
                 remaining: 70.,
             },
         ];
-        let mf = Meter::new(&codex_five, &codex_samples, false, now, &z);
+        let mf = Meter::new(&codex_five, &codex_samples, None, false, now, &z);
         assert!(mf.is_five_hour() && mf.has_burn_chart(now));
         assert_eq!(mf.verdict.as_ref().map(|v| v.tone), Some(Tone::Short));
         let bf = mf.burn_chart(now, &z);
@@ -6374,7 +6375,7 @@ mod tests {
         // Fresh untouched 100% five_hour window with no samples, or only an old
         // sample outside the 5-hour chart span, or a zero-rate reset stays a compact bar.
         let fresh_five = window("five_hour", "5-hour", 100., None);
-        let m_fresh = Meter::new(&fresh_five, &[], false, now, &z);
+        let m_fresh = Meter::new(&fresh_five, &[], None, false, now, &z);
         assert!(m_fresh.is_five_hour());
         assert!(!m_fresh.show_five_hour_burn_chart(now) && !m_fresh.has_burn_chart(now));
 
@@ -6382,11 +6383,11 @@ mod tests {
             at: now - 6 * HOUR,
             remaining: 40.,
         }];
-        let m_old_only = Meter::new(&fresh_five, &old_sample, false, now, &z);
+        let m_old_only = Meter::new(&fresh_five, &old_sample, None, false, now, &z);
         assert!(!m_old_only.show_five_hour_burn_chart(now) && !m_old_only.has_burn_chart(now));
 
         let full_with_reset = window("five_hour", "5-hour", 100., Some(now + 4 * HOUR));
-        let m_full_reset = Meter::new(&full_with_reset, &[], false, now, &z);
+        let m_full_reset = Meter::new(&full_with_reset, &[], None, false, now, &z);
         assert!(!m_full_reset.show_five_hour_burn_chart(now));
 
         // Antigravity Gemini weekly: 97% left 2 days in, resets in 5 days -> ~90% goes unused.
@@ -6396,7 +6397,7 @@ mod tests {
             97.,
             Some(now + 5 * DAY),
         );
-        let mw = Meter::new(&ww, &[], false, now, &z);
+        let mw = Meter::new(&ww, &[], None, false, now, &z);
         assert!(mw.has_burn_chart(now));
         assert_eq!(mw.verdict.as_ref().map(|v| v.tone), Some(Tone::Spare));
         assert!(mw.verdict.as_ref().unwrap().text.contains("will go unused"));

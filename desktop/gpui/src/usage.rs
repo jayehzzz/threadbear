@@ -3289,20 +3289,17 @@ fn paint_burn_chart(
     }
 
     // Dotted forecast trajectory from now to run-out or reset.
-    if let [from, to] = chart.ahead.as_slice() {
-        let proj_colour = if chart.short {
-            orange.opacity(0.9)
-        } else {
-            colour.opacity(0.75)
-        };
-        dashed_line(
-            point(x_of(from.at), y_of(from.remaining)),
-            point(x_of(to.at), y_of(to.remaining)),
-            z(1.3),
-            proj_colour,
-            window,
-        );
-    }
+    let proj_colour = if chart.short {
+        orange.opacity(0.9)
+    } else {
+        colour.opacity(0.75)
+    };
+    let ahead: Vec<_> = chart
+        .ahead
+        .iter()
+        .map(|s| point(x_of(s.at), y_of(s.remaining)))
+        .collect();
+    dashed_path(&ahead, z(1.3), proj_colour, window);
 
     let radius = z(2.7);
     paint_dot(
