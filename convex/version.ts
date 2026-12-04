@@ -577,4 +577,5 @@
 // Note: Pocket and Quick Ask were removed without bumping API_VERSION;
 // `phone:pocket`, `phone:removePocketCard`, and `phone:quickAsk` remain as
 // legacy stubs for older mobile clients.
-export const API_VERSION = 126;
+// 127: private snapshots explicitly shared from desktop file previews.
+export const API_VERSION = 127;

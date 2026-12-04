@@ -1,3 +1,4 @@
+import { SHARED_PREVIEW_MAX } from './files.ts';
 // The Convex mirror (docs/convex-backend.md, shape A): the runner stays the
 // source of truth and copies the phone's view of each thread, the last few
 // text messages, its projects, schedules and accounts, plus its own
@@ -178,7 +179,8 @@ export type SyncConfig = {
 // lower one means its backend hasn't been deployed since this runner was:
 // said in runner.status, tb status and the log rather than stopping, since
 // the runner only adds to what it sends while the number stays the same.
-export const BACKEND_API_VERSION = 126;
+export const BACKEND_API_VERSION = 127;
+const SHARED_PREVIEWS_API_VERSION = 127;
 // From this one project tasks live in Convex (project-tasks-store.ts).
 export const PROJECT_TASKS_API_VERSION = 122;
 // Schedule saves, deletes, run requests and claims compare execution
@@ -5529,6 +5531,47 @@ export class ConvexSync {
    * with the owner key only (a runner key can't read other runners' threads).
    * Undefined with sync off or before the backend is at RELAY_API_VERSION.
    */
+  async sharedPreview(p: { threadId: string; path: string; action: string; data?: unknown }, local: boolean): Promise<unknown> {
+    const src = this.relaySource();
+    if (!src || src.apiVersion < SHARED_PREVIEWS_API_VERSION) {
+      if (p.action === 'read') return null;
+      throw new Error('Shared previews need sync and an updated Threadbear backend.');
+    }
+    const args = { key: src.key, threadId: p.threadId, path: p.path };
+    if (p.action === 'read') {
+      const file = await src.post('query', 'sync:sharedPreview', args) as { url: string; mediaType: string; modifiedAt: string } | null;
+      if (!file) return null;
+      const bytes = await src.download(file.url);
+      if (bytes.byteLength > SHARED_PREVIEW_MAX) throw new Error('This shared preview is too large.');
+      return { path: p.path, size: bytes.byteLength, modifiedAt: file.modifiedAt,
+        mediaType: file.mediaType, data: Buffer.from(bytes).toString('base64'), truncated: false };
+    }
+    if (p.action === 'remove') {
+      await src.post('mutation', 'sync:setSharedPreview', args);
+      return {};
+    }
+    if (!local) throw new Error('Share the preview from the runner hosting this thread.');
+    if (typeof p.data !== 'string' || p.data.length > Math.ceil(SHARED_PREVIEW_MAX / 3) * 4) {
+      throw new Error('Shared previews can be up to 10 MB.');
+    }
+    const bytes = Buffer.from(p.data, 'base64');
+    if (bytes.length > SHARED_PREVIEW_MAX || bytes.toString('base64') !== p.data) {
+      throw new Error('The shared preview is invalid or too large.');
+    }
+    // Both upload routes track unclaimed files so a dropped connection
+    // between upload and attachment doesn't leave a loose copy behind.
+    const ticket = this.ownerKey() ? 'relay:pictureUploadUrl' : 'sync:iconUploadUrl';
+    const uploadUrl = await src.post('mutation', ticket, { key: src.key }) as string;
+    const imageType = sniffImage(bytes)?.mediaType;
+    const mediaType = imageType && ['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(imageType)
+      ? imageType : 'text/plain';
+    const storageId = await src.upload(uploadUrl, bytes, 'application/octet-stream');
+    await src.post('mutation', 'sync:setSharedPreview', { ...args, file: {
+      storageId, modifiedAt: new Date().toISOString(), mediaType,
+    } });
+    return {};
+  }
+
   relaySource(): { post: Post; subscribe?: Subscribe; key: string; apiVersion: number; upload: Upload; download: Download } | undefined {
     if (this.off || !this.deps.key || (this.backendApiVersion ?? 0) < RELAY_API_VERSION) return undefined;
     const subscriber = this.subscriber;

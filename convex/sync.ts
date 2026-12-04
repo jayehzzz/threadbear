@@ -354,7 +354,7 @@ export const PICTURE_TABLES = ['shareImages', 'replyImages', 'projectIcons', 'he
 // A commandFiles row lasts only while its command waits or is taken (it goes
 // in endCommandFiles), so one is enough, and no command is read.
 export async function storageInUse(ctx: QueryCtx | MutationCtx, storageId: Id<'_storage'>): Promise<boolean> {
-  for (const table of [...PICTURE_TABLES, 'commandFiles', 'artifacts'] as const) {
+  for (const table of [...PICTURE_TABLES, 'commandFiles', 'artifacts', 'sharedPreviews'] as const) {
     if (await ctx.db.query(table).withIndex('by_storageId', (q) => q.eq('storageId', storageId)).first()) return true;
   }
   // A box's save of its thread (boxes.ts boxSaved).
@@ -530,7 +530,7 @@ export function storedBytes(row: Record<string, unknown>): number {
 // (counting every row read, and a file's check for each picture). Nothing
 // new goes in under the id meanwhile (threadClears), so every row read is
 // deleted and each run starts again from the top. True: there's more.
-const CLEAR_TABLES = ['messages', 'shareImages', 'replyImages', 'heldPictures', 'eventBodies'] as const;
+const CLEAR_TABLES = ['messages', 'shareImages', 'replyImages', 'heldPictures', 'eventBodies', 'sharedPreviews'] as const;
 async function clearRows(ctx: MutationCtx, threadId: string, budget: Budget): Promise<boolean> {
   const messages = new Map<string, number>();
   const bodies = new Map<string, number>();
@@ -1500,6 +1500,73 @@ export const addReplyImage = mutation({
       await mustBeUnnamed(ctx, caller, img.storageId);
       await ctx.db.insert('replyImages', img);
     }
+    return null;
+  },
+});
+
+const previewKey = { key: v.string(), threadId: v.string(), path: v.string() };
+
+async function previewRow(ctx: QueryCtx | MutationCtx, threadId: string, pathHash: string) {
+  return ctx.db.query('sharedPreviews')
+    .withIndex('by_thread_seq', (q) => q.eq('threadId', threadId).eq('pathHash', pathHash)).unique();
+}
+
+export const sharedPreview = query({
+  args: previewKey,
+  returns: v.union(v.null(), v.object({ url: v.string(), mediaType: v.string(), modifiedAt: v.string() })),
+  handler: async (ctx, { key, threadId, path }) => {
+    const caller = await runnerAuth(ctx, key, 'sharedPreview');
+    const thread = await threadRow(ctx, threadId);
+    if (!thread || !mayTouch(caller, thread.runnerId, threadId) || await closedId(ctx, threadId)) return null;
+    if (!path || utf8Bytes(path) > PICTURE_PATH) return null;
+    const row = await previewRow(ctx, threadId, await sha256(path));
+    const url = row && await ctx.storage.getUrl(row.storageId);
+    return url && row ? { url, mediaType: row.mediaType, modifiedAt: row.modifiedAt } : null;
+  },
+});
+
+export const setSharedPreview = mutation({
+  args: {
+    ...previewKey,
+    file: v.optional(v.object({
+      storageId: v.id('_storage'), modifiedAt: v.string(), mediaType: v.string(),
+    })),
+  },
+  returns: v.null(),
+  handler: async (ctx, { key, threadId, path, file }) => {
+    const caller = await runnerAuth(ctx, key, 'setSharedPreview');
+    const owns = !file && caller.owner || await ownThread(ctx, caller, threadId) === 'yes';
+    if (!await threadRow(ctx, threadId) || !owns || await closedId(ctx, threadId)) {
+      throw forbidden('change previews for this thread');
+    }
+    if (!path || utf8Bytes(path) > PICTURE_PATH) throw tooBig('a preview path', PICTURE_PATH);
+    const pathHash = await sha256(path);
+    const previous = await previewRow(ctx, threadId, pathHash);
+    const replacedStorageId = previous?.storageId;
+    if (file) {
+      const meta = await ctx.db.system.get('_storage', file.storageId);
+      if (!meta || meta.size > MAX_RUNNER_UPLOAD_BYTES) throw tooBig('a shared preview', MAX_RUNNER_UPLOAD_BYTES);
+      if (!['text/plain', 'image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(file.mediaType) || !isIsoTime(file.modifiedAt)) {
+        throw forbidden('store invalid preview metadata');
+      }
+      await mustMayUseStorage(ctx, caller, file.storageId);
+      if (replacedStorageId === file.storageId) return null;
+      if (caller.owner && !(await ctx.db.query('relayUploads').withIndex('by_storageId', (q) => q.eq('storageId', file.storageId)).first())) {
+        throw forbidden('use a file that was not uploaded for sharing');
+      }
+      if (await storageInUse(ctx, file.storageId)) throw forbidden('put one stored file on two rows');
+      if (previous) await ctx.db.patch('sharedPreviews', previous._id, file);
+      else {
+        const rows = await ctx.db.query('sharedPreviews')
+          .withIndex('by_thread_seq', (q) => q.eq('threadId', threadId)).take(20);
+        if (rows.length === 20) throw tooMany('shared previews per thread', 20);
+        const name = clean(path.split(/[\\/]/).pop() || 'File');
+        await ctx.db.insert('sharedPreviews', { threadId, pathHash, name, ...file });
+      }
+    } else if (previous) {
+      await ctx.db.delete('sharedPreviews', previous._id);
+    }
+    if (replacedStorageId) await deleteIfUnused(ctx, replacedStorageId);
     return null;
   },
 });

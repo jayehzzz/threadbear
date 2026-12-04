@@ -40,6 +40,7 @@ rust-embed = { version = "=8.13.0", features = ["debug-embed"] }
 markdown = "=1.0.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+base64 = "=0.22.1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 # A pasted picture's private folder (composer.rs, save_pasted_image): made
 # with a random name and 0700, so nobody else on the machine can read it or

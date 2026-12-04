@@ -11,6 +11,7 @@ import { ErrorCode, RpcError } from './protocol.ts';
 import { expandHome } from './config.ts';
 import { sniffImage } from './media.ts';
 
+export const SHARED_PREVIEW_MAX = 10 * 1024 * 1024;
 export const FILES_DEFAULT_MAX = 16 * 1024 * 1024;
 export const FILES_HARD_MAX = 48 * 1024 * 1024;
 

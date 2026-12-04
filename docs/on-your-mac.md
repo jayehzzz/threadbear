@@ -1410,3 +1410,10 @@ archive it hasn't read (a copy just installed) is read whole there. No local key
 so nothing a same-user process can read lets it approve altered bytes. Verified
 archive bytes go to tar through stdin from runner-owned memory,
 so a pathname replacement cannot swap an archive after verification.
+
+
+When you choose **Share preview** in a file pane, the app sends the bytes
+already displayed to its runner, which uploads a private snapshot to the
+connected Convex deployment. It uses the thread and original path to find
+the copy on another runner. Sharing again replaces it. Removing the shared
+copy or deleting the thread removes its stored snapshot.

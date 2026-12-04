@@ -430,6 +430,22 @@ from `trustedOpeners` in `desktop-links.json` in the data folder and restart the
 Another Mac's program never opens here, and its replies never show
 pictures from this Mac.
 
+From a local Markdown, text, code or supported picture preview, choose
+**Share preview** to keep the displayed copy with the thread. It can be
+opened from the original file link in the desktop app when another runner
+shows the thread, including after a move and with the original runner
+offline. It is private to your Threadbear account. Each copy can be up to
+10 MB. Share again to replace it, or use **Remove shared copy** to take it
+down. On the signed-in Threadbear website, open the thread's menu and choose
+**Shared previews** to read those copies while the source Mac is offline.
+Sharing a preview requires a connected Threadbear backend.
+
+In a Markdown, text or code preview, select a passage and choose
+**Add comment**. Save the comment to highlight the passage and keep it in the
+review. When you're ready, **Add review to message** puts the comments and
+their quotes in the thread's message box together. You can add a note of
+your own before pressing Send.
+
 On a Mac, selected words offer Look Up, Translate, Services and, where the
 Mac supports it, Writing Tools. The app menu's Services uses the selection
 in the focused text box, or the selected words in a reply. Passwords and

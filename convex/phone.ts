@@ -450,6 +450,25 @@ export const thread = query({
   },
 });
 
+// Private file copies explicitly shared in a thread. Never exposed by
+// share:view, which is also callable by the public link's readers.
+export const sharedPreviews = query({
+  args: { token: v.string(), threadId: v.string() },
+  returns: v.array(v.object({ id: v.string(), name: v.string(), mediaType: v.string(), url: v.string() })),
+  handler: async (ctx, { token, threadId }) => {
+    await checkPhoneToken(ctx, token);
+    await findThread(ctx, threadId);
+    if (await ctx.db.query('threadClears').withIndex('by_threadId', (q) => q.eq('threadId', threadId)).first()) return [];
+    const rows = await ctx.db.query('sharedPreviews')
+      .withIndex('by_thread_seq', (q) => q.eq('threadId', threadId)).take(20);
+    const previews = await Promise.all(rows.map(async ({ _id, name, mediaType, storageId }) => {
+      const url = await ctx.storage.getUrl(storageId);
+      return url ? { id: _id, name, mediaType, url } : null;
+    }));
+    return previews.filter((preview) => preview !== null);
+  },
+});
+
 // Just the thread's row (API 37), for a client that reads messages with
 // phone:messages. phone:thread re-reads up to THREAD_SCAN messages each time
 // one arrives (about 28 KB), which such a client throws away.

@@ -248,6 +248,17 @@ only way the app opens another runner's thread.
   answers with that file. Any other path is `-32000`, `Files on another runner
   are kept there for now.` Pictures in replies and pinned ones stay as they
   were: only the phone and the website show them.
+- **Shared file previews (API 127).** `files.previewShare { threadId, path,
+  action }` lets the desktop user keep a snapshot of a file on the thread's
+  runner. Actions are `share`, `remove` and `read`. A share replaces the
+  previous snapshot for this exact thread and path, using the preview bytes
+  supplied as base64 in `data`. A read returns the
+  `files.read` shape or null if no snapshot is available. The snapshot is
+  private to the account, stays with the thread when it moves, and can be
+  read even when the source runner is offline. Signed-in browsers can list
+  them through `phone:sharedPreviews`. Public share links do not include them.
+  Up to 10 MB per file, with
+  at most 20 files for one thread. File links alone never upload anything.
 - **Reads.** A thread is watched only while a client is subscribed to it,
   through `relay:remoteTail` (its newest 15 rows) and `relay:remoteThread`
   (its one row); a minute after the last subscriber goes, both stop. Older

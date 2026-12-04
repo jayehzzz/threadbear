@@ -245,3 +245,48 @@ test("a message row's picture count is kept and read back by the relay, and a ba
   const page = (await call(s.ctx, relay.remoteMessages, { key: OWNER, threadId: 'B' })) as { messages: { seq: number; pictures?: number }[] };
   assert.equal(page.messages.find((m) => m.seq === 3)!.pictures, 2);
 });
+
+test('shared previews follow a thread, stay scoped to its current runner, and can be removed', async () => {
+  const s = await setup();
+  const threadId = 'preview-thread';
+  const path = '/Users/jayden/report.md';
+  const owner = { key: OWNER, threadId, path };
+  const mini = { ...owner, key: MINI_KEY };
+  await call(s.ctx, sync.upsertThreads, { key: OWNER, threads: [
+    { threadId, runnerId: LAPTOP, ...THREAD_BASICS, title: 'Review', view: 'inbox', needsYou: false },
+  ] });
+  assert.equal(await call(s.ctx, sync.sharedPreview, owner), null);
+  const mediaType = 'text/plain';
+  const modifiedAt = new Date().toISOString();
+  const share = async (id: string) => {
+    const storageId = await ownerUpload(s, id);
+    await call(s.ctx, sync.setSharedPreview, { ...owner, file: { storageId, mediaType, modifiedAt } });
+    return storageId;
+  };
+  const first = await share('preview-first');
+  const second = await share('preview-second');
+  assert.equal(s.hasFile(first), false);
+  assert.equal(await outcome(call(s.ctx, phone.sharedPreviews, { threadId, token: 'wrong' })), 'auth');
+  const browser = await call(s.ctx, phone.sharedPreviews, { threadId, token: TOKEN });
+  assert.deepEqual(browser.map(({ name, url }: { name: string; url: string }) => ({ name, url })), [
+    { name: 'report.md', url: `https://files.example/${second}` },
+  ]);
+  assert.equal(await call(s.ctx, sync.sharedPreview, mini), null);
+  assert.equal(await call(s.ctx, sync.sharedPreview, { ...owner, threadId: 'B' }), null);
+  assert.equal(await outcome(call(s.ctx, sync.setSharedPreview, mini)), 'forbidden');
+
+  // The move commits by changing the runner that owns the thread.
+  const row = s.rows('threads').find((r) => r.threadId === threadId)!;
+  await s.ctx.db.patch(row._id, { runnerId: MINI });
+  assert.deepEqual(await call(s.ctx, sync.sharedPreview, mini), {
+    url: `https://files.example/${second}`, mediaType, modifiedAt,
+  });
+  assert.deepEqual(await call(s.ctx, sync.sharedPreview, owner), await call(s.ctx, sync.sharedPreview, mini));
+  const forged = await ownerUpload(s, 'move-forged');
+  assert.equal(await outcome(call(s.ctx, sync.setSharedPreview, { ...owner, file: {
+    storageId: forged, mediaType, modifiedAt,
+  } })), 'forbidden');
+  await call(s.ctx, sync.setSharedPreview, owner);
+  assert.equal(await call(s.ctx, sync.sharedPreview, mini), null);
+  assert.equal(s.hasFile(second), false);
+});

@@ -177,6 +177,8 @@ export const ACCESS: Record<string, Access> = {
   removeThreads: 'own',
   replyImages: 'own',
   addReplyImage: 'own',
+  sharedPreview: 'own',
+  setSharedPreview: 'own',
   shareImages: 'own',
   addShareImage: 'own',
   dropShareImages: 'own',

@@ -15,6 +15,7 @@ import { useSignInNote, useSigningIn, useToken } from './token';
 import { EditedDrafts, MessageText, Pictures, PlanCard, picturesByRow, ToolRun, Worked, type PageMessage } from './messages';
 import { splitEdited } from './draft';
 import { ReplyButton } from './reply-button';
+import { SharedPreviews } from './shared-previews';
 import { OutLink } from './link-confirm';
 import { CommandNote, useCommand } from './command-state';
 import { STOP_HOLD_MS, unqueued } from './command';
@@ -200,6 +201,7 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
   const seen = useRef(false);
   // The design review board over the page: a review's id, '' for the pending list.
   const [reviewShown, setReviewShown] = useState<string>();
+  const [sharedPreviews, setSharedPreviews] = useState(false);
   const lastSeq = shown?.messages.at(-1)?.seq;
   useEffect(() => {
     bottom.current?.scrollIntoView({ block: 'end' });
@@ -351,6 +353,7 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
         <ShareControl token={token} threadId={threadId} share={t.share} preview={previewOf(t.title, messages, pictures.filter((p) => !p.src?.startsWith('picture:')))} />
         <MoreMenu
           items={[
+            { label: 'Shared previews', icon: <Icon.Link />, run: () => setSharedPreviews(true) },
             { label: 'Copy link', icon: <Icon.Link />, run: () => void navigator.clipboard.writeText(location.origin + location.pathname) },
             { label: t.starredAt ? 'Unstar' : 'Star', icon: t.starredAt ? <Icon.StarOff /> : <Icon.Star />, run: () => act({ star: !t.starredAt }), busy: change.busy },
             t.view === 'hibernating' || t.snoozedUntil ? { label: 'Wake', icon: <Icon.Sun />, run: () => act({ wake: true }), busy: change.busy } : t.view === 'inbox' ? { label: 'Hibernate', icon: <Icon.Moon />, run: () => act({ snooze: { untilRestart: true } }), busy: change.busy } : null,
@@ -359,6 +362,7 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
         />
       </header>
 
+      {sharedPreviews ? <SharedPreviews token={token} threadId={threadId} close={() => setSharedPreviews(false)} /> : null}
       <div className="messages" ref={list}>
         {shown.hasMore ? (
           <button

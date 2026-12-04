@@ -401,6 +401,8 @@ anyone's); "any runner" is any good key. Anything not sorted is owner only.
 | `messageHeads` | its own | `runnerId` |
 | `replyImages` | its own | the thread's row is its runner's; none: empty |
 | `addReplyImage` | its own | the thread's row is its runner's, and the file no other runner's row uses; none: dropped, and the upload deleted if nothing uses it |
+| `sharedPreview` | its own | a private copy the user shared for the thread and path. The owner can read it across runners |
+| `setSharedPreview` | its own | the thread belongs to its runner and the file came from its upload. The owner can also remove copies across runners |
 | `shareImages` | its own | the thread's row is its runner's; none: empty |
 | `addShareImage` | its own | the thread's row is its runner's, and the file no other runner's row uses; none: dropped, and the upload deleted if nothing uses it |
 | `dropShareImages` | its own | the thread's row is its runner's; none: nothing |

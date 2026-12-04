@@ -265,3 +265,57 @@ Then('the pane\'s note reads {string} on a Mac or Linux', async function (this: 
   if (process.platform === 'win32') return;
   await this.until(`the pane's note to read "${words}"`, (d) => pane(d)?.previewKind === 'note' && pane(d)?.previewText === words);
 });
+
+When('I comment {string} on the preview', async function (this: ThreadbearWorld, note: string) {
+  await this.app.do({ cmd: 'preview', selectForReview: true });
+  await this.app.do({ cmd: 'click', tipPrefix: 'Write a comment on the selected text' });
+  await this.app.do({ cmd: 'type', here: true, text: note });
+  await this.app.do({ cmd: 'click', tipPrefix: 'Keep this comment for the review' });
+});
+
+When('I add the review to the message', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', tipPrefix: 'Put all comments in the thread’s message box' });
+});
+
+Then('the review message quotes the file and includes both comments', async function (this: ThreadbearWorld) {
+  const draft = (await this.app.dump()).composer.text;
+  assert.match(draft, /copy-review\.md/);
+  assert.match(draft, /> .*Copy review: home, pricing, docs/);
+  assert.match(draft, /Explain the pricing order/);
+  assert.match(draft, /Keep the home page intro/);
+});
+
+Then('both comments are sent in one message', async function (this: ThreadbearWorld) {
+  // The transcript dump abbreviates long bubbles. The previous step checked
+  // the complete draft, so look for one new review bubble and an empty draft.
+  await this.until('one sent review message', (d) => d.composer.text === '' && d.transcript.rows
+    .filter((row) => row.kind === 'user' && row.text.startsWith('Review comments for')).length === 1);
+});
+
+const previewFolders = new WeakMap<ThreadbearWorld, string>();
+After(function (this: ThreadbearWorld) {
+  const folder = previewFolders.get(this);
+  if (folder) fs.rmSync(folder, { recursive: true, force: true });
+});
+
+When('I open a temporary preview containing {string}', async function (this: ThreadbearWorld, words: string) {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-shared-preview-'));
+  previewFolders.set(this, folder);
+  const file = path.join(folder, 'preview.md');
+  fs.writeFileSync(file, words);
+  await this.app.do({ cmd: 'preview', path: file });
+  await this.until('the original file to open', (d) => pane(d)?.previewText?.includes(words));
+});
+
+When('I share the preview', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', tipPrefix: 'Keep a private copy with this thread' });
+  await this.until('the upload to finish', (d) => pane(d)?.previewShareStatus === 'Shared with this thread');
+});
+
+When('the original preview file goes away', async function (this: ThreadbearWorld) {
+  const file = path.join(previewFolders.get(this)!, 'preview.md');
+  fs.unlinkSync(file);
+  await this.app.do({ cmd: 'preview', back: true });
+  await this.app.do({ cmd: 'preview', path: file });
+  await this.until('the shared copy to open', (d) => pane(d)?.previewSharedCopy);
+});

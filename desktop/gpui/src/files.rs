@@ -24,6 +24,7 @@ use crate::highlights::{
 };
 use crate::spinner::Spinner;
 use crate::{call, icons, style};
+use base64::Engine as _;
 use gpui_kit::base::{TestSupportExt as _, TextViewState, TextViewStyle};
 use gpui_kit::component::input::{
     Editor, EditorState, GutterDecoration, GutterDecorationCollection, RangeDecoration,
@@ -54,6 +55,7 @@ pub(crate) const OPEN_IN_BROWSER: &str = "Open in Browser";
 /// The bytes of a file come from the runner; this is how much a preview asks for
 /// (`files.read`'s own default is 16 MB, its limit 48).
 const MAX_BYTES: u64 = 32 * 1024 * 1024;
+const SHARED_PREVIEW_MAX: usize = 10 * 1024 * 1024;
 
 /// Past this much text, Markdown and code are shown plain: highlighting
 /// a huge file line by line would stall (`TextFileController.highlightLimit`).
@@ -84,6 +86,7 @@ pub(crate) struct OpenFile {
     pub body: FileBody,
     /// Only the start of the file came (`truncated`).
     pub truncated: bool,
+    shared_preview: bool,
     /// The whole file's size, as the runner said: past `LIMIT`, it's never
     /// shown as its raw text to work on (`TextFileView.canEdit`).
     pub size: i64,
@@ -117,6 +120,12 @@ pub(crate) struct OpenFile {
     /// The tint and gutter mark on those lines, kept to be cleared when the
     /// file's opened again at other lines (or none), or typed in.
     line_marks: Option<(RangeDecorationCollection, GutterDecorationCollection)>,
+    review_marks: Option<RangeDecorationCollection>,
+}
+
+enum ShareStatus {
+    Working,
+    Message(String),
 }
 
 impl OpenFile {
@@ -126,6 +135,7 @@ impl OpenFile {
             opened,
             body,
             truncated: false,
+            shared_preview: false,
             size: 0,
             find: None,
             edit: None,
@@ -138,6 +148,7 @@ impl OpenFile {
             waiting_for_runner: false,
             lines_shown: None,
             line_marks: None,
+            review_marks: None,
         }
     }
 
@@ -155,7 +166,12 @@ impl OpenFile {
     }
 }
 
+#[path = "file_review.rs"]
+mod file_review;
+
 pub(crate) struct FilesState {
+    reviews: HashMap<(String, String), file_review::Review>,
+    shares: HashMap<(String, String), ShareStatus>,
     /// The file open in the pane, per thread.
     pub open: HashMap<String, OpenFile>,
     /// Paths the runner has said are folders, so a click goes to the browser.
@@ -180,6 +196,8 @@ impl Default for FilesState {
     fn default() -> Self {
         FilesState {
             open: HashMap::new(),
+            reviews: HashMap::new(),
+            shares: HashMap::new(),
             known_folders: HashSet::new(),
             reading_style: None,
             prefs: crate::files_store::load(),
@@ -1532,8 +1550,24 @@ impl SidePane {
         if let Some(runner) = &runner_id {
             params["runnerId"] = json!(runner);
         }
+        let share_args = self
+            .file_panels
+            .get(&panel_id)
+            .map(|meta| json!({ "path": path, "threadId": meta.thread_id, "action": "read" }));
         cx.spawn(async move |this, cx| {
-            let res = call(client, "files.read", params).await;
+            let direct = call(client.clone(), "files.read", params).await;
+            let mut shared = false;
+            let res = if let Some(args) = share_args.filter(|_| direct.is_err()) {
+                match call(client, "files.previewShare", args).await {
+                    Ok(value) if !value.is_null() => {
+                        shared = true;
+                        Ok(value)
+                    }
+                    _ => direct,
+                }
+            } else {
+                direct
+            };
             // Not past what was asked for, however much the runner sent.
             let read = res
                 .as_ref()
@@ -1549,7 +1583,12 @@ impl SidePane {
                 }
                 match (res, read) {
                     (Ok(_), Some(read)) => match read {
-                        Some(read) => this.show_read(&panel_id, &path, opened, read, here, cx),
+                        Some(read) => {
+                            this.show_read(&panel_id, &path, opened, read, here && !shared, cx);
+                            if let Some(open) = this.files.open.get_mut(&panel_id) {
+                                open.shared_preview = shared;
+                            }
+                        }
                         None => this.fail_file(
                             &panel_id,
                             &path,
@@ -1791,6 +1830,7 @@ impl SidePane {
             open.changed_away = previous.changed_away;
             open.lines_shown = previous.lines_shown;
             open.line_marks = previous.line_marks;
+            open.review_marks = previous.review_marks;
         }
         // Text on this machine is watched, so an agent's rewrite shows up by
         // itself; another Mac's is that Mac's to say.
@@ -1801,6 +1841,7 @@ impl SidePane {
         open.size = read.size;
         open._page_watch = page_watch;
         self.files.open.insert(panel_id.to_owned(), open);
+        self.refresh_file_review_marks(panel_id, cx);
         if had_edit {
             self.check_edit(panel_id, cx);
         }
@@ -2301,9 +2342,15 @@ impl SidePane {
             return div().size_full().into_any_element();
         };
         let path = &meta.path;
-        let editing = meta.editing;
+        let editing = meta.editing
+            && self
+                .files
+                .open
+                .get(panel_id)
+                .is_none_or(|open| !open.shared_preview);
         let lines = meta.lines.map(|l| (l, meta.opened));
         // A file's text that's waiting for its editor gets one now.
+        let mut made_editor = false;
         if let Some(open) = self
             .files
             .open
@@ -2335,8 +2382,12 @@ impl SidePane {
                     });
                     made.update(cx, |state, cx| state.set_value(value, window, cx));
                     *editor = Some(made);
+                    made_editor = true;
                 }
             }
+        }
+        if made_editor {
+            self.refresh_file_review_marks(panel_id, cx);
         }
         if editing {
             self.ensure_edit_for(panel_id, window, cx);
@@ -2605,12 +2656,48 @@ impl SidePane {
                 .into_any_element(),
             FileBody::Text { .. } => div().size_full().into_any_element(),
         };
+        let snapshot = open.shared_preview;
+        let share = (!meta.remote
+            && !snapshot
+            && !open.truncated
+            && !meta.thread_id.is_empty()
+            && (matches!(
+                open.body,
+                FileBody::Markdown { .. } | FileBody::Text { .. } | FileBody::Picture { .. }
+            )))
+            || snapshot;
+        let share = share.then(|| self.shared_preview_bar(&meta, snapshot, cx));
+        let selection_panel = panel_key.clone();
+        let keyboard_panel = panel_key.clone();
+        let body = div()
+            .id("file-review-selection")
+            .flex_1()
+            .min_h_0()
+            .child(body)
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |_, _, window, cx| {
+                    let panel = selection_panel.clone();
+                    let side = cx.entity().downgrade();
+                    window.defer(cx, move |window, cx| {
+                        let _ = side.update(cx, |this, cx| {
+                            this.capture_file_selection(&panel, window, cx)
+                        });
+                    });
+                }),
+            )
+            .on_key_up(cx.listener(move |this, _: &KeyUpEvent, window, cx| {
+                this.capture_file_selection(&keyboard_panel, window, cx);
+            }));
+        let review = self.file_review_bar(&meta, cx);
         let find = self.render_find_bar(&panel_key, cx);
         let column = v_flex()
             .size_full()
             .when_some(cut, |s, c| s.child(c))
             .children(find)
-            .child(div().flex_1().min_h_0().child(body));
+            .children(share)
+            .child(body)
+            .children(review);
         self.file_keys(
             div()
                 .id("hl-file")
@@ -2633,6 +2720,134 @@ impl SidePane {
             cx,
         )
         .into_any_element()
+    }
+
+    fn shared_preview_bar(
+        &self,
+        meta: &FilePanelMeta,
+        snapshot: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = (meta.thread_id.clone(), meta.path.clone());
+        let status = self.files.shares.get(&key);
+        let mut bar = h_flex()
+            .w_full()
+            .px(px(10.))
+            .py(px(4.))
+            .gap(px(8.))
+            .flex_none();
+        if matches!(status, Some(ShareStatus::Working)) {
+            return bar
+                .child(Spinner::new().with_size(px(14.)))
+                .into_any_element();
+        }
+        if snapshot {
+            bar = bar.child(div().text_size(px(style::size::SMALL)).child("Shared copy"));
+        }
+        for (action, label, tip) in [
+            (
+                "share",
+                "Share preview",
+                "Keep a private copy with this thread so other runners can preview it",
+            ),
+            (
+                "remove",
+                "Remove shared copy",
+                "Remove the stored preview from this thread",
+            ),
+        ] {
+            if snapshot && action == "share" {
+                continue;
+            }
+            let target = key.clone();
+            bar = bar.child(
+                crate::push_button::PushButton::new(action, label, tip).render(
+                    cx,
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.change_shared_preview(target.clone(), action, cx);
+                    }),
+                ),
+            );
+        }
+        if let Some(ShareStatus::Message(message)) = status {
+            bar = bar.child(
+                div()
+                    .text_size(px(style::size::SMALL))
+                    .child(message.clone()),
+            );
+        }
+        bar.into_any_element()
+    }
+
+    fn change_shared_preview(
+        &mut self,
+        key: (String, String),
+        action: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.files.shares.get(&key), Some(ShareStatus::Working)) {
+            return;
+        }
+        let data = if action == "share" {
+            let id = core::file_panel(&key.1);
+            let Some(open) = self.files.open.get(&id) else {
+                return;
+            };
+            let bytes = match &open.body {
+                FileBody::Markdown { text, .. } | FileBody::Text { text, .. } => text.as_bytes(),
+                FileBody::Picture { image, .. } => image.bytes(),
+                _ => return,
+            };
+            if bytes.len() > SHARED_PREVIEW_MAX {
+                self.files.shares.insert(
+                    key,
+                    ShareStatus::Message("Shared previews can be up to 10 MB.".into()),
+                );
+                cx.notify();
+                return;
+            }
+            Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+        } else {
+            None
+        };
+        self.files.shares.insert(key.clone(), ShareStatus::Working);
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let result = call(
+                client,
+                "files.previewShare",
+                json!({
+                    "threadId": key.0, "path": key.1, "action": action, "data": data,
+                }),
+            )
+            .await;
+            let removed = action == "remove" && result.is_ok();
+            let message = match result {
+                Ok(_) if action == "share" => "Shared with this thread".to_owned(),
+                Ok(_) => "Shared copy removed".to_owned(),
+                Err(error) => error.message,
+            };
+            let _ = this.update(cx, |this, cx| {
+                let panel = core::file_panel(&key.1);
+                let refresh = removed
+                    && this
+                        .files
+                        .open
+                        .get(&panel)
+                        .is_some_and(|open| open.shared_preview)
+                    && this
+                        .file_panels
+                        .get(&panel)
+                        .is_some_and(|meta| meta.thread_id == key.0);
+                this.files.shares.insert(key, ShareStatus::Message(message));
+                if refresh {
+                    this.reread_file(&panel, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// The keys a file in the pane takes: ⌘F, ⌘G and ⇧⌘G for the find bar.
@@ -2800,6 +3015,13 @@ impl SidePane {
         let Some(open) = self.files.open.get(panel_id).filter(|f| &f.path == path) else {
             return;
         };
+        let key = (meta.thread_id.clone(), meta.path.clone());
+        if let Some(ShareStatus::Message(message)) = self.files.shares.get(&key) {
+            pane.insert("previewShareStatus".into(), json!(message));
+        }
+        if open.shared_preview {
+            pane.insert("previewSharedCopy".into(), json!(true));
+        }
         if let Some(lines) = tinted_lines(open, cx) {
             pane.insert("previewLines".into(), json!(lines));
         }
@@ -3439,6 +3661,35 @@ pub(crate) fn preview_command(
     let active_file_panel = |side: &Entity<SidePane>, cx: &App| -> Option<String> {
         active_panel(side, cx).filter(|p| core::file_panel_path(p).is_some())
     };
+    if cmd["selectForReview"].as_bool() == Some(true) {
+        let id = active_file_panel(side, cx).ok_or("no file is showing")?;
+        return side
+            .update(cx, |side, cx| {
+                let open = side.files.open.get(&id).ok_or("no file is showing")?;
+                match &open.body {
+                    FileBody::Markdown { doc, .. } => {
+                        let focus = doc.read(cx).focus_handle().clone();
+                        window.focus(&focus, cx);
+                        crate::web_panels::keyboard_to_app(window);
+                        doc.update(cx, |doc, cx| doc.select_all(cx));
+                    }
+                    FileBody::Text {
+                        editor: Some(editor),
+                        ..
+                    } => {
+                        editor.update(cx, |editor, cx| {
+                            editor.focus(window, cx);
+                            crate::web_panels::keyboard_to_app(window);
+                            editor.select_all(window, cx);
+                        });
+                    }
+                    _ => return Err("no selectable file is showing"),
+                }
+                side.capture_file_selection(&id, window, cx);
+                Ok(json!("ok"))
+            })
+            .map_err(str::to_owned);
+    }
     if cmd["play"].as_bool() == Some(true) {
         // The film's play button, for a picture of it playing.
         let panel = active_file_panel(side, cx);

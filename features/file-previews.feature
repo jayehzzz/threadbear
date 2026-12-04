@@ -227,3 +227,24 @@ Feature: Files opened in the side pane
     Then the preview has a private link
     When I choose to unpublish the preview
     Then the preview has no web link
+
+
+  @file.markdown
+  Scenario: Comments on a preview can be collected in one message
+    When I open the thread "Rebuild the three landing pages"
+    And I click the highlight "copy-review.md"
+    Then the pane shows a "markdown" page with the words "Copy review: home, pricing, docs"
+    When I comment "Explain the pricing order" on the preview
+    And I comment "Keep the home page intro" on the preview
+    And I add the review to the message
+    Then the review message quotes the file and includes both comments
+    When I press Return
+    Then both comments are sent in one message
+
+  @file.host
+  Scenario: A shared preview stays readable when the original file is unavailable
+    When I open the thread "Rebuild the three landing pages"
+    And I open a temporary preview containing "Original shared text"
+    And I share the preview
+    And the original preview file goes away
+    Then the pane shows a "markdown" page with the words "Original shared text"

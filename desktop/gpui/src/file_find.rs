@@ -250,6 +250,7 @@ impl SidePane {
             }),
             Some(Target::Page(doc)) => {
                 doc.update(cx, |s, cx| s.clear_range_highlights(cx));
+                self.refresh_file_review_marks(thread_id, cx);
                 if let Some(focus) = self
                     .files
                     .open

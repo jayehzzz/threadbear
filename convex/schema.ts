@@ -1550,6 +1550,17 @@ export const appSchema = defineSchema({
     .index('by_thread_src', ['threadId', 'src'])
     .index('by_storageId', ['storageId']),
 
+  sharedPreviews: defineTable({
+    threadId: v.string(),
+    pathHash: v.string(),
+    name: v.string(),
+    storageId: v.id('_storage'),
+    mediaType: v.string(),
+    modifiedAt: v.string(),
+  })
+    .index('by_thread_seq', ['threadId', 'pathHash'])
+    .index('by_storageId', ['storageId']),
+
   // This backend's registration with the push relay (docs/push-relay.md),
   // made the first time a push goes that way. One row.
   // This deployment's VAPID key pair (RFC 8292) for the F-Droid build's

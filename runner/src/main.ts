@@ -1886,6 +1886,14 @@ async function main(): Promise<void> {
   // A file here, for a Mac app showing one of this runner's threads from
   // another Mac (files.ts).
   Object.assign(methods, filesMethods());
+  methods['files.previewShare'] = (p: Record<string, unknown>) => {
+    const { threadId, path: file, action } = p;
+    if (typeof threadId !== 'string' || typeof file !== 'string' || !file ||
+        (action !== 'share' && action !== 'remove' && action !== 'read')) {
+      throw new RpcError(ErrorCode.badParams, 'Expected a thread, file path and preview action.');
+    }
+    return sync.sharedPreview({ threadId, path: file, action, data: p.data }, runner.has(threadId));
+  };
   methods['upstream.check'] = async () => ({ upstream: await upstream.check() });
   // Mike's runner: today's release, tagged and signed now, Touch ID asked
   // at once (`tb updates publish`; publishOnce's `now`).

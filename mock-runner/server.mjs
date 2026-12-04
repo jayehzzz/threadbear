@@ -434,6 +434,7 @@ addDemoPanels();
 addDemoPools();
 /** threadId -> ThreadHighlights (docs/protocol/panels.md, "Highlights"). */
 const highlights = new Map();
+const sharedPreviews = new Map();
 addDemoHighlights();
 addDemoSubagents();
 applyScriptedThreads();
@@ -1145,6 +1146,18 @@ async function dispatch(client, method, p) {
         throw rpcError(-32000, 'Files on another runner are kept there for now.');
       }
       return readFile(client, p);
+    case 'files.previewShare': {
+      const key = JSON.stringify([p.threadId, p.path]);
+      if (p.action === 'read') return sharedPreviews.get(key) ?? null;
+      if (p.action === 'remove') sharedPreviews.delete(key);
+      if (p.action === 'share') {
+        sharedPreviews.set(key, {
+          path: p.path, size: Buffer.from(p.data, 'base64').length, data: p.data,
+          mediaType: 'text/plain', modifiedAt: new Date().toISOString(), truncated: false,
+        });
+      }
+      return {};
+    }
     case 'files.list':
       if (client.as) await sleep(400);
       return listFolder(client, p);

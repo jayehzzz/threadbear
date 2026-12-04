@@ -31,6 +31,8 @@ export type Pane = {
   list?: PaneSection[] | null;
   image?: string | null;
   previewKind?: string | null;
+  previewShareStatus?: string;
+  previewSharedCopy?: boolean;
   previewText?: string | null;
   artifactReady?: boolean;
   artifactUrl?: string | null;
