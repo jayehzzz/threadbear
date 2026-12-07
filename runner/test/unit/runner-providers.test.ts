@@ -513,6 +513,61 @@ test('cancelling a Codex route switch keeps the pending folder move', async () =
   assert.ok(notes(h, thread.id).includes(`Moved to ${other}. The session carries on there.`));
 });
 
+test('moving folders while the receiving Codex session starts applies to its next turn', async () => {
+  const h = codexRoutes();
+  const other = fs.realpathSync(tmpDir());
+  const { thread } = h.runner.create({ text: 'first', accountId: 'codex-main', model: REGULAR_SOL });
+  h.codex.last.init('regular-session', REGULAR_SOL);
+  h.codex.last.result();
+  h.runner.update({ threadId: thread.id, model: WEB_SOL });
+  h.runner.send(thread.id, 'on Web in the first folder');
+  await tick();
+  const web = h.codex.last;
+  h.runner.update({ threadId: thread.id, cwd: other });
+  assert.equal(web.ended, false);
+  web.init('web-session', WEB_SOL);
+  web.out({ kind: 'inputAccepted', id: web.sent[0].id! });
+  web.result();
+  h.runner.send(thread.id, 'continue in the new folder');
+  await tick();
+  assert.equal(h.codex.last.opts.cwd, other);
+  assert.equal(h.codex.last.opts.resume, true);
+  assert.equal(h.codex.last.opts.sessionId, 'web-session');
+  assert.ok(notes(h, thread.id).includes(`Moved to ${other}. The session carries on there.`));
+});
+
+for (const legacy of [false, true]) {
+  test(`rewinding past /clear restores history up to the last surviving clear (${legacy ? 'legacy' : 'cached'})`, async () => {
+    const h = codexRoutes();
+    const { thread } = h.runner.create({ text: 'before both clears', accountId: 'codex-main', model: REGULAR_SOL });
+    h.codex.last.init('regular-session', REGULAR_SOL);
+    h.codex.last.result();
+    h.runner.send(thread.id, '/clear');
+    await tick();
+
+    h.runner.send(thread.id, 'remember pineapple');
+    await tick();
+    h.codex.last.init('after-first-clear', REGULAR_SOL);
+    h.codex.last.result();
+    const { turnId } = h.runner.send(thread.id, 'edit me');
+    h.codex.last.result();
+    h.runner.send(thread.id, '/clear');
+    await tick();
+
+    const record = h.runner.mustGet(thread.id).rec;
+    if (legacy) delete record.clearedAtSeq;
+    h.store.save(record);
+    const restarted = h.restart();
+    restarted.codex.rewind = async () => ({ fresh: true });
+    const edited = h.events(thread.id).find(e => e.type === 'user.message' && e.turnId === turnId);
+    await restarted.runner.editMessage(thread.id, edited.seq, 'edited message');
+    await tick();
+    const prompt = restarted.codex.last.sent[0].text;
+    assert.match(prompt, /\[Threadbear handoff\][\s\S]*remember pineapple[\s\S]*edited message$/);
+    assert.doesNotMatch(prompt, /before both clears|edit me/);
+  });
+}
+
 test('an older Codex thread with the mixed-route tool error hands off on its next send', async () => {
   const h = codexRoutes();
   const { thread } = h.runner.create({ text: 'earlier conversation', accountId: 'codex-main', model: REGULAR_SOL });

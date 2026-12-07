@@ -3211,7 +3211,8 @@ export class Runner {
     // for the specific tool conflict in the recent Threadbear transcript.
     if (checkLegacy && rec.sessionUsed && !rec.codexSessionMode) {
       const log = this.store.log(rec.id);
-      const first = Math.max(log.firstSeq, log.lastSeq - 200, (rec.clearedAtSeq ?? 0) + 1);
+      const clearedAt = rec.clearedAtSeq ?? 0;
+      const first = Math.max(log.firstSeq, log.lastSeq - 200, cutOut(rec, clearedAt) ? 1 : clearedAt + 1);
       for (const event of log.read(first, log.lastSeq).reverse()) {
         if (cutOut(rec, event.seq)) continue;
         if (event.type === 'system.note' && /^(Started a new session in |Couldn't resume the earlier session|Cleared the conversation\.)/.test(event.text)) break;
@@ -5279,7 +5280,7 @@ export class Runner {
       rec.cwdAt = this.isoNow();
       if (rec.moved?.fromCwd === rec.cwd) delete rec.moved;
       const session = runningSession(rt);
-      if (session && !codexHandoff) {
+      if (session && (!codexHandoff || rec.handoff === rt.startingCodexHandoff)) {
         const gen = rt.generation;
         const fallback = () => {
           // Couldn't move the live session: a fresh CLI resumes there,
@@ -5288,8 +5289,10 @@ export class Runner {
           if (!this.cli(st, { kind: 'leave', gen }).ok) return;
           if (!rt.turn) this.scheduleIdle(st);
         };
-        if (session.setCwd) session.setCwd(rec.cwd).catch(fallback);
-        else fallback();
+        // The receiving Codex session may still be preparing its first
+        // turn. Let it finish there, then resume it in the new folder.
+        if (codexHandoff || !session.setCwd) fallback();
+        else session.setCwd(rec.cwd).catch(fallback);
       }
       if (sayNextTurn()) nextTurn.push(`The move to ${rec.cwd}`);
     } else if (cwdChanged || accountChanged) {

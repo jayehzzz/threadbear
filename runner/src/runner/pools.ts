@@ -762,13 +762,17 @@ export const poolsPart = {
     const { rec, rt } = st;
     const from = rec.handoff!;
     const log = this.store.log(rec.id);
-    // Older records only had the note. Recover its sequence once so a
-    // clear outside the history window still applies.
-    if (from.codexMode && rec.clearedAtSeq === undefined) {
+    // Older Codex records only had the note. A rewind can also take the
+    // cached clear away, leaving a previous clear to mark the history.
+    const clearedAt = rec.clearedAtSeq;
+    const needsClearLookup = clearedAt === undefined
+      ? rec.provider === 'codex' || from.codexMode || this.accounts.get(from.fromAccountId)?.provider === 'codex'
+      : cutOut(rec, clearedAt);
+    if (needsClearLookup) {
       let clearedAtSeq = 0;
       for (let end = log.lastSeq; end >= log.firstSeq; end -= 250) {
         const clear = log.read(Math.max(log.firstSeq, end - 249), end)
-          .findLast(e => e.type === 'system.note' && e.text === CODEX_CLEARED_NOTE);
+          .findLast(e => e.type === 'system.note' && e.text === CODEX_CLEARED_NOTE && !cutOut(rec, e.seq));
         if (clear) {
           clearedAtSeq = clear.seq;
           break;
