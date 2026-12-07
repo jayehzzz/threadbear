@@ -1214,7 +1214,7 @@ pub(crate) fn reveal(path: &str, origin: Origin, cx: &mut App) {
     if origin == Origin::OtherMac {
         refuse(
             format!(
-                "{} is on another Mac.",
+                "{} is on another machine.",
                 threadbear_core::highlights::last_component(path)
             ),
             cx,

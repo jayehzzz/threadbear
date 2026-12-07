@@ -1858,9 +1858,12 @@ fn shell_step(
         }
         "error" => {
             let message = cmd["text"].as_str().map(str::to_owned);
-            app.update(cx, |t, cx| {
-                t.error_message = message;
-                cx.notify();
+            app.update(cx, |t, cx| match message {
+                Some(message) => t.show_error(message, cx),
+                None => {
+                    t.clear_error();
+                    cx.notify();
+                }
             });
             Ok(json!("ok"))
         }

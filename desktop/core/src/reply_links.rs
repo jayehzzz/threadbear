@@ -80,17 +80,21 @@ impl FileLinkAction {
         }
     }
 
-    /// What a click on a file link does: ⌘ (Control elsewhere) always means
-    /// its app, and so does a project file on this computer with an app to
-    /// open it (a copy of another Mac's has none of its media); otherwise
-    /// what Default says (`FileLinkAction.forClick`).
+    /// What a click on a file link does: another machine's file always opens
+    /// in the pane (it isn't on this Mac to open in an app or show in Finder);
+    /// otherwise ⌘ (Control elsewhere) always means its app, and so does a
+    /// project file on this computer with an app to open it; otherwise what
+    /// Default says (`FileLinkAction.forClick`).
     pub fn for_click(
         command_key: bool,
         remote: bool,
         opens_in_its_app: bool,
         chosen: FileLinkAction,
     ) -> FileLinkAction {
-        if command_key || (!remote && opens_in_its_app) {
+        if remote {
+            return FileLinkAction::Panel;
+        }
+        if command_key || opens_in_its_app {
             return FileLinkAction::App;
         }
         chosen
@@ -322,14 +326,36 @@ pub const DEFAULT_TITLE: &str = "Default";
 pub const DEFAULT_SYMBOL: &str = "cursorarrow.click";
 
 /// A file link's right-click menu (`FileLinkMenu`): the ways to open it,
-/// Copy Path, and Default. `found` is whether the link names a file; `app`
-/// is the app the system opens it in.
-pub fn file_link_menu(found: bool, app: Option<&str>, click: FileLinkAction) -> Vec<LinkMenuEntry> {
+/// Copy Path, and Default. `found` is whether the link names a file; `remote`
+/// is another machine's thread (whose files aren't on this Mac to open in an
+/// app or show in Finder, only to read into the pane); `app` is the app the
+/// system opens it in.
+pub fn file_link_menu(
+    found: bool,
+    remote: bool,
+    app: Option<&str>,
+    click: FileLinkAction,
+) -> Vec<LinkMenuEntry> {
     if !found {
         return vec![LinkMenuEntry::Note {
             title: "Couldn't Find This File".to_owned(),
             symbol: "questionmark.folder",
         }];
+    }
+    if remote {
+        return vec![
+            LinkMenuEntry::Item {
+                title: FileLinkAction::Panel.title(None),
+                symbol: FileLinkAction::Panel.symbol(),
+                choice: LinkChoice::OpenFile(FileLinkAction::Panel),
+            },
+            LinkMenuEntry::Separator,
+            LinkMenuEntry::Item {
+                title: "Copy Path".to_owned(),
+                symbol: "doc.on.doc",
+                choice: LinkChoice::CopyPath,
+            },
+        ];
     }
     let mut menu: Vec<LinkMenuEntry> = FileLinkAction::OPEN
         .into_iter()
@@ -630,6 +656,21 @@ mod tests {
             FileLinkAction::Panel,
             "another Mac's copy has none of its media"
         );
+        assert_eq!(
+            FileLinkAction::for_click(false, true, false, FileLinkAction::Finder),
+            FileLinkAction::Panel,
+            "another machine's file opens in the pane even when Default is Show in Finder"
+        );
+        assert_eq!(
+            FileLinkAction::for_click(false, true, false, FileLinkAction::App),
+            FileLinkAction::Panel,
+            "another machine's file opens in the pane even when Default is App"
+        );
+        assert_eq!(
+            FileLinkAction::for_click(true, true, false, FileLinkAction::Automatic),
+            FileLinkAction::Panel,
+            "command-clicking another machine's file still opens in the pane"
+        );
         // Automatic made definite: docs, code and pictures in the pane, the rest in its app.
         assert_eq!(
             FileLinkAction::Automatic.resolved("/w/notes.md", false),
@@ -685,7 +726,7 @@ mod tests {
 
     #[test]
     fn a_file_links_menu_has_its_ways_to_open_copy_path_and_default() {
-        let menu = file_link_menu(true, Some("Xcode"), FileLinkAction::Panel);
+        let menu = file_link_menu(true, false, Some("Xcode"), FileLinkAction::Panel);
         let titles: Vec<&str> = menu.iter().map(LinkMenuEntry::title).collect();
         assert_eq!(
             titles,
@@ -717,7 +758,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            file_link_menu(false, None, FileLinkAction::Automatic)
+            file_link_menu(false, false, None, FileLinkAction::Automatic)
                 .iter()
                 .map(LinkMenuEntry::title)
                 .collect::<Vec<_>>(),
@@ -725,8 +766,22 @@ mod tests {
         );
         // With no app found for it.
         assert_eq!(
-            file_link_menu(true, None, FileLinkAction::Automatic)[1].title(),
+            file_link_menu(true, false, None, FileLinkAction::Automatic)[1].title(),
             "Open in Default App"
+        );
+    }
+
+    #[test]
+    fn a_remote_file_links_menu_only_offers_panel_and_copy_path() {
+        let menu = file_link_menu(true, true, None, FileLinkAction::Automatic);
+        let titles: Vec<&str> = menu.iter().map(LinkMenuEntry::title).collect();
+        assert_eq!(titles, ["Open in Panel", "---", "Copy Path"]);
+        assert_eq!(
+            file_link_menu(false, true, None, FileLinkAction::Automatic)
+                .iter()
+                .map(LinkMenuEntry::title)
+                .collect::<Vec<_>>(),
+            ["Couldn't Find This File"]
         );
     }
 

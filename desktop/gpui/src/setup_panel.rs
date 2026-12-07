@@ -131,7 +131,7 @@ impl Threadbear {
                         }
                         this.load_setup_devices(cx);
                     }
-                    Err(e) => this.error_message = Some(e.message),
+                    Err(e) => this.show_error(e.message, cx),
                 }
                 cx.notify();
             })

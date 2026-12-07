@@ -795,12 +795,14 @@ fn link_menu(
             )
         }
         Some(LinkTarget::File(file)) => {
+            let remote = entity.read(cx).summary.is_remote();
             let app = file
                 .as_ref()
-                .filter(|_| !entity.read(cx).summary.is_remote())
+                .filter(|_| !remote)
                 .and_then(|f| open_gate::opening_app(&f.path))
                 .map(|a| a.name);
-            let entries = rules::file_link_menu(file.is_some(), app.as_deref(), file_click());
+            let entries =
+                rules::file_link_menu(file.is_some(), remote, app.as_deref(), file_click());
             fill_menu(
                 menu,
                 &entries,

@@ -2347,9 +2347,25 @@ impl Threadbear {
         .detach();
     }
 
+    fn current_error_context(&self) -> threadbear_core::investigate::ErrorContext {
+        let open = self.open_thread();
+        threadbear_core::investigate::ErrorContext {
+            at: threadbear_core::investigate::now_text(),
+            thread_id: open.map(|t| t.id.clone()),
+            thread_title: open.map(|t| t.title.clone()),
+            thread_folder: open.map(|t| t.cwd.clone()),
+        }
+    }
+
+    pub(crate) fn clear_error(&mut self) {
+        self.error_message = None;
+        self.error_context = None;
+    }
+
     /// Shows `message` in the error bar (`showError`).
     pub(crate) fn show_error(&mut self, message: String, cx: &mut Context<Self>) {
         self.error_message = Some(message);
+        self.error_context = Some(self.current_error_context());
         cx.notify();
     }
 
@@ -2365,7 +2381,7 @@ impl Threadbear {
     pub(crate) fn clear_connection_error(&mut self) {
         if let Some(stale) = self.connection_error.take() {
             if self.error_message.as_deref() == Some(stale.as_str()) {
-                self.error_message = None;
+                self.clear_error();
             }
         }
     }
@@ -2397,7 +2413,7 @@ impl Threadbear {
     }
 
     fn dismiss_error(&mut self, cx: &mut Context<Self>) {
-        self.error_message = None;
+        self.clear_error();
         cx.notify();
     }
 
@@ -2439,18 +2455,17 @@ impl Threadbear {
         self.creating_investigation = true;
         cx.notify();
         let client = self.client.clone();
-        // What the app knew, so the thread doesn't start from the bar's words
-        // alone (`errorReport`): the open thread, when, and the versions.
-        let open = self.open_thread();
-        let report = threadbear_core::investigate::Report {
+        // What the app knew when the error appeared, so Investigate still
+        // names the right thread and time even after switching threads.
+        let context = self
+            .error_context
+            .clone()
+            .unwrap_or_else(|| self.current_error_context());
+        let report = context.into_report(
             message,
-            at: threadbear_core::investigate::now_text(),
-            thread_id: open.map(|t| t.id.clone()),
-            thread_title: open.map(|t| t.title.clone()),
-            thread_folder: open.map(|t| t.cwd.clone()),
-            app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
-            runner_version: Some(self.runner_version.clone()),
-        };
+            Some(env!("CARGO_PKG_VERSION").to_owned()),
+            Some(self.runner_version.clone()),
+        );
         let params = json!({ "cwd": checkout, "text": threadbear_core::investigate::prompt(&report), "title": threadbear_core::investigate::title(&report), "permissionMode": "full" });
         let reported = report.message;
         let going = crate::call_action(client, "threads.create", params);
@@ -2463,7 +2478,7 @@ impl Threadbear {
                         // Only the error it was about: another may have come
                         // up while the thread was being made.
                         if this.error_message.as_deref() == Some(reported.as_str()) {
-                            this.error_message = None;
+                            this.clear_error();
                         }
                         if let Ok(t) = serde_json::from_value::<ThreadSummary>(v["thread"].clone())
                         {

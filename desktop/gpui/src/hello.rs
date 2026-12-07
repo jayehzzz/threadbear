@@ -307,8 +307,7 @@ impl Threadbear {
             .join("accounts")
             .join(&id);
         if let Err(e) = std::fs::create_dir_all(&dir) {
-            self.error_message = Some(format!("Couldn't make a folder for another login: {e}"));
-            cx.notify();
+            self.show_error(format!("Couldn't make a folder for another login: {e}"), cx);
             return;
         }
         self.sign_in_for_a_year(

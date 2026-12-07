@@ -25,6 +25,12 @@ Feature: Links in a reply
     When I choose "Open in Panel" from the menu of the link "the plan"
     Then the pane is showing that file
 
+  @rich.filemenu @remote-threads
+  Scenario: A file link in another machine's thread only offers Panel and Copy Path
+    When I open the thread "Tidy the media drive"
+    And a reply linking "the list" to "/Volumes/Media/duplicates.txt" streams in
+    Then the menu of the link "the list" offers only "Open in Panel | Copy Path"
+
   @rich.filemenu
   Scenario: Default in a file link's menu sets what a click on a file link does
     Given a file "main.rs" saying "fn main() {}" in a folder of its own

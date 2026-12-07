@@ -17,6 +17,35 @@ pub struct Report {
     pub runner_version: Option<String>,
 }
 
+/// When and where an error banner appeared, captured at the time so clicking
+/// Investigate after switching threads still reports the thread that failed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ErrorContext {
+    pub at: String,
+    pub thread_id: Option<String>,
+    pub thread_title: Option<String>,
+    pub thread_folder: Option<String>,
+}
+
+impl ErrorContext {
+    pub fn into_report(
+        self,
+        message: String,
+        app_version: Option<String>,
+        runner_version: Option<String>,
+    ) -> Report {
+        Report {
+            message,
+            at: self.at,
+            thread_id: self.thread_id,
+            thread_title: self.thread_title,
+            thread_folder: self.thread_folder,
+            app_version,
+            runner_version,
+        }
+    }
+}
+
 /// Now, as `Report::at` has it.
 pub fn now_text() -> String {
     chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
@@ -113,5 +142,27 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(title(&r), format!("Error: {}…", "a".repeat(49)));
+    }
+
+    #[test]
+    fn a_captured_context_keeps_the_original_thread_and_time() {
+        let ctx = ErrorContext {
+            at: "2026-12-06T16:19:30+00:00".into(),
+            thread_id: Some("t-original".into()),
+            thread_title: Some("Original thread".into()),
+            thread_folder: Some("/home/hermes/ThreadbearThreads".into()),
+        };
+        let report = ctx.into_report(
+            "Checklist.md is on another machine.".into(),
+            Some("0.1.0".into()),
+            Some("0.1.0+test".into()),
+        );
+        assert_eq!(report.at, "2026-12-06T16:19:30+00:00");
+        assert_eq!(report.thread_id.as_deref(), Some("t-original"));
+        assert_eq!(report.thread_title.as_deref(), Some("Original thread"));
+        assert_eq!(
+            report.thread_folder.as_deref(),
+            Some("/home/hermes/ThreadbearThreads")
+        );
     }
 }

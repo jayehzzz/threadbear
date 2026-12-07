@@ -93,6 +93,11 @@ Then('the menu of the link {string} offers {string}', async function (this: Thre
   await menuOffers(this, words, list);
 });
 
+Then('the menu of the link {string} offers only {string}', async function (this: ThreadbearWorld, words: string, list: string) {
+  const items = JSON.parse(okValue(await peek(this, words, { menu: true }))) as string[];
+  assert.deepEqual(items, list.split(' | '));
+});
+
 // The Finder is the Mac's; Windows and Linux call theirs a folder.
 Then('the menu of the link {string} offers {string} on a Mac, {string} elsewhere', async function (this: ThreadbearWorld, words: string, mac: string, elsewhere: string) {
   await menuOffers(this, words, process.platform === 'darwin' ? mac : elsewhere);

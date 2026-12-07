@@ -141,6 +141,8 @@ pub struct Threadbear {
     pub(crate) toast_hovered: bool,
     /// The error bar's text (`errorMessage`).
     pub(crate) error_message: Option<String>,
+    /// When and where `error_message` appeared, for Investigate.
+    pub(crate) error_context: Option<threadbear_core::investigate::ErrorContext>,
     /// The error bar's text when it's about not being connected, so it goes
     /// once the app is again (`connectionErrorMessage`).
     pub(crate) connection_error: Option<String>,
@@ -615,6 +617,7 @@ impl Threadbear {
             archived_task: None,
             toast_hovered: false,
             error_message: None,
+            error_context: None,
             connection_error: None,
             busy_notes: Vec::new(),
             done_note: None,
@@ -2991,7 +2994,7 @@ impl Threadbear {
                 .await;
             this.update(cx, |this, cx| {
                 if let Some(failure) = failure {
-                    this.error_message = Some(failure);
+                    this.show_error(failure, cx);
                 }
                 this.advance_connection(threadbear_core::connection::Event::RunnerStarted, cx);
                 this.client.retry_now();

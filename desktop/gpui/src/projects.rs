@@ -1306,7 +1306,7 @@ impl Threadbear {
             text.ends_with("Your text is still in the editor.")
                 || text == "The saved text changed again. Review its newest version before saving."
         }) {
-            self.error_message = None;
+            self.clear_error();
         }
     }
 
