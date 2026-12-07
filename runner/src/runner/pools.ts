@@ -11,6 +11,7 @@ import { accountRoom, resetTime } from '../usage.ts';
 import { DEFAULT_POOL_FOLDERS, peekRunnerJson, readRunnerJson, writeRunnerJson } from '../config.ts';
 import { UNKNOWN_WAIT_MS, WAIT_SLACK_MS, backAt, blockedUntil, limitWhy, isBackup, loginOk, nextLogin, pickInPool, pickLogin, poolAccounts, poolForFolder, poolProviders, readPools, roomWait, validatePools } from '../pools.ts';
 import { combineHandoff, HANDOFF_BUDGET, HANDOFF_IMAGE_LIMIT, historyItems, selectHistory } from '../handoff-history.ts';
+import { CODEX_CLEARED_NOTE } from '../slash-commands.ts';
 import { MAX_IMAGES_PER_SEND } from '../media-quota.ts';
 import type { ThreadState } from '../runner.ts';
 import type { ThreadRecord } from '../store.ts';
@@ -761,8 +762,22 @@ export const poolsPart = {
     const { rec, rt } = st;
     const from = rec.handoff!;
     const log = this.store.log(rec.id);
+    // Older records only had the note. Recover its sequence once so a
+    // clear outside the history window still applies.
+    if (from.codexMode && rec.clearedAtSeq === undefined) {
+      let clearedAtSeq = 0;
+      for (let end = log.lastSeq; end >= log.firstSeq; end -= 250) {
+        const clear = log.read(Math.max(log.firstSeq, end - 249), end)
+          .findLast(e => e.type === 'system.note' && e.text === CODEX_CLEARED_NOTE);
+        if (clear) {
+          clearedAtSeq = clear.seq;
+          break;
+        }
+      }
+      rec.clearedAtSeq = clearedAtSeq;
+    }
     // The thread's start (for its first message) and its recent end.
-    const headStart = log.firstSeq;
+    const headStart = Math.max(log.firstSeq, (rec.clearedAtSeq ?? 0) + 1);
     const headEnd = Math.min(log.lastSeq, headStart + 49);
     const head = log.read(headStart, headEnd);
     const tailStart = Math.max(headEnd + 1, log.lastSeq - 600);

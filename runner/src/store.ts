@@ -94,6 +94,7 @@ export function normaliseRecord(rec: Record<string, unknown>, trackChanged = tru
   if (!rec.model || (rec.explicitModel !== 'pickerId' && rec.explicitModel !== 'modelId' && rec.explicitModel !== 'unresolved')) delete rec.explicitModel;
   if (rec.modelFallback !== true || !rec.poolId) delete rec.modelFallback;
   if (rec.codexSessionMode !== 'regular' && rec.codexSessionMode !== 'web') delete rec.codexSessionMode;
+  if (typeof rec.clearedAtSeq !== 'number' || !Number.isSafeInteger(rec.clearedAtSeq) || rec.clearedAtSeq < 0) delete rec.clearedAtSeq;
   for (const k of OBJECTS) if (rec[k] !== undefined && !isObject(rec[k])) delete rec[k];
   for (const [k, kind] of [...OBJECT_LISTS.map((k) => [k, 'object'] as const), ...STRING_LISTS.map((k) => [k, 'string'] as const), ...NUMBER_LISTS.map((k) => [k, 'number'] as const)]) {
     if (rec[k] === undefined) continue;
@@ -402,6 +403,7 @@ export type ThreadRecord = {
   moved?: { fromCwd: string };
   sessionUsed?: boolean; // nativeSessionId has a transcript, so the next start resumes it
   codexSessionMode?: 'regular' | 'web'; // tool format of the saved Codex session
+  clearedAtSeq?: number; // /clear excludes earlier events from future handoffs
   sessionCostTotal?: number; // the CLI's running total_cost_usd for this native session
   lastTurnCompletedSeq: number;
   forceUnread?: boolean; // set when a snooze ends

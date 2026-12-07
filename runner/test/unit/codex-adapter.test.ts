@@ -464,11 +464,12 @@ test('a turn/started that beats the turn/start reply counts as ours', async () =
   h.session.send({ id: 'm1', text: 'hi', images: [] });
   const req = await h.conn.request('turn/start');
   h.conn.notify('turn/started', { threadId: 'th-1', turn: { id: 'u1', rootTurnId: 'u1', status: 'inProgress' } });
-  await sleep(20);
+  await waitFor(() => h.rec.kinds().includes('inputAccepted'));
   h.conn.respond(req.id, { turn: { id: 'u1', status: 'inProgress' } });
   complete(h, 'u1');
   await waitFor(() => h.rec.results().length === 1);
   assert.equal(h.rec.kinds().includes('cliTurn'), false);
+  assert.deepEqual(h.rec.outputs.filter(o => o.kind === 'inputAccepted'), [{ kind: 'inputAccepted', id: 'm1' }]);
   assert.equal(h.rec.results()[0].answers, 'm1');
   await h.session.end();
 });
@@ -585,6 +586,7 @@ test('a failed turn/start fails the turn with Codex\'s message', async () => {
   assert.equal(r.outcome, 'failed');
   assert.equal(r.error, 'model gpt-nope not found');
   assert.deepEqual(r.answered, ['m1']);
+  assert.ok(!h.rec.kinds().includes('inputAccepted'));
   await h.session.end();
 });
 
@@ -614,6 +616,7 @@ test('interrupt while the turn is still held behind start drops it and its follo
   await started(h);
   await sleep(50);
   assert.equal(h.conn.sent('turn/start').length, 0, 'Stop means stop');
+  assert.ok(!h.rec.kinds().includes('inputAccepted'));
   await h.session.end();
 });
 

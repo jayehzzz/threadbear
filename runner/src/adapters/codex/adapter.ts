@@ -1513,7 +1513,10 @@ export class CodexSession implements AgentSession {
   // The turn's id is known: it's active. Messages sent meanwhile are
   // steered into it, and a Stop pressed meanwhile is sent now.
   private activate(turn: ActiveTurn): void {
-    if (this.state === 'turnPending') this.state = 'turnActive';
+    if (this.state === 'turnPending') {
+      this.state = 'turnActive';
+      this.acceptInput(turn);
+    }
     const queued = turn.steerQueue;
     turn.steerQueue = [];
     if (turn.interruptRequested) {
@@ -1523,6 +1526,11 @@ export class CodexSession implements AgentSession {
       return;
     }
     for (const m of queued) this.steer(turn, m);
+  }
+
+  private acceptInput(turn: ActiveTurn): void {
+    const id = turn.ids[0];
+    if (!turn.nudged && id) this.sink.output({ kind: 'inputAccepted', id });
   }
 
   private rememberCompletedTurnId(id: string | undefined): void {
@@ -1627,6 +1635,8 @@ export class CodexSession implements AgentSession {
       this.emit(outs);
       return;
     }
+    // An unusually fast turn can complete before either start acknowledgement.
+    if (this.state === 'turnPending' && typeof id === 'string') this.acceptInput(turn);
     if (typeof id === 'string') this.rememberCompletedTurnId(id);
     this.rememberCompletedTurnId(turn.codexTurnId);
     // A steer still in flight is either in this turn or refused and held;

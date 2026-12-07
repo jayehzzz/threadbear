@@ -12,6 +12,8 @@
 import { providerName } from './providers.ts';
 import type { Provider } from './protocol.ts';
 
+export const CODEX_CLEARED_NOTE = 'Cleared the conversation. The agent starts fresh from your next message; the transcript above stays here for you.';
+
 export type SlashCommandSource = 'cli' | 'skill' | 'threadbear';
 
 // What the composer's picker lists.

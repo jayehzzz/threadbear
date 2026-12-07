@@ -11,7 +11,7 @@ import { ErrorCode, RpcError, isEffortLevel } from '../protocol.ts';
 import { expandHome } from '../config.ts';
 import type { QueuedSend } from '../store.ts';
 import { claudeOptions, claudeSettingsWithoutCommands } from '../claude-trust.ts';
-import { commandList, parseCommand, planCommand, type CommandPlan, type SlashCommand } from '../slash-commands.ts';
+import { CODEX_CLEARED_NOTE, commandList, parseCommand, planCommand, type CommandPlan, type SlashCommand } from '../slash-commands.ts';
 
 // A folder's command list (its skills, its .claude/commands) changes
 // rarely, and asking a CLI for it takes a second or two.
@@ -127,7 +127,7 @@ export const commandsPart = {
           delete rec.vaultViews;
           delete rec.vaultNewsAt;
           delete rec.vaultInFlight;
-          say('Cleared the conversation. The agent starts fresh from your next message; the transcript above stays here for you.');
+          rec.clearedAtSeq = this.emit(st, { type: 'system.note', text: CODEX_CLEARED_NOTE }, turn.turnId).seq;
           break;
         case 'status':
           say(statusText(this, st, account));

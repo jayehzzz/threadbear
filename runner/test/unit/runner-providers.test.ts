@@ -306,10 +306,10 @@ test('a Codex settings change during a turn says it applies from the next turn',
 
 const REGULAR_SOL = 'gpt-6.1-sol';
 const WEB_SOL = 'chatgpt-web/gpt-6.1-sol';
-const codexRoutes = () => codexHarness({}, {}, withCodex([
+const codexRoutes = (defaultModel: string | null = REGULAR_SOL) => codexHarness({}, {}, withCodex([
   ...CODEX_MODELS,
   { ...CODEX_MODELS[0], id: WEB_SOL, model: WEB_SOL, title: 'GPT-6.1-Sol (Web)' },
-]));
+]).map(account => account.provider === 'codex' ? { ...account, defaultModel: defaultModel ?? undefined } : account));
 
 test('switching Codex routes while busy hands off only after the current turn', async () => {
   const h = codexRoutes();
@@ -332,6 +332,7 @@ test('switching Codex routes while busy hands off only after the current turn', 
 
   // The CLI can report the resolved id without its Web prefix.
   web.init('web-session', REGULAR_SOL);
+  web.out({ kind: 'inputAccepted', id: web.sent[0].id! });
   web.result();
   const restarted = h.restart();
   restarted.runner.update({ threadId: thread.id, model: null });
@@ -377,6 +378,139 @@ test('a Codex handoff survives a failure before the new session starts', async (
   assert.equal(web.opts.resume, false);
   assert.equal(web.opts.model, WEB_SOL);
   assert.match(web.sent[0].text, /\[Threadbear handoff\][\s\S]*before switch[\s\S]*first try[\s\S]*second try$/);
+});
+
+test('switching Web Codex to an unknown default starts a fresh session after restart', async () => {
+  const h = codexRoutes(null);
+  const { thread } = h.runner.create({ text: 'from Web', accountId: 'codex-main', model: WEB_SOL });
+  h.codex.last.init('web-session', WEB_SOL);
+  h.codex.last.result();
+  const restarted = h.restart();
+  restarted.runner.update({ threadId: thread.id, model: null });
+  restarted.runner.send(thread.id, 'use the default');
+  await tick();
+  assert.equal(restarted.codex.last.opts.resume, false);
+  assert.equal(restarted.codex.last.opts.model, undefined);
+  assert.match(restarted.codex.last.sent[0].text, /\[Threadbear handoff\][\s\S]*from Web/);
+});
+
+test('switching to Web before an unknown default initializes does not change the starting CLI model', async () => {
+  const h = codexRoutes(null);
+  const { thread } = h.runner.create({ text: 'on default', accountId: 'codex-main' });
+  const first = h.codex.last;
+  h.runner.update({ threadId: thread.id, model: WEB_SOL });
+  assert.deepEqual(first.models, []);
+  first.init('default-session', REGULAR_SOL);
+  first.result();
+  h.runner.send(thread.id, 'on Web now');
+  await tick();
+  assert.notEqual(h.codex.last, first);
+  assert.equal(h.codex.last.opts.resume, false);
+  assert.equal(h.codex.last.opts.model, WEB_SOL);
+});
+
+for (const outcome of ['interrupted', 'failed'] as const) {
+  test(`a Codex handoff survives a turn ${outcome} before its input is accepted`, async () => {
+    const h = codexRoutes();
+    const { thread } = h.runner.create({ text: 'remember pineapple', accountId: 'codex-main', model: REGULAR_SOL });
+    h.codex.last.init('regular-session', REGULAR_SOL);
+    h.codex.last.result();
+    h.runner.update({ threadId: thread.id, model: WEB_SOL });
+    const { turnId } = h.runner.send(thread.id, 'first try');
+    await tick();
+    const web = h.codex.last;
+    if (outcome === 'interrupted') {
+      h.runner.interrupt(thread.id);
+      web.result('interrupted', undefined, undefined, { answers: turnId, unreceived: [turnId] });
+      web.init('late-web-session', WEB_SOL);
+    } else {
+      web.init('empty-web-session', WEB_SOL);
+      web.result('failed', undefined, 'turn/start failed', { answers: turnId });
+    }
+    const restarted = h.restart();
+    restarted.runner.send(thread.id, 'second try');
+    await tick();
+    assert.equal(restarted.codex.last.opts.resume, false);
+    assert.match(restarted.codex.last.sent[0].text, /\[Threadbear handoff\][\s\S]*remember pineapple[\s\S]*second try$/);
+    const retry = restarted.codex.last;
+    retry.init('accepted-web-session', WEB_SOL);
+    retry.out({ kind: 'inputAccepted', id: retry.sent[0].id! });
+    retry.result();
+    const afterReceipt = restarted.restart();
+    afterReceipt.runner.send(thread.id, 'same session');
+    await tick();
+    assert.equal(afterReceipt.codex.last.opts.resume, true);
+    assert.equal(afterReceipt.codex.last.sent[0].text, 'same session');
+  });
+}
+
+test('a model change while a Codex handoff is starting applies after its input is accepted', async () => {
+  const h = codexRoutes();
+  const { thread } = h.runner.create({ text: 'on regular', accountId: 'codex-main', model: REGULAR_SOL });
+  h.codex.last.init('regular-session', REGULAR_SOL);
+  h.codex.last.result();
+  h.runner.update({ threadId: thread.id, model: WEB_SOL });
+  h.runner.send(thread.id, 'on Web');
+  await tick();
+  const web = h.codex.last;
+  h.runner.update({ threadId: thread.id, model: REGULAR_SOL });
+  assert.deepEqual(web.models, []);
+  web.init('web-session', WEB_SOL);
+  web.out({ kind: 'inputAccepted', id: web.sent[0].id! });
+  web.result();
+  h.runner.send(thread.id, 'on regular again');
+  await tick();
+  assert.equal(h.codex.last.opts.model, REGULAR_SOL);
+  assert.equal(h.codex.last.opts.resume, false);
+  assert.match(h.codex.last.sent[0].text, /\[Threadbear handoff\][\s\S]*User: on Web/);
+});
+
+test('a kept Codex CLI and later route changes respect /clear', async () => {
+  const h = codexRoutes();
+  const { thread } = h.runner.create({ text: 'before clear', accountId: 'codex-main', model: REGULAR_SOL });
+  const first = h.codex.last;
+  first.init('regular-session', REGULAR_SOL);
+  first.out({ kind: 'tasks', tasks: [{ id: 'task', type: 'local_bash', kind: 'shell', description: 'check' }] });
+  first.result();
+  h.runner.send(thread.id, '/clear');
+  await tick();
+  assert.equal(first.ended, false, 'the shell keeps the cleared CLI alive');
+  h.runner.update({ threadId: thread.id, model: WEB_SOL });
+  h.runner.send(thread.id, 'after clear');
+  await tick();
+  const web = h.codex.last;
+  assert.equal(web.opts.resume, false);
+  assert.equal(web.sent[0].text, 'after clear');
+  web.init('web-session', WEB_SOL);
+  web.result();
+  const record = h.runner.mustGet(thread.id).rec;
+  assert.ok(record.clearedAtSeq);
+  delete record.clearedAtSeq; // older records kept only the clear note
+  h.store.save(record);
+  const restarted = h.restart();
+  restarted.runner.update({ threadId: thread.id, model: REGULAR_SOL });
+  restarted.runner.send(thread.id, 'switch again');
+  await tick();
+  const prompt = restarted.codex.last.sent[0].text;
+  assert.match(prompt, /\[Threadbear handoff\][\s\S]*after clear/);
+  assert.doesNotMatch(prompt, /before clear/);
+});
+
+test('cancelling a Codex route switch keeps the pending folder move', async () => {
+  const h = codexRoutes();
+  const other = fs.realpathSync(tmpDir());
+  const { thread } = h.runner.create({ text: 'first', accountId: 'codex-main', model: REGULAR_SOL });
+  h.codex.last.init('regular-session', REGULAR_SOL);
+  h.codex.last.result();
+  h.runner.update({ threadId: thread.id, model: WEB_SOL });
+  h.runner.update({ threadId: thread.id, cwd: other });
+  h.runner.update({ threadId: thread.id, model: REGULAR_SOL });
+  h.runner.send(thread.id, 'continue in the new folder');
+  await tick();
+  assert.equal(h.codex.last.opts.resume, true);
+  assert.equal(h.codex.last.opts.sessionId, 'regular-session');
+  assert.equal(h.codex.last.opts.cwd, other);
+  assert.ok(notes(h, thread.id).includes(`Moved to ${other}. The session carries on there.`));
 });
 
 test('an older Codex thread with the mixed-route tool error hands off on its next send', async () => {

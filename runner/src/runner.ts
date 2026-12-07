@@ -546,7 +546,8 @@ export type Runtime = {
   sessionAccountId?: string;
   sessionModel?: string; // reported by this CLI, even if its account has no known default
   codexStartModel?: string; // requested at boot, before the CLI reports its resolved id
-  startingCodexHandoff?: ThreadRecord['handoff']; // kept until the new CLI has a session id
+  codexSessionId?: string; // tracks the current CLI's session across a local /clear
+  startingCodexHandoff?: ThreadRecord['handoff']; // kept until Codex accepts its input
   // Logins refused as signed out during this thread's current failover chain,
   // preventing bounce loops even when SignInState isn't wired up.
   authRefused?: Set<string>;
@@ -3196,8 +3197,12 @@ export class Runner {
   // native transcript. Keep the Threadbear thread and hand over its history.
   refreshCodexHandoff(st: ThreadState, account: Account | undefined, checkLegacy = false): void {
     const { rec, rt } = st;
-    if (account?.provider !== 'codex' || (!rec.sessionUsed && !runningSession(rt))) return;
-    const pending = rec.handoff === rt.startingCodexHandoff ? undefined : rec.handoff;
+    if (account?.provider !== 'codex') return;
+    // /clear can leave the old CLI running its background tasks. A fresh
+    // handoff can also have a live CLI before its first input is accepted.
+    const starting = runningSession(rt) && rt.codexSessionId === rec.nativeSessionId && !rt.startingCodexHandoff;
+    if (!rec.sessionUsed && !starting) return;
+    const pending = rec.handoff;
     if (pending && (!pending.codexMode || pending.fromAccountId !== rec.accountId || pending.codexMode === 'incompatible')) return;
     const from = (rec.sessionUsed ? rec.codexSessionMode : undefined)
       ?? codexSessionMode(rt.codexStartModel ?? (rec.sessionUsed ? rec.modelInUse : account.defaultModel));
@@ -3206,7 +3211,8 @@ export class Runner {
     // for the specific tool conflict in the recent Threadbear transcript.
     if (checkLegacy && rec.sessionUsed && !rec.codexSessionMode) {
       const log = this.store.log(rec.id);
-      for (const event of log.read(Math.max(log.firstSeq, log.lastSeq - 200), log.lastSeq).reverse()) {
+      const first = Math.max(log.firstSeq, log.lastSeq - 200, (rec.clearedAtSeq ?? 0) + 1);
+      for (const event of log.read(first, log.lastSeq).reverse()) {
         if (cutOut(rec, event.seq)) continue;
         if (event.type === 'system.note' && /^(Started a new session in |Couldn't resume the earlier session|Cleared the conversation\.)/.test(event.text)) break;
         if (event.type === 'error' && /Function ['"`]?web\.run['"`]? is reserved for use by this model|unsupported custom tool call: exec\b/i.test(event.message)) {
@@ -3215,11 +3221,13 @@ export class Runner {
         }
       }
     }
-    if (from && to && from !== to) {
+    // With no known default, starting a fresh session is safe when either
+    // side is explicitly Web. The old Codex session's default may be sticky.
+    if ((from === 'web') !== (to === 'web')) {
       if (!pending) rec.handoff = { fromCwd: rec.moved?.fromCwd ?? rec.cwd, fromAccountId: rec.accountId, codexMode: 'switched' };
     } else if (pending) {
       // The picker went back to the original route before the next message.
-      rec.handoff = rt.startingCodexHandoff;
+      delete rec.handoff;
     }
   }
 
@@ -3604,7 +3612,8 @@ export class Runner {
     rt.startVersion = this.cliList()?.find((c) => c.provider === rec.provider)?.installedVersion;
     const { opts, claude, claudeSkipped, heldGrants } = this.sessionOptions(st, account, looks, resume);
     rt.codexStartModel = rec.provider === 'codex' ? opts.model : undefined;
-    rt.startingCodexHandoff = !resume && rec.handoff?.codexMode ? rec.handoff : undefined;
+    rt.codexSessionId = rec.provider === 'codex' ? opts.sessionId : undefined;
+    rt.startingCodexHandoff = rec.provider === 'codex' && !resume && rec.handoff?.codexMode ? rec.handoff : undefined;
     rt.claudeSkipped = claudeSkipped;
     rt.claudeHeldGrants = heldGrants;
     // A CLI started ahead of this thread with these same options takes the
@@ -3630,6 +3639,16 @@ export class Runner {
       rt.turn.modelOutput = true;
     }
     switch (o.kind) {
+      case 'inputAccepted':
+        if (rt.turn?.turnId === o.id && rt.startingCodexHandoff && rec.handoff === rt.startingCodexHandoff
+          && rec.nativeSessionId === rt.codexSessionId && rec.accountId === rt.sessionAccountId) {
+          rec.sessionUsed = true;
+          delete rec.handoff;
+          rt.startingCodexHandoff = undefined;
+          this.refreshCodexHandoff(st, this.accounts.get(rec.accountId));
+          this.markDirty(st);
+        }
+        break;
       case 'messageState': {
         const turn = rt.turn;
         if (o.state === 'started' && turn?.precompact) {
@@ -3762,12 +3781,12 @@ export class Runner {
         this.addDelta(st, o.delta);
         break;
       case 'session':
+        if (rt.sessionProvider === 'codex' && rec.nativeSessionId !== rt.codexSessionId) break;
         rec.nativeSessionId = o.nativeSessionId;
-        rec.sessionUsed = true;
+        rec.sessionUsed = !rt.startingCodexHandoff;
         if (rt.sessionProvider === 'codex') {
+          rt.codexSessionId = o.nativeSessionId;
           rec.codexSessionMode ??= codexSessionMode(rt.codexStartModel ?? o.model);
-          if (rt.startingCodexHandoff && rec.handoff === rt.startingCodexHandoff && rec.accountId === rt.sessionAccountId) delete rec.handoff;
-          rt.startingCodexHandoff = undefined;
         }
         // This session is there, so a later one that can't be found gets
         // its own fresh start.
@@ -5249,7 +5268,8 @@ export class Runner {
     // can't take into a turn that's running; the thread says so.
     const nextTurn: string[] = [];
     const sayNextTurn = () => Boolean(rt.turn) && !rt.turn?.local && Boolean(adapter?.settingsApplyNextTurn) && !release;
-    if (cwdChanged && !accountChanged && !rec.handoff && adapter?.movesFolders) {
+    const codexHandoff = rec.handoff?.codexMode && rec.handoff.fromAccountId === rec.accountId;
+    if (cwdChanged && !accountChanged && (!rec.handoff || codexHandoff) && adapter?.movesFolders) {
       // Same account on a CLI that moves folders itself: the same session
       // carries on in the new folder from its next turn, with no
       // transcript copy and no handoff. A live session is told now; a
@@ -5259,7 +5279,7 @@ export class Runner {
       rec.cwdAt = this.isoNow();
       if (rec.moved?.fromCwd === rec.cwd) delete rec.moved;
       const session = runningSession(rt);
-      if (session) {
+      if (session && !codexHandoff) {
         const gen = rt.generation;
         const fallback = () => {
           // Couldn't move the live session: a fresh CLI resumes there,
@@ -5336,7 +5356,15 @@ export class Runner {
       if (account && model && model === params.model) rec.explicitModel = explicitModelKind(account, model);
       else delete rec.explicitModel;
     }
-    const changingCodexSession = () => account?.provider === 'codex' && rec.handoff && rec.handoff !== rt.startingCodexHandoff;
+    const changingCodexSession = () => account?.provider === 'codex'
+      && (rec.handoff || rt.codexSessionId !== rec.nativeSessionId);
+    if ((model !== rec.model || effort !== rec.effort) && rt.session && !release
+      && rt.startingCodexHandoff && rec.handoff === rt.startingCodexHandoff) {
+      // Let the handoff use the settings it started with. The following
+      // message gets the latest settings, even for a same-route pick.
+      this.cli(st, { kind: 'leave' });
+      if (!rt.turn) this.scheduleIdle(st);
+    }
     if (model !== rec.model) {
       if (model) rec.model = model;
       else delete rec.model;

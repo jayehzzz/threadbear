@@ -114,6 +114,9 @@ export type AdapterOutput =
   // The CLI's receipt for an input, before it asks the model. Cancelled
   // without started means the message never became the agent's to read.
   | { kind: 'messageState'; id: string; state: 'queued' | 'started' | 'cancelled' }
+  // Codex accepted the turn's first input. A session id alone is not a
+  // receipt for the history a fresh session is expected to carry.
+  | { kind: 'inputAccepted'; id: string }
   | { kind: 'event'; event: EventBody }
   | { kind: 'delta'; delta: DeltaBody }
   | { kind: 'session'; nativeSessionId: string; model?: string }
