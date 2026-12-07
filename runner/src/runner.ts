@@ -124,7 +124,7 @@ import { CARRY_ON_BACK, CARRY_ON_MOVED, CARRY_ON_NETWORK, CARRY_ON_RESTART, CARR
 export { CARRY_ON_BACK, CARRY_ON_MOVED, CARRY_ON_NETWORK, CARRY_ON_RESTART, CARRY_ON_SIGNED_OUT, CARRY_ON_TOKEN, NET_CARRY_ON_MAX, NET_PROBE_FIRST_MS, NET_PROBE_MAX_MS, NET_WAIT_MAX_MS, STOPPED_CARRY_ON_MAX_AGE_MS, STOPPED_WORK_WAKES, STOPPED_WORK_WAKE_MAX_AGE_MS, WROTE_INSTEAD, isCarryOn, stoppedWorkMessage };
 import { TITLE_PROMPT, askedLine, checkImages, checkVideos, cleanTitle, fromMike, isAutomaticInput, matchAnswers, oneLine, scheduledMessageId, titleFrom, userMessage } from './runner/messages.ts';
 export { TITLE_PROMPT, askedLine, checkImages, cleanTitle, fromMike, isAutomaticInput, matchAnswers, oneLine, scheduledMessageId, titleFrom, userMessage };
-import { effortTitle, explicitModelKind, isClaudeModel, modelAccounts, modelRow, modelTitle, ModelListsPending } from './runner/models.ts';
+import { codexSessionMode, effortTitle, explicitModelKind, isClaudeModel, modelAccounts, modelRow, modelTitle, ModelListsPending } from './runner/models.ts';
 export { effortTitle, isClaudeModel, modelRow, modelTitle };
 import { newRuntime } from './runner/runtime.ts';
 export { newRuntime };
@@ -545,6 +545,8 @@ export type Runtime = {
   // a reading it gives is that login's, not the record's new one.
   sessionAccountId?: string;
   sessionModel?: string; // reported by this CLI, even if its account has no known default
+  codexStartModel?: string; // requested at boot, before the CLI reports its resolved id
+  startingCodexHandoff?: ThreadRecord['handoff']; // kept until the new CLI has a session id
   // Logins refused as signed out during this thread's current failover chain,
   // preventing bounce loops even when SignInState isn't wired up.
   authRefused?: Set<string>;
@@ -3189,6 +3191,38 @@ export class Runner {
     return { notice, told };
   }
 
+  // A regular Codex transcript and a Web one can contain different tool
+  // definitions. The model picker must never send one route the other's
+  // native transcript. Keep the Threadbear thread and hand over its history.
+  refreshCodexHandoff(st: ThreadState, account: Account | undefined, checkLegacy = false): void {
+    const { rec, rt } = st;
+    if (account?.provider !== 'codex' || (!rec.sessionUsed && !runningSession(rt))) return;
+    const pending = rec.handoff === rt.startingCodexHandoff ? undefined : rec.handoff;
+    if (pending && (!pending.codexMode || pending.fromAccountId !== rec.accountId || pending.codexMode === 'incompatible')) return;
+    const from = (rec.sessionUsed ? rec.codexSessionMode : undefined)
+      ?? codexSessionMode(rt.codexStartModel ?? (rec.sessionUsed ? rec.modelInUse : account.defaultModel));
+    const to = codexSessionMode(rec.model ?? account.defaultModel);
+    // Older runners could overwrite modelInUse on the failed resume. Look
+    // for the specific tool conflict in the recent Threadbear transcript.
+    if (checkLegacy && rec.sessionUsed && !rec.codexSessionMode) {
+      const log = this.store.log(rec.id);
+      for (const event of log.read(Math.max(log.firstSeq, log.lastSeq - 200), log.lastSeq).reverse()) {
+        if (cutOut(rec, event.seq)) continue;
+        if (event.type === 'system.note' && /^(Started a new session in |Couldn't resume the earlier session|Cleared the conversation\.)/.test(event.text)) break;
+        if (event.type === 'error' && /Function ['"`]?web\.run['"`]? is reserved for use by this model|unsupported custom tool call: exec\b/i.test(event.message)) {
+          rec.handoff = { fromCwd: rec.moved?.fromCwd ?? rec.cwd, fromAccountId: rec.accountId, codexMode: 'incompatible' };
+          return;
+        }
+      }
+    }
+    if (from && to && from !== to) {
+      if (!pending) rec.handoff = { fromCwd: rec.moved?.fromCwd ?? rec.cwd, fromAccountId: rec.accountId, codexMode: 'switched' };
+    } else if (pending) {
+      // The picker went back to the original route before the next message.
+      rec.handoff = rt.startingCodexHandoff;
+    }
+  }
+
   async deliver(st: ThreadState, msg: QueuedSend, live?: LiveLook): Promise<void> {
     const { rec, rt } = st;
     // Deleted (which leaves rt.turn as it was) or interrupted meanwhile.
@@ -3219,6 +3253,7 @@ export class Runner {
       }
       return gone() ? 'gone' : looks;
     };
+    this.refreshCodexHandoff(st, this.accounts.get(rec.accountId), true);
     // A folder, account or settings change asked for a fresh CLI, or a CLI
     // update came in since this one started. (One already closing goes
     // anyway: the turn waits for it below.)
@@ -3334,6 +3369,15 @@ export class Runner {
       if (gone()) return;
       if (this.heldAtDispatch(st, msg)) return;
     }
+    // The model may have changed while the folder checks above were waiting.
+    // Let the old CLI go before building the input or reading a new brief.
+    while (rec.handoff?.codexMode && rt.session) {
+      if (runningSession(rt)) this.releaseSession(st);
+      if (!rt.closing) break;
+      await rt.closing;
+      if (gone()) return;
+    }
+    if (rec.handoff?.codexMode && command?.kind === 'cli' && this.runCommandPlan(st, msg, command)) return;
     // Once more after the slot and look waits above, as nothing below waits.
     if (this.heldAtDispatch(st, msg)) return;
     const left = !leaving && !rt.session ? this.tellTornDown(st, msg.turnId) : undefined;
@@ -3370,11 +3414,19 @@ export class Runner {
         const handoff = this.handoffNote(st, account, text, images);
         text = handoff.text;
         images = handoff.images;
-        this.emit(st, { type: 'system.note', text: `Started a new session in ${rec.cwd} on ${account.title}.` }, msg.turnId);
+        const switchedCodex = rec.handoff.codexMode !== undefined && rec.handoff.fromAccountId === rec.accountId;
+        this.emit(st, { type: 'system.note', text: switchedCodex
+          ? `Started a new Codex session on ${this.modelLabel(rec)} with recent conversation history.`
+          : `Started a new session in ${rec.cwd} on ${account.title}.` }, msg.turnId);
         rec.nativeSessionId = crypto.randomUUID();
         rec.sessionUsed = false;
         rec.sessionCostTotal = 0;
-        delete rec.handoff;
+        delete rec.resumeAt;
+        if (switchedCodex) {
+          delete rec.contextTokens;
+          delete rec.contextWindow;
+          delete rec.moved;
+        } else delete rec.handoff;
       } else if (rec.sessionUsed && !rec.moved) {
         this.emit(st, { type: 'system.note', text: 'Resumed session' }, msg.turnId);
       }
@@ -3522,6 +3574,7 @@ export class Runner {
     if (rec.copied) throw new Error(COPIED_REFUSAL);
     if (!rec.nativeSessionId) rec.nativeSessionId = crypto.randomUUID();
     const resume = Boolean(rec.sessionUsed);
+    if (!resume) delete rec.codexSessionMode;
     // A new generation, so whatever an older CLI still says goes nowhere,
     // and this CLI is the fresh one anything asked for: a release asked of
     // the last one doesn't carry over to it (thread 8a971407).
@@ -3550,6 +3603,8 @@ export class Runner {
     rt.sessionModel = undefined;
     rt.startVersion = this.cliList()?.find((c) => c.provider === rec.provider)?.installedVersion;
     const { opts, claude, claudeSkipped, heldGrants } = this.sessionOptions(st, account, looks, resume);
+    rt.codexStartModel = rec.provider === 'codex' ? opts.model : undefined;
+    rt.startingCodexHandoff = !resume && rec.handoff?.codexMode ? rec.handoff : undefined;
     rt.claudeSkipped = claudeSkipped;
     rt.claudeHeldGrants = heldGrants;
     // A CLI started ahead of this thread with these same options takes the
@@ -3709,6 +3764,11 @@ export class Runner {
       case 'session':
         rec.nativeSessionId = o.nativeSessionId;
         rec.sessionUsed = true;
+        if (rt.sessionProvider === 'codex') {
+          rec.codexSessionMode ??= codexSessionMode(rt.codexStartModel ?? o.model);
+          if (rt.startingCodexHandoff && rec.handoff === rt.startingCodexHandoff && rec.accountId === rt.sessionAccountId) delete rec.handoff;
+          rt.startingCodexHandoff = undefined;
+        }
         // This session is there, so a later one that can't be found gets
         // its own fresh start.
         this.cli(st, { kind: 'init', gen });
@@ -3718,7 +3778,7 @@ export class Runner {
           rec.modelInUse = o.model;
           // A thread with no model of its own shows what the account's
           // default really is, which the settings alone can only guess.
-          if (!rec.model) this.learnAccount(rec.accountId, { defaultModel: o.model });
+          if (!rec.model && !rt.codexStartModel && rec.accountId === rt.sessionAccountId) this.learnAccount(rec.accountId, { defaultModel: o.model });
         }
         this.markDirty(st);
         break;
@@ -5276,21 +5336,31 @@ export class Runner {
       if (account && model && model === params.model) rec.explicitModel = explicitModelKind(account, model);
       else delete rec.explicitModel;
     }
+    const changingCodexSession = () => account?.provider === 'codex' && rec.handoff && rec.handoff !== rt.startingCodexHandoff;
     if (model !== rec.model) {
       if (model) rec.model = model;
       else delete rec.model;
+      const wasSwitching = rec.handoff?.codexMode === 'switched' && changingCodexSession();
+      if (!accountChanged) this.refreshCodexHandoff(st, account);
       if (rt.session && !release) {
-        const gen = rt.generation;
-        rt.session.setModel(model).catch(() => {
-          this.cli(st, { kind: 'leave', gen });
-        });
+        if (wasSwitching && !changingCodexSession()) {
+          // Resume with all current settings, including an effort picked
+          // for the cancelled switch that the old CLI never took.
+          this.cli(st, { kind: 'leave' });
+          if (!rt.turn) this.scheduleIdle(st);
+        } else if (!changingCodexSession()) {
+          const gen = rt.generation;
+          rt.session.setModel(model).catch(() => {
+            this.cli(st, { kind: 'leave', gen });
+          });
+        }
         if (sayNextTurn()) nextTurn.push(model ? (account ? modelTitle(account, model) : model) : 'The default model');
       }
     }
     if (effort !== rec.effort) {
       if (effort) rec.effort = effort;
       else delete rec.effort;
-      if (rt.session && !release) {
+      if (rt.session && !release && !changingCodexSession()) {
         const gen = rt.generation;
         rt.session.setEffort(effort).catch(() => {
           this.cli(st, { kind: 'leave', gen });

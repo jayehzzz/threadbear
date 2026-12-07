@@ -93,6 +93,7 @@ export function normaliseRecord(rec: Record<string, unknown>, trackChanged = tru
   const before = trackChanged ? JSON.stringify(rec) : undefined;
   if (!rec.model || (rec.explicitModel !== 'pickerId' && rec.explicitModel !== 'modelId' && rec.explicitModel !== 'unresolved')) delete rec.explicitModel;
   if (rec.modelFallback !== true || !rec.poolId) delete rec.modelFallback;
+  if (rec.codexSessionMode !== 'regular' && rec.codexSessionMode !== 'web') delete rec.codexSessionMode;
   for (const k of OBJECTS) if (rec[k] !== undefined && !isObject(rec[k])) delete rec[k];
   for (const [k, kind] of [...OBJECT_LISTS.map((k) => [k, 'object'] as const), ...STRING_LISTS.map((k) => [k, 'string'] as const), ...NUMBER_LISTS.map((k) => [k, 'number'] as const)]) {
     if (rec[k] === undefined) continue;
@@ -400,6 +401,7 @@ export type ThreadRecord = {
   // session carries on; there's no handoff.
   moved?: { fromCwd: string };
   sessionUsed?: boolean; // nativeSessionId has a transcript, so the next start resumes it
+  codexSessionMode?: 'regular' | 'web'; // tool format of the saved Codex session
   sessionCostTotal?: number; // the CLI's running total_cost_usd for this native session
   lastTurnCompletedSeq: number;
   forceUnread?: boolean; // set when a snooze ends
@@ -409,11 +411,11 @@ export type ThreadRecord = {
   // (A record from 11 to 13 Nov 2026 may also hold `open`, the agent's own
   // lines for the done card: nothing reads it now.)
   needs?: { seq: number; needs: NeedsWho; asks?: Ask[]; carriedFrom?: number; ticked?: number[]; resolved?: number[]; afterJobs?: string[]; next?: string[]; nextPick?: 'one'; nextSuggested?: number };
-  // Set when the folder or account changes, or the record had to be
+  // Set when the folder, account or Codex session mode changes, or the record had to be
   // rebuilt; the next turn starts a new native session with a note.
   // lost: the session to resume couldn't be found (never saved; only set
   // while the fresh session's first message is put together).
-  handoff?: { fromCwd: string; fromAccountId: string; rebuilt?: boolean; lost?: boolean };
+  handoff?: { fromCwd: string; fromAccountId: string; rebuilt?: boolean; lost?: boolean; codexMode?: 'switched' | 'incompatible' };
   copied?: true; // a copy of a real thread on a dev runner's --clone-real data: never runs (real-copy.ts)
   sample?: true; // one of the tour's sample threads (Runner.samples): made up, never sent to
   allowRules?: string[]; // "Always allow" rules, in the CLI's syntax

@@ -2015,6 +2015,9 @@ Picking a model on another login from the model menu after a limit stop
 (a Codex one when Claude is out, say) carries on straight away too, on
 the model you picked. When the thread is idle otherwise, it says the new
 model takes over from your next message, as nothing runs until then.
+Switching between regular Codex and a model marked (Web) also takes effect
+from your next message. Threadbear keeps the same thread and gives the
+new Codex session the recent conversation so it can pick up where you left off.
 The first time a pool has a second login, a card by the composer says
 what pools do.
 

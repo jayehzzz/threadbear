@@ -27,8 +27,12 @@ export function isClaudeModel(id: string): boolean {
 
 export function nativeModelProvider(id: string): Provider | undefined {
   if (isClaudeModel(id)) return 'claude';
-  if (id.startsWith('gpt-')) return 'codex';
+  if (id.startsWith('gpt-') || codexSessionMode(id) === 'web') return 'codex';
   return undefined;
+}
+
+export function codexSessionMode(model: string | undefined): 'regular' | 'web' | undefined {
+  return model ? (model.startsWith('chatgpt-web/') ? 'web' : 'regular') : undefined;
 }
 
 // The account's row for a model id, matched by picker id or full id.

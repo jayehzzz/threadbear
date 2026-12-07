@@ -796,6 +796,13 @@ export const poolsPart = {
       note =
         `[Threadbear handoff] This conversation's earlier session couldn't be found, so this is a fresh session in ${rec.cwd}. ` +
         `The thread so far:\n\n${lines.join('\n\n') || '(none)'}\n\n[End of handoff. The new message follows.]\n\n`;
+    } else if (from.codexMode && from.fromAccountId === rec.accountId) {
+      const why = from.codexMode === 'switched'
+        ? 'The model switched between regular and Web Codex.'
+        : 'The earlier Codex session mixed tools from regular and Web Codex.';
+      note =
+        `[Threadbear handoff] ${why} This is a fresh session in ${rec.cwd}. ` +
+        `The thread so far:\n\n${lines.join('\n\n') || '(none)'}\n\n[End of handoff. The new message follows.]\n\n`;
     } else {
       const moved =
         from.fromCwd !== rec.cwd && from.fromAccountId !== rec.accountId
