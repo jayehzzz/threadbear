@@ -1221,6 +1221,8 @@ pub struct Window {
     pub(crate) handle: AnyWindowHandle,
     pub(crate) invalidator: WindowInvalidator,
     pub(crate) removed: bool,
+    /// How many times this window has been drawn (`Window::draws`).
+    draws: u64,
     pub(crate) platform_window: Box<dyn PlatformWindow>,
     pub(crate) display_id: Option<DisplayId>,
     pub(crate) display_observers: SingleSubscriberSet<AnyObserver>,
@@ -2363,6 +2365,7 @@ impl Window {
             handle,
             invalidator,
             removed: false,
+            draws: 0,
             platform_window,
             display_id,
             display_observers: SingleSubscriberSet::new(),
@@ -3658,10 +3661,18 @@ impl Window {
         self.capslock
     }
 
+    /// How many frames this window has drawn, counting the one being drawn:
+    /// a cache kept for elements drawn lately can tell from it which entries
+    /// no frame has used for a while (Threadbear's retained text layouts).
+    pub fn draws(&self) -> u64 {
+        self.draws
+    }
+
     /// Produces a new frame and assigns it to `rendered_frame`. To actually show
     /// the contents of the new [`Scene`], use [`Self::present`].
     #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
+        self.draws += 1;
         // Drain every draw in profiler builds so a previous frame's
         // first-invalidation timestamp can't be attributed to this one.
         #[cfg(feature = "profiler")]

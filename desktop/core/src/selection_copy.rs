@@ -52,15 +52,51 @@ impl Tags {
 
 /// The selection as an HTML fragment for the clipboard, from its Markdown.
 pub fn selection_html(markdown_source: &str) -> String {
-    let mut spans: Vec<(Tags, String)> = Vec::new();
+    let mut parts: Vec<HtmlPart> = Vec::new();
     if let Ok(tree) = markdown::to_mdast(markdown_source, &markdown::ParseOptions::gfm()) {
-        let mut out = Spans {
-            spans: &mut spans,
-            started: false,
-        };
-        walk(&tree, &Tags::default(), &mut out);
+        collect_blocks(&tree, &mut parts);
     }
-    let body: String = spans
+    let body = join_html_parts(&parts);
+    format!("<meta charset=\"utf-8\">{body}")
+}
+
+/// The selection as plain text for the clipboard, keeping bullet/number markers
+/// and blank lines between blocks that the rendered text drops.
+pub fn selection_plain(markdown_source: &str) -> String {
+    let mut blocks: Vec<String> = Vec::new();
+    if let Ok(tree) = markdown::to_mdast(markdown_source, &markdown::ParseOptions::gfm()) {
+        collect_plain_blocks(&tree, 0, &mut blocks);
+    }
+    blocks.join("\n\n")
+}
+
+enum HtmlPart {
+    /// Inline prose (paragraph, heading, code block, table): separated from a
+    /// neighbouring inline block by a blank line (`<br><br>`).
+    Inline(String),
+    /// A block element (`<ul>`, `<ol>`), which brings its own line breaks.
+    Block(String),
+}
+
+fn join_html_parts(parts: &[HtmlPart]) -> String {
+    let mut out = String::new();
+    for (index, part) in parts.iter().enumerate() {
+        let text = match part {
+            HtmlPart::Inline(s) | HtmlPart::Block(s) => s,
+        };
+        out.push_str(text);
+        if index + 1 < parts.len()
+            && matches!(part, HtmlPart::Inline(_))
+            && matches!(parts[index + 1], HtmlPart::Inline(_))
+        {
+            out.push_str("<br><br>");
+        }
+    }
+    out
+}
+
+fn render_spans(spans: &[(Tags, String)]) -> String {
+    spans
         .iter()
         .map(|(tags, text)| {
             let (open, close) = tags.open_close();
@@ -76,14 +112,134 @@ pub fn selection_html(markdown_source: &str) -> String {
                 .collect::<Vec<_>>()
                 .join("<br>")
         })
-        .collect();
-    format!("<meta charset=\"utf-8\">{body}")
+        .collect()
+}
+
+fn inline_html(node: &Node, tags: &Tags) -> String {
+    let mut spans = Vec::new();
+    let mut out = Spans { spans: &mut spans };
+    walk_inline(node, tags, &mut out);
+    render_spans(&spans)
+}
+
+fn collect_blocks(node: &Node, out: &mut Vec<HtmlPart>) {
+    match node {
+        Node::Root(_) | Node::Blockquote(_) => {
+            for child in node.children().into_iter().flatten() {
+                collect_blocks(child, out);
+            }
+        }
+        Node::Heading(_) => {
+            let html = inline_html(
+                node,
+                &Tags {
+                    bold: true,
+                    ..Tags::default()
+                },
+            );
+            if !html.is_empty() {
+                out.push(HtmlPart::Inline(html));
+            }
+        }
+        Node::Paragraph(_) => {
+            let html = inline_html(node, &Tags::default());
+            if !html.is_empty() {
+                out.push(HtmlPart::Inline(html));
+            }
+        }
+        Node::Code(code) => {
+            let mut spans = Vec::new();
+            let mut s = Spans { spans: &mut spans };
+            s.push(
+                &Tags {
+                    code: true,
+                    ..Tags::default()
+                },
+                &code.value,
+            );
+            let html = render_spans(&spans);
+            if !html.is_empty() {
+                out.push(HtmlPart::Inline(html));
+            }
+        }
+        Node::Math(math) => {
+            if !math.value.is_empty() {
+                out.push(HtmlPart::Inline(escape(&math.value).replace('\n', "<br>")));
+            }
+        }
+        Node::Html(html) => {
+            if !html.value.is_empty() {
+                out.push(HtmlPart::Inline(escape(&html.value).replace('\n', "<br>")));
+            }
+        }
+        Node::List(list) => {
+            let mut items = String::new();
+            for item in &list.children {
+                let checked = match item {
+                    Node::ListItem(li) => li.checked,
+                    _ => None,
+                };
+                let mut item_parts: Vec<HtmlPart> = Vec::new();
+                for child in item.children().into_iter().flatten() {
+                    collect_blocks(child, &mut item_parts);
+                }
+                let mut inner = join_html_parts(&item_parts);
+                match checked {
+                    Some(true) => inner.insert_str(0, "[x] "),
+                    Some(false) => inner.insert_str(0, "[ ] "),
+                    None => {}
+                }
+                items.push_str(&format!("<li>{inner}</li>"));
+            }
+            if !items.is_empty() {
+                let tag = if list.ordered {
+                    match list.start {
+                        Some(n) if n != 1 => format!("<ol start=\"{n}\">{items}</ol>"),
+                        _ => format!("<ol>{items}</ol>"),
+                    }
+                } else {
+                    format!("<ul>{items}</ul>")
+                };
+                out.push(HtmlPart::Block(tag));
+            }
+        }
+        Node::Table(table) => {
+            let mut rows = Vec::new();
+            for row in &table.children {
+                let mut spans = Vec::new();
+                let mut s = Spans { spans: &mut spans };
+                for (i, cell) in row.children().into_iter().flatten().enumerate() {
+                    if i > 0 {
+                        s.push(&Tags::default(), "\t");
+                    }
+                    walk_inline(cell, &Tags::default(), &mut s);
+                }
+                let rendered = render_spans(&spans);
+                if !rendered.is_empty() {
+                    rows.push(rendered);
+                }
+            }
+            if !rows.is_empty() {
+                out.push(HtmlPart::Inline(rows.join("<br>")));
+            }
+        }
+        Node::Image(_)
+        | Node::ImageReference(_)
+        | Node::Definition(_)
+        | Node::FootnoteDefinition(_)
+        | Node::FootnoteReference(_)
+        | Node::ThematicBreak(_) => {}
+        _ => {
+            let html = inline_html(node, &Tags::default());
+            if !html.is_empty() {
+                out.push(HtmlPart::Inline(html));
+            }
+        }
+    }
 }
 
 struct Spans<'a> {
     spans: &'a mut Vec<(Tags, String)>,
-    /// Something's been written, so the next block starts on a new line.
-    started: bool,
 }
 
 impl Spans<'_> {
@@ -93,21 +249,14 @@ impl Spans<'_> {
         if text.is_empty() {
             return;
         }
-        self.started = true;
         match self.spans.last_mut() {
             Some((last, words)) if last == tags => words.push_str(text),
             _ => self.spans.push((tags.clone(), text.to_owned())),
         }
     }
-
-    fn new_line(&mut self) {
-        if self.started {
-            self.push(&Tags::default(), "\n");
-        }
-    }
 }
 
-fn walk(node: &Node, tags: &Tags, out: &mut Spans) {
+fn walk_inline(node: &Node, tags: &Tags, out: &mut Spans) {
     match node {
         Node::Text(text) => out.push(tags, &text.value),
         Node::InlineCode(code) => out.push(
@@ -119,7 +268,7 @@ fn walk(node: &Node, tags: &Tags, out: &mut Spans) {
         ),
         Node::InlineMath(math) => out.push(tags, &math.value),
         Node::Break(_) => out.push(&Tags::default(), "\n"),
-        Node::Strong(_) => children(
+        Node::Strong(_) => inline_children(
             node,
             &Tags {
                 bold: true,
@@ -127,7 +276,7 @@ fn walk(node: &Node, tags: &Tags, out: &mut Spans) {
             },
             out,
         ),
-        Node::Emphasis(_) => children(
+        Node::Emphasis(_) => inline_children(
             node,
             &Tags {
                 italic: true,
@@ -144,9 +293,8 @@ fn walk(node: &Node, tags: &Tags, out: &mut Spans) {
             } else {
                 tags.clone()
             };
-            children(node, &tags, out);
+            inline_children(node, &tags, out);
         }
-        // A picture and Threadbear's own raw HTML have no words to copy.
         Node::Image(_)
         | Node::ImageReference(_)
         | Node::Definition(_)
@@ -154,77 +302,147 @@ fn walk(node: &Node, tags: &Tags, out: &mut Spans) {
         | Node::FootnoteReference(_)
         | Node::ThematicBreak(_) => {}
         Node::Html(html) => out.push(tags, &html.value),
-        Node::Heading(_) => {
-            out.new_line();
-            children(
-                node,
-                &Tags {
-                    bold: true,
-                    ..tags.clone()
-                },
-                out,
-            );
-        }
-        Node::Paragraph(_) => {
-            out.new_line();
-            children(node, tags, out);
-        }
-        Node::Code(code) => {
-            out.new_line();
-            out.push(
-                &Tags {
-                    code: true,
-                    ..tags.clone()
-                },
-                &code.value,
-            );
-        }
-        Node::Math(math) => {
-            out.new_line();
-            out.push(tags, &math.value);
-        }
-        Node::List(list) => {
-            for (number, item) in (list.start.unwrap_or(1)..).zip(&list.children) {
-                out.new_line();
-                // The marker, as the reply draws it, and the item's words
-                // on the same line.
-                out.push(
-                    &Tags::default(),
-                    &if list.ordered {
-                        format!("{number}. ")
-                    } else {
-                        "• ".to_owned()
-                    },
-                );
-                let mut first = true;
-                for child in item.children().into_iter().flatten() {
-                    if first && matches!(child, Node::Paragraph(_)) {
-                        children(child, tags, out);
-                    } else {
-                        walk(child, tags, out);
-                    }
-                    first = false;
-                }
-            }
-        }
-        Node::Table(table) => {
-            for row in &table.children {
-                out.new_line();
-                for (i, cell) in row.children().into_iter().flatten().enumerate() {
-                    if i > 0 {
-                        out.push(&Tags::default(), "\t");
-                    }
-                    children(cell, tags, out);
-                }
-            }
-        }
-        _ => children(node, tags, out),
+        _ => inline_children(node, tags, out),
     }
 }
 
-fn children(node: &Node, tags: &Tags, out: &mut Spans) {
+fn inline_children(node: &Node, tags: &Tags, out: &mut Spans) {
     for child in node.children().into_iter().flatten() {
-        walk(child, tags, out);
+        walk_inline(child, tags, out);
+    }
+}
+
+fn plain_inline(node: &Node) -> String {
+    let mut out = String::new();
+    collect_plain_inline(node, &mut out);
+    out
+}
+
+fn collect_plain_inline(node: &Node, out: &mut String) {
+    match node {
+        Node::Text(text) => out.push_str(&text.value),
+        Node::InlineCode(code) => out.push_str(&code.value),
+        Node::InlineMath(math) => out.push_str(&math.value),
+        Node::Break(_) => out.push('\n'),
+        Node::Html(html) => out.push_str(&html.value),
+        Node::Image(_)
+        | Node::ImageReference(_)
+        | Node::Definition(_)
+        | Node::FootnoteDefinition(_)
+        | Node::FootnoteReference(_)
+        | Node::ThematicBreak(_) => {}
+        _ => {
+            for child in node.children().into_iter().flatten() {
+                collect_plain_inline(child, out);
+            }
+        }
+    }
+}
+
+fn collect_plain_blocks(node: &Node, depth: usize, out: &mut Vec<String>) {
+    match node {
+        Node::Root(_) | Node::Blockquote(_) => {
+            for child in node.children().into_iter().flatten() {
+                collect_plain_blocks(child, depth, out);
+            }
+        }
+        Node::Heading(_) | Node::Paragraph(_) => {
+            let text = plain_inline(node);
+            if !text.is_empty() {
+                out.push(text);
+            }
+        }
+        Node::Code(code) => {
+            if !code.value.is_empty() {
+                out.push(code.value.clone());
+            }
+        }
+        Node::Math(math) => {
+            if !math.value.is_empty() {
+                out.push(math.value.clone());
+            }
+        }
+        Node::Html(html) => {
+            if !html.value.is_empty() {
+                out.push(html.value.clone());
+            }
+        }
+        Node::List(list) => {
+            let indent = "  ".repeat(depth);
+            let mut lines = Vec::new();
+            for (number, item) in (list.start.unwrap_or(1)..).zip(&list.children) {
+                let checked = match item {
+                    Node::ListItem(li) => li.checked,
+                    _ => None,
+                };
+                let prefix = if list.ordered {
+                    format!("{indent}{number}. ")
+                } else {
+                    format!("{indent}• ")
+                };
+                let check = match checked {
+                    Some(true) => "[x] ",
+                    Some(false) => "[ ] ",
+                    None => "",
+                };
+                let mut first = true;
+                for child in item.children().into_iter().flatten() {
+                    if let Node::List(_) = child {
+                        if first {
+                            lines.push(format!("{prefix}{check}").trim_end().to_owned());
+                            first = false;
+                        }
+                        let mut nested = Vec::new();
+                        collect_plain_blocks(child, depth + 1, &mut nested);
+                        lines.extend(nested);
+                    } else {
+                        let mut child_blocks = Vec::new();
+                        collect_plain_blocks(child, depth, &mut child_blocks);
+                        for block in child_blocks {
+                            if first {
+                                lines.push(format!("{prefix}{check}{block}"));
+                                first = false;
+                            } else {
+                                lines.push(format!("{indent}  {block}"));
+                            }
+                        }
+                    }
+                }
+            }
+            if !lines.is_empty() {
+                out.push(lines.join("\n"));
+            }
+        }
+        Node::Table(table) => {
+            let mut rows = Vec::new();
+            for row in &table.children {
+                let cells: Vec<String> = row
+                    .children()
+                    .into_iter()
+                    .flatten()
+                    .map(plain_inline)
+                    .collect();
+                let line = cells.join("\t");
+                if !line.is_empty() {
+                    rows.push(line);
+                }
+            }
+            if !rows.is_empty() {
+                out.push(rows.join("\n"));
+            }
+        }
+        Node::Image(_)
+        | Node::ImageReference(_)
+        | Node::Definition(_)
+        | Node::FootnoteDefinition(_)
+        | Node::FootnoteReference(_)
+        | Node::ThematicBreak(_) => {}
+        _ => {
+            let text = plain_inline(node);
+            if !text.is_empty() {
+                out.push(text);
+            }
+        }
     }
 }
 
@@ -317,14 +535,39 @@ mod tests {
     }
 
     #[test]
-    fn blocks_are_lines_and_a_tag_never_spans_one() {
+    fn blocks_keep_blank_lines_and_real_html_lists() {
         assert_eq!(
             selection_html("One\n\nTwo"),
-            r#"<meta charset="utf-8">One<br>Two"#
+            r#"<meta charset="utf-8">One<br><br>Two"#
         );
+        assert_eq!(selection_plain("One\n\nTwo"), "One\n\nTwo");
         assert_eq!(
             selection_html("# Title\n\n- a\n- **b**\n\n1. c"),
-            r#"<meta charset="utf-8"><b>Title</b><br>• a<br>• <b>b</b><br>1. c"#
+            r#"<meta charset="utf-8"><b>Title</b><ul><li>a</li><li><b>b</b></li></ul><ol><li>c</li></ol>"#
+        );
+        assert_eq!(
+            selection_plain("# Title\n\n- a\n- **b**\n\n1. c"),
+            "Title\n\n• a\n• b\n\n1. c"
+        );
+        assert_eq!(
+            selection_html(
+                "> Intro with [PR](https://x.dev)\n>\n> - first\n> - **second**\n>\n> Outro"
+            ),
+            r#"<meta charset="utf-8">Intro with <a href="https://x.dev">PR</a><ul><li>first</li><li><b>second</b></li></ul>Outro"#
+        );
+        assert_eq!(
+            selection_plain(
+                "> Intro with [PR](https://x.dev)\n>\n> - first\n> - **second**\n>\n> Outro"
+            ),
+            "Intro with PR\n\n• first\n• second\n\nOutro"
+        );
+        assert_eq!(
+            selection_html("- parent\n  - child\n\n3. third\n4. fourth"),
+            r#"<meta charset="utf-8"><ul><li>parent<ul><li>child</li></ul></li></ul><ol start="3"><li>third</li><li>fourth</li></ol>"#
+        );
+        assert_eq!(
+            selection_plain("- parent\n  - child\n\n3. third\n4. fourth"),
+            "• parent\n  • child\n\n3. third\n4. fourth"
         );
         assert_eq!(
             selection_html("```\nlet a = 1;\nlet b = 2;\n```"),

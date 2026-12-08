@@ -93,19 +93,31 @@ When('I press {string} on the board', async function (this: ThreadbearWorld, tip
   }
 });
 
+// On a Mac the board is WebKit's, and until it's up the app answers from its
+// own board, which says it's there at once while WebKit's move is still queued.
+const ours = (s: WithCanvas) => process.platform !== 'darwin' || s.canvas?.engine === 'webkit';
+
+// Out of sight, WebKit draws no frames: the nightly's screen is locked, and on
+// 1 and 2 Dec every fly there said it was still flying 15 s on.
+When('I minimise the review window', async function (this: ThreadbearWorld) {
+  await untilBoard(this, 'the WebKit board up', ours);
+  await this.app.do({ cmd: 'menu-key', key: 'm', modifiers: ['cmd'], review: reviewId(this) });
+  // AppKit's minimise animation runs about half a second, and WebKit draws
+  // until it's done: a fly started sooner could land on frames alone.
+  await sleep(1500);
+});
+
 When('the board flies to option {string}, shot {int}', async function (this: ThreadbearWorld, id: string, shot: number) {
   // Landed there before the next step: a wheel step that read the camera
-  // before the flight took it for a zoom (desktop.yml, 1 Dec 2026). On a Mac
-  // the board is WebKit's, and until it's up the app answers from its own
-  // board, which says it's there at once while WebKit's move is still queued.
+  // before the flight took it for a zoom (desktop.yml, 1 Dec 2026).
   // WebKit's lit turns when the flight sets off; flying says when it's landed.
-  const mac = process.platform === 'darwin';
-  const ours = (s: WithCanvas) => !mac || s.canvas?.engine === 'webkit';
   await untilBoard(this, 'the WebKit board up', ours);
   const option = id.charCodeAt(0) - 65;
   const lit = shot === 1 ? `Opening(${option})` : `Shot(${option}, ${shot - 1})`;
+  const from = JSON.stringify((await board(this)).canvas?.camera ?? null);
   await board(this, { canvasGo: id, canvasShot: shot - 1 });
-  await untilBoard(this, `the board landed on ${id}'s shot ${shot}`, (s) => ours(s) && s.canvas?.lit === lit && s.canvas?.flying === false);
+  // Landed, and the camera moved there: not just a flight given up where it began.
+  await untilBoard(this, `the board landed on ${id}'s shot ${shot}`, (s) => ours(s) && s.canvas?.lit === lit && s.canvas?.flying === false && JSON.stringify(s.canvas?.camera ?? null) !== from);
 });
 
 When('I play option {string}, shot {int} on the board', async function (this: ThreadbearWorld, id: string, shot: number) {

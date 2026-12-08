@@ -39,6 +39,7 @@ pub(crate) struct RailButton {
     pub(crate) active: bool,
     /// Its key, shown beside it while ⌘ is held (key_hints.rs).
     pub(crate) hint: Option<String>,
+    pub(crate) hint_placement: crate::key_hints::Placement,
     /// One of the views (Threads, Scheduled, Projects, Librarian), whose lit
     /// square slides between them; and whether it's sliding this frame.
     pub(crate) view: bool,
@@ -63,6 +64,7 @@ impl RailButton {
             star: false,
             active,
             hint: None,
+            hint_placement: crate::key_hints::Placement::After,
             view: false,
             lit_sliding: false,
         }
@@ -462,16 +464,13 @@ fn rail_button(
                 ),
         );
     }
-    // Its key to the right while ⌘ is held (`shortcutHint(_, .after)`).
-    el.children(crate::key_hints::hint(
-        button.hint,
-        crate::key_hints::Placement::After,
-    ))
-    .into_any_element()
+    // Its key beside it while ⌘ is held (`shortcutHint`).
+    el.children(crate::key_hints::hint(button.hint, button.hint_placement))
+        .into_any_element()
 }
 
 impl Threadbear {
-    fn shortcut_tip(&self, title: &str, command: ShortcutCommand) -> String {
+    pub(crate) fn shortcut_tip(&self, title: &str, command: ShortcutCommand) -> String {
         match self.shortcuts.key(command) {
             Some(key) => format!("{title} ({})", key.display()),
             None => title.to_string(),
@@ -666,8 +665,9 @@ impl Threadbear {
                     }
                 )
             } else {
-                "Recipes: techniques worth keeping, set up for you by an agent".into()
+                self.shortcut_tip("Recipes", ShortcutCommand::ShowRecipes)
             };
+            button.hint = self.shortcut_display(ShortcutCommand::ShowRecipes);
             button.badge = self
                 .recipes
                 .list
@@ -872,6 +872,9 @@ impl Threadbear {
         let mut column = vec![];
         let mut highlights =
             RailButton::new("rail-highlights", "pin", "Highlights", highlights_shown);
+        highlights.tip = self.shortcut_tip("Highlights", ShortcutCommand::TogglePanels);
+        highlights.hint = self.shortcut_display(ShortcutCommand::TogglePanels);
+        highlights.hint_placement = crate::key_hints::Placement::Before;
         highlights.dot = open_ask;
         if !project_page {
             let button = rail_button(
@@ -1021,7 +1024,7 @@ impl Threadbear {
                 .any(|a| !a.ticked.unwrap_or(false))
                 && thread.asks_seq.is_some();
             if !project_page {
-                right.push(json!({ "title": "Highlights", "dot": open_ask, "active": showing(shell::HIGHLIGHTS) }));
+                right.push(json!({ "title": "Highlights", "tip": self.shortcut_tip("Highlights", ShortcutCommand::TogglePanels), "dot": open_ask, "active": showing(shell::HIGHLIGHTS) }));
             }
             for p in thread.panels.iter().flatten() {
                 if let (Some(id), Some(title)) = (p["id"].as_str(), p["title"].as_str()) {

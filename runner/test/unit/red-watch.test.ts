@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { tmpDir } from '../helpers/tmp.ts';
 import { FRESH_MS, type Gh } from '../../src/land-gate.ts';
-import { readWatch, sendParams, watchDir, watchRed, type FixThreads, type FixThreadState } from '../../src/red-watch.ts';
+import { LOOK_BUDGET_MS, readWatch, sendParams, watchDir, watchRed, type FixThreads, type FixThreadState } from '../../src/red-watch.ts';
 
 const WORKFLOW = `# tb land: hold while red
 name: Desktop app
@@ -191,6 +191,24 @@ test("a thread that couldn't be started is tried again next look, and two looks 
   const both = await Promise.all([watchRed(root, { gh, threads: r.threads, cache, now: () => now }), watchRed(root, { gh, threads: r.threads, cache, now: () => now })]);
   assert.equal(r.started.length, 1, both.flat().join('\n'));
   assert.ok(!fs.existsSync(lock));
+});
+
+test('GitHub gone slow stops asking once the look is past its budget, so the schedule check ends in time', async () => {
+  const root = repo();
+  for (const n of ['a', 'b', 'c', 'd', 'e', 'f']) fs.writeFileSync(path.join(root, `.github/workflows/${n}.yml`), WORKFLOW.replace('Desktop app', `Workflow ${n}`));
+  const cache = { dir: path.join(tmpDir(), 'gate') };
+  let clock = 0;
+  let calls = 0;
+  // Each call waits out gh's 20 s timeout.
+  const gh: Gh = async () => {
+    calls++;
+    clock += 20_000;
+    return { ok: false, stdout: '', stderr: 'timed out' };
+  };
+  const r = runner();
+  assert.deepEqual(await watchRed(root, { gh, threads: r.threads, cache, clock: () => clock }), []);
+  assert.equal(calls, Math.ceil(LOOK_BUDGET_MS / 20_000));
+  assert.equal(r.started.length, 0);
 });
 
 test("what's sent to a fix thread is the runner's note, with its why", () => {

@@ -90,6 +90,9 @@ test('after ERROR_EXITS restarts in the window the next error is only logged, an
     const port = await r.listening;
     await patiently(() => Boolean(readErrorExits(home).tripped));
     assert.ok(readErrorExits(home).tripped, logOf(home));
+    // run/error-exits.json is saved before the warning is logged, so the log
+    // can lag the file by a moment.
+    await patiently(() => /stopped restarting for uncaught errors/.test(logOf(home)));
     assert.match(logOf(home), /stopped restarting for uncaught errors/);
     // Still serving: a client connecting now hears the warning after hello.
     const notices: { level: string; message: string }[] = [];

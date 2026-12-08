@@ -13,6 +13,7 @@ import type { ThreadState } from '../runner.ts';
 import { PANEL_ACK_WAIT_MS } from '../panel-requests.ts';
 import crypto from 'node:crypto';
 import path from 'node:path';
+import { heldMode } from './outside.ts';
 
 export const MAX_BUTTON_TITLE = 60;
 export const MAX_BUTTON_TEXT = 20_000;
@@ -62,9 +63,12 @@ export const buttonsPart = {
     // agent's and he presses it trusting it (threadbear-mcp.ts, "Raising access").
     // Its saved mode, as send_message judges it, not accessOf: a turn begun
     // with more keeps that until it ends, after Mike lowers the thread
-    // (Codex's review, 26 Nov 2026).
-    const maker = st.rec.permissionMode;
-    const button: ReplyButton = { id: this.newButtonId(st), title, createdAt: this.isoNow(), ...(st.rt.turn ? { turnId: st.rt.turn.turnId } : {}) };
+    // (Codex's review, 26 Nov 2026). Held below Full after an email
+    // (runner/outside.ts).
+    const maker = heldMode(st.rec);
+    // Made while outside content holds it back: its press holds back what
+    // it reaches, after that hold lifts too (runner/outside.ts).
+    const button: ReplyButton = { id: this.newButtonId(st), title, createdAt: this.isoNow(), ...(st.rt.turn ? { turnId: st.rt.turn.turnId } : {}), ...(st.rec.outside ? { outside: st.rec.outside.source } : {}) };
     if (input.start) {
       const s = input.start;
       const text = clean(s.text);
@@ -128,7 +132,7 @@ export const buttonsPart = {
     // Access is checked again now, not only when it was made: the maker or
     // the target may have changed mode since (Codex's review, 7 Nov 2026).
     // A refusal here is saved as a failed press, like any other.
-    const maker = st.rec.permissionMode;
+    const maker = heldMode(st.rec);
     const over = button.start && RANK[button.start.permissionMode] > RANK[maker]
       ? `This thread now has ${MODE_NAMES[maker]}, so its button can't start a thread with ${MODE_NAMES[button.start.permissionMode]}.`
       : button.send && this.threads.has(button.send.threadId) && RANK[this.accessOf(button.send.threadId)] > RANK[maker]
@@ -140,6 +144,7 @@ export const buttonsPart = {
     }
     // The words are the agent's, so they say so, as send_message's do.
     const from = `${AGENT_MESSAGE_PREFIX}"${st.rec.title}" (${st.rec.id.slice(0, 8)})]\n\n`;
+    const outside = button.outside ?? st.rec.outside?.source;
     let next: ReplyButton;
     try {
       if (button.start) {
@@ -155,6 +160,7 @@ export const buttonsPart = {
           ...(s.model ? { model: s.model } : {}),
           ...(s.effort ? { effort: s.effort } : {}),
           permissionMode: s.permissionMode,
+          ...(outside ? { outside } : {}),
           // The user explicitly pressed the button to start this thread, so
           // treat it as their own (not an agent-spawned helper Quiet Inbox
           // would auto-archive before they read it or Nested Threads would bury).
@@ -164,7 +170,7 @@ export const buttonsPart = {
         next = { ...button, pressed: { at: this.isoNow(), threadId: r.thread.id } };
       } else {
         const s = button.send!;
-        this.send(s.threadId, from + s.text);
+        this.send(s.threadId, from + s.text, [], outside ? { outside } : {});
         next = { ...button, pressed: { at: this.isoNow(), threadId: s.threadId } };
       }
       delete next.failed;

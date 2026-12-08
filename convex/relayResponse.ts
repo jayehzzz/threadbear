@@ -52,7 +52,9 @@ export async function relayResponse(url: string, init: RequestInit, fetcher: typ
         if (b[key] !== undefined) { if (typeof b[key] !== 'string' || b[key].length > 512) throw new Error('Invalid relay answer'); answer[key] = b[key]; }
       }
       if (b.status !== undefined) {
-        if (typeof b.status !== 'number' || !Number.isInteger(b.status) || b.status < 100 || b.status > 599) throw new Error('Invalid relay status');
+        // 0 is the relay's own code when the upstream Apple/Firebase call
+        // failed before returning an HTTP status (timeout, network error, unconfigured).
+        if (typeof b.status !== 'number' || !Number.isInteger(b.status) || (b.status !== 0 && (b.status < 100 || b.status > 599))) throw new Error('Invalid relay status');
         answer.status = b.status;
       }
       return { status: res.status, body: answer, valid: true };

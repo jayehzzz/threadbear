@@ -505,7 +505,7 @@ impl ReviewWindow {
         // takes no more presses. Grey in a window that isn't in front, as a
         // Mac's own default button is.
         let (send_fill, send_text) = if can_send && active {
-            (accent, gpui_kit::white())
+            (accent, style::on_accent_text(cx))
         } else if can_send || submitting {
             (style::primary_opacity(cx, 0.08), style::label_text(cx))
         } else {

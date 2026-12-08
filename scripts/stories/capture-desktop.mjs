@@ -13,6 +13,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   buildCapturedShot,
+  captureSourceSnapshot,
   filterStories,
   loadBaseline,
   loadCatalog,
@@ -78,11 +79,14 @@ const themes = parseThemes(opts.themes);
 const desktopInfo = catalog.platforms.find((p) => p.id === 'desktop');
 const size = opts.size || desktopInfo?.defaultSize || '1280x820';
 
+const allSupportedDesktop = catalog.stories.filter((s) => s.platforms.desktop.status === 'supported');
 const matching = filterStories(catalog, opts.story).filter((s) => s.platforms.desktop.status === 'supported');
 if (matching.length === 0) {
   console.log('No supported desktop stories matched.');
   process.exit(0);
 }
+const sourceSnapshot = captureSourceSnapshot(repoRoot, 'desktop');
+const isPartial = matching.length < allSupportedDesktop.length || themes.length < catalog.themes.length;
 
 // Group by mock session ("mock" vs "empty") so we build once and minimize app launches.
 const bySession = new Map();
@@ -161,7 +165,7 @@ try {
     const dest = path.join(opts.out, rel);
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.copyFileSync(item.staged, dest);
-    const shot = buildCapturedShot(opts.out, 'desktop', item.theme, item.storyId, baseline);
+    const shot = buildCapturedShot(opts.out, 'desktop', item.theme, item.storyId, baseline, undefined, sourceSnapshot);
     captured.push(shot);
     console.log(`  ok   desktop  ${item.theme.padEnd(5)}  ${item.storyId} (${shot.width ?? '?'}x${shot.height ?? '?'}${shot.baselineDiff !== 'no-baseline' ? `, ${shot.baselineDiff}` : ''})`);
   }
@@ -179,6 +183,8 @@ const merged = mergePlatformCaptures(opts.out, catalog, 'desktop', {
   shots: captured,
   errors,
   attemptedStoryIds: matching.map((s) => s.id),
+  source: sourceSnapshot,
+  partial: isPartial,
 });
 syncViewerHtml(repoRoot, opts.out);
 

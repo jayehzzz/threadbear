@@ -3376,6 +3376,60 @@ pub fn model_weeks_switch(titles: &[String]) -> String {
     format!("Show {}", titles.join(", "))
 }
 
+/// The spare week nudge's switch, in Settings and in the panel's menu.
+pub const SPARE_WEEK_SWITCH: &str = "Tell me when a week's about to go unused";
+
+/// The tooltip of the button on the panel's header that opens its menu.
+pub const SETTINGS_MENU_TIP: &str = "Usage settings";
+
+/// One of the panel's own settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelSetting {
+    /// Whether an open row shows a model's own week (the app's own).
+    ModelWeeks,
+    /// The spare week nudge (runner.json `spareWeek`).
+    SpareWeek,
+}
+
+/// A line of the menu on the panel's header: what it says, whether it's
+/// ticked, and the setting a click on it flips.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsLine {
+    pub setting: PanelSetting,
+    pub title: String,
+    pub on: bool,
+}
+
+/// The panel's settings as a menu on its header, the same two switches as
+/// Settings › General › Usage. Mike, 3 Dec 2026: Show Weekly Fable was off,
+/// nothing in the panel said so, and he asked for the meter as if it had
+/// never been built. Each is left out as Settings leaves it out: a model's
+/// week while no login has one, the nudge on a runner from before it. With
+/// neither there's no menu.
+pub fn settings_menu(
+    accounts: &[Account],
+    show_model_weeks: bool,
+    spare_week: Option<bool>,
+) -> Vec<SettingsLine> {
+    let mut lines = Vec::new();
+    let titles = model_week_titles(accounts);
+    if !titles.is_empty() {
+        lines.push(SettingsLine {
+            setting: PanelSetting::ModelWeeks,
+            title: model_weeks_switch(&titles),
+            on: show_model_weeks,
+        });
+    }
+    if let Some(on) = spare_week {
+        lines.push(SettingsLine {
+            setting: PanelSetting::SpareWeek,
+            title: SPARE_WEEK_SWITCH.to_owned(),
+            on,
+        });
+    }
+    lines
+}
+
 /// Whether a login's card offers Find work for it (`accounts.findWork`):
 /// its week will go partly unused (the green line), and it can run a turn.
 /// Mike, 18 Nov: the action next to the number that prompts it.
@@ -6197,6 +6251,29 @@ mod tests {
         );
         // No login with a model's own week: no switch to show.
         assert!(model_week_titles(&l.accounts[2..]).is_empty());
+    }
+
+    #[test]
+    fn the_panels_menu_has_the_same_two_switches_as_settings() {
+        let l = logins();
+        let lines = settings_menu(&l.accounts, false, Some(true));
+        assert_eq!(
+            lines
+                .iter()
+                .map(|l| (l.setting, l.title.as_str(), l.on))
+                .collect::<Vec<_>>(),
+            vec![
+                (PanelSetting::ModelWeeks, "Show Weekly Fable", false),
+                (PanelSetting::SpareWeek, SPARE_WEEK_SWITCH, true),
+            ]
+        );
+        // No login with a model's own week, and a runner from before the
+        // nudge: nothing to set, so no menu.
+        assert!(settings_menu(&l.accounts[2..], true, None).is_empty());
+        let nudge_only = settings_menu(&l.accounts[2..], true, Some(false));
+        assert_eq!(nudge_only.len(), 1);
+        assert_eq!(nudge_only[0].setting, PanelSetting::SpareWeek);
+        assert!(!nudge_only[0].on);
     }
 
     #[test]

@@ -212,23 +212,63 @@ public struct DraftBlock: Hashable, Sendable {
     }
 
     /// The same as HTML, put on the clipboard beside the plain text, so
-    /// pasting into Slack or Mail keeps the bold and the links.
+    /// pasting into Slack or Mail keeps the bold, links and bullet lists.
     public var html: String {
-        let body = lines.map { line -> String in
-            var afterSpace = true
-            let inner = line.spans.map { span -> String in
-                defer { afterSpace = span.text.last == " " }
-                return Self.html(span, afterSpace: afterSpace)
-            }.joined()
-            return line.quote ? "<blockquote>\(inner)</blockquote>" : inner
+        var body: [String] = []
+        var bullets: [String] = []
+        for raw in source.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {
+            if kind == .slack, let rest = Self.slackBullet(raw) {
+                let inner = Self.spansHTML(Self.slackSpans(rest))
+                bullets.append("<li>\(inner)</li>")
+                continue
+            }
+            if !bullets.isEmpty {
+                body.append("<ul>\(bullets.joined())</ul>")
+                bullets.removeAll()
+            }
+            let line: Line
+            if kind != .slack {
+                line = Line(spans: [Span(raw)])
+            } else if raw.hasPrefix("> ") || raw == ">" || raw.hasPrefix("&gt; ") {
+                let rest = raw.hasPrefix("&gt; ") ? String(raw.dropFirst(5)) : String(raw.dropFirst(min(2, raw.count)))
+                line = Line(spans: Self.slackSpans(rest), quote: true)
+            } else {
+                line = Line(spans: Self.slackSpans(raw))
+            }
+            let inner = Self.spansHTML(line.spans)
+            body.append(line.quote ? "<blockquote>\(inner)</blockquote>" : inner)
         }
-        // Quotes are blocks of their own, so no <br> beside one.
+        if !bullets.isEmpty {
+            body.append("<ul>\(bullets.joined())</ul>")
+        }
+        // Quotes and lists are blocks of their own, so no <br> beside one.
+        let isBlock: (String) -> Bool = { $0.hasPrefix("<blockquote>") || $0.hasPrefix("<ul>") }
         var out = ""
         for (index, part) in body.enumerated() {
             out += part
-            if index < body.count - 1, !part.hasPrefix("<blockquote>"), !body[index + 1].hasPrefix("<blockquote>") { out += "<br>" }
+            if index < body.count - 1, !isBlock(part), !isBlock(body[index + 1]) { out += "<br>" }
         }
         return "<meta charset=\"utf-8\"><div>\(out)</div>"
+    }
+
+    private static func slackBullet(_ line: String) -> String? {
+        let rest: String
+        if line.hasPrefix("• ") {
+            rest = String(line.dropFirst(2))
+        } else if line.hasPrefix("- ") {
+            rest = String(line.dropFirst(2))
+        } else {
+            return nil
+        }
+        return rest.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : rest
+    }
+
+    private static func spansHTML(_ spans: [Span]) -> String {
+        var afterSpace = true
+        return spans.map { span -> String in
+            defer { afterSpace = span.text.last == " " }
+            return Self.html(span, afterSpace: afterSpace)
+        }.joined()
     }
 
     private static func html(_ span: Span, afterSpace: Bool) -> String {

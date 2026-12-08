@@ -187,16 +187,20 @@ export const addRow = mutation({
     // A caller who may not list the table: an id that's already there is
     // answered exactly as a fresh add would be, so it can't read or probe rows.
     blind: v.optional(v.boolean()),
+    // A visitor's source (artifacts.ts), and how many of the table's rows
+    // it may hold at once, so one can't fill a table alone.
+    source: v.optional(v.string()),
+    sourceMax: v.optional(v.number()),
   },
   returns: v.union(
     v.object({ ok: v.literal(true), row: rowResultValidator, deduplicated: v.boolean() }),
     v.object({
       ok: v.literal(false),
-      code: v.union(v.literal('missing'), v.literal('invalid'), v.literal('full')),
+      code: v.union(v.literal('missing'), v.literal('invalid'), v.literal('full'), v.literal('share')),
       error: v.string(),
     }),
   ),
-  handler: async (ctx, { slug, table, data, id, blind }) => {
+  handler: async (ctx, { slug, table, data, id, blind, source, sourceMax }) => {
     const spec = await tableByName(ctx, slug, table);
     if (!spec) return { ok: false as const, code: 'missing' as const, error: `Table "${table}" does not exist.` };
     if (id !== undefined && !ROW_ID_RE.test(id)) {
@@ -214,9 +218,13 @@ export const addRow = mutation({
       return { ok: true as const, deduplicated: true, row: rowResult(existing) };
     }
     if (spec.rowCount >= spec.maxRows) return full;
+    if (source !== undefined && sourceMax !== undefined) {
+      const held = await ctx.db.query('rows').withIndex('by_table_source', (q) => q.eq('tableId', spec._id).eq('source', source)).take(sourceMax);
+      if (held.length >= sourceMax) return { ok: false as const, code: 'share' as const, error: `You've added as many rows to "${table}" as one visitor can (${sourceMax}).` };
+    }
 
     const rowId = id ?? randomRowId();
-    await ctx.db.insert('rows', { tableId: spec._id, rowId, data: validated.data, createdAt: now, updatedAt: now });
+    await ctx.db.insert('rows', { tableId: spec._id, rowId, data: validated.data, createdAt: now, updatedAt: now, ...(source !== undefined ? { source } : {}) });
     await ctx.db.patch('tables', spec._id, { rowCount: spec.rowCount + 1, rowsVersion: (spec.rowsVersion ?? 0) + 1 });
     return { ok: true as const, deduplicated: false, row: { id: rowId, data: validated.data, createdAt: now, updatedAt: now } };
   },
@@ -295,6 +303,79 @@ export const purgeArtifact = mutation({
   handler: async (ctx, { slug }) => {
     const tables = await ctx.db.query('tables').withIndex('by_slug_name', (q) => q.eq('slug', slug)).take(TABLE_SCAN_LIMIT);
     for (const table of tables) await dropTable(ctx, table);
+    await ctx.scheduler.runAfter(0, internal.lib.purgeWriteLimitsBatch, { slug });
     return null;
+  },
+});
+
+const limitsArg = v.array(v.object({ key: v.string(), slug: v.optional(v.string()), max: v.number(), windowMs: v.number() }));
+
+// Whether one more write fits every limit given (fixed windows, each started
+// by the first write after the last one ended), and if not, how long until
+// all of them do. Nothing is counted: countWrite does that, once the write
+// has gone through, in the same transaction.
+const roomArgs = { limits: limitsArg };
+const roomReturns = v.union(v.object({ ok: v.literal(true) }), v.object({ ok: v.literal(false), retryAfterMs: v.number() }));
+async function room(ctx: QueryCtx, limits: (typeof limitsArg.type)) {
+  const now = Date.now();
+  let wait = 0;
+  for (const limit of limits) {
+    const row = await ctx.db.query('writeLimits').withIndex('by_key', (q) => q.eq('key', limit.key)).first();
+    if (row && row.windowEnd > now && row.count >= limit.max) wait = Math.max(wait, row.windowEnd - now);
+  }
+  return wait > 0 ? { ok: false as const, retryAfterMs: wait } : { ok: true as const };
+}
+
+export const checkWrite = mutation({
+  args: roomArgs,
+  returns: roomReturns,
+  handler: (ctx, { limits }) => room(ctx, limits),
+});
+
+// The same, from a query: reads through a page's data URL check their
+// limits here, and count only now and then (artifacts.ts, READ_SAMPLE).
+export const checkLimits = query({
+  args: roomArgs,
+  returns: roomReturns,
+  handler: (ctx, { limits }) => room(ctx, limits),
+});
+
+// `by` counts a sampled read as the reads it stands for.
+export const countWrite = mutation({
+  args: { limits: limitsArg, by: v.optional(v.number()) },
+  returns: v.null(),
+  handler: async (ctx, { limits, by }) => {
+    const now = Date.now();
+    const n = by !== undefined && Number.isInteger(by) && by > 0 ? by : 1;
+    for (const limit of limits) {
+      const row = await ctx.db.query('writeLimits').withIndex('by_key', (q) => q.eq('key', limit.key)).first();
+      if (row && row.windowEnd > now) await ctx.db.patch('writeLimits', row._id, { count: row.count + n });
+      else if (row) await ctx.db.patch('writeLimits', row._id, { windowStart: now, windowEnd: now + limit.windowMs, count: n });
+      else await ctx.db.insert('writeLimits', { key: limit.key, ...(limit.slug !== undefined ? { slug: limit.slug } : {}), windowStart: now, windowEnd: now + limit.windowMs, count: n });
+    }
+    return null;
+  },
+});
+
+// A removed page's limits, a batch at a time.
+export const purgeWriteLimitsBatch = internalMutation({
+  args: { slug: v.string() },
+  returns: v.null(),
+  handler: async (ctx, { slug }) => {
+    const limits = await ctx.db.query('writeLimits').withIndex('by_slug', (q) => q.eq('slug', slug)).take(PURGE_BATCH);
+    for (const limit of limits) await ctx.db.delete('writeLimits', limit._id);
+    if (limits.length === PURGE_BATCH) await ctx.scheduler.runAfter(0, internal.lib.purgeWriteLimitsBatch, { slug });
+    return null;
+  },
+});
+
+// Windows long over, a batch at a time (crons.ts): true when there may be more.
+export const pruneWriteLimits = mutation({
+  args: {},
+  returns: v.boolean(),
+  handler: async (ctx) => {
+    const old = await ctx.db.query('writeLimits').withIndex('by_windowEnd', (q) => q.lt('windowEnd', Date.now())).take(PURGE_BATCH);
+    for (const row of old) await ctx.db.delete('writeLimits', row._id);
+    return old.length === PURGE_BATCH;
   },
 });

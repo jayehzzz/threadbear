@@ -179,10 +179,13 @@ test('a panel button opens its panel without waiting for the thread\'s own slow 
   assert.equal(after.panelRequest.panel, panel.id);
   assert.equal(panel.url, 'http://127.0.0.1:6427/?thread=');
   assert.ok(fs.existsSync(path.join(yt.dir, 'started')), 'its badge ran, so its server is up');
+  // Windows CI lost the badge once by the end (4 Dec 2026): say which read lost it.
+  assert.equal(panel.badge, 3, `the press read the badge: ${JSON.stringify(panel)}`);
   // The slow read ends with the panel still there, badge and all.
   await settle(h);
-  const later = h.runner.get(brief.id).panels?.find((p) => p.from === yt.dir);
-  assert.equal(later?.badge, 3);
+  const end = h.runner.get(brief.id);
+  const later = end.panels?.find((p) => p.from === yt.dir);
+  assert.equal(later?.badge, 3, `the slow read kept it: ${JSON.stringify({ panels: end.panels, patches: end.patches?.map((p) => [p.id, p.liveError]) })}`);
 });
 
 // A second panel button pressed while the thread's read is still running

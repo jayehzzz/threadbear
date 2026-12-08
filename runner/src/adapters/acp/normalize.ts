@@ -74,6 +74,8 @@ export type OpenAcpTool = {
   emitted?: boolean;
   asked?: boolean;
   allowed?: boolean;
+  // When the tool was first seen (the stall watchdog's look at a shell).
+  startedAt?: number;
 };
 
 export type AcpToolCall = {
@@ -952,6 +954,7 @@ export class AcpNormalizer {
         emitted: tool.emitted,
         asked: tool.asked,
         allowed: tool.allowed,
+        startedAt: tool.startedAt,
       });
     }
     return out;
@@ -987,6 +990,7 @@ export class AcpNormalizer {
         emitted: tool.emitted,
         asked: tool.asked,
         allowed: tool.allowed,
+        startedAt: tool.startedAt,
       });
     }
     return out;

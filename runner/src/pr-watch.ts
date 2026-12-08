@@ -115,7 +115,9 @@ const fixText = (key: string, url: string, fresh: string[], rules?: string) =>
   `PR watch: ${short(key)} (${url}) has ${describe(fresh)}. Auto-fix this PR now, only this one. `
   + (rules ? `First read the rules in ${rules} and follow them. ` : '')
   + 'Read its unresolved review threads, the top-level reviews and comments, the failing checks and any merge conflict. '
-  + 'Fix them in a worktree on the PR branch, push, reply, and resolve every thread. Never merge, amend or force-push. '
+  + 'Fix them in a worktree on the PR branch, push, reply, and resolve every thread. '
+  + 'For a merge conflict, merge the base branch into the PR branch (do not rebase). '
+  + 'Never merge the PR, amend or force-push. '
   + 'Then end the turn with needs "nothing" and snooze "1d", unless something needs my decision.';
 
 const approvedText = (key: string, url: string) =>

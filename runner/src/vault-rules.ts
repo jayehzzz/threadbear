@@ -444,7 +444,17 @@ export function moveAside(src: string, dest: string, rename: (from: string, to: 
 
 // The same file under another name: on a disk that ignores case,
 // typescript.md and TypeScript.md are one.
-function sameFile(a: fs.Stats | undefined, b: fs.Stats | undefined): boolean {
+// Exact ids: Windows file ids are 64-bit, and as numbers two files made one
+// after the other can round to the same one.
+function fileId(p: string): fs.BigIntStats | undefined {
+  try {
+    return fs.lstatSync(p, { bigint: true });
+  } catch {
+    return undefined;
+  }
+}
+
+function sameFile(a: fs.BigIntStats | undefined, b: fs.BigIntStats | undefined): boolean {
   return Boolean(a && b && a.ino === b.ino && a.dev === b.dev);
 }
 
@@ -808,11 +818,11 @@ export class VaultRules {
       // approved topic: moved aside, a topic's text proposed.
       this.guard('rule-topics', () => {
         if (!lstatOr(dir)) return;
-        const ours = [...approved.keys()].map((n) => lstatOr(path.join(dir, n)));
+        const ours = [...approved.keys()].map((n) => fileId(path.join(dir, n)));
         for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
           if (approved.has(e.name) || (e.isFile() && !e.name.endsWith('.md'))) continue;
           // An approved topic under another case of its name (a disk that ignores case): the same file.
-          if (e.isFile() && ours.some((o) => sameFile(o, lstatOr(path.join(dir, e.name))))) continue;
+          if (e.isFile() && ours.some((o) => sameFile(o, fileId(path.join(dir, e.name))))) continue;
           this.guard(`${RULE_TOPICS}/${e.name}`, () => this.evict(dir, e.name, pass, true, approved));
         }
       });

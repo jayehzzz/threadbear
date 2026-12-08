@@ -9,7 +9,7 @@ import path from 'node:path';
 import { call, load, memoryBackend, outcome } from '../helpers/convex-memory.ts';
 import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { nullLogger } from '../../src/log.ts';
-import { BACKEND_API_VERSION, ConvexSync, USER_PREFS_API_VERSION, validateUserPrefsPatch } from '../../src/sync.ts';
+import { BACKEND_API_VERSION, ConvexSync, POOL_FOLDER_KEPT_API_VERSION, USER_PREFS_API_VERSION, validateUserPrefsPatch } from '../../src/sync.ts';
 import type { Notification } from '../../src/runner.ts';
 
 const OWNER = 'owner-key';
@@ -220,4 +220,72 @@ test('ConvexSync watches sync:userPrefs, seeds unset local Mac prefs with retry,
   assert.equal((lastNote as { params: { prefs: { accent?: string } } }).params.prefs.accent, 'berry');
 
   await sync.stop();
+});
+
+test('heartbeat marks folder-kept usagePools only from POOL_FOLDER_KEPT_API_VERSION (API 130) and seed skips folder-kept lastPool', async () => {
+  for (const [apiVersion, expectFlag] of [
+    [POOL_FOLDER_KEPT_API_VERSION - 1, false],
+    [POOL_FOLDER_KEPT_API_VERSION, true],
+  ] as const) {
+    const h = makeHarness();
+    const home = tmpDir('folder-kept-pool');
+    fs.writeFileSync(path.join(home, 'gpui-prefs.json'), JSON.stringify({ lastPool: 'convex', lastPoolProviders: { convex: 'opencode' } }));
+    const heartbeats: unknown[] = [];
+    const seeds: unknown[] = [];
+    let pushPrefs: ((value: unknown) => void) | undefined;
+    const sync = new ConvexSync({
+      config: { enabled: true, url: 'https://example.convex.cloud', runnerId: 'mac-main', name: 'Mac' },
+      key: OWNER,
+      version: '1.0.0',
+      startedAt: '2026-12-07T00:00:00Z',
+      home,
+      runner: {
+        onNotification: (fn) => h.runner.onNotification(fn),
+        list: (inc) => h.runner.list(inc),
+        get: (id) => h.runner.get(id),
+        events: (id, o) => h.runner.events(id, o),
+        listPools: () => ({
+          pools: [
+            { id: 'main', title: 'Main', accountIds: ['claude-1'] },
+            { id: 'convex', title: 'Convex', accountIds: ['claude-2'], folders: ['~/dev/convex'] },
+          ],
+        }),
+      },
+      clock: h.clock,
+      log: nullLogger,
+      post: async (_kind, fn, args) => {
+        if (fn === 'sync:heartbeat') {
+          heartbeats.push(args.runner);
+          return { apiVersion };
+        }
+        if (fn === 'sync:setUserPrefs') {
+          seeds.push(args.patch);
+          return { ...(args.patch as Record<string, unknown>), revs: { lastPicker: 1 } };
+        }
+        return null;
+      },
+      subscriber: {
+        subscribe: (fn, _args, onUpdate) => {
+          if (fn === 'sync:userPrefs') pushPrefs = onUpdate;
+          return () => {};
+        },
+        close: () => {},
+      },
+    });
+    sync.start();
+    await tick();
+    await h.clock.advance(60_000);
+    await tick();
+    const last = heartbeats.at(-1) as { usagePools?: { id: string; folderKept?: boolean }[] };
+    assert.deepEqual(last.usagePools, [
+      { id: 'main', title: 'Main', accountIds: ['claude-1'] },
+      { id: 'convex', title: 'Convex', accountIds: ['claude-2'], ...(expectFlag ? { folderKept: true } : {}) },
+    ]);
+    if (expectFlag) {
+      pushPrefs?.(null);
+      await tick();
+      assert.deepEqual(seeds[0], { lastPicker: { poolProviders: { convex: 'opencode' } } });
+    }
+    await sync.stop();
+  }
 });

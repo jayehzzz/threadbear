@@ -94,3 +94,24 @@ test('an https:// proxy is spoken to over TLS, never sent CONNECT in the clear',
   assert.equal(p.firstBytes[0]?.[0], 0x16, 'a TLS handshake record');
   assert.ok(!p.firstBytes[0]?.toString('latin1').startsWith('CONNECT'));
 });
+
+test('opencode probes the model vendor API host when known, falling back to opencode.ai', () => {
+  assert.equal(probeTarget('opencode', {}, 'google/gemini-4-neon').host, 'generativelanguage.googleapis.com');
+  assert.equal(probeTarget('opencode', {}, 'anthropic/claude-opus-5-5').host, 'api.anthropic.com');
+  assert.equal(probeTarget('opencode', {}, 'openai/gpt-6').host, 'api.openai.com');
+  assert.equal(probeTarget('opencode', {}, 'custom/model').host, 'opencode.ai');
+  assert.equal(probeTarget('opencode', {}).host, 'opencode.ai');
+});
+
+test('a direct probe requires a valid TLS handshake so a captive portal TCP accept returns false', async () => {
+  // Simulates a hotel/airline captive portal accepting TCP 443 and replying in plain HTTP.
+  const portal = await proxy((sock) => sock.write('HTTP/1.1 302 Found\r\nLocation: http://portal.local/\r\n\r\n'));
+  const ok = await makeReachable({
+    env: {},
+    timeoutMs: 2000,
+    targetOverride: { host: '127.0.0.1', port: portal.port, servername: 'api.anthropic.com' },
+  })('claude');
+  portal.close();
+  assert.equal(ok, false);
+  assert.equal(portal.firstBytes[0]?.[0], 0x16, 'sent TLS ClientHello directly');
+});

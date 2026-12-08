@@ -68,27 +68,56 @@ export function symlinkTypeFor(target: string, platform: NodeJS.Platform = proce
   }
 }
 
-function stripWinPrefix(s: string): string {
-  if (s.startsWith('\\\\?\\UNC\\') || s.startsWith('\\??\\UNC\\')) return `\\\\${s.slice(8)}`;
-  if (s.startsWith('\\\\?\\') || s.startsWith('\\??\\')) return s.slice(4);
+// What a Windows link target names, written plainly: a verbatim prefix
+// (\\?\ or \??\, any case) taken off a drive path or a UNC share, or
+// undefined for anything else, which is inside nothing. Taking the prefix off
+// \\?\Volume{...}\x, \\?\GLOBALROOT\..., \\?\C:x or a lower-case
+// \\?\unc\ left a relative path that resolved under the link's own folder,
+// and a UNC path with no share ("\\?\UNC\C:\", "//C:/", "\\/foo",
+// "\\host\") resolves onto the drive or share it's read from, so they'd
+// all have been inside it (cross-lab review, 4 Dec). A verbatim path isn't
+// tidied by Windows ("..", "." and "/" are names there), so one holding them
+// is refused rather than resolved as if it were; and "\\host\\share" has
+// an empty share, though Node reads it as "\\host\share".
+function plainWinPath(s: string): string | undefined {
+  const verbatim = /^(?:\\\\\?|\\\?\?)\\/.exec(s);
+  if (verbatim) {
+    const rest = s.slice(verbatim[0].length);
+    if (/\/|\\\\|(?:^|\\)\.{1,2}(?:\\|$)/.test(rest)) return undefined;
+    if (/^unc\\/i.test(rest)) s = `\\\\${rest.slice(4)}`;
+    else if (/^[a-z]:\\/i.test(rest)) return rest;
+    else return undefined;
+  }
+  if (/^[\\/]{2}/.test(s) && !/^[\\/]{2}[^\\/]+[\\/][^\\/]/.test(s)) return undefined;
+  // "C:foo" is from that drive's own working folder, which this process
+  // can't know: not from the link's folder (cross-lab review, 4 Dec).
+  if (/^[a-z]:(?![\\/])/i.test(s)) return undefined;
   return s;
 }
 
-function canonicalLinkPath(value: string, base: string | undefined, p: typeof path): string {
-  const win = p === path.win32;
-  const clean = win ? stripWinPrefix(value) : value;
-  const resolved = base === undefined ? p.resolve(clean) : p.resolve(base, clean);
-  return win ? resolved.toLowerCase() : resolved;
+function canonicalLinkPath(value: string, base: string | undefined, p: typeof path): string | undefined {
+  if (p !== path.win32) return base === undefined ? p.resolve(value) : p.resolve(base, value);
+  const clean = plainWinPath(value);
+  // The link's own folder can be verbatim too (cross-lab review, 4 Dec).
+  const from = base === undefined ? undefined : plainWinPath(base);
+  if (clean === undefined || (base !== undefined && from === undefined)) return undefined;
+  return (from === undefined ? p.resolve(clean) : p.resolve(from, clean)).toLowerCase();
 }
 
 // Normalizes link targets before comparing: on Windows, fs.readlinkSync on a
 // directory junction can carry a \\?\ or \??\ prefix and a trailing backslash.
 export function sameLinkTarget(linkPath: string, got: string, want: string, p: typeof path = path): boolean {
-  return canonicalLinkPath(got, p.dirname(linkPath), p) === canonicalLinkPath(want, undefined, p);
+  const target = canonicalLinkPath(got, p.dirname(linkPath), p);
+  return target !== undefined && target === canonicalLinkPath(want, undefined, p);
 }
 
+// Strictly under `dir`. A root ("/", "C:\\") already ends in a separator, so
+// adding one more matched nothing (path-inside-property.test.ts).
 export function linkTargetInside(linkPath: string, got: string, dir: string, p: typeof path = path): boolean {
-  return canonicalLinkPath(got, p.dirname(linkPath), p).startsWith(canonicalLinkPath(dir, undefined, p) + p.sep);
+  const target = canonicalLinkPath(got, p.dirname(linkPath), p);
+  const top = canonicalLinkPath(dir, undefined, p);
+  if (target === undefined || top === undefined) return false;
+  return target !== top && target.startsWith(top.endsWith(p.sep) ? top : top + p.sep);
 }
 
 // Points `link` at `target`, never over a real file someone made. A link

@@ -175,18 +175,42 @@ export function profileMethods(p: SelfProfiler): Record<string, (params: Record<
   };
 }
 
-// Logs each time the event loop was held up past `thresholdMs`: a timer due
-// every `everyMs` that fires late by that much. Returns a stop function.
-export function watchStalls(o: { log: Logger; thresholdMs?: number; everyMs?: number; now?: () => number }): () => void {
-  const every = o.everyMs ?? 250;
+// Logs each time the event loop was held up past `thresholdMs`. It ticks only
+// every `everyMs` (2 s), since a quarter-second tick was most of the idle
+// runner's wakeups (4 of its ~5 timer wakeups a second, 4 Dec 2026), and still
+// misses no stall: the loop can't run a tick in the middle of one, so each
+// stall falls whole between two ticks. One that covers the moment a tick was
+// due makes it fire that late ('event loop stalled'); one that ends before
+// shows as that much time the loop spent running between the two ticks
+// ('event loop busy', which can also be several shorter pieces of work that
+// add up). Returns a stop function.
+export function watchStalls(o: {
+  log: Logger;
+  thresholdMs?: number;
+  everyMs?: number;
+  now?: () => number;
+  // Milliseconds the loop has spent running so far (eventLoopUtilization's active).
+  activeMs?: () => number;
+}): () => void {
+  const every = o.everyMs ?? 2_000;
   const threshold = o.thresholdMs ?? 1000;
   const now = o.now ?? (() => performance.now());
+  const activeMs = o.activeMs ?? (() => performance.eventLoopUtilization().active);
   let due = now() + every;
+  let last = now();
+  let active = activeMs();
   const timer = setInterval(() => {
     const t = now();
     const late = t - due;
-    if (late >= threshold) o.log.info('event loop stalled', { ms: Math.round(late) });
+    const ranNow = activeMs();
+    const ran = ranNow - active;
+    // A stall that started before the tick was due ran longer than it made
+    // the tick late: `ran` holds all of it (and any work around it).
+    if (late >= threshold) o.log.info('event loop stalled', { ms: Math.round(late), ranMs: Math.round(ran) });
+    else if (ran >= threshold) o.log.info('event loop busy', { ms: Math.round(ran), ofMs: Math.round(t - last) });
     due = t + every;
+    last = t;
+    active = ranNow;
   }, every);
   timer.unref();
   return () => clearInterval(timer);

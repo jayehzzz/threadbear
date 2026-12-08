@@ -250,6 +250,11 @@ export type ContextUsage = {
   categories: { id?: string; name: string; tokens: number; kind: string }[];
 };
 
+// What started a thread's agent's work without Mike (ThreadSummary.outside).
+// `savedMode` is set on the summary when the hold caps the thread below Mike's
+// saved permissionMode (e.g. Full access held on Auto).
+export type OutsideMark = { source: string; since: string; savedMode?: PermissionMode };
+
 export type ThreadSummary = {
   id: string;
   title: string;
@@ -287,6 +292,7 @@ export type ThreadSummary = {
   snoozedUntil?: string;
   snoozedUntilRestart?: boolean; // hibernating until the runner next starts
   snoozedUntilRelease?: true; // with snoozedUntilRestart: until it starts on a new release
+  wakeOnEmptyInbox?: true; // with snoozedUntil: or until the Inbox empties, if that comes first
   // Hibernated in Mike's words ("Hibernate in words"): what he said, the
   // topic it waits for, and pending while the time is worked out.
   wakeWhen?: { said: string; topic?: string; pending?: true; agent?: true };
@@ -345,6 +351,13 @@ export type ThreadSummary = {
   // Who started it, when that wasn't Mike (docs/protocol/threads.md, "Who started
   // a thread"). Absent for his own threads.
   startedBy?: ThreadStartedBy;
+  // Outside content (an email) started its agent's work without Mike since
+  // he last wrote: until he does, it runs on no more than Auto and asks
+  // before sending (docs/protocol/outside.md, "Outside content").
+  outside?: OutsideMark;
+  // The last time outside content reached its agent without Mike: what it
+  // saves to memory is an offer (memory-vault.ts, threadTaint).
+  outsideAt?: string;
   // Started by another thread but kept out from under it in the sidebar
   // (docs/protocol/threads.md, "Nested threads").
   detached?: true;
@@ -759,7 +772,8 @@ export type TurnErrorKind = 'usageLimit' | 'contextWindow' | 'auth' | 'network';
 // an id that stays the same across rounds; outcome is the reviewed
 // agent's answer (end_turn's findings), absent until it gives one.
 export type ReviewSeverity = 'high' | 'medium' | 'low';
-export type ReviewOutcome = 'fixed' | 'disputed' | 'left';
+// parked: true, but already there before the change, so not fixed here.
+export type ReviewOutcome = 'fixed' | 'disputed' | 'left' | 'parked';
 // by: which of a panel found it (its reviewer line), on a round several
 // reviewed.
 export type ReviewFinding = { id: number; round: number; severity: ReviewSeverity; claim: string; where?: string; case?: string; outcome?: ReviewOutcome; note?: string; by?: string };
@@ -821,7 +835,9 @@ export type ReviewUserMark = { n: number; kind: ReviewUserMarkKind; optionId: st
 // audio/aac, audio/wav) or page (text/html) the window plays or shows in
 // place of image, which is then its still (a sound's waveform).
 // marks: the agent's marks on it.
-export type ReviewShot = { title?: string; image: ImageRef; media?: ImageRef; marks?: AgentMark[] };
+// note: what the agent says about this one shot, markdown, where the option's
+// note is about the option. Shown under the shot.
+export type ReviewShot = { title?: string; note?: string; image: ImageRef; media?: ImageRef; marks?: AgentMark[] };
 
 export type DesignReview = {
   id: string;
@@ -872,6 +888,9 @@ export type ReplyButton = {
   // A panel button's threadId is its own thread's: it can be pressed again.
   pressed?: { at: string; threadId: string };
   failed?: { at: string; error: string };
+  // Made while outside content held its thread back (outside.md, "Outside
+  // content"): what its press reaches is held back too.
+  outside?: string;
 };
 
 // Persisted event bodies, without the envelope.
@@ -968,7 +987,7 @@ export type EventBody =
   // website can say what a thread did by itself. queuedUserInput: the note
   // recovery leaves for queued messages a restart stopped, true when any was
   // someone's own (restart.ts).
-  | { type: 'system.note'; text: string; wake?: true; login?: true; folder?: true; savedMessage?: true; boxLost?: true; supersededReminder?: string; queuedUserInput?: boolean }
+  | { type: 'system.note'; text: string; wake?: true; login?: true; folder?: true; savedMessage?: true; boxLost?: true; outside?: true; supersededReminder?: string; queuedUserInput?: boolean }
   | { type: 'error'; message: string }
   // A command action that ran (patches.ts): its output, truncated like a
   // tool result. Outside any turn.

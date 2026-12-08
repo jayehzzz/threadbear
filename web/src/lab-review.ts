@@ -27,7 +27,7 @@ export function reviewHeading(r: LabReviewLedger): string {
   return `${who}${rounds}: ${result}`;
 }
 
-export type Outcome = 'fixed' | 'disputed' | 'left' | 'none';
+export type Outcome = 'fixed' | 'disputed' | 'left' | 'parked' | 'none';
 
 /** What was done about a finding, as its mark and word. */
 export function outcomeOf(f: ReviewFinding): { kind: Outcome; word: string } {
@@ -38,6 +38,8 @@ export function outcomeOf(f: ReviewFinding): { kind: Outcome; word: string } {
       return { kind: 'disputed', word: 'Disputed' };
     case 'left':
       return { kind: 'left', word: 'Left for you' };
+    case 'parked':
+      return { kind: 'parked', word: 'Set aside' };
     default:
       return { kind: 'none', word: 'No answer' };
   }

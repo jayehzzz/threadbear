@@ -10,6 +10,7 @@ import { BOX_RUNNER, boxBackend, later, LOGIN, OWNER, THREAD } from '../helpers/
 import { fakeFly } from '../helpers/fake-fly.ts';
 
 const sync = load('sync');
+const { SENDER_GONE_NOTE } = load('commandSender') as Record<string, string>;
 const relay = load('relay');
 const phone = load('phone');
 const moves = load('moves');
@@ -1344,7 +1345,7 @@ test("every command waiting for an expired thread fails, the one that asked firs
   const got = await s.boot('T2', s.fly.live()[0]!.id);
   await s.archive('T2', runnerId, got.boxKey);
   // 60 waiting already (queued while it was being deleted, say).
-  for (let i = 0; i < 60; i++) await load('machines').queued(s.ctx, { runnerId, threadId: 'T2', kind: 'update', args: { markSeen: true }, createdAt: Date.now() });
+  for (let i = 0; i < 60; i++) await load('machines').queued(s.ctx, { runnerId, threadId: 'T2', kind: 'update', args: { markSeen: true, from: 'mac' }, createdAt: Date.now() });
   await later(15 * 24 * 60 * MINUTE, () => call(s.ctx, service.pruneSaves, {}));
   s.skip();
   const cmd = await s.send(runnerId, 'T2');
@@ -1517,7 +1518,7 @@ test('a waking command behind fifty that wake nothing still brings an archived b
   await s.run();
   await s.save(got.boxKey, 'final');
   assert.equal(s.stateOf('T2'), 'destroying');
-  for (let i = 0; i < 60; i++) await load('machines').queued(s.ctx, { runnerId, threadId: 'T2', kind: 'update', args: { markSeen: true }, createdAt: Date.now() });
+  for (let i = 0; i < 60; i++) await load('machines').queued(s.ctx, { runnerId, threadId: 'T2', kind: 'update', args: { markSeen: true, from: 'mac' }, createdAt: Date.now() });
   await call(s.ctx, relay.queueCommand, { key: OWNER, runnerId, threadId: 'T2', kind: 'update', args: { unarchive: true } });
   await s.run();
   assert.equal(s.stateOf('T2'), 'starting');
@@ -2919,4 +2920,106 @@ test('a pinned image goes through the claim to Fly exactly as given', async () =
   await s.start('T2');
   await s.run();
   assert.equal(s.fly.live()[0]!.config.image, pinned);
+});
+
+// Daybreak 242 (Codex's review of the fix): a phone's command reached a box
+// through the backend's own paths too. wakeFor woke an asleep box for a
+// message whose phone was revoked since, and archiveUnstarted archived an
+// unstarted thread, and marked the archive done, for one.
+async function revokedPhone(s: Awaited<ReturnType<typeof setup>>) {
+  const id = await s.ctx.db.insert('tokens', { hash: await sha256('phone-token'), name: 'iphone', kind: 'phone', expiresAt: Date.now() + 1e9, createdAt: Date.now() });
+  return { token: 'phone-token', revoke: () => call(s.ctx, sync.revokeToken, { key: OWNER, id }) };
+}
+
+// The revoke's sweep of its commands, as Convex's scheduler runs it (after its devices' cleanup), now.
+async function sweepRevoked(s: Awaited<ReturnType<typeof setup>>) {
+  for (const j of (s.scheduled as { fn: string; args: Record<string, unknown> }[]).filter((j) => j.fn.endsWith('dropDevices'))) await call(s.ctx, load('tokens').dropDevices, j.args);
+  for (const j of (s.scheduled as { fn: string; args: Record<string, unknown> }[]).filter((j) => j.fn.endsWith('dropSenderCommands'))) await call(s.ctx, sync.dropSenderCommands, j.args);
+}
+
+test("Daybreak 242: a message from a phone revoked before its box woke doesn't wake it", async () => {
+  const s = await setup();
+  const { runnerId } = await s.start('T2');
+  await s.run();
+  const got = await s.boot('T2', s.fly.live()[0]!.id);
+  await s.sleepIdle(11 * MINUTE);
+  await s.save(got.boxKey, 'save1');
+  await s.run();
+  assert.equal(s.stateOf('T2'), 'asleep');
+  const p = await revokedPhone(s);
+  const id = await call(s.ctx, phone.send, { token: p.token, threadId: 'T2', text: 'wake up' });
+  await p.revoke();
+  assert.deepEqual(await s.run(), ['wakeFor']);
+  assert.equal(s.stateOf('T2'), 'asleep');
+  assert.ok(s.rows('commands').find((c) => c._id === id), 'still there for the sweep or a take to fail');
+  // A live sender's message still wakes it.
+  await s.send(runnerId, 'T2');
+  assert.deepEqual(await s.run(), ['wakeFor', 'wakeBox']);
+});
+
+test("Daybreak 242: an archive from a phone revoked before it ran leaves an unstarted thread as it was", async () => {
+  const s = await setup();
+  await startAs(s, 'T2', OTHER_LOGIN);
+  assert.equal(s.stateOf('T2'), 'needsToken');
+  // A mirror row in the phone's inbox, as a stale one is.
+  const runnerId = s.rowOf('T2').runnerId;
+  await s.ctx.db.insert('threads', { ...THREAD_BASICS, threadId: 'T2', runnerId, title: 't', view: 'inbox', needsYou: false });
+  const p = await revokedPhone(s);
+  const id = await call(s.ctx, phone.update, { token: p.token, threadId: 'T2', change: { archive: true } });
+  await p.revoke();
+  await s.run();
+  assert.equal(s.stateOf('T2'), 'needsToken');
+  const row = s.rows('commands').find((c) => c._id === id)!;
+  assert.deepEqual([row.state, row.note], ['failed', SENDER_GONE_NOTE]);
+  assert.equal(s.rows('threadIndex').find((r) => r.threadId === 'T2')!.archivedAt, undefined);
+  assert.equal(s.rows('threads').find((r) => r.threadId === 'T2')!.view, 'inbox');
+  // The main Mac's archive still ends it.
+  const mine = await call(s.ctx, relay.queueCommand, { key: OWNER, runnerId, threadId: 'T2', kind: 'update', args: { archive: true } });
+  await s.run();
+  assert.equal(s.stateOf('T2'), 'expired');
+  assert.equal(s.rows('commands').find((c) => c._id === mine)!.state, 'done');
+});
+
+test("Daybreak 242: once the revoke's sweep has run, a signed-out phone's message neither keeps a box up nor wakes it", async () => {
+  const s = await setup();
+  const { runnerId } = await s.start('T2');
+  await s.run();
+  const got = await s.boot('T2', s.fly.live()[0]!.id);
+  const p = await revokedPhone(s);
+  const id = await call(s.ctx, phone.send, { token: p.token, threadId: 'T2', text: 'stay up' });
+  await p.revoke();
+  await s.run();
+  await sweepRevoked(s);
+  assert.equal(s.rows('commands').find((c) => c._id === id)!.state, 'failed');
+  // Nothing waiting now: idle, so asked to save.
+  assert.equal(await s.sleepIdle(11 * MINUTE), 1);
+  await s.save(got.boxKey, 'save1');
+  assert.equal(s.stateOf('T2'), 'asleep');
+  // Asleep, it isn't woken for it either.
+  assert.deepEqual(await s.run(), ['sleepBox']);
+  assert.equal(s.stateOf('T2'), 'asleep');
+  // A live message still keeps one up.
+  await s.send(runnerId, 'T2');
+  assert.deepEqual(await s.run(), ['wakeFor', 'wakeBox']);
+});
+
+test("Daybreak 242: an archive the revoke's sweep failed first doesn't archive the box when its job runs after", async () => {
+  const s = await setup();
+  await startAs(s, 'T2', OTHER_LOGIN);
+  const runnerId = s.rowOf('T2').runnerId;
+  await s.ctx.db.insert('threads', { ...THREAD_BASICS, threadId: 'T2', runnerId, title: 't', view: 'inbox', needsYou: false });
+  const p = await revokedPhone(s);
+  const id = await call(s.ctx, phone.update, { token: p.token, threadId: 'T2', change: { archive: true } });
+  await p.revoke();
+  // The sweep runs before the archive's job.
+  await sweepRevoked(s);
+  assert.equal(s.rows('commands').find((c) => c._id === id)!.state, 'failed');
+  await s.run();
+  assert.equal(s.stateOf('T2'), 'needsToken');
+  assert.equal(s.rows('threads').find((r) => r.threadId === 'T2')!.view, 'inbox');
+  assert.equal(s.rows('commands').find((c) => c._id === id)!.note, SENDER_GONE_NOTE);
+  // Delivered again long after, its command pruned: still nothing.
+  await s.ctx.db.delete(id);
+  await call(s.ctx, boxes.archiveUnstarted, { threadId: 'T2', commandId: id });
+  assert.equal(s.stateOf('T2'), 'needsToken');
 });

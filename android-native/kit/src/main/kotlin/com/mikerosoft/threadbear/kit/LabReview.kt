@@ -77,12 +77,13 @@ object LabReviewText {
         return "$who$rounds: $result"
     }
 
-    enum class Outcome(val words: String) { FIXED("Fixed"), DISPUTED("Disputed"), LEFT("Left for you"), NONE("No answer") }
+    enum class Outcome(val words: String) { FIXED("Fixed"), DISPUTED("Disputed"), LEFT("Left for you"), PARKED("Set aside"), NONE("No answer") }
 
     fun outcome(f: PhoneReviewFinding): Outcome = when (f.outcome) {
         "fixed" -> Outcome.FIXED
         "disputed" -> Outcome.DISPUTED
         "left" -> Outcome.LEFT
+        "parked" -> Outcome.PARKED
         else -> Outcome.NONE
     }
 

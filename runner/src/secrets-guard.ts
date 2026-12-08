@@ -100,7 +100,10 @@ function commandSpellings(command: string): string[] {
 
 export function protectedRunnerPaths(home: string): { secrets: string[]; tools: string[]; home: string[] } {
   const forms = (name: string) => [...new Set([path.resolve(home, name), resolved(path.join(home, name))])];
-  return { secrets: forms('secrets'), tools: forms('tools'), home: [...new Set([path.resolve(home), resolved(home)])] };
+  // The copies of repositories' git config untrusted git reads
+  // (safe-git.ts snapshotGit) count as secrets too: no thread reads them,
+  // whatever a swapped folder got copied in (Daybreak 228 break-it reviews).
+  return { secrets: [...forms('secrets'), ...forms(path.join('runner', 'git-snapshots'))], tools: forms('tools'), home: [...new Set([path.resolve(home), resolved(home)])] };
 }
 
 // The native CLI reports its final merged settings, including user and
@@ -221,6 +224,10 @@ export function denySecrets(tool: string, input: Record<string, unknown>, home: 
     }
   }
   const target = resolved(secrets);
+  // And the copies of repositories' git config (protectedRunnerPaths): no
+  // file tool reads them either.
+  const copies = path.join(home, 'runner', 'git-snapshots');
+  const copiesTarget = resolved(copies);
   for (const k of PATH_KEYS) {
     const v = input[k];
     if (typeof v !== 'string' || !v) continue;
@@ -229,7 +236,7 @@ export function denySecrets(tool: string, input: Record<string, unknown>, home: 
     // \\\\192.168.1.77\\... waited on the network for seconds (CI, 18 Nov).
     if (path.sep === '\\' && plain(written).startsWith('\\\\')) return SHARE_REASON;
     const real = resolved(v, cwd);
-    if (inside(real, target) || inside(written, secrets)) return REASON;
+    if (inside(real, target) || inside(written, secrets) || inside(real, copiesTarget) || inside(written, copies)) return REASON;
     // On Windows, a share (\\host\share\...) can be any folder of this PC's
     // by a name of its own (C:\Users\me shared as Profile), and a mapped
     // drive resolves to one: no spelling of the data folder says which. So
@@ -253,6 +260,7 @@ export function denySecrets(tool: string, input: Record<string, unknown>, home: 
     const pattern = typeof input.pattern === 'string' ? input.pattern : '';
     if (same(dir, resolved(home))) return REASON;
     if (inside(target, dir) && (tool === 'Grep' || /\bsecrets\b|runner-token/i.test(pattern))) return GREP_REASON;
+    if (tool === 'Grep' && (inside(copiesTarget, dir) || inside(dir, copiesTarget))) return GREP_REASON;
   }
   return undefined;
 }

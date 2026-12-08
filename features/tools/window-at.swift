@@ -9,13 +9,23 @@ private func frame(_ window: [String: Any]) -> CGRect? {
 
 // The injected hit-test keeps the fail-closed decision testable without a
 // desktop, Accessibility permission or real input events.
-func windowAt(_ windows: [[String: Any]], point: CGPoint, displays: [CGRect], dockPID: Int32?, notificationPIDs: Set<Int32> = [], betterDisplayPIDs: Set<Int32> = [], hitPID: () -> Int32?) -> [String: Any]? {
+func windowAt(_ windows: [[String: Any]], point: CGPoint, displays: [CGRect], dockPID: Int32?, notificationPIDs: Set<Int32> = [], betterDisplayPIDs: Set<Int32> = [], windowServerPIDs: Set<Int32> = [], hitPID: () -> Int32?) -> [String: Any]? {
     let covering = windows.filter {
         // Only the system process's sentinel is see-through. An ordinary
         // app can use the same title, and notification banners still block.
         if $0[kCGWindowName as String] as? String == "Notification Center",
            let pid = $0[kCGWindowOwnerPID as String] as? Int32,
            notificationPIDs.contains(pid) { return false }
+        // The pointer itself, which the window server lists as a small
+        // window at the cursor level where the pointer sits (Tinker Desk, 4
+        // Dec): a press there reaches the window under it. A tool's last
+        // click left the pointer on the composer, and the next run's check
+        // refused it. Only the window server's own, and pointer-sized.
+        if $0[kCGWindowName as String] as? String == "Cursor",
+           $0[kCGWindowLayer as String] as? Int == Int(CGWindowLevelForKey(.cursorWindow)),
+           let pid = $0[kCGWindowOwnerPID as String] as? Int32,
+           windowServerPIDs.contains(pid),
+           let bounds = frame($0), bounds.width <= 256, bounds.height <= 256 { return false }
         return ($0[kCGWindowAlpha as String] as? Double ?? 1) > 0
             && (frame($0)?.contains(point) ?? false)
     }
@@ -74,7 +84,19 @@ let notificationPIDs = Set(NSRunningApplication.runningApplications(withBundleId
 let betterDisplayPIDs = Set(NSRunningApplication.runningApplications(withBundleIdentifier: "pro.betterdisplay.BetterDisplay")
     .filter { $0.bundleURL?.path == "/Applications/BetterDisplay.app" }
     .map { $0.processIdentifier })
-let result = windowAt(windows, point: point, displays: displays, dockPID: dockPID, notificationPIDs: notificationPIDs, betterDisplayPIDs: betterDisplayPIDs) {
+// The window server runs as _windowserver (uid 88), which nothing else can.
+func runsAsWindowServer(_ pid: Int32) -> Bool {
+    var info = kinfo_proc()
+    var size = MemoryLayout<kinfo_proc>.stride
+    var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+    guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0 else { return false }
+    return info.kp_eproc.e_ucred.cr_uid == 88
+}
+let windowServerPIDs = Set(windows.compactMap { w -> Int32? in
+    guard w[kCGWindowName as String] as? String == "Cursor", let pid = w[kCGWindowOwnerPID as String] as? Int32 else { return nil }
+    return runsAsWindowServer(pid) ? pid : nil
+})
+let result = windowAt(windows, point: point, displays: displays, dockPID: dockPID, notificationPIDs: notificationPIDs, betterDisplayPIDs: betterDisplayPIDs, windowServerPIDs: windowServerPIDs) {
     guard AXIsProcessTrusted() else {
         fputs("Pass-through overlay: Accessibility access is unavailable; refusing input.\n", stderr)
         return nil

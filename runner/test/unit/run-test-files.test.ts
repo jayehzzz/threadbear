@@ -201,3 +201,28 @@ test('a failing test defined in a helper counts against the test file that impor
   assert.deepEqual(fs.readFileSync(failed, 'utf8').trim().split('\n').map((p) => path.basename(p)), ['uses.test.mjs']);
   assert.ok(!fs.readFileSync(passed, 'utf8').includes('uses.test.mjs'), fs.readFileSync(passed, 'utf8'));
 });
+
+test('reporters count a helper failure against the test file even without entryFile (Node before 24.22)', async () => {
+  type Reporter = { default: (source: AsyncIterable<unknown>) => AsyncGenerator<string> };
+  const { default: failedFiles } = await import(pathToFileURL(path.join(helpers, 'failed-files-reporter.mjs')).href) as Reporter;
+  const { default: passedFiles } = await import(pathToFileURL(path.join(helpers, 'passed-files-reporter.mjs')).href) as Reporter;
+  const collect = async (gen: AsyncGenerator<string>) => {
+    let out = '';
+    for await (const chunk of gen) out += chunk;
+    return out.trim() ? out.trim().split('\n') : [];
+  };
+  const helperFailEvents = [
+    { type: 'test:fail', data: { name: 'shared', nesting: 0, file: '/repo/test/shared.mjs', line: 2, column: 1 } },
+    { type: 'test:pass', data: { name: 'own', nesting: 0, file: '/repo/test/uses.test.mjs', line: 3, column: 1 } },
+    { type: 'test:complete', data: { name: 'test/uses.test.mjs', nesting: 0, file: '/repo/test/uses.test.mjs', line: 1, column: 1, details: { passed: false } } },
+    { type: 'test:pass', data: { name: 'ok', nesting: 0, file: '/repo/test/ok.test.mjs', line: 2, column: 1 } },
+    { type: 'test:complete', data: { name: 'test/ok.test.mjs', nesting: 0, file: '/repo/test/ok.test.mjs', line: 1, column: 1, details: { passed: true } } },
+    // A file killed mid-run can emit test:fail for the file itself without test:complete.
+    { type: 'test:fail', data: { name: 'test/killed.test.mjs', nesting: 0, file: '/repo/test/killed.test.mjs', line: 1, column: 1 } },
+  ];
+  async function* stream() {
+    for (const e of helperFailEvents) yield e;
+  }
+  assert.deepEqual(await collect(failedFiles(stream())), ['/repo/test/uses.test.mjs', '/repo/test/killed.test.mjs']);
+  assert.deepEqual(await collect(passedFiles(stream())), ['/repo/test/ok.test.mjs']);
+});

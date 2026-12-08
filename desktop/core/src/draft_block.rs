@@ -396,37 +396,61 @@ impl DraftBlock {
     }
 
     /// The same as HTML, put on the clipboard beside the plain text, so
-    /// pasting into Slack or Mail keeps the bold and the links.
+    /// pasting into Slack or Mail keeps the bold, links and bullet lists.
     pub fn html(&self) -> String {
-        let body: Vec<String> = self
-            .lines()
-            .iter()
-            .map(|line| {
-                let mut after_space = true;
-                let inner: String = line
-                    .spans
-                    .iter()
-                    .map(|span| {
-                        let out = span_html(span, after_space);
-                        after_space = span.text.ends_with(' ');
-                        out
-                    })
-                    .collect();
-                if line.quote {
-                    format!("<blockquote>{inner}</blockquote>")
-                } else {
-                    inner
+        let mut body: Vec<String> = Vec::new();
+        let mut bullets: Vec<String> = Vec::new();
+        for raw in self.source.split('\n') {
+            if let Some(rest) = (self.kind == DraftKind::Slack)
+                .then(|| raw.strip_prefix("• ").or_else(|| raw.strip_prefix("- ")))
+                .flatten()
+                .filter(|r| !r.trim().is_empty())
+            {
+                let inner = spans_html(&slack_spans(rest));
+                bullets.push(format!("<li>{inner}</li>"));
+                continue;
+            }
+            if !bullets.is_empty() {
+                body.push(format!("<ul>{}</ul>", bullets.concat()));
+                bullets.clear();
+            }
+            let line = if self.kind != DraftKind::Slack {
+                Line {
+                    spans: vec![Span::plain(raw)],
+                    quote: false,
                 }
-            })
-            .collect();
-        // Quotes are blocks of their own, so no <br> beside one.
+            } else if raw.starts_with("> ") || raw == ">" || raw.starts_with("&gt; ") {
+                let rest = if let Some(rest) = raw.strip_prefix("&gt; ") {
+                    rest
+                } else {
+                    &raw[raw.len().min(2)..]
+                };
+                Line {
+                    spans: slack_spans(rest),
+                    quote: true,
+                }
+            } else {
+                Line {
+                    spans: slack_spans(raw),
+                    quote: false,
+                }
+            };
+            let inner = spans_html(&line.spans);
+            body.push(if line.quote {
+                format!("<blockquote>{inner}</blockquote>")
+            } else {
+                inner
+            });
+        }
+        if !bullets.is_empty() {
+            body.push(format!("<ul>{}</ul>", bullets.concat()));
+        }
+        // Quotes and lists are blocks of their own, so no <br> beside one.
+        let is_block = |s: &str| s.starts_with("<blockquote>") || s.starts_with("<ul>");
         let mut out = String::new();
         for (index, part) in body.iter().enumerate() {
             out.push_str(part);
-            if index + 1 < body.len()
-                && !part.starts_with("<blockquote>")
-                && !body[index + 1].starts_with("<blockquote>")
-            {
+            if index + 1 < body.len() && !is_block(part) && !is_block(&body[index + 1]) {
                 out.push_str("<br>");
             }
         }
@@ -451,6 +475,18 @@ impl DraftBlock {
             })
             .collect()
     }
+}
+
+fn spans_html(spans: &[Span]) -> String {
+    let mut after_space = true;
+    spans
+        .iter()
+        .map(|span| {
+            let out = span_html(span, after_space);
+            after_space = span.text.ends_with(' ');
+            out
+        })
+        .collect()
 }
 
 fn span_html(span: &Span, after_space: bool) -> String {

@@ -44,8 +44,10 @@ type ReviewDraft = { pickedId?: string, pickedIds?: string[], notes: Record<stri
 // media: a video (video/mp4, video/quicktime), a sound (audio/mpeg,
 // audio/mp4, audio/aac, audio/wav) or an HTML page (text/html) the window
 // plays or shows in place of image, which is then its still (a sound's is
-// its waveform).
-type ReviewShot = { title?: string, image: ImageRef, media?: ImageRef }
+// its waveform). note: what the agent says about this one shot, markdown,
+// shown under it (the option's note is about the option); for a sound, a
+// clip or how something behaves, where there's no one part to mark.
+type ReviewShot = { title?: string, note?: string, image: ImageRef, media?: ImageRef }
 type DesignReview = {
   id: string
   title: string
@@ -74,7 +76,7 @@ The following RPCs take full thread/review IDs. Unknown IDs are errors.
 
 | method | params | result |
 |---|---|---|
-| `reviews.create` | `{ threadId, title, note?, options: { id, title, path?, shots?: { path, title? }[], url?, note?, reference? }[] }` | `{ review: DesignReview }` |
+| `reviews.create` | `{ threadId, title, note?, options: { id, title, path?, shots?: { path, title?, note? }[], url?, note?, reference? }[] }` | `{ review: DesignReview }` |
 | `reviews.get` | `{ threadId, reviewId }` | `{ review: DesignReview }`; `reviewId` may be the start of one (8 or more characters) that names only it, among every review the thread has |
 | `reviews.list` | `{ threadId }` | `{ reviews: DesignReview[] }` pending reviews only, oldest first |
 | `reviews.save` | `{ threadId, reviewId, revision, draft: ReviewDraft }` | `{ review: DesignReview }` |
@@ -180,7 +182,7 @@ the pictures as before.
 // joined to the mark by a curled pointer.
 type ReviewMarkKind = "circle" | "underline" | "highlight" | "arrow"
 type AgentMark = { kind: ReviewMarkKind, box: [number, number, number, number], note?: string, ink?: "yellow" | "green" | "rose" }
-type ReviewShot = { title?: string, image: ImageRef, media?: ImageRef, marks?: AgentMark[] }
+type ReviewShot = { title?: string, note?: string, image: ImageRef, media?: ImageRef, marks?: AgentMark[] }
 ```
 
 Limits: at most 6 marks a shot and 30 a review; `box` is four numbers in
@@ -521,7 +523,7 @@ Persisted event types (stored in `events.ndjson`, returned by `threads.events`):
 | `turn.started` | `turnId`, `wokeBy?: {kind, description}[]`. A turn the agent starts by itself (a background task finished) has no `user.message` before it. `wokeBy` is on such a turn when background work finishing started it: each task that had finished since the last turn, `kind` as in `BackgroundTask` (`agent` \| `shell` \| `monitor` \| `other`), its `description` possibly empty. Clients mark the time between that turn and the one before it in the transcript (a "6 min later" divider, Mike 3 Nov). A `user.message` after `turn.started` was sent while the turn ran and went into it |
 | `turn.completed` | `turnId`, `outcome` (`completed` \| `interrupted` \| `failed`), `durationMs`, `costUsd?` (Codex turns have none), `usage?` (Claude: `{inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens}`; Codex: `{inputTokens, cachedInputTokens, cacheWriteTokens?, outputTokens, reasoningTokens}`), `error?`, `errorKind?` (`usageLimit` \| `contextWindow` \| `auth` \| `network`, when a failed turn's cause is known, so a client can offer the fix without reading `error`), `needs?` (`you` \| `nothing`), `asks?: Ask[]`, `next?: string[]` (with `nothing`: suggested follow-ups), `needsFrom?` (`tool` \| `text`): what a completed turn said it needs from Mike (Needs you), `review?: LabReviewLedger` (on the turn that answered a review by another lab's findings: see that) |
 | `asks.ticked` | `asksSeq`, `ticked: number[]` (indexes into that turn's `asks`, the whole set now ticked) and optional `resolved: number[]` (asks retired by the coordinator's task board, or rule asks settled by an Add or Skip or in Librarian: needs-you.md, "Rule asks"). Outside any turn. The latest event for an `asksSeq` gives that card's ticks. Resolved indexes stay resolved for that card |
-| `system.note` | `text` (e.g. "Resumed session", "Compacted the conversation", "Patch reseed added: action Reseed dev DB."), `wake?: true` on a background task's notification that went into the running turn, which the agent reads at its next step (see "Once a turn, or once a message"), `login?: true` on a note about the thread's login running out: its move to another one, its wait for room, or that wait being called off (Pools, "Moves in the transcript"), `savedMessage?: true` when an early Stop saved a message for the next send, `boxLost?: true` when a replacement cloud box had nothing to restore from its last machine, `folder?: true` on the note that the thread's folder had gone, so it moved to the default folder ("Moved to the default folder, …"), `queuedUserInput?: boolean` on the note listing queued messages a restart stopped, `true` when any was someone's own (Updates, "Handovers"). Login, folder, saved-message and box-lost notes, and the lines for a move to or from Hibernating or the archive, go up to the backend (Sync, "Messages"), so other Macs, the phone and the website show them |
+| `system.note` | `text` (e.g. "Resumed session", "Compacted the conversation", "Patch reseed added: action Reseed dev DB."), `wake?: true` on a background task's notification that went into the running turn, which the agent reads at its next step (see "Once a turn, or once a message"), `login?: true` on a note about the thread's login running out: its move to another one, its wait for room, or that wait being called off (Pools, "Moves in the transcript"), `savedMessage?: true` when an early Stop saved a message for the next send, `boxLost?: true` when a replacement cloud box had nothing to restore from its last machine, `outside?: true` on the notes that outside content holds the thread back and that Mike's message lifted it (outside.md, "Outside content"), `folder?: true` on the note that the thread's folder had gone, so it moved to the default folder ("Moved to the default folder, …"), `queuedUserInput?: boolean` on the note listing queued messages a restart stopped, `true` when any was someone's own (Updates, "Handovers"). Login, folder, saved-message, box-lost and outside notes, and the lines for a move to or from Hibernating or the archive, go up to the backend (Sync, "Messages"), so other Macs, the phone and the website show them |
 | `error` | `message` |
 | `action.run` | `actionId`, `patch`, `title`, `command`, `ok`, `exitCode?`, `text` (what it printed, truncated to 64 KB), `truncated`, `durationMs`, `trigger?` (`"turn.end"` when a hook ran it, `"worktree.setup"` for a new worktree's `setup`, `"worktree.teardown"` for an archived thread's worktree `teardown` (see Worktrees); absent for a chip or `tb run`). A command that `actions.run` or a hook ran; outside any turn unless one was running, in which case it carries that `turnId` |
 | `thread.rewound` | `fromSeq`, `toSeq`, `files: { undone: string[], failed: { path, reason }[], how: "checkpoint" \| "diffs" \| "none" }`. Mike edited the message at `fromSeq` (see Editing a message): every event from `fromSeq` to `toSeq` (inclusive, always this event's `seq` - 1) is gone from the conversation, and clients hide them. Outside any turn. The edited message comes next, as a `user.message` with `editOf: fromSeq` |

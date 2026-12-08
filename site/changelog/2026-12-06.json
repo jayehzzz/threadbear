@@ -1,0 +1,53 @@
+{
+  "release": "2026-12-06",
+  "highlights": [
+    {
+      "kind": "changed",
+      "title": "Usage shows its numbers straight away",
+      "text": "Opening the Usage panel shows the numbers it last saved at once, then updates them when the fresh reading comes in. Before, it could sit blank for up to 20 seconds.",
+      "media": {
+        "type": "clip",
+        "src": "usage-at-once.mp4",
+        "poster": "usage-at-once.webp",
+        "width": 760,
+        "height": 1370,
+        "alt": "Clicking the honey pot opens the Usage panel under the threads list, already showing 192M tokens today, 72M in the last hour, 5B over 7 days and the tokens by hour chart."
+      }
+    },
+    {
+      "kind": "added",
+      "title": "Hide the Send later arrow",
+      "text": "Settings > Appearance > Message box has a switch for the arrow beside Send. With it off, right-clicking Send still opens the same Send later menu.",
+      "media": {
+        "type": "image",
+        "src": "send-later-arrow-setting.webp",
+        "width": 640,
+        "height": 96,
+        "alt": "The Message box section of Settings > Appearance, with a switch called Show the Send later arrow, turned on."
+      }
+    }
+  ],
+  "added": [
+    "Settings > Plugins is there for everyone now. Add a plugin folder once and its skills and MCP servers work in your Claude Code, Codex and OpenCode threads.",
+    "The Email watcher's twice-daily list can be turned off, so it only wakes, holds or acts on mail."
+  ],
+  "changed": [
+    "A Plan first thread stays in Plan until you approve its plan or change the mode yourself. Your saved Always allow answers don't apply while it plans, and the agent can't switch itself out.",
+    "A thread that another thread tells its work is done there now archives itself. And a thread started by another thread, a schedule or a tool sends what's left to the open thread that owns it, rather than asking you.",
+    "When the reviewer that checks approval cards runs out of time or can't run, the card says so, rather than looking like the reviewer had doubts.",
+    "When a lab reviewing a change runs out of usage, its round goes to the next lab with room.",
+    "PR Auto-fix sorts out a merge conflict by merging the base branch into the PR's branch.",
+    "A shared web page that keeps data, like RSVPs or votes, limits how many changes one visitor can make, so nobody can fill it up and break it for everyone."
+  ],
+  "fixed": [
+    "Edits no longer ask for approval in every thread when a patch runs Node installed with nvm.",
+    "Long file names on the side pane's tabs are cut short, so each tab's close button stays on screen.",
+    {
+      "text": "A new thread or schedule that names a model like claude-opus-5-5 starts on a login that has it, even when another tool's model list won't load.",
+      "credit": "Hubert Lemczak"
+    },
+    "An OpenCode, Cursor or Gemini thread stuck on a shell command with nothing running behind it ends after 20 quiet minutes, rather than running forever.",
+    "A thread moved to another of your machines can't be taken back by an out of date copy, and a deleted schedule stays deleted.",
+    "Security: a thread below Full access could get Threadbear's own git to run a program it planted, or get out of its sandbox through a new worktree or a patch. And a shared web page's scripts could use WebRTC to send data out."
+  ]
+}

@@ -28,6 +28,7 @@ import { cleanGitError, followOrigin as fetchAndFollowOrigin, oldestMissingAt, t
 import { LAND_TIMES_FILE } from './land-queue.ts';
 import { FETCH_TIMEOUT_MS, fetchableUrl, gitAsync as gitWithin, repoKey, UPLOAD_PACK } from './upstream.ts';
 import { NEUTRAL_ATTRIBUTES, untrustedGit, untrustedGitRunSync, verifyGitObjects, verifyGitCheckout } from './safe-git.ts';
+import { clearHeldUnvouched, isHeldUnvouched, isMainVouched, lastTrustedMainAt, mainRefChangedInWindow, markHeldUnvouched, markTrustedMain, recordLandedMain } from './main-vouch.ts';
 import { pidExists } from './proc.ts';
 
 export const CHECK_INTERVAL_MS = 5 * 60_000;
@@ -167,6 +168,15 @@ export type UpdateDeps = {
   findLauncherApp?: () => string | undefined;
   // process.platform: only macOS has a launcher app (tests replace it).
   platform?: NodeJS.Platform;
+  // Whether a ctime falls inside a restricted-thread (below Full access) window
+  // (`main-vouch.ts`). When provided, unvouched `refs/heads/main` (or failed-fetch
+  // `refs/remotes/origin/main`) moves during a restricted window pause self-update
+  // before syncClone/deployBackend.
+  restrictedExposed?: (ctimeMs: number) => boolean;
+  restrictedOverlaps?: (fromMs: number, toMs: number) => boolean;
+  restrictedSince?: (sinceMs: number) => boolean;
+  // Tests: override resolving refs/heads/main (or origin.ref) before syncClone.
+  readMainHead?: (checkout: string, ref?: string) => Promise<string | undefined>;
   // Whenever status() may have changed (runner.updates, main.ts).
   onChange?: () => void;
 };
@@ -276,15 +286,27 @@ async function gitAsync(cwd: string, args: string[]): Promise<string> {
   return r.stdout.trim();
 }
 
-// A build may not interpret replacement refs or grafts as the requested
-// commit, nor execute checkout scripts whose object bytes were substituted.
+function hasMainCheckoutCommondir(cwd: string): boolean {
+  try {
+    const dotGit = path.join(cwd, '.git');
+    return fs.lstatSync(dotGit).isDirectory() && fs.existsSync(path.join(dotGit, 'commondir'));
+  } catch {
+    return false;
+  }
+}
+
+// A build may not interpret replacement refs, grafts or a planted main-checkout
+// `.git/commondir` as the requested commit, nor execute checkout scripts whose
+// object bytes were substituted.
 function refuseSubstitutes(cwd: string): void {
+  if (hasMainCheckoutCommondir(cwd)) throw new Error('This update checkout has an unexpected .git/commondir file; remove it before updating.');
   const refs = git(cwd, ['for-each-ref', '--count=1', '--format=%(refname)', 'refs/replace/']);
   const common = git(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
   if (refs || fs.existsSync(path.join(common, 'info/grafts'))) throw new Error('This update checkout has replacement refs or grafts; remove them before updating.');
 }
 
 async function refuseUpdateSubstitutes(cwd: string): Promise<void> {
+  if (hasMainCheckoutCommondir(cwd)) throw new Error('This update checkout has an unexpected .git/commondir file; remove it before updating.');
   const refs = await gitAsync(cwd, ['for-each-ref', '--count=1', '--format=%(refname)', 'refs/replace/']);
   const common = await gitAsync(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
   if (refs || fs.existsSync(path.join(common, 'info/grafts'))) throw new Error('This update checkout has replacement refs or grafts; remove them before updating.');
@@ -392,6 +414,9 @@ export async function syncClone(checkout: string, prefix: string, dir: string, r
     gitAsync(dir, ['rev-parse', '--short', 'HEAD']),
     gitAsync(dir, ['log', '-1', '--format=%s']),
   ]);
+  // A cut-short read can give no ID with git still exiting 0. Cached or
+  // deployed, it fails every build after, even once git reads fine again.
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit)) throw new Error(`git gave no commit ID for main in ${checkout}; the next update check reads it again.`);
   return { commit, short, subject, tree, buildTree };
 }
 
@@ -689,6 +714,7 @@ export class RunnerUpdater {
   private unwatch?: () => void;
   private soonTimer?: TimerHandle;
   private again = false;
+  private heldUnvouched?: string;
 
   constructor(deps: UpdateDeps) {
     this.deps = deps;
@@ -823,7 +849,75 @@ export class RunnerUpdater {
         this.state = wasFailed ? 'failed' : 'idle';
         return { action: 'nothing', why: 'no origin/main to build yet' };
       }
-      const main = await (this.deps.sync ?? syncClone)(release.checkout, release.prefix, dir, origin?.ref);
+      // Provenance gate (main-vouch.ts): when following local main, or when a
+      // followOrigin fetch failed and fell back to the local remote-tracking ref,
+      // stop BEFORE syncClone, backend deploy or runner build if the ref moved to
+      // an unvouched commit during a restricted-thread window. Pin syncClone to
+      // the exact verified commit SHA so a concurrent ref flip cannot slip past.
+      const needsGate = this.deps.restrictedExposed && (!origin || origin.problem?.kind === 'fetch');
+      let pinnedRef: string | undefined = origin?.ref;
+      let expectedCommit: string | undefined;
+      if (needsGate) {
+        if (hasMainCheckoutCommondir(release.checkout)) {
+          throw new Error('This update checkout has an unexpected .git/commondir file; remove it before updating.');
+        }
+        const targetRef = origin?.ref ?? 'refs/heads/main';
+        const readHead = this.deps.readMainHead ?? (async (c: string, ref = targetRef) => {
+          const r = await untrustedGit(c, ['rev-parse', '--verify', ref]);
+          return r.ok ? r.stdout.trim() : undefined;
+        });
+        const headCommit = await readHead(release.checkout, targetRef);
+        if (this.stopped) return undefined;
+        if (!headCommit || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(headCommit)) {
+          this.state = 'failed';
+          this.reason = `couldn't read ${targetRef} in ${release.checkout} to check update provenance`;
+          this.deps.onChange?.();
+          return { action: 'nothing', why: `could not read ${targetRef}` };
+        }
+        const nowMs = this.deps.clock.now();
+        const trusted = headCommit === release.commit || isMainVouched(home, release.checkout, headCommit);
+        if (!trusted) {
+          const lastAt = lastTrustedMainAt(home, release.checkout);
+          const exposed =
+            isHeldUnvouched(home, release.checkout, headCommit) ||
+            mainRefChangedInWindow(release.checkout, this.deps.restrictedExposed!, {
+              platform: this.deps.platform,
+              ref: targetRef,
+              hasAnyWindow: () => (lastAt !== undefined ? (this.deps.restrictedOverlaps?.(lastAt, nowMs) ?? this.deps.restrictedSince?.(lastAt) ?? true) : (this.deps.restrictedSince?.(0) ?? true)),
+            }) ||
+            (lastAt !== undefined && Boolean(this.deps.restrictedOverlaps?.(lastAt, nowMs)));
+          if (exposed) {
+            markHeldUnvouched(home, release.checkout, headCommit);
+            const short = headCommit.slice(0, 9);
+            this.checkedAt = new Date(nowMs).toISOString();
+            this.commit = headCommit;
+            this.state = 'failed';
+            this.reason = `main moved to ${short} while a thread below Full access was running, without tb land. Run "tb updates approve ${short}" from a terminal if you moved main yourself.`;
+            if (this.heldUnvouched !== headCommit) {
+              this.heldUnvouched = headCommit;
+              log.warn('paused automatic self-update: main moved during a restricted thread window without tb land', { commit: short, ref: targetRef });
+              this.deps.notice('warning', `Paused automatic self-update at ${short}: main moved while a thread below Full access was running, without tb land. If you moved main yourself, run \`tb updates approve ${short}\` from a terminal.`);
+            }
+            this.deps.onChange?.();
+            return { action: 'nothing', why: 'main moved while a thread below Full access was running' };
+          }
+        }
+        this.heldUnvouched = undefined;
+        clearHeldUnvouched(home, release.checkout);
+        markTrustedMain(home, release.checkout, nowMs);
+        pinnedRef = headCommit;
+        expectedCommit = headCommit;
+      }
+      const main = await (this.deps.sync ?? syncClone)(release.checkout, release.prefix, dir, pinnedRef);
+      if (expectedCommit && main.commit !== expectedCommit) {
+        this.state = 'failed';
+        this.reason = `main changed from ${expectedCommit.slice(0, 9)} to ${main.commit.slice(0, 9)} while syncing; waiting for the next check`;
+        this.deps.onChange?.();
+        return { action: 'nothing', why: 'main changed during syncClone' };
+      }
+      if (origin && origin.problem?.kind !== 'fetch') {
+        recordLandedMain(home, release.checkout, main.commit, 'land');
+      }
       this.syncFailingSince = undefined;
       this.checkedAt = new Date(this.deps.clock.now()).toISOString();
       this.commit = main.commit;

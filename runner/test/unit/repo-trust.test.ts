@@ -12,6 +12,7 @@ import { applyLive, loadPatchSet, runCommand, type LiveContext } from '../../src
 import { SHELL, shPath } from '../helpers/platform.ts';
 import { PatchTrust, cardHash } from '../../src/patch-trust.ts';
 import { Exposure, setExposure } from '../../src/patch-exposure.ts';
+import { RepoStore } from '../../src/patch-repos.ts';
 import { inPatchFolder, PATCH_FOLDER_GLOB, PATCH_FOLDER_REFUSED, patchFolderDenies } from '../../src/code-writes.ts';
 import { unsafeSecretsSandbox, protectedRunnerPaths } from '../../src/secrets-guard.ts';
 import { ClaudeAdapter } from '../../src/adapters/claude/adapter.ts';
@@ -671,4 +672,21 @@ test("a trusted repo's hook script that runs another repo's script runs it only 
   // As the runner runs a bound hook (its `exec`), from the patch's folder.
   const exec = `cd '${shPath(dir)}' && '${shPath(script)}'`;
   assert.match(trust.outsideProblem(exec, dir) ?? '', /helper\.sh, outside its repo, which isn't as you approved it/);
+});
+
+test("past the kept folders a repo's oldest records go, but never a held one: new worktrees don't end a hold", () => {
+  const store = new RepoStore();
+  const rec = store.ensure('/repo', 0);
+  store.setDir(rec, '/held/.threadbear', { at: 1, held: 'Changed while a thread without Full access could have written it' });
+  for (let i = 0; i < 200; i++) store.setDir(rec, `/slot-${i}/.threadbear`, { at: 2 + i });
+  assert.equal(Object.keys(rec.dirs).length, 200);
+  assert.ok(rec.dirs['/held/.threadbear']?.held, 'the hold stays');
+  assert.equal(rec.dirs['/slot-0/.threadbear'], undefined, 'the oldest unheld one went instead');
+  assert.ok(rec.dirs['/slot-199/.threadbear'], 'and the newest is kept');
+  // Only holds left to drop: none goes, the list runs over instead.
+  const full = store.ensure('/full', 0);
+  for (let i = 0; i < 200; i++) store.setDir(full, `/h-${i}/.threadbear`, { at: i, held: 'held' });
+  store.setDir(full, '/new/.threadbear', { at: 999 });
+  assert.equal(Object.keys(full.dirs).length, 201);
+  assert.ok(full.dirs['/h-0/.threadbear']?.held);
 });

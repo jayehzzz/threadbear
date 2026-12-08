@@ -93,7 +93,7 @@ fn write_shortcuts(path: &Path, bindings: &ShortcutBindings) -> Result<(), Strin
 }
 
 impl SettingsWindow {
-    fn bindings(&self, cx: &App) -> ShortcutBindings {
+    pub(super) fn bindings(&self, cx: &App) -> ShortcutBindings {
         self.app
             .upgrade()
             .map(|a| a.read(cx).shortcuts.clone())
@@ -415,7 +415,7 @@ impl SettingsWindow {
     /// `ShortcutRow`: the command, what to do while it listens, Reset when
     /// it's been changed, its key; and under it the question when the key
     /// pressed can't simply be used.
-    fn shortcut_row(
+    pub(super) fn shortcut_row(
         &self,
         command: ShortcutCommand,
         bindings: &ShortcutBindings,

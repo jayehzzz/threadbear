@@ -148,7 +148,7 @@ export const commandsPart = {
     // This CLI, as it is now: listCommands waits on a look first, and a
     // CLI started meanwhile may be in another folder (Codex's review).
     const session = rt.session;
-    return this.listCommands(rec.accountId, rec.cwd, rec.permissionMode, session?.commands ? async () => (rt.session === session ? session.commands!() : undefined) : undefined);
+    return this.listCommands(rec.accountId, rec.cwd, this.modeOf(rec), session?.commands ? async () => (rt.session === session ? session.commands!() : undefined) : undefined);
   },
 
   // The same for a new thread's box, before there's a thread

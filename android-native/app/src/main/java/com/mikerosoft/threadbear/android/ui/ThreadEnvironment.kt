@@ -24,3 +24,10 @@ val LocalPushThread = staticCompositionLocalOf<(String) -> Unit> { {} }
 
 /** The step a work: link lit up in its sheet, for a moment. */
 val LocalLitStep = compositionLocalOf<Int?> { null }
+
+/**
+ * The seq of the message the thread opened with, once the transcript reaches
+ * back to it (FoldedMessage.opening): a schedule's or another thread's
+ * message there stays open where later ones fold to a line.
+ */
+val LocalOpeningMessage = compositionLocalOf<Int?> { null }

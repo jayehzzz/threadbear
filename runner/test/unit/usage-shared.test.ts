@@ -72,6 +72,22 @@ test('a login another machine found at its limit counts as blocked here until it
   assert.notEqual(usage.usageFor(GMAIL)?.blocked, true, 'its reset has passed');
 });
 
+// Read blocked elsewhere with no window at its limit (a refusal that named
+// no reset), and that runner away since (asleep, say): its row said blocked
+// for good, and so did this runner. It lapses here as a turn's own would.
+test('a block another machine read with no window to end it lapses here 30 minutes after that reading', () => {
+  const { usage, clock } = store();
+  usage.usageFor(GMAIL);
+  const out: AccountUsage = { windows: [{ kind: 'weekly', title: 'Weekly', remainingPercent: 40, resetsAt: iso(3 * 24 * 60) }], readAt: iso(5), source: 'live', blocked: true };
+  clock.advance(10 * 60_000);
+  usage.setShared([{ runnerId: 'laptop', provider: 'claude', email: 'alex@example.net', usage: out, byOwnerKey: true }]);
+  assert.equal(usage.usageFor(GMAIL)?.blocked, true);
+  clock.advance(24 * 60_000);
+  assert.equal(usage.usageFor(GMAIL)?.blocked, true, 'within 30 minutes of its reading');
+  clock.advance(2 * 60_000);
+  assert.notEqual(usage.usageFor(GMAIL)?.blocked, true, '30 minutes after it was read');
+});
+
 test('a login with no email known takes nothing from elsewhere', () => {
   const { usage } = store();
   const noEmail = { ...GMAIL, email: undefined };

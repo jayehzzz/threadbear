@@ -128,6 +128,13 @@ Then('the Archived note names {string}', async function (this: ThreadbearWorld, 
   });
 });
 
+Then('the Hibernated note names {string}', async function (this: ThreadbearWorld, title: string) {
+  await this.until(`the Hibernated note naming "${title}"`, (d) => {
+    const id = d.archivedNote;
+    return d.archivedNoteHibernated === true && id && (this.thread(d, title)?.id === id || d.selection?.id === id);
+  });
+});
+
 When('I press Undo on the Archived note', async function (this: ThreadbearWorld) {
   await this.app.do({ cmd: 'undo-archive' });
 });

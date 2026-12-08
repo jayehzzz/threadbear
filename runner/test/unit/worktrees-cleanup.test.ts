@@ -687,7 +687,9 @@ for (const keep of [true, false]) {
     assert.ok(made.ok);
     const w = made.worktree;
     const once = path.join(path.dirname(main), 'committed');
-    const restore = wrapGit('--is-ancestor', `"$REAL" "$@"; code=$?; if [ ! -e '${once}' ]; then touch '${once}'; echo late > '${path.join(w.path, 'late.txt')}'; "$REAL" -C '${w.path}' add late.txt; "$REAL" -C '${w.path}' commit -qm late; fi; exit $code`);
+    // The commit is another program's, so not with the cleanup's git
+    // folders (safe-git.ts points git at its copy of the repo's config).
+    const restore = wrapGit('--is-ancestor', `"$REAL" "$@"; code=$?; if [ ! -e '${once}' ]; then touch '${once}'; echo late > '${path.join(w.path, 'late.txt')}'; (unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE; "$REAL" -C '${w.path}' add late.txt && "$REAL" -C '${w.path}' commit -qm late); fi; exit $code`);
     let result;
     try {
       result = await cleanUpWorktree(w);

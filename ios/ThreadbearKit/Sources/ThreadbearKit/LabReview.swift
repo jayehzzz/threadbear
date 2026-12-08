@@ -102,13 +102,14 @@ public enum LabReviewText {
         return "\(who)\(rounds): \(result)"
     }
 
-    public enum Outcome: Sendable { case fixed, disputed, left, none }
+    public enum Outcome: Sendable { case fixed, disputed, left, parked, none }
 
     public static func outcome(_ f: PhoneReviewFinding) -> (Outcome, String) {
         switch f.outcome {
         case "fixed": (.fixed, "Fixed")
         case "disputed": (.disputed, "Disputed")
         case "left": (.left, "Left for you")
+        case "parked": (.parked, "Set aside")
         default: (.none, "No answer")
         }
     }

@@ -21,7 +21,7 @@ Commands (JSON objects):
 - {"cmd":"type","text":"hello"}: ALWAYS types into the message box at the bottom, wherever you clicked. {"cmd":"send","text":"hello"} types there and sends.
 - {"cmd":"type","here":true,"text":"hello"}: types wherever the cursor is (a field you just clicked or opened, like a title being renamed).
 - {"cmd":"return"}, {"cmd":"escape"}, {"cmd":"tab"}, {"cmd":"arrow","dir":"up"|"down"}: keys.
-- {"cmd":"menu-key","key":"n","modifiers":["cmd"]}: a shortcut (cmd, shift, opt, ctrl).
+- {"cmd":"menu-key","key":"n","modifiers":["cmd"]}: a shortcut (cmd, shift, opt, ctrl; alt, option, command and control work too).
 - {"cmd":"search","text":"dark"}: type in the sidebar's thread search ("" clears it).
 - {"cmd":"scroll","to":"top"|"bottom"} or {"cmd":"scroll","row":"<row id>"}: scroll the transcript.
 - {"cmd":"expand","row":"<row id>"} / {"cmd":"collapse","row":"<row id>"}: open or fold a row.

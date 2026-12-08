@@ -1,0 +1,50 @@
+{
+  "release": "2026-12-05",
+  "highlights": [
+    {
+      "kind": "added",
+      "title": "Refresh the Usage panel",
+      "text": "The Usage panel has a refresh button beside its settings button. It reads your Codex, Grok, Gemini and Cursor logins again, and the token counts, there and then. Opening the panel does the same for any not read in the last minute.",
+      "credit": "jayehzzz",
+      "media": {
+        "type": "clip",
+        "src": "usage-refresh.mp4",
+        "poster": "usage-refresh.webp",
+        "width": 845,
+        "height": 820,
+        "alt": "The Usage panel beside a thread. Clicking the refresh button at the top turns it into a spinner for a moment, and the Codex login's ring drops from 64% to 58% with a new warning that it runs out before it resets."
+      }
+    }
+  ],
+  "added": [
+    "The Email watcher can run a command of yours after it sorts your mail, for example to label each email in Gmail as handled, saved for later or ignored."
+  ],
+  "changed": [
+    "Typing shows on screen sooner, even while a reply is streaming in.",
+    "Threadbear opens a little faster, and uses less memory with lots of threads open.",
+    "Copying a reply or a Slack draft pastes its bullets as a real list in apps like Gmail and Slack, with its blank lines kept.",
+    "The runner wakes up far less often while it's idle, and no longer stalls for a moment listing threads or syncing.",
+    "The Email watcher treats a person's code review or question sent through GitHub as something for a thread, not an automated notification.",
+    {
+      "text": "Web pages shared from a thread no longer have an empty strip across the top, unless they hold data.",
+      "credit": "Wayne Sutton"
+    },
+    "Web panels now run Chromium 158. After an update to it, the new version downloads by itself rather than asking you to install it again."
+  ],
+  "fixed": [
+    {
+      "text": "Cursor threads now wait and carry on when Cursor can't reach its servers, rather than failing.",
+      "credit": "Wayne Sutton"
+    },
+    "Setting an OpenCode or Cursor thread's model back to Default works again.",
+    "A message sent while a thread is moving to another runner is refused with a note, rather than lost.",
+    "A Claude login marked as out of usage always comes back, even when Claude didn't say when it resets, and comes back at once if Claude says it's allowed again.",
+    "A link to a thread that was just made opens it, rather than saying it can't be found.",
+    "A schedule set for a time skipped when the clocks go forward still runs, just after the change.",
+    {
+      "text": "A broken Claude command line no longer stops Codex from installing.",
+      "credit": "jayehzzz"
+    },
+    "Security: a login you switched off for another of your machines could come back there if an earlier answer had been lost. And a database address whose password had an @ in it, or a secret in some kinds of code, could go up to the cloud unhidden."
+  ]
+}

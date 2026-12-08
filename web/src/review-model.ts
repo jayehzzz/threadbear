@@ -13,7 +13,7 @@
 import { boundedReviewResult, REVIEW_LIMITS } from '../../convex/reviewResult.ts';
 
 export type AgentMark = { kind: string; box: number[]; note?: string; ink?: string };
-export type ReviewShot = { src: string; title?: string; kind: string; preview?: boolean; marks?: AgentMark[]; media?: string };
+export type ReviewShot = { src: string; title?: string; note?: string; kind: string; preview?: boolean; marks?: AgentMark[]; media?: string };
 export type ReviewOption = { id: string; title: string; note?: string; reference?: boolean; shots: ReviewShot[] };
 
 // The browser's own mark: a circle, highlight or pin on part of a shot's
@@ -76,6 +76,7 @@ function readShot(v: unknown): ReviewShot | undefined {
     src: s.src,
     kind: s.kind,
     ...(str(s.title) ? { title: str(s.title) } : {}),
+    ...(str(s.note) ? { note: str(s.note) } : {}),
     ...(typeof s.preview === 'boolean' ? { preview: s.preview } : {}),
     ...(marks ? { marks } : {}),
     ...(str(s.media) ? { media: str(s.media) } : {}),

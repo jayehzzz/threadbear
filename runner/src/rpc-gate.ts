@@ -12,6 +12,7 @@ import type { PermissionMode } from './protocol.ts';
 import { AGENT_MESSAGE_PREFIX, ErrorCode, RpcError, sentByAgent } from './protocol.ts';
 import { above, MODE_NAMES, raises, scheduleModes, type Authority } from './threadbear-mcp.ts';
 import { ceilingMode } from './runner/ceiling.ts';
+import { leavesPlan, PLAN_EXIT_REFUSED } from './access.ts';
 import { scheduleAuthority } from './schedule-authority.ts';
 
 type Params = Record<string, unknown>;
@@ -62,7 +63,7 @@ export const GATED_READS: ReadonlySet<string> = new Set([
   'media.import',
 ]);
 
-type ThreadLike = { permissionMode?: PermissionMode; title: string; status?: string };
+type ThreadLike = { permissionMode?: PermissionMode; title: string; status?: string; outside?: { source: string } };
 
 export type CallerGateDeps = {
   runner: {
@@ -85,6 +86,8 @@ export type CallerGateDeps = {
 };
 
 const ALL = ['inbox', 'snoozed', 'archived'] as const;
+
+export const OUTSIDE_KEY_REFUSED = "This thread read something from outside (an email), so until the user next writes here it can only read from the command line. Use Threadbear's tools instead, which ask them on a card.";
 
 function str(p: Params, k: string): string | undefined {
   return typeof p[k] === 'string' ? (p[k] as string) : undefined;
@@ -145,6 +148,7 @@ export class CallerGate {
   check(threadId: string, method: string, p: Params): Params {
     if (method === 'artifacts.manage') throw new RpcError(ErrorCode.notAllowed, 'Use Publish in the HTML preview in Threadbear.');
     if (method === 'artifacts.data' || method === 'artifacts.watchData') throw new RpcError(ErrorCode.notAllowed, 'Open the page\'s Data view in Threadbear.');
+    if (method === 'artifacts.accessRequests' || method === 'artifacts.resolveAccessRequest') throw new RpcError(ErrorCode.notAllowed, 'Page access requests are answered in Threadbear.');
     // Pausing a coordinator and answering its helpers' questions are the
     // user's, from the project home. Starting one and handing it a charter
     // and to-dos is open to an ordinary thread on Full access (below it,
@@ -161,6 +165,12 @@ export class CallerGate {
     // A snooze too (`tb snooze` from a thread): its waking then follows the
     // agent's rules, not Mike's (HibernationPart.wake, quietWake).
     if (method === 'threads.update' && (p.cwd !== undefined || p.accountId !== undefined || p.poolId !== undefined || (p.snoozedUntil !== undefined && p.snoozedUntil !== null))) p = { ...p, byAgent: true };
+    // A mode change too, so the runner that has the thread checks it left
+    // Plan first by Mike alone, whatever this one knows of it (runner.ts).
+    if (method === 'threads.update' && p.permissionMode !== undefined) p = { ...p, byAgent: true };
+    // Out of Plan first only by Mike, approving the plan or picking the mode
+    // in the app: never a thread's key, at any access (Daybreak 232).
+    if (method === 'threads.update' && typeof p.permissionMode === 'string' && str(p, 'threadId') && leavesPlan(p.permissionMode as PermissionMode, this.savedMode(str(p, 'threadId')!))) throw new RpcError(ErrorCode.notAllowed, PLAN_EXIT_REFUSED);
     // A CLI started ahead of a new thread is for the app's new-thread page
     // (runner/warm-start.ts): a thread neither starts one nor takes the app's.
     if (method === 'threads.warm') throw new RpcError(ErrorCode.notAllowed, "Starting a CLI ahead of a new thread is the app's to do.");
@@ -224,9 +234,11 @@ export class CallerGate {
     // any access (Codex's review, 25 Nov): only the owner's tools say so.
     // Nor Mike's answers to a card, which only his apps send: one answering
     // an "Add this rule" ask approves a rule (rule-cards.ts).
+    // Nor ever Mike's own (notOwner), which lifts outside content's hold on
+    // a thread (runner/outside.ts). One held back can't send (below).
     if (method === 'threads.send') {
-      const { origin: _o, wakeReason: _w, answers: _a, askViews: _v, ...rest } = p;
-      p = rest;
+      const { origin: _o, wakeReason: _w, answers: _a, askViews: _v, notOwner: _n, outside: given, ...rest } = p;
+      p = { ...rest, notOwner: true, ...(typeof given === 'string' && given ? { outside: given.slice(0, 40) } : {}) };
     }
     const coordinatorInput = (input: Params): Params => {
       const target = str(input, 'threadId');
@@ -236,8 +248,17 @@ export class CallerGate {
       const title = this.deps.runner.has(threadId) ? this.deps.runner.get(threadId).title.replace(/\s+/g, ' ').trim() : 'Agent';
       return { ...rest, text: `${AGENT_MESSAGE_PREFIX}"${title}" (${threadId.slice(0, 8)})]\n\n${input.text}` };
     };
-    if (known?.mode === 'full') return method === 'threads.send' ? coordinatorInput(p) : p;
+    // A thread can only ask the runner to land its own worktree, never another's.
+    if (method === 'threads.land' && str(p, 'threadId') !== threadId) {
+      throw new RpcError(ErrorCode.notAllowed, "A thread can only ask to land its own worktree.");
+    }
+    // A thread outside content holds back (runner/outside.ts) only reads
+    // with its key, whatever its mode: its threadbear tools that reach
+    // other threads ask the user (the Claude adapter's outsideAsks), and a
+    // shell command can't hold a card open.
     if (GATED_READS.has(method)) return p;
+    if (this.deps.runner.has(threadId) && this.deps.runner.get(threadId).outside) throw new RpcError(ErrorCode.notAllowed, OUTSIDE_KEY_REFUSED);
+    if (known?.mode === 'full') return method === 'threads.send' ? coordinatorInput(p) : p;
     if (!known) throw new RpcError(ErrorCode.notAllowed, "This thread isn't one the runner knows now, so it can only read. Ask the user to do it in the app.");
     const caller = known;
     const who = `This thread is on ${MODE_NAMES[caller.mode]}`;
@@ -311,6 +332,10 @@ export class CallerGate {
       }
       case 'threads.showPanel': {
         if (str(p, 'threadId') !== threadId) throw needs("opening another thread's panel", 'show_panel');
+        return p;
+      }
+      case 'threads.land': {
+        if (str(p, 'threadId') !== threadId) throw needs("landing another thread's worktree");
         return p;
       }
       case 'schedules.create':

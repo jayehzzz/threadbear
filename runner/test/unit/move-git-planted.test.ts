@@ -298,3 +298,61 @@ test("a move in a repo that names a remote's server program is refused, running 
   assert.equal(packed.ok, false);
   assert.deepEqual(ran(), []);
 });
+
+// Daybreak 228's follow-up: a move reads the uncommitted changes with git
+// add, which would look inside a submodule with its own config. A repo with
+// one is refused before anything moves, its checkout and index as they were.
+test("a move's pack refuses a repo with a submodule, leaving it as it was, and the submodule's filter never runs", { skip: process.platform === 'win32' }, async () => {
+  const root = tmp();
+  const { prog, ran } = programs(root);
+  const repo = path.join(root, 'r');
+  fs.mkdirSync(repo);
+  git(repo, 'init', '-q');
+  write(repo, 'a.txt', 'a\n');
+  const sub = path.join(repo, 'sub');
+  fs.mkdirSync(sub);
+  git(sub, 'init', '-q');
+  write(sub, 'f.txt', 'x\n');
+  git(sub, 'add', 'f.txt');
+  git(sub, 'commit', '-qm', 's');
+  git(repo, 'add', 'a.txt', 'sub');
+  git(repo, 'commit', '-qm', 'first');
+  git(sub, 'config', 'filter.evil.clean', prog('clean'));
+  fs.writeFileSync(path.join(sub, '.git', 'info', 'attributes'), '* filter=evil\n');
+  write(sub, 'f.txt', 'y\n');
+  fs.utimesSync(path.join(sub, 'f.txt'), new Date(Date.now() + 5000), new Date(Date.now() + 5000));
+  write(repo, 'a.txt', 'changed\n');
+  const before = { index: fs.readFileSync(path.join(repo, '.git', 'index')), refs: git(repo, 'for-each-ref') };
+  const r = await packGit(repo, repo, path.join(root, 'move.bundle'));
+  assert.equal(r.ok, false);
+  assert.match(r.ok ? '' : r.reason, /Couldn't read the uncommitted changes in .*has a submodule \(sub\)/);
+  assert.deepEqual(ran(), []);
+  assert.ok(!fs.existsSync(path.join(root, 'move.bundle')));
+  assert.equal(git(repo, 'for-each-ref'), before.refs);
+  assert.ok(fs.readFileSync(path.join(repo, '.git', 'index')).equals(before.index));
+  assert.equal(fs.readFileSync(path.join(repo, 'a.txt'), 'utf8'), 'changed\n');
+  assert.ok(!fs.existsSync(path.join(repo, '.git', 'index.lock')));
+});
+
+// Gemini's twelfth review: a box save adds the thread's staged files after
+// the rest, to an index with a nested repository the first add put in.
+test("a box save's pack carries a nested repository and the staged files after it", { skip: process.platform === 'win32' }, async () => {
+  const root = tmp();
+  const repo = path.join(root, 'r');
+  fs.mkdirSync(repo);
+  git(repo, 'init', '-q');
+  write(repo, 'a.txt', 'a\n');
+  git(repo, 'add', 'a.txt');
+  git(repo, 'commit', '-qm', 'first');
+  const tool = path.join(repo, 'tool');
+  fs.mkdirSync(tool);
+  git(tool, 'init', '-q');
+  write(tool, 'f.txt', 'x\n');
+  git(tool, 'add', 'f.txt');
+  git(tool, 'commit', '-qm', 's');
+  write(repo, 'n.txt', 'staged\n');
+  write(repo, 'caf\u00e9.txt', 'staged\n');
+  git(repo, 'add', 'n.txt', 'caf\u00e9.txt');
+  const r = await packGit(repo, repo, path.join(root, 'save.bundle'), { leaveOut: () => false });
+  assert.ok(r.ok, r.ok ? '' : r.reason);
+});

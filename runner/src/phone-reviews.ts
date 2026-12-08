@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { AgentMark, DesignReview, ImageRef, ReviewDraft, ReviewUserMark } from './protocol.ts';
 import { convertImage } from './images.ts';
-import { maxDraftMarks } from './reviews.ts';
+import { maxDraftMarks, optionWords } from './reviews.ts';
 import { readShareImage, readShareMedia, shrinkWouldDo } from './share-images.ts';
 
 export function reviewImageSource(reviewId: string, imagePath: string): string {
@@ -69,7 +69,8 @@ export function phoneReview(review: DesignReview, noPreview: ReadonlySet<string>
     draft: { ...phoneDraft(review.response ?? review.draft), nextMark: Math.max(0, ...(review.draft.marks ?? []).map((m) => m.n)), markCount: review.draft.marks?.length ?? 0 },
     options: review.options.map((option) => ({
       id: option.id, title: option.title,
-      ...(option.note ? { note: option.note } : {}),
+      // A shot's own note goes with the option's: the phone has one place for them.
+      ...(optionWords(option) ? { note: optionWords(option) } : {}),
       ...(option.reference ? { reference: true } : {}),
       shots: shotsOf(option).map((shot) => {
         const src = reviewImageSource(review.id, shot.image.path);

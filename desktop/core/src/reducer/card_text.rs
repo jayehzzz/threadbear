@@ -351,8 +351,8 @@ impl ApprovalText {
 // scalar on 9 Nov 2026 (Swift's `hides` is private, so that was done through
 // `shown`).
 //
-// Default_Ignorable_Code_Point.
-fn is_default_ignorable(v: u32) -> bool {
+// Default_Ignorable_Code_Point. Also what `open_policy::visible` spells out.
+pub(crate) fn is_default_ignorable(v: u32) -> bool {
     matches!(
         v,
         0x00AD

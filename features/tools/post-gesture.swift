@@ -98,6 +98,9 @@ func post(_ dx: Double, _ dy: Double, phase: Int64, momentum: Int64 = 0) {
     cg.setDoubleValueField(.scrollWheelEventPointDeltaAxis1, value: y)
     cg.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: y)
     cg.location = p
+    // No modifiers: a nil source takes the session's, and a stuck Command
+    // (Tinker Desk, 4 Dec) turned a fling into a zoom.
+    cg.flags = []
     cg.post(tap: .cghidEventTap)
 }
 post(0, 0, phase: 128) // CGScrollPhaseMayBegin: fingers touched

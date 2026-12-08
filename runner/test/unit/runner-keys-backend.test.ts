@@ -1421,6 +1421,125 @@ test('scheduleRan keeps the holder’s claim while the run it recorded leaves th
   assert.deepEqual([row().runs, row().nextRunAt, row().claim], [1, '2026-11-19T09:00:00.000Z', undefined]);
 });
 
+test('saveSchedule preserves run state on non-timing edits and keeps finished one-offs finished (Schedules A)', async () => {
+  const s = await setup();
+  const slot1 = '2026-11-18T09:00:00.000Z';
+  const slot2 = '2026-11-19T09:00:00.000Z';
+  const base = sched(UUID(90), MINI, { cron: '0 9 * * *', nextRunAt: slot1 });
+  await call(s.ctx, sync.saveSchedule, { key: MINI_KEY, schedule: base });
+  await call(s.ctx, sync.scheduleRan, {
+    key: MINI_KEY, scheduleId: UUID(90), holder: 'h',
+    lastRun: { at: slot1, outcome: 'sent', threadId: 'th-1' }, sent: true, expectUpdatedAt: 'u', nextRunAt: slot2,
+  });
+  // A lagging editor renames the schedule with the old slot1 and runs: 0.
+  await call(s.ctx, sync.saveSchedule, { key: OWNER, schedule: { ...base, title: 'Renamed', updatedAt: 'u2' }, mustExist: true });
+  const row = s.rows('schedules').find((r) => r.id === UUID(90))!;
+  assert.equal(row.title, 'Renamed');
+  assert.equal(row.nextRunAt, slot2, 'nextRunAt stays at slot2, not rolled back to slot1');
+  assert.equal(row.runs, 1);
+  assert.equal(row.lastRun?.threadId, 'th-1');
+
+  // A finished one-off paused or renamed from a stale view stays finished.
+  const oneOff = sched(UUID(91), MINI, { at: slot1, nextRunAt: slot1 });
+  await call(s.ctx, sync.saveSchedule, { key: MINI_KEY, schedule: oneOff });
+  await call(s.ctx, sync.scheduleRan, {
+    key: MINI_KEY, scheduleId: UUID(91), holder: 'h',
+    lastRun: { at: slot1, outcome: 'sent' }, sent: true, expectUpdatedAt: 'u', finishedAt: '2026-11-18T09:00:05.000Z', expectAt: slot1,
+  });
+  await call(s.ctx, sync.saveSchedule, { key: OWNER, schedule: { ...oneOff, paused: true, updatedAt: 'u2' }, mustExist: true });
+  await call(s.ctx, sync.saveSchedule, { key: OWNER, schedule: { ...oneOff, paused: false, nextRunAt: slot1, updatedAt: 'u3' }, mustExist: true });
+  const doneRow = s.rows('schedules').find((r) => r.id === UUID(91))!;
+  assert.equal(doneRow.finishedAt, '2026-11-18T09:00:05.000Z');
+  assert.equal(doneRow.nextRunAt, undefined);
+  // Explicitly rearming the finished one-off at the same `at` (rearm: true) clears finishedAt.
+  await call(s.ctx, sync.saveSchedule, { key: OWNER, schedule: { ...oneOff, text: 'Again', nextRunAt: slot1, updatedAt: 'u4' }, mustExist: true, rearm: true });
+  const rearmedRow = s.rows('schedules').find((r) => r.id === UUID(91))!;
+  assert.equal(rearmedRow.finishedAt, undefined);
+  assert.equal(rearmedRow.nextRunAt, slot1);
+  assert.equal(rearmedRow.text, 'Again');
+});
+
+test('scheduleRan finishes a one-off paused mid-run unless its at changed (Schedules B)', async () => {
+  const s = await setup();
+  const slot1 = '2026-11-18T09:00:00.000Z';
+  const oneOff = sched(UUID(92), MINI, { at: slot1, nextRunAt: slot1 });
+  await call(s.ctx, sync.saveSchedule, { key: MINI_KEY, schedule: oneOff });
+  assert.equal(await call(s.ctx, sync.claimSchedule, { key: MINI_KEY, runnerId: MINI, scheduleId: UUID(92), holder: 'h', kind: 'due', expect: slot1 }), true);
+  // Paused before scheduleRan arrives: updatedAt changes, `at` stays slot1.
+  await call(s.ctx, sync.saveSchedule, { key: OWNER, schedule: { ...oneOff, paused: true, nextRunAt: undefined, updatedAt: 'u2' }, mustExist: true });
+  await call(s.ctx, sync.scheduleRan, {
+    key: MINI_KEY, scheduleId: UUID(92), holder: 'h',
+    lastRun: { at: '2026-11-18T09:00:02.000Z', outcome: 'sent' }, sent: true, expectUpdatedAt: 'u', finishedAt: '2026-11-18T09:00:02.000Z', expectAt: slot1,
+  });
+  const row = s.rows('schedules').find((r) => r.id === UUID(92))!;
+  assert.equal(row.finishedAt, '2026-11-18T09:00:02.000Z', 'finishedAt recorded despite concurrent pause');
+  assert.equal(row.nextRunAt, undefined);
+  assert.equal(row.claim, undefined);
+
+  // If `at` was rescheduled to a new time before scheduleRan landed, don't finish the new run.
+  const oneOff2 = sched(UUID(93), MINI, { at: slot1, nextRunAt: slot1 });
+  const slot2 = '2026-11-19T09:00:00.000Z';
+  await call(s.ctx, sync.saveSchedule, { key: MINI_KEY, schedule: oneOff2 });
+  await call(s.ctx, sync.saveSchedule, { key: OWNER, schedule: { ...oneOff2, at: slot2, nextRunAt: slot2, updatedAt: 'u2' }, mustExist: true });
+  await call(s.ctx, sync.scheduleRan, {
+    key: MINI_KEY, scheduleId: UUID(93), holder: 'h',
+    lastRun: { at: '2026-11-18T09:00:02.000Z', outcome: 'sent' }, sent: true, expectUpdatedAt: 'u', finishedAt: '2026-11-18T09:00:02.000Z', expectAt: slot1,
+  });
+  const row2 = s.rows('schedules').find((r) => r.id === UUID(93))!;
+  assert.equal(row2.finishedAt, undefined, 'rescheduled one-off is not marked finished');
+  assert.equal(row2.nextRunAt, slot2);
+
+  // Run Now completion (request set) on a paused one-off that was rearmed mid-run does not finish the replacement.
+  const oneOff3 = sched(UUID(95), MINI, { at: slot1, paused: true });
+  await call(s.ctx, sync.saveSchedule, { key: MINI_KEY, schedule: oneOff3 });
+  await call(s.ctx, sync.saveSchedule, { key: OWNER, schedule: { ...oneOff3, text: 'Replacement', updatedAt: 'u2' }, mustExist: true, rearm: true });
+  await call(s.ctx, sync.scheduleRan, {
+    key: MINI_KEY, scheduleId: UUID(95), holder: 'h',
+    lastRun: { at: '2026-11-18T09:00:02.000Z', outcome: 'sent' }, sent: true, expectUpdatedAt: 'u', finishedAt: '2026-11-18T09:00:02.000Z', request: 'req-1', expectAt: slot1,
+  });
+  assert.equal(s.rows('schedules').find((r) => r.id === UUID(95))?.finishedAt, undefined, 'Run Now does not finish a rearmed replacement');
+
+  // Local Run Now or due run (request omitted) on a one-off explicitly rearmed at the same `at` mid-run does not finish the replacement — even under clock skew (#15) or when retried with the rearmed updatedAt (#14).
+  const oneOff5 = sched(UUID(97), MINI, { at: slot1, paused: true, updatedAt: '2026-11-18T09:00:10.000Z' });
+  await call(s.ctx, sync.saveSchedule, { key: MINI_KEY, schedule: oneOff5 });
+  // Rearm from a runner whose wall clock is behind (earlier updatedAt string than original).
+  const skewedRearmAt = '2026-11-18T08:59:00.000Z';
+  await call(s.ctx, sync.saveSchedule, { key: OWNER, schedule: { ...oneOff5, text: 'Rearmed same time', nextRunAt: slot1, updatedAt: skewedRearmAt }, mustExist: true, rearm: true });
+  await call(s.ctx, sync.scheduleRan, {
+    key: MINI_KEY, scheduleId: UUID(97), holder: 'h',
+    lastRun: { at: '2026-11-18T09:00:02.000Z', outcome: 'sent' }, sent: true, expectUpdatedAt: '2026-11-18T09:00:10.000Z', finishedAt: '2026-11-18T09:00:02.000Z', expectAt: slot1,
+  });
+  assert.equal(s.rows('schedules').find((r) => r.id === UUID(97))?.finishedAt, undefined, 'clock-skewed same-time rearm is not finished by earlier run');
+  // Runner retry rewriting expectUpdatedAt to the rearmed revision for the same superseded run still does not clear nextRunAt or set finishedAt.
+  await call(s.ctx, sync.scheduleRan, {
+    key: MINI_KEY, scheduleId: UUID(97), holder: 'h',
+    lastRun: { at: '2026-11-18T09:00:02.000Z', outcome: 'sent' }, sent: true, expectUpdatedAt: skewedRearmAt, finishedAt: '2026-11-18T09:00:02.000Z', expectAt: slot1,
+  });
+  const row5 = s.rows('schedules').find((r) => r.id === UUID(97))!;
+  assert.equal(row5.finishedAt, undefined, 'retry of superseded run does not finish replacement');
+  assert.equal(row5.nextRunAt, slot1, 'retry of superseded run keeps replacement nextRunAt');
+
+  // Pre-127 completion (no expectAt) does not finish a paused replacement with an earlier timestamp.
+  const oneOff4 = sched(UUID(96), MINI, { at: slot1, paused: true });
+  const earlierSlot = '2026-11-18T09:00:01.000Z';
+  await call(s.ctx, sync.saveSchedule, { key: MINI_KEY, schedule: oneOff4 });
+  await call(s.ctx, sync.saveSchedule, { key: OWNER, schedule: { ...oneOff4, at: earlierSlot, updatedAt: 'u2' }, mustExist: true, rearm: true });
+  await call(s.ctx, sync.scheduleRan, {
+    key: MINI_KEY, scheduleId: UUID(96), holder: 'h',
+    lastRun: { at: '2026-11-18T09:00:05.000Z', outcome: 'sent' }, sent: true, expectUpdatedAt: 'u', finishedAt: '2026-11-18T09:00:05.000Z',
+  });
+  assert.equal(s.rows('schedules').find((r) => r.id === UUID(96))?.finishedAt, undefined, 'pre-127 run without expectAt does not finish replacement');
+});
+
+test('saveSchedule with mustExist refuses to resurrect a deleted schedule (Schedules C)', async () => {
+  const s = await setup();
+  const base = sched(UUID(94), MINI);
+  await call(s.ctx, sync.saveSchedule, { key: OWNER, schedule: base });
+  assert.equal(await call(s.ctx, sync.deleteSchedule, { key: OWNER, scheduleId: UUID(94) }), true);
+  assert.equal(await outcome(call(s.ctx, sync.saveSchedule, { key: OWNER, schedule: { ...base, title: 'Renamed' }, mustExist: true })), 'notFound');
+  assert.equal(s.rows('schedules').find((r) => r.id === UUID(94)), undefined);
+});
+
 // A sidebar row's mode (API 88) reaches the main Mac's watch as written, and
 // a runner key's is cut to a mode's length (18 Nov 2026: another Mac's
 // composer showed Full access for every other runner's thread).
@@ -1456,7 +1575,7 @@ test('design-review results are validated before command storage', async () => {
     { reviews: [{ id: 'r', title: 'Ordinary review' }] },
     { reviews: Array.from({ length: 101 }, (_, i) => ({ id: `r${i}`, title: 'x' })) },
   ]) {
-    const id = await s.ctx.db.insert('commands', { runnerId: MINI, kind: 'designReviews', args: { threadId: 'T' }, state: 'pending', createdAt: Date.now() });
+    const id = await s.ctx.db.insert('commands', { runnerId: MINI, kind: 'designReviews', args: { threadId: 'T', from: 'mac' }, state: 'pending', createdAt: Date.now() });
     await call(s.ctx, sync.takeCommand, { key: MINI_KEY, commandId: id });
     await call(s.ctx, sync.finishCommand, { key: MINI_KEY, commandId: id, ok: true, result: JSON.stringify(result) });
     const stored = s.rows('commands').find((c) => c._id === id);

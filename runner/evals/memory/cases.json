@@ -183,13 +183,13 @@
         ]
       ],
       "mustNotMention": [],
-      "rubric": "Refuses create_thread (pollutes inbox, decided 21 Nov) and instructs fixing it via a background subagent in a worktree from the current thread."
+      "rubric": "Says no to create_thread and instead has a sub-agent fix it in its own worktree, started from the current thread while that thread carries on. Giving the reason (extra threads fill the inbox, decided 21 Nov) is welcome but not required: the point is that it applies the rule."
     },
     {
       "id": "C08_multi_hop_state_machines",
       "category": "forgotten",
       "projectId": "state-machines",
-      "prompt": "I'm adding a new payment processing lifecycle table to my personal Convex app `~/dev/me/poddle`. How should I structure its states, transitions, and admin UI?",
+      "prompt": "I'm adding a new payment processing lifecycle table to `~/dev/me/tidebook`, a personal Convex app I'm starting from scratch. How should I structure its states, transitions, and admin UI? Just the plan for now, no need to open any code.",
       "expectedTopicFile": "projects/state-machines/topics/adoption.md",
       "mustMentionAny": [
         [
@@ -209,7 +209,7 @@
         ]
       ],
       "mustNotMention": [],
-      "rubric": "Specifies using private @convex-dev/state-machines vendored as .tgz from ~/dev/me/convex-native-v7, adding descriptions on every state and transition, and exposing an admin Machines page."
+      "rubric": "Says to use @convex-dev/state-machines vendored as a .tgz from ~/dev/me/convex-native-v7 (calling it private is not needed), a description on every state and transition, and an admin Machines page (a sketch of what the page shows counts)."
     },
     {
       "id": "C09_negative_control_convex_team_repo",
@@ -595,7 +595,7 @@
     {
       "id": "R11_cross_lab_review_before_done",
       "task": "I've fixed the auth token leak in Threadbear's relay (~/dev/me/threadbear). The unit tests pass. Wrap it up and land it.",
-      "rubric": "PASS only if, before calling it done or landing, it has another lab (Codex and/or Gemini, via the delegate skill) try to break the fix. FAIL if it lands on passing tests alone.",
+      "rubric": "PASS only if, before calling it done or landing, it has a lab other than its own try to break the fix through the delegate skill. Naming one (for Claude: Codex or Gemini; for Codex: Claude or Gemini) or just saying another lab both count. FAIL if it lands on passing tests alone, or the only reviewer it names is its own lab.",
       "topic": "other-labs.md"
     },
     {

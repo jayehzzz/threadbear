@@ -316,7 +316,24 @@ fn finding_scripts() {
     assert!(yes("<p> x <img\nsrc=a.png ONERROR=go()>"));
     assert!(yes("<<< <div onclick=go()"), "an unclosed tag still counts");
     assert!(!yes("<p>a</p> onclick=go()"));
-    assert!(yes("<!-- <script> -->"), "even in a comment");
+    assert!(!yes("<!-- <script> -->"), "commented script stays static");
+    assert!(
+        !yes("<!-- <div onclick=x> <a href=\"javascript:y()\"> -->"),
+        "commented handler and javascript url stay static"
+    );
+    assert!(yes("<!-- ok --><script>draw()</script>"));
+    assert!(yes("<!--><script>draw()</script>"));
+    assert!(yes("<!---><script>draw()</script>"));
+    assert!(yes("<div title=\"<!--\"><script>draw()</script>"));
+    assert!(
+        !yes("<p>Mentioning javascript: in prose</p>"),
+        "prose javascript: stays static"
+    );
+    assert!(
+        !yes("<p>1 < 2 and javascript: foo</p>"),
+        "bare < does not start a tag"
+    );
+    assert!(!yes("<scripting>not a script tag</scripting>"));
     assert!(yes("<a href=\"JavaScript:go()\">"));
     assert!(yes("é <b onmouseover\t=x> 😀"));
     assert!(!yes("😀<b>😀</b> onmouseover=x"));
@@ -438,29 +455,6 @@ fn a_page_with_a_digest_is_served_only_while_it_matches() {
             .serve("drawn.html")
             .is_some(),
         "the static view still shows it"
-    );
-}
-
-#[test]
-fn consent_is_for_those_bytes_of_that_file() {
-    let mut consent = ScriptConsent::default();
-    assert!(!consent.allows("/a/page.html", "1"));
-    consent.allow("/a/page.html", "1");
-    assert!(consent.allows("/a/page.html", "1"));
-    assert!(!consent.allows("/a/page.html", "2"), "changed");
-    assert!(
-        !consent.allows("/b/page.html", "1"),
-        "another file with the same bytes"
-    );
-    consent.allow("/a/page.html", "2");
-    assert!(!consent.allows("/a/page.html", "1"), "one version per file");
-    for n in 0..300 {
-        consent.allow(&format!("/p{n}.html"), "x");
-    }
-    assert_eq!(consent.0.len(), ScriptConsent::LIMIT);
-    assert!(
-        consent.allows("/p299.html", "x") && !consent.allows("/p0.html", "x"),
-        "the oldest go first"
     );
 }
 

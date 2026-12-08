@@ -353,11 +353,27 @@ function openMenu(pid: number | undefined): boolean {
   }
 }
 
+/** The app's hang record once its newest stall's sample is in: the app's
+ * `sample` takes a few seconds, and the record goes with the app's temp
+ * folder, so a hang caught early (2 Dec's, at step 0) said only "unknown". */
+async function sampledHangs(app: GpuiDriver): Promise<string> {
+  let out = '';
+  // Only macOS has `sample`: elsewhere one look is all there is.
+  for (let i = 0; i < (process.platform === 'darwin' ? 30 : 1); i += 1) {
+    out = await report(app, 'hangs');
+    const stalls = (okJson(out).stalls as { sampled?: boolean }[] | undefined) ?? [];
+    if (stalls.at(-1)?.sampled) break;
+    await sleep(500);
+  }
+  return JSON.stringify(okJson(out), null, 2);
+}
+
 async function keep(app: GpuiDriver | null, dir: string, f: Failure, trace: Step[]) {
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'trace.json'), JSON.stringify({ seed, failure: f, commands: trace.map((s) => s.cmd), steps: trace }, null, 2));
   if (app) {
     if (f.kind === 'freeze') sampleTo(app.pid, path.join(dir, 'sample.txt'));
+    if (f.kind === 'hang') fs.writeFileSync(path.join(dir, 'hangs.json'), await sampledHangs(app).catch((e) => String(e)));
     await app.shot(path.join(dir, 'shot.png')).catch(() => {});
     fs.writeFileSync(path.join(dir, 'app.log'), await app.appLog().catch(() => ''));
     fs.writeFileSync(path.join(dir, 'evidence.txt'), await app.evidence(false).catch((e) => String(e)));

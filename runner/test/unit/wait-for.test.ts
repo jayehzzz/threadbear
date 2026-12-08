@@ -2,9 +2,11 @@
 // until the threads it names finish, then wakes with their replies.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { makeHarness } from '../helpers/fakes.ts';
+import { makeHarness, tick } from '../helpers/fakes.ts';
 import { checkSummary } from '../helpers/protocol-check.ts';
 import { WAIT_FOR_DEFAULT_MS } from '../../src/runner/hibernation.ts';
+import { ALREADY_ENDED } from '../../src/needs.ts';
+import { AGENT_MESSAGE_PREFIX } from '../../src/protocol.ts';
 
 const END_TURN = 'mcp__threadbear__end_turn';
 
@@ -309,6 +311,196 @@ test('waitFor until: an ordinary finish is not enough; the librarian saying it h
   assert.match(text, /has done what you waited for \(it reports the I\/O saving\): it posted the saving/);
   assert.match(text, /Saved 4\.1 MB\./);
   assert.equal(h.runner.waitMet(waiter, target, 'again', 'it reports the I/O saving'), false, 'only once');
+});
+
+// 3 Dec 2026: a thread waited until another "commits its review-panel fixes",
+// while that one was mid-turn on them, and was woken from its reply of 20
+// minutes before, told it "has finished". Only what it says after the wait
+// began can meet it, and one still in its turn isn't called finished.
+test('waitFor until: a reply from before the wait, mid-turn, cannot meet it; one after can, and a thread still working is not called finished', () => {
+  const { h, waiter, target, session, turn } = setup();
+  const until = 'it commits its review-panel fixes';
+  turn(target, { needs: 'nothing' }, 'All of that is committed on main (fc93f9c).');
+  h.runner.send(target, 'Fix what the review panel found');
+  turn(waiter, { needs: 'nothing', waitFor: [{ thread: target, until }] });
+  assert.equal(h.runner.waitMet(waiter, target, 'Review-panel fixes committed as c9a63e2 on main', until), false, 'nothing said since the wait began');
+  assert.ok(h.runner.get(waiter).snoozedUntil, 'still waiting');
+  session(target).text('m2', 'Review-panel fixes committed as 1a2b3c4; the checkout is clean.');
+  const seq = h.runner.waitedOnFor(target)[0]?.seq;
+  assert.ok(seq !== undefined && seq > 0, 'where the wait began is kept');
+  assert.equal(h.runner.waitMet(waiter, target, 'It committed them', until, { seq: seq - 1 }), false, 'a look shown another wait in the same words');
+  assert.equal(h.runner.waitMet(waiter, target, 'It committed them as 1a2b3c4', until, { seq }), true);
+  assert.equal(h.runner.get(waiter).snoozedUntil, undefined);
+  const text = h.events(waiter).filter((e) => e.type === 'user.message').at(-1).text as string;
+  assert.doesNotMatch(text, /finished/, 'its turn is still going');
+  assert.match(text, /still working/);
+  assert.match(text, /1a2b3c4; the checkout is clean\./);
+  assert.doesNotMatch(text, /fc93f9c/, 'not the reply from before the wait');
+  assert.ok(h.events(waiter).some((e) => e.type === 'system.note' && /^Woke up/.test(e.text) && !/finished/.test(e.text)));
+});
+
+// Codex's review of that fix: a refused repeat end_turn left its own later
+// start under the arguments of the call before it, which stand, so a report
+// that came between the two didn't count and the waiter slept on.
+test('waitFor until: a refused repeat end_turn leaves the wait starting where the call that stands began it', () => {
+  const { h, waiter, target, session } = setup();
+  const until = 'it reports the I/O saving';
+  h.runner.send(target, 'measure it');
+  h.runner.send(waiter, 'go on');
+  const s = session(waiter);
+  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e1', name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'nothing', waitFor: [{ thread: target, until }] } } });
+  s.out({ kind: 'event', event: { type: 'tool.result', itemId: 'e1', ok: true, text: 'Noted: this thread will hibernate.', truncated: false, images: [] } });
+  session(target).text('t1', 'Saved 4.1 MB.');
+  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e2', name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'nothing', waitFor: [{ thread: target, until }] } } });
+  s.out({ kind: 'event', event: { type: 'tool.result', itemId: 'e2', ok: false, text: ALREADY_ENDED, truncated: false, images: [] } });
+  s.result();
+  assert.ok(h.runner.get(waiter).snoozedUntil, 'waiting');
+  assert.equal(h.runner.waitMet(waiter, target, 'It posted the saving', until), true, 'the report after the call that stands counts');
+});
+
+// And one still on the runner a handover is draining when the call came in
+// started its wait then too, read from its record, not when it came across.
+test('waitFor until: a target on another runner of this Mac when the call came in counts from that call', () => {
+  const { h, waiter, target, session } = setup();
+  const until = 'it reports the I/O saving';
+  h.runner.send(target, 'measure it');
+  const there = h.runner.threads.get(target)!;
+  h.runner.threads.delete(target);
+  h.runner.send(waiter, 'go on');
+  const s = session(waiter);
+  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e1', name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'nothing', waitFor: [{ thread: target, until }] } } });
+  // It comes across and reports before the waiting turn ends.
+  h.runner.threads.set(target, there);
+  session(target).text('t1', 'Saved 4.1 MB.');
+  s.text('m1', 'Waiting on it.');
+  s.result();
+  assert.ok(h.runner.get(waiter).snoozedUntil, 'waiting');
+  assert.equal(h.runner.waitMet(waiter, target, 'It posted the saving', until), true);
+});
+
+// Gemini's review of that fix: another thread's message to the one waited on
+// (send_message), after the wait began, let a look judge the wait before that
+// thread had said a word. It asks for the work; it doesn't show it.
+test('waitFor until: another thread asking for the work is not that thread saying it has', () => {
+  const { h, waiter, target, session, turn } = setup();
+  const until = 'it commits its review-panel fixes';
+  turn(waiter, { needs: 'nothing', waitFor: [{ thread: target, until }] });
+  h.runner.send(target, `${AGENT_MESSAGE_PREFIX}"Order flow" (${waiter.slice(0, 8)})]\n\nCommit your review-panel fixes to main.`);
+  assert.ok(h.events(target).some((e) => e.type === 'user.message' && e.text.startsWith(AGENT_MESSAGE_PREFIX)), 'it has the message');
+  assert.equal(h.runner.waitMet(waiter, target, 'It was told to commit its review-panel fixes', until), false, 'only asked');
+  session(target).text('t1', 'Committed them as 1a2b3c4.');
+  assert.equal(h.runner.waitMet(waiter, target, 'It committed them as 1a2b3c4', until), true);
+});
+
+// Codex's second and third reviews, and Gemini's third: Mike went back and
+// edited his message in the thread waited on while a look at its report was
+// out, cutting the report but not what it said before it; the edit's own
+// message came after the wait began, so the look's verdict on what was cut
+// still stood. And another thread's messages after a report don't hide it
+// from the reply the waiter wakes with.
+test('waitFor until: a verdict on messages since cut out by an edit does not count', async () => {
+  const { h, waiter, target, session, turn } = setup();
+  h.adapter.rewind = async (req) => {
+    h.adapter.rewound.push(req);
+    return { resumeAt: 'entry-1' };
+  };
+  const until = 'it reports the I/O saving';
+  turn(waiter, { needs: 'nothing', waitFor: [{ thread: target, until }] });
+  const seq = h.runner.waitedOnFor(target)[0]!.seq!;
+  h.runner.send(target, 'look into it');
+  session(target).text('t0', 'Looking at it now.');
+  session(target).result();
+  const { turnId } = h.runner.send(target, 'measure it');
+  session(target).text('t1', 'Saved 4.1 MB.');
+  session(target).result();
+  const asked = h.events(target).find((e) => e.type === 'user.message' && e.turnId === turnId).seq as number;
+  // What the look read under the wait: both turns.
+  const read = h.events(target).filter((e) => e.seq > seq && (e.type === 'user.message' || e.type === 'assistant.text')).map((e) => e.seq as number);
+  assert.equal(read.length, 4);
+  await h.runner.editMessage(target, asked, 'measure it on the big table');
+  assert.equal(h.runner.waitMet(waiter, target, 'It posted the saving', until, { seq, said: read }), false, 'what the look read is partly gone');
+  assert.ok(h.runner.get(waiter).snoozedUntil, 'still waiting');
+  session(target).text('t2', 'On the big table: saved 9.3 MB.');
+  session(target).result();
+  const again = h.events(target).find((e) => e.type === 'assistant.text' && e.text.startsWith('On the big table')).seq as number;
+  for (const n of [1, 2]) {
+    h.runner.send(target, `${AGENT_MESSAGE_PREFIX}"Other ${n}" (0000000${n})]\n\nPing ${n}`);
+    session(target).result();
+  }
+  assert.equal(h.events(target).filter((e) => e.type === 'user.message' && e.text.startsWith(AGENT_MESSAGE_PREFIX)).length, 2);
+  assert.equal(h.runner.waitMet(waiter, target, 'It posted the saving', until, { seq, said: [again] }), true);
+  const text = h.events(waiter).filter((e) => e.type === 'user.message').at(-1).text as string;
+  assert.match(text, /On the big table: saved 9\.3 MB\./, 'its report, behind the messages since');
+});
+
+// Codex's fourth review: a verdict that came back while Mike's edit was still
+// going back (the CLI closing, the rewind) woke the waiter on what the edit
+// was cutting; and one refused for a cut was left with no look to come if
+// the edit's turn never completed (Gemini's too). The edit asks for one.
+test('waitFor until: no verdict counts while the thread waited on goes back to an earlier message, and the edit asks for a fresh look', async () => {
+  const { h, waiter, target, session, turn } = setup();
+  let rewound: (() => void) | undefined;
+  h.adapter.rewind = (req) => {
+    h.adapter.rewound.push(req);
+    return new Promise((resolve) => {
+      rewound = () => resolve({ resumeAt: 'entry-1' });
+    });
+  };
+  const until = 'it reports the I/O saving';
+  turn(waiter, { needs: 'nothing', waitFor: [{ thread: target, until }] });
+  const seq = h.runner.waitedOnFor(target)[0]!.seq!;
+  const { turnId } = h.runner.send(target, 'measure it');
+  session(target).text('t1', 'Saved 4.1 MB.');
+  session(target).result();
+  const asked = h.events(target).find((e) => e.type === 'user.message' && e.turnId === turnId).seq as number;
+  const read = h.events(target).filter((e) => e.seq > seq && (e.type === 'user.message' || e.type === 'assistant.text')).map((e) => e.seq as number);
+  const looks: string[] = [];
+  h.runner.onThreadActivity((a) => {
+    if (a.kind === 'waited-on') looks.push(a.threadId);
+  });
+  const going = h.runner.editMessage(target, asked, 'measure it on the big table');
+  for (let i = 0; i < 20 && !rewound; i++) await tick();
+  assert.ok(rewound, 'the edit is going back');
+  assert.equal(h.runner.waitMet(waiter, target, 'It posted the saving', until, { seq, said: read }), false, 'not while it goes back');
+  assert.ok(h.runner.get(waiter).snoozedUntil, 'still waiting');
+  rewound!();
+  await going;
+  assert.deepEqual(looks, [target], 'the edit asks for a fresh look');
+});
+
+// Gemini's fourth review: brought back out with every wait already done (the
+// thread it waited on deleted while it was archived), it woke only at its time.
+test('waitFor: a waiter brought back out of the archive with its waits done wakes', async () => {
+  const { h, waiter, target, turn } = setup();
+  turn(waiter, { needs: 'nothing', waitFor: [{ thread: target, until: 'it reports the I/O saving' }] });
+  h.runner.update({ threadId: waiter, archived: true });
+  h.runner.delete(target);
+  assert.equal(h.runner.threads.get(waiter)!.rec.waitingOn?.[0]?.done?.how, 'deleted');
+  h.runner.update({ threadId: waiter, archived: false });
+  await Promise.resolve();
+  assert.equal(h.runner.get(waiter).snoozedUntil, undefined, 'woken');
+  assert.match(h.events(waiter).filter((e) => e.type === 'user.message').at(-1).text as string, /was deleted/);
+});
+
+// Gemini's third review: a waiter archived and brought back out waits on,
+// but the looks at the thread it waits on passed it over while archived.
+test('waitFor until: a waiter brought back out of the archive asks for a look at the thread it waits on', async () => {
+  const { h, waiter, target, turn } = setup();
+  const until = 'it reports the I/O saving';
+  turn(waiter, { needs: 'nothing', waitFor: [{ thread: target, until }] });
+  h.runner.update({ threadId: waiter, archived: true });
+  const looks: string[] = [];
+  h.runner.onThreadActivity((a) => {
+    if (a.kind === 'waited-on') looks.push(a.threadId);
+  });
+  turn(target, { needs: 'nothing' }, 'Saved 4.1 MB.');
+  assert.deepEqual(looks, [], 'passed over while archived');
+  h.runner.update({ threadId: waiter, archived: false });
+  await Promise.resolve();
+  assert.equal(h.runner.get(waiter).waitingOn?.[0]?.until, until, 'still waiting');
+  assert.ok(h.runner.get(waiter).snoozedUntil);
+  assert.deepEqual(looks, [target]);
+  assert.equal(h.runner.waitMet(waiter, target, 'It posted the saving', until), true);
 });
 
 // Before place.ts, update cleared a thread's waits (and its "Woke up") before

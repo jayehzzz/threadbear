@@ -42,8 +42,16 @@ function escapeLine(line: string): string {
   return line.replace(/\]\((work|thread):((?:[^()]|\([^()]*\))*)\)/g, (whole, scheme: string, body: string, at: number) => {
     while (next < spans.length && spans[next]![1] <= at) next++;
     if (next < spans.length && spans[next]![0] < at + whole.length) return whole;
-    return `](${scheme}:${encodeURIComponent(decoded(body))})`;
+    return `](${scheme}:${escaped(decoded(body))})`;
   });
+}
+
+// encodeURIComponent leaves parens as they are, so an escaped one ("%29")
+// written back bare ended the link early, and it throws on half a surrogate
+// pair (draft-property.test.ts, 4 Dec).
+function escaped(text: string): string {
+  const whole = text.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD');
+  return encodeURIComponent(whole).replace(/[()]/g, (c) => (c === '(' ? '%28' : '%29'));
 }
 
 function decoded(text: string): string {
@@ -63,7 +71,7 @@ function decoded(text: string): string {
 export function readLink(href: string): LinkTarget | undefined {
   // Only what's worth keeping: a web address or an over-long one is quick to
   // tell apart again, and this way the memory held stays within 10,000 short ones.
-  if (href.length > MAX_LINK + 10 || !/^(work|thread|review|button):/i.test(href)) return read(href);
+  if (href.length > 3 * MAX_LINK + 10 || !/^(work|thread|review|button):/i.test(href)) return read(href);
   const known = links.get(href);
   if (known !== undefined) return known ?? undefined;
   const target = read(href);
@@ -78,7 +86,7 @@ function read(href: string): LinkTarget | undefined {
   const match = /^(work|thread|review|button):/i.exec(href);
   if (!match) return undefined;
   const body = href.slice(match[0].length);
-  if (body.length > MAX_LINK) return { kind: 'plain' };
+  if (linkLength(body) > MAX_LINK) return { kind: 'plain' };
   const words = decoded(body).trim();
   switch (match[1]!.toLowerCase()) {
     case 'work':
@@ -139,6 +147,16 @@ export const SCAN_BUDGET = 2_000_000;
 // as a step's words or an id. Keeps each link's own cost small, whatever the
 // page.
 export const MAX_LINK = 1_000;
+
+// A paren escaped by escapeDestinations counts as the one it was, so a link
+// that fit before parens were escaped still does (cross-lab review, 4 Dec).
+// Past three times the limit it's too long whatever it holds, unread.
+function linkLength(body: string): number {
+  if (body.length > 3 * MAX_LINK) return body.length;
+  let parens = 0;
+  for (const _ of body.matchAll(/%2[89]/gi)) parens++;
+  return body.length - 2 * parens;
+}
 
 type Page = { index: Map<number, number>; found: Map<number, Map<string, number | undefined>>; left: number };
 const pages = new WeakMap<readonly Row[], Page>();

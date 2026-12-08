@@ -970,27 +970,40 @@ test('codex: once a first install has failed, a retry under way still reads as a
   t.u.stop();
 });
 
-test("defaultExec: a broken stub that triggers synchronous ENOEXEC resolves non-zero instead of rejecting", async () => {
-  const root = tmpDir("tb-exec-enoexec-");
-  const bad = path.join(root, "claude");
-  // No shebang: on macOS/POSIX, execFile throws ENOEXEC synchronously under Node.
-  fs.writeFileSync(bad, "echo broken\n", { mode: 0o755 });
-  const r = await defaultExec(bad, ["--version"], { timeoutMs: 5000 });
-  assert.notEqual(r.code, 0);
-  assert.ok(r.error && r.error.length > 0, `expected error message, got ${JSON.stringify(r)}`);
+test('defaultExec resolves non-zero when execFile throws synchronously', async () => {
+  // NUL in the path makes Node's execFile throw synchronously on every OS.
+  const badArg = await defaultExec('bad\0claude', ['--version'], { timeoutMs: 5000 });
+  assert.notEqual(badArg.code, 0);
+  assert.ok(badArg.error && badArg.error.length > 0);
+  if (process.platform === 'darwin') {
+    // On macOS, a script without a shebang throws ENOEXEC synchronously.
+    const root = tmpDir();
+    const bad = path.join(root, 'claude');
+    fs.writeFileSync(bad, 'echo broken\n', { mode: 0o755 });
+    const r = await defaultExec(bad, ['--version'], { timeoutMs: 5000 });
+    assert.notEqual(r.code, 0);
+    assert.ok(r.error && r.error.length > 0);
+  }
 });
 
-test("codex: a broken claude binary (ENOEXEC) does not block bootstrapping Threadbear's own Codex copy", async () => {
-  const root = tmpDir("tb-codex-broken-claude-");
-  const badClaude = path.join(root, "bin", "claude");
+test('codex: a broken claude lookup does not block bootstrapping managed Codex', async () => {
+  const root = tmpDir();
+  const badClaude = path.join(root, 'bin', 'claude');
   fs.mkdirSync(path.dirname(badClaude), { recursive: true });
-  fs.writeFileSync(badClaude, "echo broken\n", { mode: 0o755 });
-  const t = setup({ cfg: { claudePath: badClaude } });
+  fs.writeFileSync(badClaude, 'echo broken\n', { mode: 0o755 });
+  const t = setup({
+    cfg: { claudePath: badClaude },
+    exec: (cmd, args, opts) => {
+      if (cmd === badClaude) return Promise.reject(new Error('spawn ENOEXEC'));
+      if (cmd === '/bin/ps') return Promise.resolve({ code: 0, stdout: '', stderr: '' });
+      return defaultExec(cmd, args, opts);
+    },
+  });
   t.u.start();
   await t.u.settled();
   t.u.stop();
-  assert.equal(t.u.codexBinary(), path.join(t.tools, "current"));
-  assert.equal(fs.readlinkSync(path.join(t.tools, "current")), "0.165.0");
-  assert.equal(of(t.u.list(), "codex").installedVersion, "0.165.0");
+  assert.equal(t.u.codexBinary(), path.join(t.tools, 'current'));
+  assert.equal(fs.readlinkSync(path.join(t.tools, 'current')), '0.165.0');
+  assert.equal(of(t.u.list(), 'codex').installedVersion, '0.165.0');
   assert.equal(t.u.missingCodexNotice(), undefined);
 });

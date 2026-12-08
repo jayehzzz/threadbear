@@ -208,11 +208,15 @@ pub fn unpin_target(
     home: &str,
     last: Option<&str>,
 ) -> Option<String> {
+    let folder = pool_for_folder(pools, cwd, home);
+    // Pools kept for other folders are passed over, as new threads do.
     let holding: Vec<&Pool> = pools
         .iter()
         .filter(|p| p.account_ids.iter().any(|a| a == account_id))
+        .filter(|p| {
+            p.folders.is_empty() || pool_for_folder(std::slice::from_ref(*p), cwd, home).is_some()
+        })
         .collect();
-    let folder = pool_for_folder(pools, cwd, home);
     for candidate in [folder.as_deref(), last].into_iter().flatten() {
         if holding.iter().any(|p| p.id == candidate) {
             return Some(candidate.to_owned());
@@ -997,6 +1001,62 @@ mod tests {
         assert_eq!(
             unpin_target(&[], "claude-3", "/", "/Users/alex", None),
             None
+        );
+        let kept_first = vec![
+            pool("work", &["claude-2", "claude-3"], &["~/dev/work"]),
+            pool("claude", &["claude-main", "claude-3"], &[]),
+        ];
+        for last in [None, Some("work")] {
+            assert_eq!(
+                unpin_target(
+                    &kept_first,
+                    "claude-3",
+                    "/Users/alex/code",
+                    "/Users/alex",
+                    last
+                )
+                .as_deref(),
+                Some("claude"),
+                "a pool kept for other folders isn't where it goes"
+            );
+        }
+        assert_eq!(
+            unpin_target(
+                &kept_first,
+                "claude-2",
+                "/Users/alex/code",
+                "/Users/alex",
+                None
+            )
+            .as_deref(),
+            Some("claude")
+        );
+        assert_eq!(
+            unpin_target(
+                &kept_first,
+                "claude-3",
+                "/Users/alex/dev/work/x",
+                "/Users/alex",
+                None
+            )
+            .as_deref(),
+            Some("work")
+        );
+        let nested = vec![
+            pool("convex", &["claude-2"], &["~/dev/convex"]),
+            pool("app", &["claude-3"], &["~/dev/convex/app"]),
+        ];
+        assert_eq!(
+            unpin_target(
+                &nested,
+                "claude-2",
+                "/Users/alex/dev/convex/app",
+                "/Users/alex",
+                None
+            )
+            .as_deref(),
+            Some("convex"),
+            "a pool kept for a folder holding this one still counts"
         );
     }
 

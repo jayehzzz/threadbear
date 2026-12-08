@@ -947,6 +947,18 @@ fn testKnownStartMeansNothingOlder() {
 }
 
 #[test]
+fn testTheOpeningMessageIsKnownOnceTheStartIsLoaded() {
+    let mut model = from_events(vec![user(13, "a"), text(14, "m1", "b"), user(15, "c")]);
+    assert_eq!(model.opening_message(), None, "older events may hold it");
+    model.known_start = true;
+    assert_eq!(model.opening_message(), Some("u:13"));
+    assert_eq!(
+        from_events(vec![user(1, "a"), user(2, "b")]).opening_message(),
+        Some("u:1")
+    );
+}
+
+#[test]
 fn testStillGappedAfterCatchUpAsksAgain() {
     let mut feed = ThreadFeed::new(from_events(vec![user(1, "a")]));
     feed.receive(text(10, "m9", "z"));

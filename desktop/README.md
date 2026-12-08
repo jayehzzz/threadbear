@@ -58,7 +58,9 @@ The vendored base text style has opt-in settings for reply Markdown:
 `reading_width` centres prose inside a wider breakout container while wide
 tables and wide custom blocks (`MarkdownNode::wide`) expand symmetrically past
 it, `table_column_min_width` sets the minimum column width before a table
-scrolls sideways, and `list_item_gap` sets the space between items. The kit
+scrolls sideways, `table_scrollbar_mode` and `table_overflow_fade` keep a
+horizontal scrollbar strip and subtle edge fades visible when a table overflows,
+and `list_item_gap` sets the space between items. The kit
 defaults stay unchanged; `gpui/src/rows/markdown.rs` and `gpui/src/rows.rs`
 enable them for Threadbear replies.
 

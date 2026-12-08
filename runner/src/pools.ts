@@ -272,7 +272,8 @@ export function nextLogin(
 export function standInFor(pools: Pool[], accounts: Account[], pinnedId: string, cwd: string, home?: string): { poolId: string; accountId: string } | undefined {
   const pinned = accounts.find((a) => a.id === pinnedId);
   if ((pinned?.provider !== 'claude' && pinned?.provider !== 'codex') || !(pinned.signedOut || pinned.planEnded)) return undefined;
-  const holding = pools.filter((p) => p.accountIds.includes(pinnedId));
+  // A pool kept for certain folders only stands in for its own folders.
+  const holding = pools.filter((p) => p.accountIds.includes(pinnedId) && (!p.folders?.length || poolForFolder([p], cwd, home)));
   const own = poolForFolder(holding, cwd, home);
   for (const pool of own ? [own, ...holding.filter((p) => p !== own)] : holding) {
     const accountId = pickInPool(pool, accounts, { provider: pinned.provider, exclude: [pinnedId] });

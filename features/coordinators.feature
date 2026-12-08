@@ -17,7 +17,7 @@ Feature: Project coordinators
   Scenario: The coordinator experiment switch updates the open app
     When I open the project "Threadbear"
     Then the coordinator's "Conversation" tab is open
-    When I open Settings on "general"
+    When I open Settings on "advanced"
     And I press "Turn Project coordinators off" in Settings
     Then the coordinator experiment is "off"
     When I open the project "Photo sync"
@@ -31,7 +31,7 @@ Feature: Project coordinators
 
   @coordinators.home @coordinators
   Scenario: Reconnecting refreshes a cached experiment setting before restoring the home
-    When I open Settings on "general"
+    When I open Settings on "advanced"
     And I press "Turn Project coordinators off" in Settings
     Then the coordinator experiment is "off"
     When the coordinator setting is restored without a notification

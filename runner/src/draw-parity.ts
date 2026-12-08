@@ -65,7 +65,7 @@ export const DRAWN: Record<string, DrawRow> = {
   'row.labReview': { what: "Another lab's review of the turn", ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'ReviewRow', android: 'ReviewRow', web: 'ReviewRow' } },
   'origin.phone': { what: 'Mark on a message sent from the phone', ios: 'yes', android: 'yes', web: { no: 'The website sends as the phone, so the mark would be on the user\'s own messages.' }, sign: { ios: 'PhoneMark', android: 'PhoneMark' } },
   'origin.runner': { what: "The runner's own message, as a quiet line", ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'originText' } },
-  'origin.schedule': { what: 'A scheduled message, drawn as a schedule', ios: 'yes', android: { no: "Android draws it as the user's own message, its schedule line and all, marked Scheduled." }, web: 'yes', sign: { ios: 'ScheduledMessageCard' } },
+  'origin.schedule': { what: 'A scheduled message, drawn as a schedule', ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'ScheduledMessageCard', android: 'ScheduledMessageCard' } },
   'message.images': { what: 'Pictures sent with a message', ios: 'yes', android: 'yes', web: 'yes', sign: { ios: 'pasted', android: 'pasted', web: 'pastedOf' } },
   'message.origin': { what: "Who sent a message (see the origin rows)", ios: 'yes', android: 'yes', web: 'yes' },
   'message.wakeReason': { what: "Why the runner sent its message, on the divider before the turn it started", ios: 'yes', android: 'yes', web: 'yes' },

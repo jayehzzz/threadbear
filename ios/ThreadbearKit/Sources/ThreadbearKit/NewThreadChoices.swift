@@ -1,15 +1,19 @@
 import Foundation
 
-/// A runner's usage pool (backend API 101, exposed to phones in API 107).
+/// A runner's usage pool (backend API 101, exposed to phones in API 107; `folderKept` since API 130).
 public struct PhoneUsagePool: Codable, Sendable, Hashable, Identifiable {
     public var id: String
     public var title: String
     public var accountIds: [String]
+    public var folderKept: Bool?
 
-    public init(id: String, title: String, accountIds: [String]) {
+    public var isFolderKept: Bool { folderKept == true }
+
+    public init(id: String, title: String, accountIds: [String], folderKept: Bool? = nil) {
         self.id = id
         self.title = title
         self.accountIds = accountIds
+        self.folderKept = folderKept
     }
 }
 

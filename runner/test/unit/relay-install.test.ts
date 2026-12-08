@@ -348,3 +348,32 @@ test('push:notify marks a thread to clear only when an alert reached a phone', a
   assert.equal(away.sent, 2);
   assert.ok(t().alertedAt, 'delivered: one clear may take it down');
 });
+
+test('a relay status 0 or invalid response on one phone does not stop pushes or clears to later phones', async () => {
+  fakeRelay();
+  const w = await world(2);
+  const first = `${'a'.repeat(63)}0`;
+  const second = `${'a'.repeat(63)}1`;
+  const baseFetch = globalThis.fetch;
+  for (const mode of ['status0', 'invalid'] as const) {
+    const seenSend: string[] = [];
+    const seenClear: string[] = [];
+    globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url !== `${RELAY}/send` && url !== `${RELAY}/clear`) return baseFetch(input, init);
+      const { deviceToken } = JSON.parse(String(init?.body)) as { deviceToken: string };
+      (url.endsWith('/send') ? seenSend : seenClear).push(deviceToken);
+      if (deviceToken === first) {
+        return mode === 'status0'
+          ? json(input, { status: 200, body: { ok: false, status: 0, reason: 'timeout', gone: true } })
+          : json(input, { status: 200, body: { ok: true, gone: 'bad' } });
+      }
+      return json(input, { status: 200, body: { ok: true, status: 200 } });
+    }) as typeof fetch;
+    assert.deepEqual(await w.send(), { sent: 1, failed: 1 }, `${mode}: second phone still pushed`);
+    assert.deepEqual(seenSend, [first, second]);
+    assert.deepEqual(await call(w.actionCtx, push.clear, { threadId: 'T' }), { sent: 1, failed: 1 }, `${mode}: second phone still cleared`);
+    assert.deepEqual(seenClear, [first, second]);
+    assert.equal(w.rows('devices').some((d) => d.apnsToken === first), true, `${mode}: status 0 with gone must not drop device`);
+  }
+});

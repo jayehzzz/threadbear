@@ -32,7 +32,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
-import { CLAIMED, git, listCheckouts, MAIN, MAX_SPARES, readPlainFile, realpath, SPARE } from './worktrees.ts';
+import { CLAIMED, git, listCheckouts, MAIN, MAX_SPARES, readPlainFile, realpath, removeWorktree, SPARE } from './worktrees.ts';
 import { readSlots, type SlotClaim } from './slot.ts';
 import { BORROW_FILE, BORROW_PREFIX, parseBorrower, type Borrower } from './borrow-marks.ts';
 import { evaluateBorrowEligibility, initBorrowReclaim, moveBorrowReclaim, rollbackPlanOf, workingBranchMatchesBorrow, type BorrowReclaimState } from './borrow-machine.ts';
@@ -314,8 +314,9 @@ export async function sweepBorrows(mainCheckout: string, opts: SweepOptions, hoo
     if (spares < MAX_SPARES && (await git(mainCheckout, ['worktree', 'lock', '--reason', SPARE, c.path])).ok) {
       spares++;
       to = 'spare';
-    } else if ((await git(mainCheckout, ['worktree', 'remove', c.path])).ok) {
-      // Without --force, git refuses one with changes or untracked files.
+    } else if ((await removeWorktree(mainCheckout, c.path, () => !threadReopened() && !hasLockOrNewClaim() && readHead(admin) === tip && !!checkoutItself(c.path, admin))).ok) {
+      // Refused for one with changes or untracked files, and if it changed
+      // or was claimed while that was checked (its record's gone by now).
       to = 'removed';
     } else {
       await abortReclaim("git couldn't lock or remove it", { recreateBranch: true });

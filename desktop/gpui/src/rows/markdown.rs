@@ -83,6 +83,8 @@ pub(crate) fn reading_style(cx: &App) -> TextViewStyle {
         .with_list_item_gap(rems(style::zoomed(6.) / rem))
         .with_table_natural_width(true)
         .with_table_column_min_width(px(120.))
+        .with_table_scrollbar_mode(gpui_kit::base::ScrollbarMode::Always)
+        .with_table_overflow_fade(true)
         .with_heading(move |level| {
             // Sizes and the 6 above / 6 below from MarkdownRenderer (the
             // paragraph before leaves 10 of the 16 above a heading).

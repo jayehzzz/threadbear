@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { backAt, loginOk, pickInPool, roomWord, standInFor } from '../../src/pools.ts';
-import { readLoginProfile } from '../../src/accounts.ts';
+import { readLoginProfile, readSettingsModel } from '../../src/accounts.ts';
 import { pickAccount } from '../../src/usage.ts';
 import type { Account } from '../../src/protocol.ts';
 
@@ -172,6 +172,42 @@ test('a login is plan-ended when its cached profile says the free plan, or a per
   assert.deepEqual(readLoginProfile(file), { email: 'a@example.com' });
   assert.equal(readLoginProfile(path.join(dir, 'none.json')), undefined);
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('a login profile is parsed again only once its file changes', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-memo-'));
+  const file = path.join(dir, '.claude.json');
+  const write = (email: string) => fs.writeFileSync(file, JSON.stringify({ oauthAccount: { emailAddress: email } }));
+  write('a@example.com');
+  const reads = t.mock.method(fs, 'readFileSync');
+  try {
+    // Just written: read every time, never kept.
+    assert.deepEqual(readLoginProfile(file), { email: 'a@example.com' });
+    assert.deepEqual(readLoginProfile(file), { email: 'a@example.com' });
+    assert.equal(reads.mock.callCount(), 2);
+    // An hour on, the file has settled: read once more, then kept.
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 3_600_000 });
+    assert.deepEqual(readLoginProfile(file), { email: 'a@example.com' });
+    assert.deepEqual(readLoginProfile(file), { email: 'a@example.com' });
+    assert.equal(reads.mock.callCount(), 3);
+    // What it hands back is a copy: changing it changes nothing kept.
+    readLoginProfile(file)!.email = 'changed@example.com';
+    assert.deepEqual(readLoginProfile(file), { email: 'a@example.com' });
+    // The same path read as settings is kept apart from the profile.
+    assert.equal(readSettingsModel(file), undefined);
+    // Written again: its size and times moved, so it's read again.
+    write('bb@example.com');
+    assert.deepEqual(readLoginProfile(file), { email: 'bb@example.com' });
+    // A read that fails isn't kept: the next one tries again.
+    write('ccc@example.com');
+    reads.mock.mockImplementationOnce(() => {
+      throw Object.assign(new Error('too many open files'), { code: 'EMFILE' });
+    }, reads.mock.callCount());
+    assert.equal(readLoginProfile(file), undefined);
+    assert.deepEqual(readLoginProfile(file), { email: 'ccc@example.com' });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("list_accounts' words: signed out, ending within three days, or nothing", () => {

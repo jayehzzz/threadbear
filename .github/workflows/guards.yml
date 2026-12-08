@@ -7,6 +7,7 @@
 # - desktop-ci-paths.test.ts: desktop/'s code and desktop.yml's paths
 # - shared-copies.test.ts: shared/'s files and their copies in ios/ and
 #   android-native/
+# - site-wrangler.test.ts: site/'s Wrangler pin and the wrapper that runs it
 #
 # Adding those paths to runner.yml instead would run its six jobs (an hour
 # on Windows) for nearly every change.
@@ -69,3 +70,4 @@ jobs:
           test/unit/workflow-pins.test.ts
           test/unit/desktop-ci-paths.test.ts
           test/unit/shared-copies.test.ts
+          test/unit/site-wrangler.test.ts

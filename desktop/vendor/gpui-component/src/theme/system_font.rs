@@ -22,7 +22,7 @@
 
 use gpui::{App, SharedString, font};
 
-use super::mono_font::installed_font_names;
+use super::mono_font::{installed_font_names, loads_directly};
 
 /// The virtual family GPUI resolves on every platform.
 const SYSTEM_UI_FONT: &str = ".SystemUIFont";
@@ -31,6 +31,12 @@ const SYSTEM_UI_FONT: &str = ".SystemUIFont";
 /// resolves it to, when that differs. Any other family is left alone.
 pub(super) fn resolve_default_font(cx: &mut App) {
     if cx.global::<super::Theme>().font_family != SYSTEM_UI_FONT {
+        return;
+    }
+    // Where the system font loads as itself (macOS and Windows), GPUI resolves
+    // it to itself and there is nothing to name. Asked first, as listing every
+    // installed family takes tens of milliseconds there, at every launch.
+    if loads_directly(SYSTEM_UI_FONT, cx) {
         return;
     }
     let installed = installed_font_names(cx);

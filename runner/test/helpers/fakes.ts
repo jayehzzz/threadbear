@@ -53,6 +53,10 @@ export class FakeSession implements AgentSession {
   async setPermissionMode(mode: PermissionMode): Promise<void> {
     this.modes.push(mode);
   }
+  outsides: boolean[] = []; // setOutside calls (runner/outside.ts)
+  setOutside(on: boolean): void {
+    this.outsides.push(on);
+  }
   // Only on an adapter that moves folders (FakeAdapter sets it up).
   setCwd?: (cwd: string) => Promise<void>;
   // Set by a test of a message end_turn's call was written without.

@@ -1,11 +1,13 @@
-// `threadbear://thread/<id>`, `threadbear://new?…` and `threadbear://settings[/<section>]`:
+// `threadbear://thread/<id>`, `threadbear://new?…`, `threadbear://settings[/<section>]`
+// and `threadbear://sign-in[?page=<slug>[&owner=1]]`:
 // links that act inside the app, a port of ThreadbearCore's ThreadLink.swift.
 // BrowserBear's Open thread pill on an agent's Chrome tab opens one
 // (`open threadbear://thread/<id>`), so the thread shows in the app rather
 // than on the website. A link comes from outside the app, so all it can ever
-// do is name a thread to show, fill in the new-thread box, or open one of
-// Settings' fixed sections: anything else under the scheme (the phone's
-// `threadbear://pair`) opens nothing here.
+// do is name a thread to show, fill in the new-thread box, open one of
+// Settings' fixed sections, or open the browser sign-in approval modal (which
+// carries no secret and never lets the link pick a host): anything else under
+// the scheme (the phone's `threadbear://pair`) opens nothing here.
 
 pub const SCHEME: &str = "threadbear";
 
@@ -173,6 +175,107 @@ pub fn settings(url: &str) -> Option<SettingsLink> {
         return None;
     }
     Some(SettingsLink { tab: Some(tab) })
+}
+
+/// Whether `slug` is an artifact page slug: 32 lowercase ASCII hex characters
+/// (`convex/artifactPage.ts`, `ARTIFACT_SLUG`).
+pub fn is_artifact_slug(slug: &str) -> bool {
+    slug.len() == 32 && slug.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A `threadbear://sign-in[?page=<slug>[&owner=1]]` link: a private HTML page
+/// or the unsigned website asking Threadbear to pop a confirmation modal and
+/// open the user's own browser signed in on this Mac's own configured site.
+/// Carries no secret and no host, so a spoofed link from any page cannot send
+/// credentials anywhere else.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SignInLink {
+    /// Optional 32-hex artifact slug (`/a/<slug>`).
+    pub page: Option<String>,
+    /// True when returning to `?owner=1` on a public page with tables.
+    pub owner: bool,
+}
+
+impl SignInLink {
+    /// The relative path to open after signing in, if the link named a valid
+    /// artifact page.
+    pub fn next_path(&self) -> Option<String> {
+        let slug = self.page.as_deref()?;
+        if self.owner {
+            Some(format!("/a/{slug}?owner=1"))
+        } else {
+            Some(format!("/a/{slug}"))
+        }
+    }
+
+    /// Short display text for the approval modal's Page row.
+    pub fn display_page(&self) -> Option<String> {
+        let slug = self.page.as_deref()?;
+        let short = format!("/a/{}\u{2026}{}", &slug[..4], &slug[slug.len() - 4..]);
+        if self.owner {
+            Some(format!("{short} (owner)"))
+        } else {
+            Some(short)
+        }
+    }
+}
+
+/// The browser sign-in request a link asks for, or None for any other link.
+/// Matches `threadbear://sign-in` (optional trailing `/`, no path segments).
+/// Only a valid 32-hex `page` slug and `owner=1` (when `page` is valid) are
+/// kept; everything else is dropped.
+pub fn sign_in(url: &str) -> Option<SignInLink> {
+    let (scheme, rest) = url.split_once(':')?;
+    if !scheme.eq_ignore_ascii_case(SCHEME) {
+        return None;
+    }
+    let rest = rest.strip_prefix("//")?;
+    let rest = &rest[..rest.find('#').unwrap_or(rest.len())];
+    let (authority_and_path, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let (authority, path) = authority_and_path.split_at(
+        authority_and_path
+            .find('/')
+            .unwrap_or(authority_and_path.len()),
+    );
+    let host = authority.rsplit('@').next().unwrap_or("");
+    let host = host.split(':').next().unwrap_or("");
+    if !host.eq_ignore_ascii_case("sign-in") {
+        return None;
+    }
+    if !path.is_empty() && path != "/" {
+        return None;
+    }
+    let mut link = SignInLink::default();
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let value = crate::open_policy::percent_decode(value);
+        match key {
+            "page" if is_artifact_slug(&value) => link.page = Some(value),
+            "owner" if value == "1" => link.owner = true,
+            _ => {}
+        }
+    }
+    if link.page.is_none() {
+        link.owner = false;
+    }
+    Some(link)
+}
+
+/// Attaches `&next=<encoded-path>` to the `#code=...` fragment of a runner's
+/// `signInLink` when returning to an artifact page, leaving the host and code
+/// untouched.
+pub fn attach_sign_in_next(sign_in_link: &str, target: &SignInLink) -> String {
+    let Some(next) = target.next_path() else {
+        return sign_in_link.to_owned();
+    };
+    if !sign_in_link.contains("#code=") {
+        return sign_in_link.to_owned();
+    }
+    let encoded = next
+        .replace('/', "%2F")
+        .replace('?', "%3F")
+        .replace('=', "%3D");
+    format!("{sign_in_link}&next={encoded}")
 }
 
 /// The last thread among links the system handed over at once, as the Swift
@@ -374,5 +477,117 @@ mod tests {
         ];
         assert_eq!(last_thread(links).as_deref(), Some("two"));
         assert_eq!(last_thread(["https://example.com"]), None);
+    }
+
+    #[test]
+    fn a_sign_in_link_takes_only_a_valid_page_slug_and_owner_flag() {
+        let slug = "8fd09e30f5903a93471048c1c6c32d33";
+        assert_eq!(
+            sign_in("threadbear://sign-in"),
+            Some(SignInLink {
+                page: None,
+                owner: false
+            })
+        );
+        assert_eq!(
+            sign_in("THREADBEAR://Sign-In/"),
+            Some(SignInLink {
+                page: None,
+                owner: false
+            })
+        );
+        let page_link = sign_in(&format!("threadbear://sign-in?page={slug}")).unwrap();
+        assert_eq!(page_link.page.as_deref(), Some(slug));
+        assert!(!page_link.owner);
+        assert_eq!(
+            page_link.next_path().as_deref(),
+            Some("/a/8fd09e30f5903a93471048c1c6c32d33")
+        );
+        assert_eq!(
+            page_link.display_page().as_deref(),
+            Some("/a/8fd0\u{2026}2d33")
+        );
+
+        let owner_link =
+            sign_in(&format!("threadbear://sign-in?page={slug}&owner=1#ignored")).unwrap();
+        assert_eq!(owner_link.page.as_deref(), Some(slug));
+        assert!(owner_link.owner);
+        assert_eq!(
+            owner_link.next_path().as_deref(),
+            Some("/a/8fd09e30f5903a93471048c1c6c32d33?owner=1")
+        );
+        assert_eq!(
+            owner_link.display_page().as_deref(),
+            Some("/a/8fd0\u{2026}2d33 (owner)")
+        );
+
+        // Bad slugs or owner=1 without a valid slug are dropped safely.
+        for bad_page in [
+            "../evil",
+            "8FD09E30F5903A93471048C1C6C32D33",
+            "8fd09e30",
+            "https://evil.example",
+            "8fd09e30f5903a93471048c1c6c32d33/extra",
+        ] {
+            let parsed = sign_in(&format!("threadbear://sign-in?page={bad_page}&owner=1")).unwrap();
+            assert_eq!(parsed.page, None, "{bad_page}");
+            assert!(!parsed.owner, "{bad_page}");
+        }
+        let owner_only = sign_in("threadbear://sign-in?owner=1&host=evil.example").unwrap();
+        assert_eq!(owner_only, SignInLink::default());
+    }
+
+    #[test]
+    fn other_links_are_not_sign_in_links() {
+        for link in [
+            "threadbear://sign-in/extra",
+            "threadbear://settings/devices",
+            "threadbear://pair?url=x&token=y",
+            "threadbear:sign-in",
+            "https://sign-in",
+            "",
+        ] {
+            assert_eq!(sign_in(link), None, "{link}");
+        }
+    }
+
+    #[test]
+    fn attach_sign_in_next_appends_encoded_target_only_to_code_links() {
+        let base = "https://example.convex.site/#code=tbp_0123456789abcdef";
+        assert_eq!(attach_sign_in_next(base, &SignInLink::default()), base);
+
+        let slug = "8fd09e30f5903a93471048c1c6c32d33".to_owned();
+        assert_eq!(
+            attach_sign_in_next(
+                base,
+                &SignInLink {
+                    page: Some(slug.clone()),
+                    owner: false
+                }
+            ),
+            format!("{base}&next=%2Fa%2F{slug}")
+        );
+        assert_eq!(
+            attach_sign_in_next(
+                base,
+                &SignInLink {
+                    page: Some(slug.clone()),
+                    owner: true
+                }
+            ),
+            format!("{base}&next=%2Fa%2F{slug}%3Fowner%3D1")
+        );
+        // Never appends to a link without a #code= fragment.
+        let plain = "https://example.convex.site/";
+        assert_eq!(
+            attach_sign_in_next(
+                plain,
+                &SignInLink {
+                    page: Some(slug),
+                    owner: false
+                }
+            ),
+            plain
+        );
     }
 }

@@ -194,6 +194,7 @@ pub enum ShortcutCommand {
     ShowScheduled,
     ShowProjects,
     ShowLibrarian,
+    ShowRecipes,
     ShowHibernating,
     ShowArchived,
     ZoomIn,
@@ -226,7 +227,7 @@ pub enum ShortcutCommand {
 }
 
 impl ShortcutCommand {
-    pub const ALL: [ShortcutCommand; 32] = [
+    pub const ALL: [ShortcutCommand; 33] = [
         Self::NewThread,
         Self::Archive,
         Self::Hibernate,
@@ -243,6 +244,7 @@ impl ShortcutCommand {
         Self::ShowScheduled,
         Self::ShowProjects,
         Self::ShowLibrarian,
+        Self::ShowRecipes,
         Self::ShowHibernating,
         Self::ShowArchived,
         Self::ZoomIn,
@@ -279,6 +281,7 @@ impl ShortcutCommand {
             Self::ShowScheduled => "showScheduled",
             Self::ShowProjects => "showProjects",
             Self::ShowLibrarian => "showLibrarian",
+            Self::ShowRecipes => "showRecipes",
             Self::ShowHibernating => "showHibernating",
             Self::ShowArchived => "showArchived",
             Self::ZoomIn => "zoomIn",
@@ -320,6 +323,7 @@ impl ShortcutCommand {
             Self::ShowScheduled => "Show Scheduled",
             Self::ShowProjects => "Show Projects",
             Self::ShowLibrarian => "Show Librarian",
+            Self::ShowRecipes => "Show Recipes",
             Self::ShowHibernating => "Show Hibernating",
             Self::ShowArchived => "Show Archived",
             Self::ZoomIn => "Zoom In",
@@ -357,6 +361,7 @@ impl ShortcutCommand {
             Self::ShowScheduled => Some(ShortcutKey::new("2")),
             Self::ShowProjects => Some(ShortcutKey::new("3")),
             Self::ShowLibrarian => Some(ShortcutKey::new("4")),
+            Self::ShowRecipes => Some(ShortcutKey::new("5")),
             // ⌘= is the key under the + sign, so ⌘+ works without shift.
             Self::ZoomIn => Some(ShortcutKey::new("=")),
             Self::ZoomOut => Some(ShortcutKey::new("-")),
@@ -558,7 +563,15 @@ mod tests {
             unique.len(),
             "two commands can't start on one key"
         );
-        assert_eq!(ShortcutCommand::ALL.len(), 32);
+        assert_eq!(ShortcutCommand::ALL.len(), 33);
+        assert_eq!(
+            ShortcutCommand::ShowRecipes.default_key(),
+            Some(key("cmd+5"))
+        );
+        assert_eq!(
+            ShortcutCommand::from_name("showRecipes"),
+            Some(ShortcutCommand::ShowRecipes)
+        );
         // The Swift app's names and keys, as both apps read shortcuts.json.
         assert_eq!(
             ShortcutCommand::OpenAnything.default_key(),

@@ -15,7 +15,7 @@ pub enum Progress {
 
 /// Downloads `archive` into the layout's download folder and installs it.
 /// `local` is a copy already on disk to use in its place, which only the
-/// scripted control passes (the specs, so each run doesn't fetch 135 MB): it's
+/// scripted control passes (the specs, so each run doesn't fetch 141 MB): it's
 /// held to the same pin as a download, so a copy that isn't the build is
 /// refused the same way.
 pub fn install(

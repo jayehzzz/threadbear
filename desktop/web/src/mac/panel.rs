@@ -224,8 +224,8 @@ impl PanelPage {
             },
         );
         let (settings, mut client) = match &kind {
-            // A local page: the sealed rules, its scripts off unless Mike
-            // chose Run them (mac/preview.rs, preview_rules.rs).
+            // A local page: the sealed rules, with scripts on when enabled by
+            // the caller (mac/preview.rs, preview_rules.rs).
             Kind::Preview(preview) => {
                 let scripts = if preview.scripts {
                     State::ENABLED
@@ -423,6 +423,18 @@ impl PanelPage {
             *own = url.to_owned();
         }
         *self.url.borrow_mut() = url.to_owned();
+        if let Some(frame) = self.browser.main_frame() {
+            frame.load_url(Some(&CefString::from(url)));
+        }
+    }
+
+    /// Goes to `url`, another of the panel's own site's pages, as a link in
+    /// the page would: Reload still goes back to the panel's own page, and
+    /// Back to where it was. Another site's address is ignored.
+    pub fn visit(&self, url: &str) {
+        if site(url).is_none_or(|s| s != self.shared.home()) {
+            return;
+        }
         if let Some(frame) = self.browser.main_frame() {
             frame.load_url(Some(&CefString::from(url)));
         }

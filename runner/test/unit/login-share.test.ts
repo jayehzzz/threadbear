@@ -154,6 +154,36 @@ test("a shared login gets a folder of its own, renews in place, and only ones it
   assert.equal(sharedFolders(L.accountsDir).size, 0);
 });
 
+// F5 in spec/notes/login-pools.md: a share whose take's answer was lost goes
+// again with the next heartbeat, by then behind a later one. Applied, it put
+// back the logins switched off, or one removed, since, and the main Mac had
+// moved on and never sent again. By the backend's clock (each command's
+// createdAt), kept on disk, so a restart in between still knows.
+test('a share older than the newest one applied is refused: a lost take retried late puts nothing back', async () => {
+  const L = layoutFor();
+  const a = { email: 'a@example.com', token: fakeToken(), oauthAccount: {} };
+  const b = { email: 'b@example.com', token: fakeToken(), oauthAccount: {} };
+  const T = Date.parse('2026-11-26T05:00:00.000Z');
+  // Switched on: #1 lands. #3, sent again, is taken but its answer lost;
+  // Mike switches off and #4, with no logins, lands.
+  await applyShared(L, [a, b], [], [], T);
+  const off = await applyShared(L, [], [], [], T + 2000);
+  assert.deepEqual(off.removed.map((r) => r.email).sort(), ['a@example.com', 'b@example.com']);
+  // #3 again, with the next heartbeat: refused, and nothing comes back.
+  await assert.rejects(applyShared(L, [a, b], [], [], T + 1000), /newer share/);
+  assert.equal(sharedFolders(L.accountsDir).size, 0);
+  // Left on, with a login removed there by the share after the lost one.
+  const L2 = layoutFor();
+  await applyShared(L2, [a, b], [], [], T);
+  const less = await applyShared(L2, [b], [], [], T + 2000);
+  assert.deepEqual(less.removed.map((r) => r.email), ['a@example.com']);
+  await assert.rejects(applyShared(L2, [a, b], [], [], T + 1000), /newer share/);
+  assert.deepEqual([...sharedFolders(L2.accountsDir).keys()], ['b@example.com']);
+  // A newer one still goes.
+  const back = await applyShared(L2, [a, b], [], [], T + 3000);
+  assert.deepEqual(back.logins.map((l) => l.state), ['added', 'same']);
+});
+
 test('a link that is a file of the login\'s own is left as it is', async () => {
   const L = layoutFor();
   const login = { email: 'a@example.com', token: fakeToken(), oauthAccount: {} };

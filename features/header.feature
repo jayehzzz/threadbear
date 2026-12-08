@@ -135,6 +135,24 @@ Feature: The thread's bar, banners and notes
     Then there's no Archived note
     And the "Archived" section lists "Morning brief"
 
+  @toast.archived
+  Scenario: Hibernating a thread shows the note too, and Undo wakes it
+    When I open the thread "Morning brief"
+    And I hibernate the thread "Morning brief" for 1 hour
+    Then the Hibernated note names "Morning brief"
+    When I press Undo on the Archived note
+    Then there's no Archived note
+    And the "Inbox" section lists "Morning brief"
+    And the open thread is "Morning brief"
+
+  @toast.archived
+  Scenario: Clicking the Hibernated note opens the thread in the Hibernating section
+    When I open the thread "Morning brief"
+    And I hibernate the thread "Morning brief" for 1 hour
+    And I click the Archived note
+    Then the open thread is "Morning brief"
+    And the "Hibernating" section lists "Morning brief"
+
   # ⌘Z outside a text box is bound on a Mac only: elsewhere it would be
   # Ctrl+Z, which a terminal panel needs for itself (window_menu.rs).
   @toast.archived @linux-pending @windows-pending
@@ -157,6 +175,15 @@ Feature: The thread's bar, banners and notes
     And the "Archived" section lists "Morning brief"
     When I press ⌘Z
     Then the "Inbox" section lists "Morning brief"
+
+  @toast.archived @linux-pending @windows-pending
+  Scenario: ⌘Z wakes the last thread hibernated, after its note has gone
+    When I open the thread "Morning brief"
+    And I hibernate the thread "Morning brief" for 1 hour
+    And I dismiss the Archived note
+    And I press ⌘Z
+    Then the "Inbox" section lists "Morning brief"
+    And the open thread is "Morning brief"
 
   @toast.archived
   Scenario: ⌘Z in a message box with words in it is for the words

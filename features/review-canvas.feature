@@ -87,6 +87,13 @@ Feature: The review as a canvas
     When I press "Back (←)" in the review
     Then the board frames option "A", shot 3
 
+  @review.canvas @review.nav @windows-pending @linux-pending
+  Scenario: A fly lands on time while the review window is out of sight
+    Given the agent shows options with several shots each
+    When I open that review
+    And I minimise the review window
+    And the board flies to option "B", shot 2
+
   @review.canvas @review.nav
   Scenario: Arrow keys move between pages and options on the board
     Given the agent shows options with several shots each

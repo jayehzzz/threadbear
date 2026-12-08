@@ -558,6 +558,8 @@ function mockExperiments() {
     ...(process.env.TB_MOCK_COORDINATORS ? ['coordinators'] : []),
     // Agent Archive in the sidebar's search, with TB_MOCK_ARCHIVE (ARCHIVE_SESSIONS).
     ...(process.env.TB_MOCK_ARCHIVE ? ['archive'] : []),
+    // A review opens beside its thread (features/review-pane.feature).
+    ...(process.env.TB_MOCK_REVIEW_PANE ? ['reviewPane'] : []),
   ];
 }
 
@@ -1025,6 +1027,7 @@ async function handle(client, { id, method, params = {} }) {
 }
 
 let mockArtifacts;
+let mockAccessRequests = [];
 
 async function dispatch(client, method, p) {
   if (coordinatorRequest && (method.startsWith('coordinators.') || ['mock.coordinatorFinish', 'mock.coordinatorVerify', 'mock.coordinatorNotesChanged', 'mock.coordinatorAsk', 'mock.coordinatorTaskBoard'].includes(method))) {
@@ -1034,7 +1037,43 @@ async function dispatch(client, method, p) {
   switch (method) {
     case 'mock.artifacts':
       mockArtifacts = new Map();
+      mockAccessRequests = [];
+      broadcast('artifacts.accessRequests', { requests: [] });
       return {};
+    case 'mock.accessRequest': {
+      const req = {
+        id: typeof p.id === 'string' ? p.id : `req_${mockAccessRequests.length + 1}`,
+        slug: typeof p.slug === 'string' ? p.slug : 'mock-artifact',
+        title: typeof p.title === 'string' ? p.title : 'Trip plan',
+        ...(typeof p.requesterName === 'string' && p.requesterName ? { requesterName: p.requesterName } : {}),
+        requestedAt: Date.now(),
+      };
+      mockAccessRequests = [req, ...mockAccessRequests.filter((r) => r.id !== req.id)];
+      broadcast('artifacts.accessRequests', { requests: mockAccessRequests });
+      return { request: req };
+    }
+    case 'artifacts.accessRequests':
+      return { requests: mockAccessRequests };
+    case 'artifacts.resolveAccessRequest': {
+      const req = mockAccessRequests.find((r) => r.id === p.id);
+      if (!req) return { ok: false, changed: false, error: 'Access request not found.' };
+      if (p.action === 'makePublic') {
+        mockAccessRequests = mockAccessRequests.filter((r) => r.slug !== req.slug);
+        if (mockArtifacts) {
+          for (const [k, entry] of mockArtifacts.entries()) {
+            if (entry.url.endsWith(`/a/${req.slug}`)) {
+              mockArtifacts.set(k, { ...entry, visibility: 'public' });
+            }
+          }
+        }
+        broadcast('artifacts.accessRequests', { requests: mockAccessRequests });
+        broadcast('artifacts.visibilityChanged', { slug: req.slug, visibility: 'public' });
+        return { ok: true, slug: req.slug, visibility: 'public', changed: true };
+      }
+      mockAccessRequests = mockAccessRequests.filter((r) => r.id !== req.id);
+      broadcast('artifacts.accessRequests', { requests: mockAccessRequests });
+      return { ok: true, slug: req.slug, changed: true };
+    }
     case 'artifacts.manage': {
       if (!mockArtifacts) return { available: false };
       let entry = mockArtifacts.get(p.path) ?? null;
@@ -1193,6 +1232,30 @@ async function dispatch(client, method, p) {
       if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
       const days = p.days ?? 8;
       if (!Number.isInteger(days) || days < 1 || days > 14) throw rpcError(-32602, 'days must be a whole number from 1 to 14');
+      return mockUsageStats(days);
+    }
+    // The Usage panel's refresh (docs/protocol/settings.md): a moment's wait
+    // so the spinner shows, then Codex read again, a little lower each time.
+    // The soft one, as the panel opens, takes as long as the real runner's
+    // can (every login read again, up to 20 seconds), so the panel has to
+    // draw what usage.stats already has rather than wait for it.
+    case 'usage.refresh': {
+      if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
+      const days = p.days ?? 8;
+      if (!Number.isInteger(days) || days < 1 || days > 14) throw rpcError(-32602, 'days must be a whole number from 1 to 14');
+      if (!p.force) await new Promise((r) => setTimeout(r, 20_000));
+      if (p.force) {
+        await new Promise((r) => setTimeout(r, 1200));
+        const codex = accounts.find((a) => a.provider === 'codex' && a.usage);
+        if (codex) {
+          codex.usage = {
+            ...codex.usage,
+            readAt: new Date().toISOString(),
+            windows: (codex.usage.windows ?? []).map((w) => ({ ...w, remainingPercent: Math.max(0, w.remainingPercent - 6) })),
+          };
+          broadcast('accounts.updated', { accounts: publicAccounts() });
+        }
+      }
       return mockUsageStats(days);
     }
     case 'clis.list':
@@ -1439,6 +1502,11 @@ async function dispatch(client, method, p) {
         s.effort = defaults.efforts[s.provider];
       }
       for (const key of ['title', 'cwd', 'accountId', 'permissionMode']) if (p[key] !== undefined) s[key] = p[key];
+      if (p.permissionMode === 'full' && s.outside) {
+        delete s.outside;
+      } else if (p.permissionMode !== undefined && s.outside) {
+        delete s.outside.savedMode;
+      }
       // A login named pins the thread; null pins it where it is; a pool id
       // puts it in that pool, moving it onto one of the pool's logins if
       // its own isn't in it.
@@ -1476,6 +1544,8 @@ async function dispatch(client, method, p) {
         const untilRestart = p.snoozedUntil === 'restart';
         s.snoozedUntil = untilRestart ? '9999-12-31T00:00:00.000Z' : p.snoozedUntil ?? undefined;
         s.snoozedUntilRestart = untilRestart || undefined;
+        // Or until the Inbox empties, with a time (docs/protocol/hibernation.md, "Or if inbox empties").
+        s.wakeOnEmptyInbox = (p.wakeOnEmptyInbox === true && !untilRestart && Boolean(s.snoozedUntil)) || undefined;
         delete s.wakeWhen;
         delete s.waitingOn;
         delete s.awaitingAppRestart;
@@ -1770,6 +1840,14 @@ async function dispatch(client, method, p) {
       t.convexKeyMode = p.key ?? 'none';
       broadcastSummary(t.summary.id);
       return { keyRequests: t.convexKeyRequests };
+    }
+    case 'mock.threadByTitle': {
+      // A thread's summary as the mock runner has it, found by title. Not
+      // `mock.thread`, which makes one (further down): a second case of that
+      // name never ran, and this one shadowed it (3 Dec).
+      const t = [...threads.values()].find((x) => x.summary.title === p.title);
+      if (!t) throw rpcError(-32602, `no thread called ${p.title}`);
+      return { thread: t.summary };
     }
     case 'mock.convexKeyRequests': {
       // What the app has asked panels.convexKey for so far.
@@ -2799,6 +2877,20 @@ async function dispatch(client, method, p) {
       setStatus(t.summary.id, p.status ?? t.summary.status, p.needsYou);
       return { thread: t.summary };
     }
+    case 'mock.outside': {
+      const t = need(p.threadId);
+      if (p.source) {
+        const saved = t.summary.permissionMode || 'full';
+        t.summary.outside = { source: String(p.source), since: iso(), ...(saved === 'full' ? { savedMode: 'full' } : {}) };
+        if (saved === 'full') t.summary.permissionMode = 'auto';
+      } else {
+        const saved = t.summary.outside?.savedMode;
+        delete t.summary.outside;
+        if (saved) t.summary.permissionMode = saved;
+      }
+      broadcastSummary(t.summary.id);
+      return { thread: t.summary };
+    }
     // A thread with the id and title given, idle with nothing in it, for a
     // spec that needs one an agent can name by its id (a thread chip): the
     // demo threads' ids aren't the shape the runner's are.
@@ -3071,7 +3163,7 @@ function scriptedTurns() {
 /**
  * MOCK_SCRIPTED_TURNS's `threads`: { <thread id>: { title, preview, ask (its first message's text),
  * review ({ title, note, options: [{ id, title, note, image: { path, width, height } }] }, image
- * paths relative to the file), panels (added to the thread's), asks (its last turn's card) } }, so a
+ * paths relative to the file), cwd (its folder), panels (added to the thread's), asks (its last turn's card) } }, so a
  * clip shows made-up content
  * of its own rather than the demo's.
  */
@@ -3082,6 +3174,8 @@ function applyScriptedThreads() {
     if (!t) continue;
     if (o.title) t.summary.title = o.title;
     if (o.preview) t.summary.preview = o.preview;
+    // A real folder on the filming Mac, so the Files pane has something to list.
+    if (o.cwd) t.summary.cwd = o.cwd;
     if (o.ask) {
       const first = t.events.find((e) => e.type === 'user.message');
       if (first) first.text = o.ask;
@@ -4870,8 +4964,8 @@ The new hero is shorter, and every page now leads with what the app does.
     file('recordings/standup-note.wav', toneWav());
     // And a one-page PDF, for a PDF in the pane.
     file('docs/launch-brief.pdf', onePagePdf('Launch brief: the new hero ships Friday', 'https://example.com/launch-brief'));
-    // A page that draws itself, for a local page in the pane with its
-    // scripts off, then Run them (features/file-previews.feature): its
+    // A page that draws itself, for a local page in the pane whose scripts run
+    // automatically while sealed (features/file-previews.feature): its
     // script says in the title what it could fetch. The logo it names may
     // be read; the picture beside it, which it doesn't name, and the dotfile
     // may not, and nothing goes out.

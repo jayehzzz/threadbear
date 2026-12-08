@@ -1,7 +1,7 @@
 import { Given, Then, When } from '@cucumber/cucumber';
 import assert from 'node:assert/strict';
 import type { ThreadbearWorld } from '../support/world.ts';
-import { sleep } from '../support/driver.ts';
+import { okValue, sleep } from '../support/driver.ts';
 
 /** A list of titles from a dump's text: "ok [...]" or "ok shown true [...]". */
 function listIn(result: string): string[] {
@@ -108,6 +108,24 @@ Then('the menu lists {string}', async function (this: ThreadbearWorld, list: str
 
 When('I choose {string} in the menu', async function (this: ThreadbearWorld, title: string) {
   await this.app.do({ cmd: 'menu-popover', click: title });
+});
+
+When('I choose the inbox button on {string} in the menu', async function (this: ThreadbearWorld, title: string) {
+  await this.app.do({ cmd: 'menu-popover', click: title, trailing: true });
+});
+
+// The sidebar moves the row at once, before the snooze reaches the runner, so
+// asked straight after, a slow runner (stress's `slow`, up to 400 ms late)
+// hadn't had it yet (3 Dec): ask it again till it has, or 15 s.
+Then('the runner was asked to wake {string} when the Inbox empties', async function (this: ThreadbearWorld, title: string) {
+  const deadline = Date.now() + 15_000;
+  for (;;) {
+    const out = await this.app.do({ cmd: 'mock', method: 'threadByTitle', params: { title } });
+    const t = (JSON.parse(okValue(out)) as { thread: { wakeOnEmptyInbox?: boolean } }).thread;
+    if (t.wakeOnEmptyInbox === true) return;
+    if (Date.now() > deadline) assert.fail(`the mock runner's summary: ${JSON.stringify(t)}`);
+    await sleep(120);
+  }
 });
 
 When('I ask to wake the thread {string} {string}', async function (this: ThreadbearWorld, title: string, said: string) {

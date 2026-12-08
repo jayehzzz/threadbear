@@ -3,28 +3,38 @@
 // such threads wait, and carries them on once it says yes
 // (Runner.onNetworkLost).
 //
-// A TCP connection to the API host's port 443 is enough: the turn failed
-// before any answer (DNS, no route, a dropped line), and a connection that
-// opens means the CLI's own request would get through too. Through a proxy
-// (HTTPS_PROXY, which the CLIs use as well) the proxy is asked for a
-// tunnel to the host, as the CLI's request would.
+// A TLS handshake to the API host's port 443 is enough: the turn failed
+// before any answer (DNS, no route, a dropped line, a captive portal), and a
+// verified TLS handshake means the CLI's own request would get through too
+// (plain TCP connect can succeed against a hotel/airline captive portal and
+// burn every carry-on try on EPROTO). Through a proxy (HTTPS_PROXY, which the
+// CLIs use as well) the proxy is asked for a tunnel to the host, as the CLI's
+// request would.
 import net from 'node:net';
 import tls from 'node:tls';
 import type { Provider } from './protocol.ts';
 
-export type Reachable = (provider: Provider) => Promise<boolean>;
+export type Reachable = (provider: Provider, model?: string) => Promise<boolean>;
 
 const HOSTS: Record<Provider, string> = {
   claude: 'api.anthropic.com',
   // Codex logins are ChatGPT ones; its requests go to chatgpt.com.
   codex: 'chatgpt.com',
   cursor: 'api2.cursor.sh',
-  // Its free models; a login's own provider may be elsewhere.
+  // Its free models; a login's own provider may be elsewhere (OPENCODE_HOSTS).
   opencode: 'opencode.ai',
   // Its CLI's requests go through Grok's own chat proxy.
   grok: 'cli-chat-proxy.grok.com',
   // Gemini on a Google plan goes through Google's Code Assist service.
   antigravity: 'cloudcode-pa.googleapis.com',
+};
+
+const OPENCODE_HOSTS: Record<string, string> = {
+  google: 'generativelanguage.googleapis.com',
+  anthropic: 'api.anthropic.com',
+  openai: 'api.openai.com',
+  xai: 'api.x.ai',
+  openrouter: 'openrouter.ai',
 };
 
 // How long a probe may take in all, whatever arrives meanwhile: a proxy
@@ -37,8 +47,9 @@ export const PROXY_HEAD_MAX = 1024;
 
 export type ProbeTarget = { host: string; port: number; proxy?: { host: string; port: number; tls: boolean } };
 
-export function probeTarget(provider: Provider, env: NodeJS.ProcessEnv = process.env): ProbeTarget {
-  const host = HOSTS[provider] ?? HOSTS.claude;
+export function probeTarget(provider: Provider, env: NodeJS.ProcessEnv = process.env, model?: string): ProbeTarget {
+  const modelVendor = provider === 'opencode' && model ? model.split('/')[0]?.toLowerCase() : undefined;
+  const host = (modelVendor ? OPENCODE_HOSTS[modelVendor] : undefined) ?? HOSTS[provider] ?? HOSTS.claude;
   const proxy = env.HTTPS_PROXY || env.https_proxy;
   if (proxy) {
     try {
@@ -54,13 +65,23 @@ export function probeTarget(provider: Provider, env: NodeJS.ProcessEnv = process
   return { host, port: 443 };
 }
 
-export function makeReachable(opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number } = {}): Reachable {
+export function makeReachable(opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number; targetOverride?: { host: string; port: number; servername?: string } } = {}): Reachable {
   const timeoutMs = opts.timeoutMs ?? PROBE_TIMEOUT_MS;
-  return (provider) => {
-    const { host, port, proxy } = probeTarget(provider, opts.env ?? process.env);
+  return (provider, model) => {
+    const resolved = probeTarget(provider, opts.env ?? process.env, model);
+    const { host, port, proxy } = opts.targetOverride && !resolved.proxy
+      ? { host: opts.targetOverride.host, port: opts.targetOverride.port, proxy: undefined }
+      : resolved;
+    const directTls = !proxy;
+    const useTls = directTls || proxy.tls;
+    const servername = directTls
+      ? (opts.targetOverride?.servername ?? (net.isIP(host) ? undefined : host))
+      : (net.isIP(proxy.host) ? undefined : proxy.host);
     return new Promise((resolve) => {
       let settled = false;
-      const socket = proxy?.tls ? tls.connect({ host: proxy.host, port: proxy.port, servername: net.isIP(proxy.host) ? undefined : proxy.host }) : net.connect(proxy ?? { host, port });
+      const socket = useTls
+        ? tls.connect({ host: proxy ? proxy.host : host, port: proxy ? proxy.port : port, ...(servername ? { servername } : {}) })
+        : net.connect(proxy);
       const done = (ok: boolean) => {
         if (settled) return;
         settled = true;
@@ -71,7 +92,7 @@ export function makeReachable(opts: { env?: NodeJS.ProcessEnv; timeoutMs?: numbe
       const deadline = setTimeout(() => done(false), timeoutMs);
       socket.setTimeout(timeoutMs, () => done(false));
       socket.once('error', () => done(false));
-      socket.once(proxy?.tls ? 'secureConnect' : 'connect', () => {
+      socket.once(useTls ? 'secureConnect' : 'connect', () => {
         if (!proxy) return done(true);
         // The proxy's answer to CONNECT: a 2xx means it reached the host.
         socket.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\n\r\n`);

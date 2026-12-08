@@ -229,7 +229,7 @@ async function threadTitles(cfg: Config): Promise<Map<string, string>> {
 export async function activityCommand(cfg: Config, f: Flags): Promise<number> {
   const dir = activityDir(cfg.home);
   if (!fs.existsSync(dir)) {
-    console.error(`No activity log in ${dir}. The app only keeps one while it's switched on in Settings > General.`);
+    console.error(`No activity log in ${dir}. The app only keeps one while it's switched on in Settings > Advanced.`);
     return 1;
   }
   const now = Date.now();

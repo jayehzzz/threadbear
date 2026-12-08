@@ -13,6 +13,14 @@ const ACCESS: Record<PermissionMode, number> = { ask: 0, plan: 0, auto: 1, full:
 
 export const raises = (to: PermissionMode, from: PermissionMode): boolean => ACCESS[to] > ACCESS[from];
 
+// Plan first ranks with Ask for ceilings, but it isn't Ask: leaving it, to
+// any mode, is Mike's, by approving the plan (or picking the mode himself),
+// never an agent's call nor a rule saved before the thread went into Plan
+// first (Daybreak 232: an update_thread Always allow switched a Plan first
+// thread to Ask).
+export const leavesPlan = (to: PermissionMode, from: PermissionMode): boolean => from === 'plan' && to !== 'plan';
+export const PLAN_EXIT_REFUSED = 'This thread is in Plan first, which only the user takes it out of, by approving its plan or changing the mode in the app. Nothing changed: present your plan instead.';
+
 // What a thread's agent can do: its mode.
 export type Authority = { mode: PermissionMode };
 

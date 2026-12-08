@@ -23,6 +23,7 @@ import { above, CEILING_REFUSED, ceilingMode, higherMode, lowerMode, raises, typ
 export { CEILING_REFUSED, ceilingMode, higherMode, lowerMode };
 import { senderPrefix } from './nested.ts';
 import { ErrorCode, RpcError, sentByAgent } from '../protocol.ts';
+import { heldMode } from './outside.ts';
 
 export const ceilingPart = {
   // Whether words with this ceiling may go to the agent of a thread with
@@ -47,8 +48,9 @@ export const ceilingPart = {
   // Keep the helper within the run's ceiling until the run ends, since the
   // runner cannot tell when every provider has read the input.
   checkRaiseOverCeiling(this: Runner, st: ThreadState, mode: PermissionMode): void {
-    // Lowering it, or setting what it has, gives no words more access.
-    if (!raises(mode, st.rec.permissionMode)) return;
+    // Lowering it, or setting what it has (effective, including any outside
+    // hold), gives no words more access.
+    if (!raises(mode, this.modeOf(st.rec))) return;
     const turn = st.rt.turn;
     const ceiling = turn?.helperRunId ? turn.ceilings?.get(turn.turnId) : undefined;
     const run = st.rec.coordinatorHelperFor ? this.coordinators?.helperCarryOn(st.rec.id)?.ceiling : undefined;
@@ -159,7 +161,7 @@ export const ceilingPart = {
     for (const st of this.threads.values()) {
       const w = st.rec.wakeWhen;
       if (!w || w.by !== 'agent' || st.rec.wakeCeiling?.said === w.said) continue;
-      st.rec.wakeCeiling = { said: w.said, ceiling: ceilingMode(st.rec.permissionMode ?? 'ask') };
+      st.rec.wakeCeiling = { said: w.said, ceiling: ceilingMode(st.rec.permissionMode ? heldMode(st.rec) : 'ask') };
       this.markDirty(st);
     }
   },

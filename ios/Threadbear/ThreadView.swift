@@ -249,6 +249,8 @@ struct ThreadView: View {
         let canLoadMore = paged ? history.hasMore : thread.hasEarlier(than: detail.messages.first?.seq)
         // Paged: a chunk has been asked for, or is waiting for the list to
         // stop, and isn't shown yet.
+        // The message the thread opened with stays open: it sets the thread up.
+        let opening = FoldedMessage.openingSeq(messages, atStart: !canLoadMore)
         let loadingMore = paged ? (loadingChunk || heldPage != nil || heldChunk != nil) : loadingBefore == detail.messages.first?.seq
         return ScrollViewReader { proxy in
             ScrollView {
@@ -283,8 +285,9 @@ struct ThreadView: View {
                         case let .message(message) where message.plan: PlanCard(message: message)
                         case let .message(message) where message.seq == reviewAt:
                             if let review = thread.review { ReviewRow(review: review, openThread: { pushThread($0) }) }
-                            MessageView(message: message, pinned: pins.under[message.seq] ?? [])
-                        case let .message(message): MessageView(message: message, pinned: pins.under[message.seq] ?? [])
+                            MessageView(message: message, pinned: pins.under[message.seq] ?? [], folds: message.folds && message.seq != opening)
+                        case let .message(message):
+                            MessageView(message: message, pinned: pins.under[message.seq] ?? [], folds: message.folds && message.seq != opening)
                         case let .tools(run): ToolRunView(items: run)
                         case let .worked(worked): WorkedView(worked: worked)
                         case let .gap(gap): GapView(gap: gap)
@@ -934,16 +937,22 @@ struct MessageView: View {
     var message: PhoneMessage
     /// Pictures the agent pinned during the turn this replies to.
     var pinned: [MessageImage] = []
+    /// A schedule's or another thread's message, not the thread's opening
+    /// one: one line until tapped open (FoldedMessageLine).
+    var folds = false
+    @State private var open = false
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.displayScale) private var displayScale
     @Environment(\.threadPictures) private var pictures
 
     var body: some View {
         switch message.role {
+        case .user where folds && !open:
+            FoldedMessageLine(message: message) { open = true }
         case .user where message.agentHeader != nil:
-            AgentMessageCard(header: message.agentHeader!, seq: message.seq)
+            AgentMessageCard(header: message.agentHeader!, seq: message.seq, fold: folds ? { open = false } : nil)
         case .user where message.scheduledCard != nil:
-            ScheduledMessageCard(card: message.scheduledCard!, seq: message.seq)
+            ScheduledMessageCard(card: message.scheduledCard!, seq: message.seq, fold: folds ? { open = false } : nil)
         case .user:
             VStack(alignment: .trailing, spacing: 4) {
                 // The photos he sent, over his words as the Mac shows them,
@@ -1057,16 +1066,18 @@ struct MessageView: View {
 struct ScheduledMessageCard: View {
     var card: (label: String, body: String)
     var seq: Int
+    /// Opened from its folded line: the top line folds it again.
+    var fold: (() -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label {
-                Text(card.label).lineLimit(2)
-            } icon: {
-                Image(systemName: "clock")
+            CardTopLine(fold: fold) {
+                Label {
+                    Text(card.label).lineLimit(2)
+                } icon: {
+                    Image(systemName: "clock")
+                }
             }
-            .font(.footnote)
-            .foregroundStyle(.secondary)
             if !card.body.isEmpty {
                 MarkdownText(card.body, seq: seq)
                     .textSelection(.enabled)
@@ -1086,16 +1097,18 @@ struct ScheduledMessageCard: View {
 struct AgentMessageCard: View {
     var header: AgentHeader
     var seq: Int
+    /// Opened from its folded line: the top line folds it again.
+    var fold: (() -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label {
-                Text(from).lineLimit(2)
-            } icon: {
-                Image(systemName: header.movedTo == nil ? "arrow.turn.down.right" : "folder")
+            CardTopLine(fold: fold) {
+                Label {
+                    Text(from).lineLimit(2)
+                } icon: {
+                    Image(systemName: header.movedTo == nil ? "arrow.turn.down.right" : "folder")
+                }
             }
-            .font(.footnote)
-            .foregroundStyle(.secondary)
             let body = header.body.trimmingCharacters(in: .whitespacesAndNewlines)
             if !body.isEmpty {
                 MarkdownText(body, seq: seq)
@@ -1113,6 +1126,114 @@ struct AgentMessageCard: View {
             return "Left by this thread's agent when it moved to \((folder as NSString).abbreviatingWithTildeInPath)"
         }
         return "From the agent in \(header.title.isEmpty ? header.threadId : header.title)"
+    }
+}
+
+/// A schedule's or agent's card's top line: quiet, and with `fold` a
+/// button with a chevron that folds the card back to its line.
+private struct CardTopLine<Content: View>: View {
+    var fold: (() -> Void)?
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        Group {
+            if let fold {
+                Button(action: fold) {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        content
+                        Image(systemName: "chevron.down").imageScale(.small).foregroundStyle(.tertiary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("Folds it to one line")
+            } else {
+                content
+            }
+        }
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+    }
+}
+
+/// A message from a schedule or another thread's agent, folded to one line
+/// (Mike, 3 Dec 2026, as on the Mac: email doorbell checks and threads
+/// briefing each other each ran a card tall). The clock and the schedule's
+/// name, or the arrow and the sending thread, kept whole up to 40% of the
+/// line; then its gist (what a check found, or the first sentence),
+/// truncating; then a chevron. A tap opens the card, whose top line folds
+/// it again. `PhoneMessage.folds` says which messages fold.
+struct FoldedMessageLine: View {
+    var message: PhoneMessage
+    var open: () -> Void
+
+    var body: some View {
+        let schedule = message.isFromSchedule
+        Button(action: open) {
+            FoldedLineLayout {
+                Image(systemName: schedule ? "clock" : "arrow.turn.down.right")
+                    .imageScale(.small)
+                    .foregroundStyle(.tertiary)
+                if schedule {
+                    Text(scheduleName).lineLimit(1).foregroundStyle(.secondary)
+                } else {
+                    Text(senderName)
+                        .lineLimit(1)
+                        .foregroundStyle(.tint)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+                Text(message.gist).lineLimit(1).foregroundStyle(.secondary)
+                Image(systemName: "chevron.right").imageScale(.small).foregroundStyle(.tertiary)
+            }
+            .font(.footnote)
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityHint("Shows the whole message")
+    }
+
+    private var scheduleName: String {
+        guard let header = ScheduledHeader(message.text) else { return "Sent by a schedule" }
+        return header.title.isEmpty ? "Untitled" : header.title
+    }
+
+    private var senderName: String {
+        guard let header = message.agentHeader else { return "" }
+        return header.title.isEmpty ? header.threadId : header.title
+    }
+}
+
+/// The folded line's four parts in a row: the icon, the sender at its own
+/// width up to 40% of the line, the gist in what's left (truncating), and
+/// the chevron, each centred on the line.
+private struct FoldedLineLayout: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let widths = self.widths(proposal.width, subviews)
+        let height = zip(subviews, widths).map { $0.sizeThatFits(ProposedViewSize(width: $1, height: nil)).height }.max() ?? 0
+        return CGSize(width: proposal.width ?? (widths.reduce(0, +) + gaps(subviews.count)), height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        for (i, (view, width)) in zip(subviews, widths(bounds.width, subviews)).enumerated() {
+            view.place(at: CGPoint(x: x, y: bounds.midY), anchor: .leading, proposal: ProposedViewSize(width: width, height: nil))
+            x += width + gap(after: i, of: subviews.count)
+        }
+    }
+
+    private func gap(after i: Int, of count: Int) -> CGFloat { i == count - 1 ? 0 : i == count - 2 ? 4 : 6 }
+    private func gaps(_ count: Int) -> CGFloat { (0..<count).map { gap(after: $0, of: count) }.reduce(0, +) }
+
+    private func widths(_ available: CGFloat?, _ subviews: Subviews) -> [CGFloat] {
+        let ideal = subviews.map { $0.sizeThatFits(.unspecified).width }
+        guard let available, subviews.count == 4 else { return ideal }
+        let sender = min(ideal[1], available * 0.4)
+        let gist = max(0, min(ideal[2], available - ideal[0] - sender - ideal[3] - gaps(4)))
+        return [ideal[0], sender, gist, ideal[3]]
     }
 }
 

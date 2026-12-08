@@ -15,9 +15,10 @@ import { SECRET_TIMEOUT_DEFAULT_MIN, SECRET_TIMEOUT_MAX_MIN, type SecretFiles } 
 import { START_CARD, type RequestAnswer } from '../cross-runner.ts';
 import { noAppToAllow } from '../app-seen.ts';
 import { REMOTE_ALLOW_REFUSED, remoteCardShowsAll } from '../tools.ts';
-import { reviewCard, reviewerLeftIt, reviewsCards, type CardForReview, type CardVerdict } from './card-review.ts';
+import { reviewCard, reviewerLeftIt, reviewerMissedIt, reviewsCards, type CardForReview, type CardVerdict } from './card-review.ts';
 import { cliHears } from '../cli-session.ts';
 import { HELPER_REPORT } from '../coordinator-policy.ts';
+import { heldMode } from './outside.ts';
 
 export type SecretRequest = { label: string; reason: string; placeholder?: string; timeoutMinutes?: number; toolUseId?: string; signal?: AbortSignal };
 export type SecretAnswer = ({ status: 'saved' } & SecretFiles) | { status: 'declined' | 'expired'; message?: string };
@@ -109,7 +110,8 @@ export const approvalsPart = {
       }
       this.resolveApproval(st, pending.approvalId, params.decision, params.message);
       // An approved plan goes ahead in the mode resolveApproval just left plan mode for.
-      const mode = pending.plan && params.decision !== 'deny' ? st.rec.permissionMode : undefined;
+      // Held below Full while an email holds the thread back (runner/outside.ts).
+      const mode = pending.plan && params.decision !== 'deny' ? heldMode(st.rec) : undefined;
       // Only calls the card listed, and never from a view that didn't show them.
       const queued = params.remote ? undefined : listedAnswers(pending.queued, params.queued);
       pending.resolve({ decision: params.decision, message: params.message, ...(mode ? { mode } : {}), ...(queued ? { queued } : {}) });
@@ -133,12 +135,15 @@ export const approvalsPart = {
     rt.session?.setPermissionMode(mode).catch(() => {
       this.cli(st, { kind: 'leave', gen });
     });
-    this.send(params.threadId, PLAN_GO_AHEAD);
+    // Approving a plan isn't writing here: it doesn't lift outside content's
+    // hold (runner/outside.ts; Codex's review, 3 Dec 2026).
+    this.send(params.threadId, PLAN_GO_AHEAD, [], { notOwner: true });
     return {};
   },
 
   // Approving the plan: back to the mode the thread had before plan mode.
-  // Returns that mode; the caller tells the CLI.
+  // Returns the mode its agent works on now (that one, held below Full while
+  // an email holds the thread back, runner/outside.ts); the caller tells the CLI.
   leavePlan(this: Runner, st: ThreadState): PermissionMode {
     const { rec, rt } = st;
     const mode = planExit(rec);
@@ -148,7 +153,7 @@ export const approvalsPart = {
     delete rec.modeBeforePlan;
     if (rec.permissionMode === 'plan') rec.permissionMode = mode;
     this.markDirty(st);
-    return rec.permissionMode;
+    return heldMode(rec);
   },
 
   // A card for the agent's own call can come just before its turn does, so
@@ -214,15 +219,22 @@ export const approvalsPart = {
     if (cliHears(rt, gen) !== 'current' || rt.deleted || this.stopping) return { decision: 'expired', message: 'The thread is shutting down.' };
     // Switched to Full meanwhile: a card Full wouldn't have asked goes ahead
     // rather than popping under a Full composer.
-    if (st.rec.permissionMode === 'full' && fullAllows) return { decision: 'allow', message: 'Allowed by Full access' };
+    if (heldMode(st.rec) === 'full' && fullAllows) return { decision: 'allow', message: 'Allowed by Full access' };
     // Still on Auto: switched to Ask or Plan meanwhile, it's Mike's card.
     if (verdict.allow && !entry.stale && reviewsCards(this, st)) {
       this.emit(st, { type: 'system.note', text: `Allowed by the reviewer: ${card.title}. ${verdict.why}` }, rt.turn?.turnId);
       return { decision: 'allow' };
     }
     // Switched out of Auto meanwhile, it's an ordinary card.
-    const why = verdict.allow || entry.stale || !reviewsCards(this, st) ? undefined : verdict.why;
-    if (!why) return show();
+    const left = verdict.allow || entry.stale || !reviewsCards(this, st) ? undefined : verdict;
+    const why = left?.why;
+    if (!why) {
+      if (!left?.missed) return show();
+      // It timed out or failed: said plainly, so the card doesn't read as one it doubted.
+      this.emit(st, { type: 'system.note', text: left.missed }, rt.turn?.turnId);
+      const a = await show();
+      return a.decision === 'deny' && !a.stopped && !a.noApp ? { ...a, reviewer: reviewerMissedIt(left.missed) } : a;
+    }
     this.emit(st, { type: 'system.note', text: `The reviewer left this one for you: ${why}` }, rt.turn?.turnId);
     // The agent sees only the answer, so without this it guessed why it was
     // asked and told Mike it was Claude's own safety check (20 Nov 2026).

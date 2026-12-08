@@ -19,6 +19,7 @@
 // before anything that scrolls gets them.
 use crate::app::Threadbear;
 use crate::style::{self, px};
+use gpui_kit::base::HorizontalScrollRoom;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -46,6 +47,15 @@ pub(crate) struct ScrollResult {
     pub(crate) notify: bool,
 }
 
+/// What sits under the pointer when a trackpad scroll starts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SwipeTarget {
+    /// Over a swipeable sidebar row, which claims left swipes to archive.
+    pub(crate) over_row: bool,
+    /// Horizontal scroll room under the pointer (such as an overflowing table).
+    pub(crate) hscroll: HorizontalScrollRoom,
+}
+
 /// The window's page swipe; the app holds one.
 #[derive(Default)]
 pub(crate) struct SwipeNav {
@@ -68,6 +78,10 @@ pub(crate) struct SwipeNav {
     held: Vec<ScrollEvent>,
     /// Handing those on: they're on their way, not new.
     replaying: bool,
+    /// This gesture began over a horizontally scrollable area (like a wide
+    /// table), so a pause while fingers stay down at its edge must not flip
+    /// the same gesture into page navigation.
+    hscroll_gesture: bool,
 }
 
 impl SwipeNav {
@@ -87,31 +101,36 @@ impl SwipeNav {
     fn missed_the_start(&self, now: Instant) -> bool {
         match self.swipe.phase {
             Phase::Idle => true,
-            Phase::Ignoring => self
-                .last_event
-                .is_none_or(|at| now.saturating_duration_since(at) > QUIET_GAP),
+            Phase::Ignoring => {
+                !self.hscroll_gesture
+                    && self
+                        .last_event
+                        .is_none_or(|at| now.saturating_duration_since(at) > QUIET_GAP)
+            }
             Phase::Deciding | Phase::Tracking(_) => false,
         }
     }
 
     fn begin(
         &mut self,
-        over_row: bool,
+        target: SwipeTarget,
         ways: &[Direction],
         swipes_on: impl FnOnce() -> bool,
         natural: impl FnOnce() -> bool,
     ) {
         self.eating_momentum = false;
         self.held.clear();
+        self.hscroll_gesture = false;
         if !swipes_on() {
             self.swipe.reset();
             return;
         }
         self.natural = natural();
+        self.hscroll_gesture = target.hscroll.can_scroll_left || target.hscroll.can_scroll_right;
         // Over a row, content going left is the row's (archive) and a way with
         // nowhere to go is too (it gives a little and stops); elsewhere the
         // card says there's nowhere to go.
-        let (allowed, empty): (Vec<Direction>, Vec<Direction>) = if over_row {
+        let (mut allowed, mut empty): (Vec<Direction>, Vec<Direction>) = if target.over_row {
             (
                 ways.iter()
                     .copied()
@@ -126,7 +145,20 @@ impl SwipeNav {
                 .collect();
             (ways.to_vec(), empty)
         };
-        self.swipe.begin(&allowed, &empty, !over_row);
+        // Over a horizontally scrollable area (like a wide table), whichever
+        // direction still has room to scroll belongs to that area first, as in
+        // Safari: Back moves content right (revealing left), Forward moves
+        // content left (revealing right).
+        if target.hscroll.can_scroll_left {
+            allowed.retain(|d| *d != Direction::Back);
+            empty.retain(|d| *d != Direction::Back);
+        }
+        if target.hscroll.can_scroll_right {
+            allowed.retain(|d| *d != Direction::Forward);
+            empty.retain(|d| *d != Direction::Forward);
+        }
+        let holds = !target.over_row && !(allowed.is_empty() && empty.is_empty());
+        self.swipe.begin(&allowed, &empty, holds);
     }
 
     fn moved(&mut self, event: &ScrollEvent, dx: f64, dy: f64, elapsed: f64) -> ScrollResult {
@@ -179,7 +211,7 @@ impl SwipeNav {
     pub(crate) fn handle_scroll(
         &mut self,
         event: &ScrollEvent,
-        over_row: bool,
+        target: SwipeTarget,
         ways: &[Direction],
         swipes_on: impl FnOnce() -> bool,
         natural: impl FnOnce() -> bool,
@@ -223,7 +255,7 @@ impl SwipeNav {
                 let step_elapsed = if same { elapsed } else { 1. / 60. };
                 self.last_event = Some(now);
                 if !same {
-                    self.begin(over_row, ways, swipes_on, natural);
+                    self.begin(target, ways, swipes_on, natural);
                 }
                 if dx == 0. && dy == 0. {
                     // The fingers touching is held too, while it's the
@@ -255,7 +287,7 @@ impl SwipeNav {
                 }
                 self.eating_momentum = false;
                 let step_elapsed = if self.missed_the_start(now) {
-                    self.begin(over_row, ways, swipes_on, natural);
+                    self.begin(target, ways, swipes_on, natural);
                     1. / 60.
                 } else {
                     elapsed
@@ -265,6 +297,7 @@ impl SwipeNav {
             }
             TouchPhase::Ended | TouchPhase::Cancelled => {
                 self.touched = false;
+                self.hscroll_gesture = false;
                 let tracking = self.swipe.direction().is_some();
                 let holds = self.swipe.holds;
                 let ended = event.touch_phase == TouchPhase::Ended;
@@ -374,19 +407,18 @@ impl Threadbear {
     }
 
     /// A scroll event, seen before anything else in the window. Says whether
-    /// it's the swipe's, to be kept from the rest. `over_row`: the pointer's
-    /// on a sidebar row that swipes, which needs the gesture too.
+    /// it's the swipe's, to be kept from the rest.
     pub(crate) fn page_scrolled(
         &mut self,
         event: &ScrollEvent,
-        over_row: bool,
+        target: SwipeTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let ways = self.history_ways();
         let result = self.swipe_nav.handle_scroll(
             event,
-            over_row,
+            target,
             &ways,
             scroll_swipes_on,
             natural_scrolling,
@@ -434,6 +466,7 @@ impl Threadbear {
         }
         nav.swipe.reset();
         nav.touched = false;
+        nav.hscroll_gesture = false;
         nav.eating_momentum = false;
         nav.last_event = None;
         nav.held.clear();
@@ -477,8 +510,11 @@ impl Threadbear {
                             if let Some(mine) = this.row_swipe_scrolled(event, window, cx) {
                                 return mine;
                             }
-                            let over_row = this.sidebar.gestures.pointer_on_swipe_row(window);
-                            this.page_scrolled(event, over_row, window, cx)
+                            let target = SwipeTarget {
+                                over_row: this.sidebar.gestures.pointer_on_swipe_row(window),
+                                hscroll: gpui_kit::base::horizontal_scroll_room(window),
+                            };
+                            this.page_scrolled(event, target, window, cx)
                         })
                         .unwrap_or(false);
                     if mine {
@@ -552,7 +588,11 @@ impl Threadbear {
                     "chevron.right"
                 },
                 14.,
-                if armed { gpui_kit::white() } else { secondary },
+                if armed {
+                    style::on_accent_text(cx)
+                } else {
+                    secondary
+                },
             ));
         let label = style::size::LABEL;
         let words = v_flex()
@@ -779,7 +819,7 @@ pub(crate) async fn page_swipe_command(
 
 #[cfg(test)]
 mod tests {
-    use super::{ScrollResult, SwipeNav, QUIET_GAP};
+    use super::{HorizontalScrollRoom, ScrollResult, SwipeNav, SwipeTarget, QUIET_GAP};
     use gpui_kit::{point, Modifiers, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase};
     use std::time::{Duration, Instant};
     use threadbear_core::navigation_swipe::{Direction, Phase};
@@ -801,7 +841,37 @@ mod tests {
         ways: &[Direction],
         now: Instant,
     ) -> ScrollResult {
-        nav.handle_scroll(&event, over_row, ways, || true, || true, now)
+        nav.handle_scroll(
+            &event,
+            SwipeTarget {
+                over_row,
+                hscroll: HorizontalScrollRoom::default(),
+            },
+            ways,
+            || true,
+            || true,
+            now,
+        )
+    }
+
+    fn send_with_hscroll(
+        nav: &mut SwipeNav,
+        event: ScrollEvent,
+        hscroll: HorizontalScrollRoom,
+        ways: &[Direction],
+        now: Instant,
+    ) -> ScrollResult {
+        nav.handle_scroll(
+            &event,
+            SwipeTarget {
+                over_row: false,
+                hscroll,
+            },
+            ways,
+            || true,
+            || true,
+            now,
+        )
     }
 
     #[test]
@@ -1220,5 +1290,202 @@ mod tests {
         );
         assert!(!r.stop_propagation);
         assert_eq!(nav.swipe.phase, Phase::Ignoring);
+    }
+
+    #[test]
+    fn horizontal_scroll_area_claims_its_scrollable_directions_before_page_swipe() {
+        let mut nav = SwipeNav::default();
+        let ways = [Direction::Back, Direction::Forward];
+        let mut t = Instant::now();
+        let frame = Duration::from_millis(16);
+
+        // Table at its left edge: room to scroll right (content left, dx < 0),
+        // no room left. Swiping left replays and scrolls the table instead of
+        // triggering Forward page navigation.
+        let left_edge = HorizontalScrollRoom {
+            can_scroll_left: false,
+            can_scroll_right: true,
+        };
+        let r = send_with_hscroll(
+            &mut nav,
+            scroll(0., 0., TouchPhase::Started, ScrollSource::Pointer),
+            left_edge,
+            &ways,
+            t,
+        );
+        assert!(r.stop_propagation);
+        t += frame;
+        let r = send_with_hscroll(
+            &mut nav,
+            scroll(-12., 0., TouchPhase::Moved, ScrollSource::Pointer),
+            left_edge,
+            &ways,
+            t,
+        );
+        assert_eq!(nav.swipe.phase, Phase::Ignoring);
+        assert_eq!(nav.swipe.direction(), None);
+        assert_eq!(r.replay.len(), 2, "replays Started + Moved to the table");
+        t += frame;
+        let r = send_with_hscroll(
+            &mut nav,
+            scroll(0., 0., TouchPhase::Ended, ScrollSource::Pointer),
+            left_edge,
+            &ways,
+            t,
+        );
+        assert!(!r.stop_propagation);
+        assert!(!nav.eating_momentum);
+
+        // At the left edge, swiping right (Back) still triggers Back navigation.
+        t += frame;
+        send_with_hscroll(
+            &mut nav,
+            scroll(0., 0., TouchPhase::Started, ScrollSource::Pointer),
+            left_edge,
+            &ways,
+            t,
+        );
+        t += frame;
+        send_with_hscroll(
+            &mut nav,
+            scroll(15., 0., TouchPhase::Moved, ScrollSource::Pointer),
+            left_edge,
+            &ways,
+            t,
+        );
+        assert_eq!(nav.swipe.direction(), Some(Direction::Back));
+        t += frame;
+        send_with_hscroll(
+            &mut nav,
+            scroll(0., 0., TouchPhase::Cancelled, ScrollSource::Pointer),
+            left_edge,
+            &ways,
+            t,
+        );
+
+        // Scrolled partway across the table: both directions belong to the
+        // table, so Started is not even held.
+        let mid_table = HorizontalScrollRoom {
+            can_scroll_left: true,
+            can_scroll_right: true,
+        };
+        t += frame;
+        let r = send_with_hscroll(
+            &mut nav,
+            scroll(0., 0., TouchPhase::Started, ScrollSource::Pointer),
+            mid_table,
+            &ways,
+            t,
+        );
+        assert!(!r.stop_propagation);
+        t += frame;
+        let r = send_with_hscroll(
+            &mut nav,
+            scroll(20., 0., TouchPhase::Moved, ScrollSource::Pointer),
+            mid_table,
+            &ways,
+            t,
+        );
+        assert!(!r.stop_propagation);
+        assert_eq!(nav.swipe.phase, Phase::Ignoring);
+        t += frame;
+        send_with_hscroll(
+            &mut nav,
+            scroll(0., 0., TouchPhase::Ended, ScrollSource::Pointer),
+            mid_table,
+            &ways,
+            t,
+        );
+
+        // At the right edge, swiping right (dx > 0) scrolls the table back
+        // left rather than triggering Back.
+        let right_edge = HorizontalScrollRoom {
+            can_scroll_left: true,
+            can_scroll_right: false,
+        };
+        t += frame;
+        send_with_hscroll(
+            &mut nav,
+            scroll(0., 0., TouchPhase::Started, ScrollSource::Pointer),
+            right_edge,
+            &ways,
+            t,
+        );
+        t += frame;
+        let r = send_with_hscroll(
+            &mut nav,
+            scroll(12., 0., TouchPhase::Moved, ScrollSource::Pointer),
+            right_edge,
+            &ways,
+            t,
+        );
+        assert_eq!(nav.swipe.phase, Phase::Ignoring);
+        assert_eq!(nav.swipe.direction(), None);
+        assert_eq!(r.replay.len(), 2);
+        t += frame;
+        send_with_hscroll(
+            &mut nav,
+            scroll(0., 0., TouchPhase::Ended, ScrollSource::Pointer),
+            right_edge,
+            &ways,
+            t,
+        );
+
+        // Scrolling to the right edge, pausing past QUIET_GAP while keeping
+        // fingers down, and continuing left must NOT flip into Forward
+        // navigation; lifting and starting a fresh swipe at the edge does.
+        t += frame;
+        send_with_hscroll(
+            &mut nav,
+            scroll(0., 0., TouchPhase::Started, ScrollSource::Pointer),
+            left_edge,
+            &ways,
+            t,
+        );
+        t += frame;
+        send_with_hscroll(
+            &mut nav,
+            scroll(-20., 0., TouchPhase::Moved, ScrollSource::Pointer),
+            left_edge,
+            &ways,
+            t,
+        );
+        assert_eq!(nav.swipe.phase, Phase::Ignoring);
+        t += QUIET_GAP + Duration::from_millis(50);
+        let r = send_with_hscroll(
+            &mut nav,
+            scroll(-20., 0., TouchPhase::Moved, ScrollSource::Pointer),
+            right_edge,
+            &ways,
+            t,
+        );
+        assert!(!r.stop_propagation);
+        assert_eq!(nav.swipe.phase, Phase::Ignoring);
+        assert_eq!(nav.swipe.direction(), None);
+        t += frame;
+        send_with_hscroll(
+            &mut nav,
+            scroll(0., 0., TouchPhase::Ended, ScrollSource::Pointer),
+            right_edge,
+            &ways,
+            t,
+        );
+        t += frame;
+        send_with_hscroll(
+            &mut nav,
+            scroll(0., 0., TouchPhase::Started, ScrollSource::Pointer),
+            right_edge,
+            &ways,
+            t,
+        );
+        t += frame;
+        send_with_hscroll(
+            &mut nav,
+            scroll(-20., 0., TouchPhase::Moved, ScrollSource::Pointer),
+            right_edge,
+            &ways,
+            t,
+        );
+        assert_eq!(nav.swipe.direction(), Some(Direction::Forward));
     }
 }

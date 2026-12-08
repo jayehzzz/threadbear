@@ -35,6 +35,8 @@ pub(super) fn outcome(finding: &ReviewFinding, cx: &App) -> (IconName, &'static 
             style::needs_you(cx),
         ),
         Some("left") => (IconName::CircleUser, "Left for you", style::accent(cx)),
+        // True, but there before the change: not fixed here (lab-review.ts).
+        Some("parked") => (IconName::CircleMinus, "Set aside", style::faint_text(cx)),
         _ => (IconName::Circle, "No answer", style::faint_text(cx)),
     }
 }

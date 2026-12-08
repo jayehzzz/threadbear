@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { call, load, memoryBackend } from '../helpers/convex-memory.ts';
+import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
+import { nullLogger } from '../../src/log.ts';
+import { ARTIFACT_ACCESS_REQUESTS_API_VERSION, BACKEND_API_VERSION, ConvexSync } from '../../src/sync.ts';
+import type { Notification } from '../../src/runner.ts';
 import { MAX_ARTIFACT_BYTES, slugFromUrl } from '../../../convex/artifactPage.ts';
 
 const OWNER = 'owner-key';
@@ -174,4 +178,232 @@ test('private artifact view tickets require a valid token, match one slug, and a
   // Matching slug succeeds once, then replay fails.
   assert.equal(await call(b.ctx, sync.consumeArtifactView, { ticket: issued.ticket, slug }), true);
   assert.equal(await call(b.ctx, sync.consumeArtifactView, { ticket: issued.ticket, slug }), false);
+});
+
+test('private page access requests deduplicate, rate-limit, push once per cooldown, and settle on approval or ignore', async () => {
+  const b = await setup();
+  const phone = load('phone');
+  const f1 = b.file('trip-html', 1500);
+  const saved = await call(b.ctx, sync.manageArtifact, {
+    key: OWNER,
+    source: SOURCE,
+    change: { action: 'sync', title: 'SF Trip Plan', storageId: f1, digest: DIGEST_A },
+  });
+  const slug = slugFromUrl(saved.url)!;
+
+  // Missing slug -> 404.
+  assert.deepEqual(
+    await call(b.ctx, sync.requestArtifactAccess, { slug: '0'.repeat(32), name: 'Mike', source: '198.51.100.1' }),
+    { ok: false, status: 404, error: 'This page is unavailable.' },
+  );
+  assert.deepEqual(
+    await call(b.ctx, sync.artifactAccessStatus, { slug }),
+    { exists: true, isPublic: false },
+  );
+
+  // First visitor requests access -> pending row + opaque pushId + scheduled push.
+  const r1 = await call(b.ctx, sync.requestArtifactAccess, { slug, name: '  Mike \n Cann ', source: '198.51.100.1' });
+  assert.deepEqual(r1, { ok: true, status: 200, state: 'pending' });
+  const list1 = await call(b.ctx, sync.artifactAccessRequests, { key: OWNER });
+  assert.equal(list1.length, 1);
+  assert.equal(list1[0].slug, slug);
+  assert.equal(list1[0].title, 'SF Trip Plan');
+  assert.equal(list1[0].count, 1);
+  assert.equal(list1[0].requesterName, 'Mike Cann');
+  assert.match(list1[0].pushId, /^artifact-access-[a-f0-9]{24}$/);
+  assert.ok(!list1[0].pushId.includes(slug));
+
+  // Phone API returns the same grouped pending request.
+  const phoneList = await call(b.ctx, phone.artifactAccessRequests, { token: TOKEN });
+  assert.equal(phoneList.length, 1);
+  assert.equal(phoneList[0].id, list1[0].id);
+
+  // Repeat request from same source while pending is idempotent (no duplicate row).
+  const r1Dup = await call(b.ctx, sync.requestArtifactAccess, { slug, name: 'Mike again', source: '198.51.100.1' });
+  assert.deepEqual(r1Dup, { ok: true, status: 200, state: 'pending' });
+  assert.equal((await call(b.ctx, sync.artifactAccessRequests, { key: OWNER }))[0].count, 1);
+
+  // Second visitor from another IP groups into the same page banner with count: 2.
+  const r2 = await call(b.ctx, sync.requestArtifactAccess, { slug, name: 'Sam', source: '198.51.100.2' });
+  assert.deepEqual(r2, { ok: true, status: 200, state: 'pending' });
+  const list2 = await call(b.ctx, sync.artifactAccessRequests, { key: OWNER });
+  assert.equal(list2.length, 1);
+  assert.equal(list2[0].count, 2);
+
+  // Updating the artifact's title while private updates the live banner title immediately.
+  const f2 = b.file('trip-html-v2', 1600);
+  await call(b.ctx, sync.manageArtifact, {
+    key: OWNER,
+    source: SOURCE,
+    change: { action: 'sync', title: 'Updated Confidential Plan', storageId: f2, digest: DIGEST_B },
+  });
+  assert.equal((await call(b.ctx, sync.artifactAccessRequests, { key: OWNER }))[0].title, 'Updated Confidential Plan');
+
+  // Ignoring dismisses all pending requests for that page and keeps it private.
+  const ignored = await call(b.ctx, sync.resolveArtifactAccessRequest, { key: OWNER, id: list2[0].id, action: 'ignore' });
+  assert.deepEqual(ignored, { ok: true, slug, visibility: 'private', changed: true });
+  assert.deepEqual(await call(b.ctx, sync.artifactAccessStatus, { slug }), { exists: true, isPublic: false });
+  assert.equal((await call(b.ctx, sync.artifactAccessRequests, { key: OWNER })).length, 0);
+
+  // A stale Make public click on the already-ignored request does not flip the page public.
+  const stale = await call(b.ctx, sync.resolveArtifactAccessRequest, { key: OWNER, id: list2[0].id, action: 'makePublic' });
+  assert.deepEqual(stale, { ok: true, slug, visibility: 'private', changed: false });
+  assert.deepEqual(await call(b.ctx, sync.artifactAccessStatus, { slug }), { exists: true, isPublic: false });
+
+  // Sam retrying repeatedly after ignore hits the per-source hourly cap (3).
+  await call(b.ctx, sync.requestArtifactAccess, { slug, name: 'Sam 2', source: '198.51.100.2' });
+  const sam2 = (await call(b.ctx, sync.artifactAccessRequests, { key: OWNER }))[0]!;
+  await call(b.ctx, sync.resolveArtifactAccessRequest, { key: OWNER, id: sam2.id, action: 'ignore' });
+  await call(b.ctx, sync.requestArtifactAccess, { slug, name: 'Sam 3', source: '198.51.100.2' });
+  const sam3 = (await call(b.ctx, sync.artifactAccessRequests, { key: OWNER }))[0]!;
+  await call(b.ctx, sync.resolveArtifactAccessRequest, { key: OWNER, id: sam3.id, action: 'ignore' });
+  const sam4 = await call(b.ctx, sync.requestArtifactAccess, { slug, name: 'Sam 4', source: '198.51.100.2' });
+  assert.equal(sam4.ok, false);
+  assert.equal(sam4.status, 429);
+
+  // A fresh visitor asks; if the owner holds an older updatedAt after the page
+  // was updated, makePublic refuses rather than publishing the newer revision.
+  await call(b.ctx, sync.requestArtifactAccess, { slug, name: 'Alex', source: '198.51.100.3' });
+  const alex = (await call(b.ctx, sync.artifactAccessRequests, { key: OWNER }))[0]!;
+  const staleRevision = await call(b.ctx, phone.resolveArtifactAccessRequest, {
+    token: TOKEN,
+    id: alex.id,
+    action: 'makePublic',
+    expectedUpdatedAt: (alex.artifactUpdatedAt ?? 0) - 1000,
+  });
+  assert.equal(staleRevision.ok, false);
+  assert.equal(staleRevision.changed, false);
+  assert.deepEqual(await call(b.ctx, sync.artifactAccessStatus, { slug }), { exists: true, isPublic: false });
+
+  // Approving with the current updatedAt flips public and clears pending.
+  const approved = await call(b.ctx, phone.resolveArtifactAccessRequest, {
+    token: TOKEN,
+    id: alex.id,
+    action: 'makePublic',
+    expectedUpdatedAt: alex.artifactUpdatedAt,
+  });
+  assert.deepEqual(approved, { ok: true, slug, visibility: 'public', changed: true });
+  assert.deepEqual(await call(b.ctx, sync.artifactAccessStatus, { slug }), { exists: true, isPublic: true });
+  assert.equal((await call(b.ctx, sync.artifactAccessRequests, { key: OWNER })).length, 0);
+
+  // Requesting on an already-public page answers status: 'public' immediately.
+  assert.deepEqual(
+    await call(b.ctx, sync.requestArtifactAccess, { slug, name: 'Late', source: '198.51.100.9' }),
+    { ok: true, status: 200, state: 'public' },
+  );
+});
+
+test('non-owner runner keys cannot read or resolve artifact access requests, and unpublish expires pending ones', async () => {
+  const b = await setup();
+  const runnerKey = 'tbr_other-runner-key';
+  await b.ctx.db.insert('runnerKeys', {
+    runnerId: 'bruce',
+    name: 'Bruce',
+    keyHash: await sha256(runnerKey),
+    createdAt: Date.now(),
+  });
+  const f1 = b.file('secret-html', 1200);
+  const saved = await call(b.ctx, sync.manageArtifact, {
+    key: OWNER,
+    source: SOURCE,
+    change: { action: 'sync', title: 'Private Notes', storageId: f1, digest: DIGEST_A },
+  });
+  const slug = slugFromUrl(saved.url)!;
+  await call(b.ctx, sync.requestArtifactAccess, { slug, name: 'Alex', source: '203.0.113.5' });
+  const pending = await call(b.ctx, sync.artifactAccessRequests, { key: OWNER });
+  assert.equal(pending.length, 1);
+
+  await assert.rejects(() => call(b.ctx, sync.artifactAccessRequests, { key: runnerKey }));
+  await assert.rejects(() => call(b.ctx, sync.resolveArtifactAccessRequest, { key: runnerKey, id: pending[0].id, action: 'makePublic' }));
+
+  // Unpublishing the page expires pending requests.
+  await call(b.ctx, sync.manageArtifact, {
+    key: OWNER,
+    source: SOURCE,
+    change: { action: 'unpublish', expected: saved.url },
+  });
+  assert.equal((await call(b.ctx, sync.artifactAccessRequests, { key: OWNER })).length, 0);
+  assert.deepEqual(await call(b.ctx, sync.artifactAccessStatus, { slug }), { exists: false, isPublic: false });
+});
+
+test('ConvexSync watches artifact access requests on owner key >= API 129 and publishes updates on resolve', async () => {
+  const h = makeHarness();
+  const home = tmpDir('access-req-sync');
+  const published: Notification[] = [];
+  let pushRequests: ((value: unknown) => void) | undefined;
+  const mutations: { fn: string; args: Record<string, unknown> }[] = [];
+
+  const cs = new ConvexSync({
+    config: { enabled: true, url: 'https://test.convex.cloud', runnerId: 'mac1', name: 'Mac' },
+    key: OWNER,
+    version: '0.1.0',
+    startedAt: '2026-12-06T00:00:00Z',
+    home,
+    runner: {
+      onNotification: (fn) => h.runner.onNotification(fn),
+      list: (inc) => h.runner.list(inc),
+      get: (id) => h.runner.get(id),
+      events: (id, o) => h.runner.events(id, o),
+    },
+    clock: h.clock,
+    log: nullLogger,
+    publish: (n) => published.push(n),
+    post: async (_kind, fn, args) => {
+      mutations.push({ fn, args });
+      if (fn === 'sync:heartbeat') return { apiVersion: BACKEND_API_VERSION };
+      if (fn === 'sync:artifactVisibilityOf') return 'public';
+      if (fn === 'sync:resolveArtifactAccessRequest') {
+        return {
+          ok: true,
+          slug: 'a'.repeat(32),
+          ...(args.action === 'makePublic' ? { visibility: 'public' } : {}),
+          changed: true,
+        };
+      }
+      return null;
+    },
+    subscriber: {
+      subscribe: (fn, _args, onUpdate) => {
+        if (fn === 'sync:artifactAccessRequests') pushRequests = onUpdate;
+        return () => {};
+      },
+      close: () => {},
+    },
+  });
+
+  assert.equal(BACKEND_API_VERSION >= ARTIFACT_ACCESS_REQUESTS_API_VERSION, true);
+  cs.start();
+  await tick();
+  assert.ok(pushRequests, 'owner runner subscribes to sync:artifactAccessRequests');
+
+  pushRequests!([
+    { id: 'req1', slug: 'a'.repeat(32), title: 'SF Trip Plan', requesterName: 'Mike', requestedAt: 1000 },
+  ]);
+  assert.equal(cs.artifactAccessRequests().length, 1);
+  assert.ok(published.some((n) => n.method === 'artifacts.accessRequests' && n.params.requests.length === 1));
+
+  const resolved = await cs.resolveArtifactAccessRequest('req1', 'makePublic');
+  assert.equal(resolved.ok, true);
+  assert.equal(resolved.visibility, 'public');
+  assert.equal(cs.artifactAccessRequests().length, 0);
+  assert.ok(
+    published.some(
+      (n) => n.method === 'artifacts.visibilityChanged' && n.params.slug === 'a'.repeat(32) && n.params.visibility === 'public',
+    ),
+  );
+
+  // Remote approval (from phone or web) clears the slug via subscription and
+  // publishes artifacts.visibilityChanged after confirming it is now public.
+  pushRequests!([
+    { id: 'req2', slug: 'b'.repeat(32), title: 'Remote Page', pushId: 'artifact-access-' + 'b'.repeat(24), count: 1, requestedAt: 2000 },
+  ]);
+  pushRequests!([]);
+  await tick();
+  assert.ok(
+    published.some(
+      (n) => n.method === 'artifacts.visibilityChanged' && n.params.slug === 'b'.repeat(32) && n.params.visibility === 'public',
+    ),
+  );
+
+  await cs.stop();
 });

@@ -5,18 +5,23 @@
 // row for each login in it: a ring with its week's room, its logo and name,
 // and one line saying whether it lasts. A click opens a row to its week's
 // chart, its 5-hour window, a model's own week (Fable's, which Settings can
-// hide) and its buttons. The numbers and words are worked out in
-// threadbear_core::usage; this draws them.
+// hide) and its buttons. The panel's header has a button with its settings in
+// a menu. The numbers and words are worked out in threadbear_core::usage;
+// this draws them.
 //
 // The limits come with the runner's logins (hello, then `accounts.updated`
 // and `pools.updated`); the tokens and the readings over time from
 // `usage.stats`, asked for when the panel opens and once a minute while it's
-// on screen. Nothing here sends anything to the runner, so the only clicks
-// (the icon, the chart's range, a login's row, the Settings switch) show at
-// once.
+// on screen. The icon, the chart's range, a login's row and the Show Weekly
+// Fable switch send nothing to the runner, so they show at once; the spare
+// week nudge goes through the app's runner settings, which show a change
+// before the runner has it and take it back if it's refused.
+use crate::a11y::A11yRole as _;
 use crate::app::Threadbear;
 use crate::{call, icons, now_ms, shell, style};
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::prelude::*;
@@ -66,6 +71,8 @@ pub(crate) struct UsageState {
     pub(crate) refresh_supported: Option<bool>,
     /// True while a manual Refresh click is in flight.
     refreshing: bool,
+    /// Generation counter so a superseded refresh task cannot clear a newer one.
+    refresh_gen: u64,
     /// In-flight manual or reconnect refresh task.
     refresh_task: Option<Task<()>>,
     /// The chart's range, remembered as `usage.chartRange`.
@@ -147,6 +154,7 @@ impl UsageState {
             supported: None,
             refresh_supported: None,
             refreshing: false,
+            refresh_gen: 0,
             refresh_task: None,
             range: range.and_then(Range::from_name).unwrap_or_default(),
             show_model_weeks: show_model_weeks.unwrap_or(true),
@@ -176,8 +184,6 @@ async fn fetch_usage(
     try_refresh: bool,
     force: bool,
 ) -> (Result<Value, threadbear_client::runner::RpcError>, bool) {
-    // The charts show one week, and two weeks tell whether a login keeps
-    // its weekends quiet.
     if try_refresh {
         let res = call(
             client.clone(),
@@ -213,14 +219,34 @@ impl Threadbear {
                 if asked.is_none_or(|at| at.elapsed() >= REFRESH) {
                     let first = asked.is_none();
                     asked = Some(Instant::now());
-                    let Ok((client, try_refresh)) = this.read_with(cx, |t, _| {
+                    let Ok((client, try_refresh, cached)) = this.read_with(cx, |t, _| {
                         (
                             t.client.clone(),
                             first && t.usage.refresh_supported != Some(false),
+                            t.usage.stats.is_some(),
                         )
                     }) else {
                         break;
                     };
+                    // The refresh re-reads every login's limits and can take
+                    // up to 20 seconds: draw what the runner already has first,
+                    // so the charts aren't a blank space until it lands.
+                    if try_refresh && !cached {
+                        if let Ok(v) =
+                            call(client.clone(), "usage.stats", json!({ "days": 14 })).await
+                        {
+                            this.update(cx, |t, cx| {
+                                if t.usage.stats.is_none() {
+                                    t.usage.stats = Some(Stats::decode(&v));
+                                    t.usage.supported = Some(true);
+                                    cx.notify();
+                                }
+                            })
+                            .ok();
+                        }
+                    }
+                    // Two weeks: the charts show one, and both tell whether a
+                    // login keeps its weekends quiet (`usage::quiet_weekends`).
                     let (res, refresh_missing) = fetch_usage(client, try_refresh, false).await;
                     let more = this.update(cx, |t, cx| {
                         if refresh_missing {
@@ -258,12 +284,14 @@ impl Threadbear {
     }
 
     /// Triggers an on-demand `usage.refresh` (falling back to `usage.stats` on
-    /// older runners). `force` comes from the Refresh button and shows a
+    /// older runners). `force` comes from the Refresh icon button and shows a
     /// spinner while ignoring double-clicks until the runner answers.
     pub(crate) fn refresh_usage(&mut self, force: bool, cx: &mut Context<Self>) {
         if self.usage.refreshing {
             return;
         }
+        self.usage.refresh_gen = self.usage.refresh_gen.wrapping_add(1);
+        let gen = self.usage.refresh_gen;
         if force {
             self.usage.refreshing = true;
             cx.notify();
@@ -273,6 +301,9 @@ impl Threadbear {
         self.usage.refresh_task = Some(cx.spawn(async move |this, cx| {
             let (res, refresh_missing) = fetch_usage(client, try_refresh, force).await;
             this.update(cx, |t, cx| {
+                if t.usage.refresh_gen != gen {
+                    return;
+                }
                 if refresh_missing {
                     t.usage.refresh_supported = Some(false);
                 } else if try_refresh && res.is_ok() {
@@ -299,6 +330,9 @@ impl Threadbear {
     pub(crate) fn on_usage_connected(&mut self, cx: &mut Context<Self>) {
         self.usage.supported = None;
         self.usage.refresh_supported = None;
+        self.usage.refreshing = false;
+        self.usage.refresh_gen = self.usage.refresh_gen.wrapping_add(1);
+        self.usage.refresh_task = None;
         if self.dock.read(cx).is_showing(shell::USAGE) {
             self.refresh_usage(false, cx);
         }
@@ -370,6 +404,126 @@ impl Threadbear {
         self.settings.saved.usage_show_model_weeks = Some(on);
         self.save_settings_soon(cx);
         cx.notify();
+    }
+
+    /// The panel's settings as its header's menu lists them, each with
+    /// whether it's on now (`rules::settings_menu`).
+    pub(crate) fn usage_settings(&self) -> Vec<rules::SettingsLine> {
+        let spare_week = self.runner_settings().and_then(|raw| {
+            threadbear_core::runner_settings::RunnerSettings::decode(raw).spare_week
+        });
+        rules::settings_menu(
+            &self.logins.accounts,
+            self.usage.show_model_weeks,
+            spare_week,
+        )
+    }
+
+    /// A line of the header's menu, chosen: the same change its switch in
+    /// Settings › General › Usage makes.
+    fn set_usage_setting(
+        &mut self,
+        setting: rules::PanelSetting,
+        on: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match setting {
+            rules::PanelSetting::ModelWeeks => self.set_show_model_weeks(on, cx),
+            rules::PanelSetting::SpareWeek => {
+                self.update_runner_settings(json!({ "spareWeek": on }), cx)
+            }
+        }
+    }
+
+    /// The buttons on the panel's header (shell.rs's `accessory`): a simple
+    /// refresh icon beside the settings menu button.
+    pub(crate) fn usage_panel_buttons(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let show_refresh = self.usage.supported != Some(false);
+        let has_settings = !self.usage_settings().is_empty();
+        if !show_refresh && !has_settings {
+            return None;
+        }
+        let secondary = palette(cx).secondary;
+        let mut bar = h_flex().flex_none().items_center().gap(px(2.)).pr(px(4.));
+        if show_refresh {
+            let refresh = if self.usage.refreshing {
+                div()
+                    .id("usage-refresh")
+                    .test_support()
+                    .a11y_role(Role::Button)
+                    .aria_label("Refreshing usage and quotas")
+                    .flex_none()
+                    .size(px(24.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .tip("Refreshing usage and quotas")
+                    .child(
+                        crate::spinner::Spinner::new()
+                            .color(secondary)
+                            .with_size(px(12.)),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .id("usage-refresh")
+                    .test_support()
+                    .a11y_role(Role::GenericContainer)
+                    .aria_label("Refresh usage and quotas")
+                    .child(
+                        Button::new("usage-refresh-button")
+                            .icon(icons::symbol("arrow.clockwise").text_color(secondary))
+                            .small()
+                            .ghost()
+                            .tooltip("Refresh usage and quotas")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.refresh_usage(true, cx)
+                            })),
+                    )
+                    .into_any_element()
+            };
+            bar = bar.child(refresh);
+        }
+        if has_settings {
+            let app = cx.entity().downgrade();
+            let menu = crate::popup_host::dropdown_button(
+                "usage-settings",
+                Button::new("usage-settings-button")
+                    .icon(icons::symbol("slider.horizontal.3").text_color(secondary))
+                    .small()
+                    .ghost()
+                    .tooltip(rules::SETTINGS_MENU_TIP),
+                px(260.),
+                move |mut menu: PopupMenu, _, _, cx| {
+                    // Read as the menu opens, so a tick is what's set now and
+                    // not what was when the header was last drawn.
+                    let lines = app
+                        .upgrade()
+                        .map(|a| a.read(cx).usage_settings())
+                        .unwrap_or_default();
+                    for line in lines {
+                        let app = app.clone();
+                        let (setting, on) = (line.setting, !line.on);
+                        menu = menu.item(PopupMenuItem::new(line.title).checked(line.on).on_click(
+                            move |_, _, cx| {
+                                app.update(cx, |t, cx| t.set_usage_setting(setting, on, cx))
+                                    .ok();
+                            },
+                        ));
+                    }
+                    menu
+                },
+            );
+            bar = bar.child(
+                div()
+                    .id("usage-settings")
+                    .test_support()
+                    .a11y_role(Role::GenericContainer)
+                    .aria_label(rules::SETTINGS_MENU_TIP)
+                    .child(menu),
+            );
+        }
+        Some(bar.into_any_element())
     }
 
     /// Follow the open thread provider; other views use the active/default pool.
@@ -613,7 +767,7 @@ impl Threadbear {
         // 3. Optional per-pool login breakdown (collapsed by default so there
         //    are no duplicate quota boxes at the foot of the panel). Its
         //    settings (whether to show a model's own week, and the spare week
-        //    nudges) live in Settings › General › Usage.
+        //    nudges) live in Settings › General › Usage and the header menu.
         let finding = &self.usage.finding_work;
         let pool_cards = rules::cards_named(
             &self.logins.pools,
@@ -736,6 +890,8 @@ impl Threadbear {
         }
         json!({
             "shown": self.dock.read(cx).is_showing(shell::USAGE),
+            // The header's menu: each setting and whether it's ticked.
+            "menu": self.usage_settings().iter().map(|l| json!({ "title": l.title, "on": l.on })).collect::<Vec<_>>(),
             "pools": self.logins.pools.iter().map(threadbear_core::pools::to_json).collect::<Vec<_>>(),
             "lines": rules::lines_named(&self.logins.pools, accounts, stats, now, &zone, |p| self.logins.provider_title(p)),
             "icon": {

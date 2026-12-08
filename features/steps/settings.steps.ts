@@ -3,7 +3,7 @@ import { Then, When } from '@cucumber/cucumber';
 import type { ThreadbearWorld } from '../support/world.ts';
 
 /** The Settings window while it's open, from either app's dump. */
-type SettingsInfo = { tab: string; accent?: string; compact?: boolean; keepAwake?: boolean | null; fullSync?: boolean | null; spareWeek?: boolean | null; quietInbox?: boolean | null; modelWeeks?: { switch: string; on: boolean } | null; smallJobPools?: string[] | null; privateFolders?: string[] | null; labReviewers?: string[] | null; labPanel?: string[] | null };
+type SettingsInfo = { tab: string; search?: string; searchResults?: string[]; accent?: string; accentCustom?: string | null; accentWarning?: boolean; backgroundDark?: string | null; backgroundLight?: string | null; backgroundWarning?: boolean; windowBackground?: string; compact?: boolean; keepAwake?: boolean | null; fullSync?: boolean | null; spareWeek?: boolean | null; quietInbox?: boolean | null; modelWeeks?: { switch: string; on: boolean } | null; smallJobPools?: string[] | null; privateFolders?: string[] | null; labReviewers?: string[] | null; labPanel?: string[] | null };
 const shown = (d: unknown) => (d as { settingsWindow?: SettingsInfo | null }).settingsWindow;
 
 When('I open Settings', async function (this: ThreadbearWorld) {
@@ -18,6 +18,19 @@ When('I open Settings on {string}', async function (this: ThreadbearWorld, tab: 
 
 Then('Settings shows {string}', async function (this: ThreadbearWorld, tab: string) {
   await this.until(`Settings on ${tab}`, (d) => shown(d)?.tab === tab);
+});
+
+When('I search Settings for {string}', async function (this: ThreadbearWorld, query: string) {
+  await this.app.do({ cmd: 'settings', search: query });
+  await this.until(`Settings searching "${query}"`, (d) => shown(d)?.search === query);
+});
+
+Then('Settings search lists {string}', async function (this: ThreadbearWorld, title: string) {
+  await this.until(`Settings search listing "${title}"`, (d) => Boolean(shown(d)?.searchResults?.includes(title)));
+});
+
+Then('Settings search is empty', async function (this: ThreadbearWorld) {
+  await this.until('Settings search cleared', (d) => (shown(d)?.search ?? '') === '');
 });
 
 When('I press {string} in Settings', async function (this: ThreadbearWorld, tip: string) {
@@ -70,6 +83,13 @@ Then('Settings lists the reviewers {string}', async function (this: ThreadbearWo
   await this.until(`reviewers ${list}`, (d) => JSON.stringify(shown(d)?.labReviewers) === JSON.stringify(want));
 });
 
+// Every change's Add Reviewer (by its tip, so not Big or risky changes' one), opened and picked from as a person does.
+When('I pick {string} from Add Reviewer in Settings', async function (this: ThreadbearWorld, title: string) {
+  await this.app.do({ cmd: 'resize', settings: true, w: 880, h: 1600 });
+  await this.app.do({ cmd: 'click', tipPrefix: 'Add a reviewer on the model you pick, at the end of the list', settings: true });
+  await this.app.do({ cmd: 'click', title, settings: true });
+});
+
 // Where the keyboard is in the Settings window: its list of sections, as it opens.
 When('I press the {word} arrow in Settings', async function (this: ThreadbearWorld, dir: string) {
   await this.app.do({ cmd: 'arrow', dir, settings: true });
@@ -82,6 +102,46 @@ Then('Settings says the accent is {string}', async function (this: ThreadbearWor
 
 Then('Settings says the spacing is compact', async function (this: ThreadbearWorld) {
   await this.until('Compact spacing', (d) => shown(d)?.compact === true);
+});
+
+When('I set the custom accent hex to {string}', async function (this: ThreadbearWorld, hex: string) {
+  await this.app.do({ cmd: 'accent-hex', hex });
+});
+
+When('I set the custom background hex to {string}', async function (this: ThreadbearWorld, hex: string) {
+  await this.app.do({ cmd: 'background-hex', hex });
+});
+
+Then('Settings says the custom accent is {string}', async function (this: ThreadbearWorld, hex: string) {
+  await this.until(`custom accent ${hex}`, (d) => shown(d)?.accentCustom === hex);
+});
+
+Then('Settings says there is an accent contrast warning', async function (this: ThreadbearWorld) {
+  await this.until('accent contrast warning', (d) => shown(d)?.accentWarning === true);
+});
+
+Then('Settings says there is no accent contrast warning', async function (this: ThreadbearWorld) {
+  await this.until('no accent contrast warning', (d) => shown(d)?.accentWarning === false);
+});
+
+Then('Settings says the dark background is {string}', async function (this: ThreadbearWorld, hex: string) {
+  await this.until(`dark background ${hex}`, (d) => shown(d)?.backgroundDark === hex);
+});
+
+Then('Settings says the light background is {string}', async function (this: ThreadbearWorld, hex: string) {
+  await this.until(`light background ${hex}`, (d) => shown(d)?.backgroundLight === hex);
+});
+
+Then('Settings says the window background is {string}', async function (this: ThreadbearWorld, hex: string) {
+  await this.until(`window background ${hex}`, (d) => shown(d)?.windowBackground === hex);
+});
+
+Then('Settings says there is a background contrast warning', async function (this: ThreadbearWorld) {
+  await this.until('background contrast warning', (d) => shown(d)?.backgroundWarning === true);
+});
+
+Then('Settings says there is no background contrast warning', async function (this: ThreadbearWorld) {
+  await this.until('no background contrast warning', (d) => shown(d)?.backgroundWarning === false);
 });
 
 // Settings > General > Usage (features/usage.feature).

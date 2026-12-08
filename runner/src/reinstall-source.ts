@@ -5,9 +5,10 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { syncClone } from './update.ts';
 
-export async function stageVerifiedSource(checkout: string, dest: string, args: string[]): Promise<number> {
+export async function stageVerifiedSource(checkout: string, dest: string, args: string[], ref = 'refs/heads/main'): Promise<number> {
   if (args.at(-1) !== '--stage' || args.some((a) => ['--force', '--uninstall', '--from-source'].includes(a))) throw new Error('Automatic restaging requires --stage and cannot stop or uninstall a runner.');
-  await syncClone(checkout, 'runner/', dest, 'refs/heads/main');
+  const targetRef = ref && /^(?:refs\/heads\/main|[0-9a-f]{40}|[0-9a-f]{64})$/.test(ref) ? ref : 'refs/heads/main';
+  await syncClone(checkout, 'runner/', dest, targetRef);
   const installer = path.join(dest, 'runner', 'scripts', 'install-runner.sh');
   const result = spawnSync('/bin/bash', [installer, ...args], { stdio: 'inherit' });
   if (result.error) throw result.error;
@@ -18,7 +19,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const [checkout, dest, ...args] = process.argv.slice(2);
   try {
     if (!checkout || !dest) throw new Error('Automatic restaging needs a checkout and private source folder.');
-    process.exitCode = await stageVerifiedSource(checkout, dest, args);
+    process.exitCode = await stageVerifiedSource(checkout, dest, args, process.env.THREADBEAR_REINSTALL_REF || 'refs/heads/main');
   } catch (error) {
     console.error(String(error));
     process.exitCode = 1;

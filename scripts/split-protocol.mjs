@@ -46,8 +46,9 @@ export const FILES = [
   {
     file: 'settings',
     title: 'Agents, settings and pools',
-    sections: ['ACP agents', 'Settings and models', 'Standing instructions', 'Shared memory', 'Explain', 'Hibernate in words', 'Usage history', 'Pools'],
+    sections: ['ACP agents', 'Settings and models', 'Standing instructions', 'Shared memory', 'Explain', 'Usage history', 'Pools'],
   },
+  { file: 'hibernation', title: 'Hibernating', sections: ['Hibernate in words', 'Or if inbox empties'] },
   {
     file: 'threads',
     title: 'Threads and turns',

@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use threadbear_core::inbox::ThreadSummary;
 use threadbear_core::project_tasks::{
-    decode_list, grouped, thread_live, ProjectTask, State, Status, ThreadLive,
+    decode_list, grouped, merge_loaded_tasks, thread_live, ProjectTask, State, Status, ThreadLive,
 };
 
 /// One task's pre-change snapshot for a reversible resolve/drop Undo.
@@ -57,6 +57,9 @@ pub(crate) struct TasksState {
     pub(crate) last_undo: Option<TaskUndo>,
     next_undo: u64,
     generation: u64,
+    list_generation: u64,
+    updated_during_load: HashSet<String>,
+    optimistic_during_load: HashMap<String, ProjectTask>,
     next_pending: u64,
 }
 
@@ -115,27 +118,40 @@ impl Threadbear {
         if !self.connected() {
             return;
         }
-        self.tasks.generation += 1;
-        let generation = self.tasks.generation;
+        self.tasks.list_generation += 1;
+        self.tasks.updated_during_load.clear();
+        self.tasks.optimistic_during_load.clear();
+        let generation = self.tasks.list_generation;
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
             let result = call(client, "tasks.list", json!({})).await;
             this.update(cx, |this, cx| {
-                if this.tasks.generation != generation {
+                if this.tasks.list_generation != generation {
                     return;
                 }
+                let updated = std::mem::take(&mut this.tasks.updated_during_load);
+                let optimistic = std::mem::take(&mut this.tasks.optimistic_during_load);
                 match result {
                     Ok(value) => {
-                        this.tasks.on = value["on"].as_bool() == Some(true);
+                        let on = value["on"].as_bool() == Some(true);
+                        this.tasks.on = on || !updated.is_empty();
+                        this.tasks.generation += 1;
                         let mut by_project: HashMap<String, Vec<ProjectTask>> = HashMap::new();
                         for t in decode_list(&value["tasks"]) {
                             by_project.entry(t.project_id.clone()).or_default().push(t);
                         }
-                        this.tasks.by_project = by_project;
+                        this.tasks.by_project = merge_loaded_tasks(
+                            &this.tasks.by_project,
+                            by_project,
+                            &updated,
+                            &optimistic,
+                        );
                     }
                     Err(_) => {
-                        this.tasks.on = false;
-                        this.tasks.by_project.clear();
+                        if updated.is_empty() {
+                            this.tasks.on = false;
+                            this.tasks.by_project.clear();
+                        }
                     }
                 }
                 cx.notify();
@@ -152,6 +168,10 @@ impl Threadbear {
         };
         self.tasks.on = true;
         self.tasks.generation += 1;
+        self.tasks.updated_during_load.insert(project_id.to_owned());
+        self.tasks
+            .optimistic_during_load
+            .retain(|_, t| t.project_id != project_id);
         let mut list = decode_list(&params["tasks"]);
         // Keep ones made here that the runner hasn't answered for yet.
         if let Some(old) = self.tasks.by_project.get(project_id) {
@@ -186,10 +206,18 @@ impl Threadbear {
         }
     }
 
+    fn replace_task_optimistic(&mut self, task: ProjectTask) {
+        self.tasks
+            .optimistic_during_load
+            .insert(task.id.clone(), task.clone());
+        self.replace_task(task);
+    }
+
     /// Applies a server-returned task only when it isn't older than what is
     /// already stored (so an earlier RPC reply cannot regress a newer
     /// `tasks.updated` notification).
     fn replace_task_if_newer(&mut self, task: ProjectTask) {
+        self.tasks.optimistic_during_load.remove(&task.id);
         let list = self
             .tasks
             .by_project
@@ -276,7 +304,7 @@ impl Threadbear {
         after.state = state;
         self.tasks.generation += 1;
         let expected_gen = self.tasks.generation;
-        self.replace_task(after);
+        self.replace_task_optimistic(after);
         cx.notify();
         let going = call_action(
             self.client.clone(),
@@ -286,6 +314,7 @@ impl Threadbear {
         cx.spawn(async move |this, cx| {
             let result = going.await;
             this.update(cx, |this, cx| {
+                this.tasks.optimistic_during_load.remove(&before.id);
                 match result {
                     Ok(value) => {
                         if let Ok(task) =
@@ -338,7 +367,7 @@ impl Threadbear {
         }
         self.tasks.generation += 1;
         let expected_gen = self.tasks.generation;
-        self.replace_task(after);
+        self.replace_task_optimistic(after);
         let summary = if task.is_question() {
             format!("Resolved #{}", task.number)
         } else {
@@ -369,6 +398,7 @@ impl Threadbear {
         cx.spawn(async move |this, cx| {
             let result = going.await;
             this.update(cx, |this, cx| {
+                this.tasks.optimistic_during_load.remove(&before.id);
                 match result {
                     Ok(value) => {
                         if let Ok(updated) =
@@ -434,7 +464,7 @@ impl Threadbear {
         for row in &before_rows {
             let mut after = row.clone();
             after.state = State::Dropped;
-            self.replace_task(after);
+            self.replace_task_optimistic(after);
         }
         if self.tasks.expanded.as_deref() == Some(task.id.as_str()) {
             self.tasks.expanded = None;
@@ -457,6 +487,9 @@ impl Threadbear {
         cx.spawn(async move |this, cx| {
             let result = going.await;
             this.update(cx, |this, cx| {
+                for row in &before_rows {
+                    this.tasks.optimistic_during_load.remove(&row.id);
+                }
                 match result {
                     Ok(value) => {
                         if let Ok(updated) =
@@ -537,7 +570,7 @@ impl Threadbear {
         self.tasks.generation += 1;
         let expected_gen = self.tasks.generation;
         for (_, restored) in &updates {
-            self.replace_task(restored.clone());
+            self.replace_task_optimistic(restored.clone());
         }
         cx.notify();
 
@@ -577,6 +610,9 @@ impl Threadbear {
                 }
             }
             this.update(cx, |this, cx| {
+                for row in &before_rows {
+                    this.tasks.optimistic_during_load.remove(&row.id);
+                }
                 for updated in returned {
                     this.replace_task_if_newer(updated);
                 }

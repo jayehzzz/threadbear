@@ -133,6 +133,11 @@ pub(crate) fn card_frame(cx: &App) -> Div {
 /// A thread's or a page's card (ThreadChipCard, LinkPeekCard): its title,
 /// where it is, and that a click opens it.
 pub(crate) fn words_card(title: &str, detail: &str, cx: &App) -> AnyElement {
+    words_card_saying(title, detail, "Click to open", cx)
+}
+
+/// `words_card` with its own last line, for what a click does.
+pub(crate) fn words_card_saying(title: &str, detail: &str, footer: &str, cx: &App) -> AnyElement {
     card_frame(cx)
         .w(px(300.))
         .px(px(12.))
@@ -163,7 +168,7 @@ pub(crate) fn words_card(title: &str, detail: &str, cx: &App) -> AnyElement {
                         .text_size(px(size::SMALL))
                         .line_height(px(style::natural_line(size::SMALL)))
                         .text_color(style::tertiary_label(cx))
-                        .child("Click to open"),
+                        .child(footer.to_owned()),
                 ),
         )
         .into_any_element()
@@ -1199,17 +1204,30 @@ impl ThreadPane {
                 ))
                 .into_any_element();
         }
-        let name = if header.title.is_empty() {
-            header.thread_id.clone()
-        } else {
-            header.title.clone()
-        };
         let line = line.child(symbol("arrow.turn.down.right")).child(
             div()
                 .flex_none()
                 .whitespace_nowrap()
                 .child("From the agent in "),
         );
+        line.child(self.sender_chip(row, header, 16., cx))
+            .into_any_element()
+    }
+
+    /// The sending thread as a chip that opens it, its card after a moment;
+    /// just its name once it's gone. On a message's card and its folded line.
+    pub(crate) fn sender_chip(
+        &self,
+        row: &str,
+        header: &threadbear_core::reducer::AgentHeader,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let name = if header.title.is_empty() {
+            header.thread_id.clone()
+        } else {
+            header.title.clone()
+        };
         // The runner's header carries the sender's 8-character prefix
         // (threadbear-mcp.ts `from`), not its whole id, so it's looked up
         // through the index that knows prefixes, as the Swift app did.
@@ -1218,17 +1236,16 @@ impl ThreadPane {
             .resolve(&header.thread_id)
             .map(str::to_owned)
         else {
-            return line
-                .child(div().min_w_0().truncate().child(name))
-                .into_any_element();
+            return div().min_w_0().truncate().child(name).into_any_element();
         };
         let key = SharedString::from(format!("agent-chip-{row}"));
         let card = card_shown(&key, QUICK)
             .then(|| self.thread_card_for(&id, cx))
             .flatten()
-            .map(|card| under(16., card));
+            .map(|card| under(height, card));
         let hover_key = key.clone();
-        let pill = chip_pill(key, name.clone(), 16., cx)
+        let pill = chip_pill(key, name.clone(), height, cx)
+            .flex_shrink(1.)
             .min_w_0()
             .truncate()
             .on_hover(move |on, window, cx| hover(&hover_key, *on, QUICK, window, cx))
@@ -1237,7 +1254,9 @@ impl ThreadPane {
                 this.open_thread_link(&id, window, cx)
             }))
             .children(card);
-        line.child(pill.test_support().role(Role::Link).aria_label(name))
+        pill.test_support()
+            .role(Role::Link)
+            .aria_label(name)
             .into_any_element()
     }
 

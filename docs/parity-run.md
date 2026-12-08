@@ -32,7 +32,13 @@ card chrome like "Decision needed", folded activity rows).
 Results go in `~/Library/Caches/Threadbear/parity/<time>/`: `index.html`
 (the four pictures side by side, with what's missing or different),
 `results.json` (`failures`: missing pictures and words; `differences`: the
-looks check's; `lookErrors` when it couldn't compare). The schedule's check
+looks check's; `lookErrors` when it couldn't compare), and each step's log
+(`web.log`, `ios.log`, `android.log`, `mac.log` with a timed line per phase
+and scenario, `mac-build.log`). A run its 2-hour limit stops ends `run.log`
+with the last lines of the step log written last, so the report says where
+it stuck. The Mac app builds into `~/.cache/threadbear-parity/gpui-target`
+on the host's home disk, not remote.sh's folder on Tinker Desk's external
+SSD, where hard links wait on a privacy prompt the locked screen can't show. The schedule's check
 reports the first time no Claude login has room. Later galleries keep that
 warning, but only a new problem starts a thread. A run that compares pictures
 again ends the quota block, so a later quota block can report once again.

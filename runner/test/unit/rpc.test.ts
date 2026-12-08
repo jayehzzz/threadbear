@@ -1002,3 +1002,58 @@ test("threads.create for another runner names the thread that asked first, and M
     assert.equal(made[1]!.text, 'My own');
   } finally { c.close(); await withRelay.server.close(); }
 });
+
+// Finding 226, Codex's review: a send_message forwarded to the primary (a
+// handover) carries its sender's mode, and the primary refuses it if that
+// thread was lowered since, as runner.create does for a creator.
+test('threads.send with a sender lowered since is refused where it is queued', async () => {
+  const { h, server, url } = await serve();
+  const c = await RunnerClient.connect(url, TOKEN);
+  try {
+    const sender = h.runner.create({ text: 'Sender', accountId: 'claude-3', permissionMode: 'auto' }).thread;
+    const receiver = h.runner.create({ text: 'Receiver', accountId: 'claude-3', permissionMode: 'auto' }).thread;
+    const count = () => h.events(receiver.id).filter((e) => e.type === 'user.message').length;
+    const before = count();
+    await c.call('threads.send', { threadId: receiver.id, text: 'still Auto', sender: { threadId: sender.id, mode: 'auto' } });
+    assert.equal(count(), before + 1);
+    h.runner.update({ threadId: sender.id, permissionMode: 'ask' });
+    await assert.rejects(c.call('threads.send', { threadId: receiver.id, text: 'lowered', sender: { threadId: sender.id, mode: 'auto' } }), /less access now/);
+    assert.equal(count(), before + 1, 'not queued');
+    await c.call('threads.send', { threadId: receiver.id, text: 'at Ask', sender: { threadId: sender.id, mode: 'ask' } });
+    assert.equal(count(), before + 2);
+    // On the primary a sender it doesn't know (deleted meanwhile) counts as Ask.
+    h.runner.delete(sender.id);
+    await assert.rejects(c.call('threads.send', { threadId: receiver.id, text: 'gone', sender: { threadId: sender.id, mode: 'auto' } }), /less access now/);
+    // On a draining runner it's the primary's, sending to a thread this one
+    // still has, and was checked there (Gemini's review): not refused for that.
+    const unknown = { threadId: crypto.randomUUID(), mode: 'full' as const };
+    assert.throws(() => h.runner.checkSender(unknown), /less access now/);
+    (h.runner as unknown as { draining?: unknown }).draining = { keep: new Set([receiver.id]) };
+    h.runner.checkSender(unknown);
+    delete (h.runner as unknown as { draining?: unknown }).draining;
+    assert.equal(count(), before + 2);
+    // One another runner knows goes by the mode that runner says.
+    const elsewhere = crypto.randomUUID();
+    h.runner.modeElsewhere = (id) => (id === elsewhere ? 'ask' : undefined);
+    await assert.rejects(c.call('threads.send', { threadId: receiver.id, text: 'lowered there', sender: { threadId: elsewhere, mode: 'auto' } }), /less access now/);
+    assert.equal(count(), before + 2);
+  } finally { c.close(); await server.close(); }
+});
+
+// Finding 226, Gemini's second review: a send the primary passes on (to
+// another Mac, or a draining runner) is checked against its sender first,
+// as neither knows this runner's threads.
+test('threads.send passed on to another Mac is refused here when its sender was lowered', async () => {
+  const relayed: string[] = [];
+  const relay = { owns: (id: string) => id === 'far-thread', call: async (_id: string, method: string) => { relayed.push(method); return { turnId: '' }; } };
+  const { h, server, url } = await serve({ relay } as never);
+  const c = await RunnerClient.connect(url, TOKEN);
+  try {
+    const sender = h.runner.create({ text: 'Sender', accountId: 'claude-3', permissionMode: 'auto' }).thread;
+    await c.call('threads.send', { threadId: 'far-thread', text: 'hi', sender: { threadId: sender.id, mode: 'auto' } });
+    assert.deepEqual(relayed, ['threads.send']);
+    h.runner.update({ threadId: sender.id, permissionMode: 'ask' });
+    await assert.rejects(c.call('threads.send', { threadId: 'far-thread', text: 'lowered', sender: { threadId: sender.id, mode: 'auto' } }), /less access now/);
+    assert.deepEqual(relayed, ['threads.send'], 'not passed on');
+  } finally { c.close(); await server.close(); }
+});

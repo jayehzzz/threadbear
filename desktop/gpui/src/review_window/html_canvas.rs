@@ -1,5 +1,8 @@
 // Sealed macOS WKWebView host for the shared HTML comparison board
-// (web/src/review-canvas-view.tsx, compiled into assets/review-canvas.html).
+// (web/src/review-canvas-view.tsx, compiled into assets/review-canvas.html),
+// and for a review beside the thread (web/src/review-pane-host.tsx, compiled
+// into assets/review-pane.html; pane.rs), which is the same view showing
+// another document.
 //
 // Keeps all path allowlisting, LocalPreview Site isolation, digest checking,
 // and HTTP Range byte slicing in Rust; native/canvas_webkit.m is a thin
@@ -20,12 +23,11 @@ use threadbear_core::local_preview::Site;
 use threadbear_core::reducer::{DesignReview, ReviewDraft, UserMarkKind};
 
 const CANVAS_HTML: &str = include_str!("../../assets/review-canvas.html");
+const PANE_HTML: &str = include_str!("../../assets/review-pane.html");
 const CAVEAT_FONT: &[u8] = include_bytes!("../../fonts/caveat/Caveat-Bold.ttf");
 
 /// Maximum bytes read per HTTP Range slice (keeps scrubbing fast and memory low).
 const RANGE_CHUNK_MAX: u64 = 4 * 1024 * 1024;
-/// Maximum size for a single still image served to the canvas.
-const MAX_STILL_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum non-range full media read.
 const MAX_FULL_MEDIA_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum size of an HTML option file loaded into a live card iframe (matches live_pages.rs).
@@ -74,6 +76,7 @@ extern "C" {
     ) -> *mut c_void;
     fn tb_canvas_place(handle: *mut c_void, x: f64, y: f64, w: f64, h: f64);
     fn tb_canvas_set_hidden(handle: *mut c_void, hidden: bool);
+    fn tb_canvas_set_plain_scroll(handle: *mut c_void, plain: bool);
     fn tb_canvas_eval(handle: *mut c_void, js: *const c_char);
     fn tb_canvas_focus(handle: *mut c_void);
     fn tb_canvas_has_keyboard(handle: *mut c_void) -> bool;
@@ -117,6 +120,21 @@ pub(super) enum CanvasEvent {
     SetTool(String),
     Key(String),
     Focused(bool),
+    /// What a review beside the thread is showing: the option, the shot in
+    /// view, and how far into its clip or sound it is.
+    At {
+        option: usize,
+        shot: usize,
+        time: Option<u64>,
+    },
+}
+
+/// Which document the view shows. The native side lets its main frame load
+/// `index.html` and nothing else, so this is chosen here.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Document {
+    Board,
+    Pane,
 }
 
 #[derive(Clone)]
@@ -127,11 +145,41 @@ struct CardEntry {
     shot: usize,
     path: PathBuf,
     digest: String,
+    /// The data: pictures taken out of its page, answered only as the app
+    /// made them (Daybreak 236 review: a card is an agent's html too).
+    pictures: Arc<threadbear_web::pictures::Shelf>,
+}
+
+/// Where a card's own pictures are answered, under its origin.
+const CARD_PICTURES: &str = "__threadbear_picture/";
+
+/// Stills made fit for WebKit, by option and shot, each with its room in
+/// the books (fit_picture::for_browser) and the file it was made from, kept
+/// while the review is open. One for the review window's whole life, shared
+/// by each revision's `ServeData`, with the files the latest revision names
+/// beside them, so a still made while the review changed is kept only if
+/// it's still the one shown there (Gemini's third and fourth reviews).
+type MadeStills = Arc<Mutex<Made>>;
+
+#[derive(Default)]
+struct Made {
+    /// The file each still's address names now.
+    current: HashMap<(usize, usize), PathBuf>,
+    stills: HashMap<(usize, usize), (PathBuf, Arc<crate::fit_picture::ForBrowser>)>,
+}
+
+fn made_stills(current: &HashMap<(usize, usize), PathBuf>) -> MadeStills {
+    Arc::new(Mutex::new(Made {
+        current: current.clone(),
+        stills: HashMap::new(),
+    }))
 }
 
 struct ServeData {
+    document: Document,
     session_token: String,
     stills: HashMap<(usize, usize), PathBuf>,
+    made: MadeStills,
     media: HashMap<(usize, usize), PathBuf>,
     cards: HashMap<String, CardEntry>,
 }
@@ -405,7 +453,12 @@ extern "C" fn tb_canvas_serve(
                     "text/html; charset=utf-8",
                     Some(CANVAS_CSP),
                     None,
-                    CANVAS_HTML.as_bytes().to_vec(),
+                    match data.document {
+                        Document::Board => CANVAS_HTML,
+                        Document::Pane => PANE_HTML,
+                    }
+                    .as_bytes()
+                    .to_vec(),
                     None,
                 );
             }
@@ -422,7 +475,18 @@ extern "C" fn tb_canvas_serve(
                     if let (Some(o), Some(s)) = parsed {
                         if parts[0] == "still" {
                             if let Some(file_path) = data.stills.get(&(o, s)) {
-                                serve_file_with_range(file_path, None, MAX_STILL_BYTES, out);
+                                match still_for_webkit(&data.made, (o, s), file_path) {
+                                    Some(still) => fill_response(
+                                        out,
+                                        200,
+                                        "image/png",
+                                        None,
+                                        None,
+                                        still.png.clone(),
+                                        None,
+                                    ),
+                                    None => fill_not_found(out),
+                                }
                                 return;
                             }
                         } else if parts[0] == "media" {
@@ -456,10 +520,33 @@ extern "C" fn tb_canvas_serve(
     };
     let asked = path_and_q.split('#').next().unwrap_or("");
     let rel_path = asked.split('?').next().unwrap_or("");
+    // Pictures only from its own pictures' folder, which answers with what
+    // the app made of the data: pictures written into the page, never one as
+    // written, nor the page itself taken for a picture (WebKit decodes what
+    // an `<img>` is given whatever its type: Gemini, Daybreak 236 review).
     let csp = format!(
-        "default-src tb-card://{token} 'unsafe-inline' 'unsafe-eval' data: blob:; connect-src tb-card://{token} data: blob:; frame-src tb-card://{token}; worker-src blob:; form-action 'none'; base-uri 'none'; object-src 'none'"
+        "default-src tb-card://{token} 'unsafe-inline' 'unsafe-eval' data: blob:; img-src tb-card://{token}/{CARD_PICTURES}; connect-src tb-card://{token} data: blob:; frame-src tb-card://{token}; worker-src blob:; form-action 'none'; base-uri 'none'; object-src 'none'"
     );
-    let Some(served) = card.site.serve_asked(asked, rel_path) else {
+    if let Some(n) = rel_path.strip_prefix(CARD_PICTURES) {
+        let made = (asked == rel_path)
+            .then(|| threadbear_web::pictures::index(n))
+            .flatten()
+            .and_then(|n| card.pictures.made(n).ok());
+        match made {
+            Some(made) => fill_response(
+                out,
+                200,
+                "image/png",
+                Some(&csp),
+                Some(CARD_PERMISSIONS_HEADER),
+                made.png.to_vec(),
+                None,
+            ),
+            None => fill_not_found(out),
+        }
+        return;
+    }
+    let Some(mut served) = card.site.serve_asked(asked, rel_path) else {
         fill_response(
             out,
             404,
@@ -471,6 +558,11 @@ extern "C" fn tb_canvas_serve(
         );
         return;
     };
+    if served.mime.starts_with("text/html") {
+        if let Ok(text) = std::str::from_utf8(&served.data) {
+            served.data = Arc::from(card.pictures.take_from(text).into_bytes());
+        }
+    }
     let total = served.data.len() as u64;
     if let Some(rh) = range_header {
         if let Some((start, end)) = parse_range(rh, total) {
@@ -508,6 +600,11 @@ fn parse_event(value: &Value) -> Option<CanvasEvent> {
             value.get("tool")?.as_str()?.to_owned(),
         )),
         "key" => Some(CanvasEvent::Key(value.get("key")?.as_str()?.to_owned())),
+        "at" => Some(CanvasEvent::At {
+            option: value.get("option")?.as_u64()? as usize,
+            shot: value.get("shot")?.as_u64()? as usize,
+            time: value.get("time").and_then(Value::as_u64),
+        }),
         "addMark" => {
             let m = value.get("mark")?;
             let kind = match m.get("kind")?.as_str()? {
@@ -661,7 +758,56 @@ fn sha256_hex_bounded(path: &Path, limit: u64) -> Option<String> {
     Some(threadbear_core::local_preview::digest(&buf))
 }
 
+/// A review's still as WebKit is handed it (Daybreak 236): never the file
+/// the agent named, which could be a few KB declaring a billion pixels, but
+/// a PNG the app decoded within its books and shrank to at most
+/// `fit_picture::BROWSER_PIXELS`, made once, with what WebKit holds of it
+/// kept in the books while the review is open. None when it can't be read,
+/// is too big, or there's no room in the books now (WebKit shows it
+/// couldn't load). Run on the scheme's own queue, never the main thread.
+fn still_for_webkit(
+    made: &MadeStills,
+    key: (usize, usize),
+    path: &Path,
+) -> Option<Arc<crate::fit_picture::ForBrowser>> {
+    let mine = |made: &Made| {
+        made.stills
+            .get(&key)
+            .filter(|(from, _)| from == path)
+            .map(|(_, still)| Arc::clone(still))
+    };
+    if let Some(still) = mine(&*made.lock().ok()?) {
+        return Some(still);
+    }
+    let read = || crate::rows::markdown::checked_picture_bytes(path).ok();
+    let still = Arc::new(crate::fit_picture::for_browser(read).ok()?);
+    let mut made = made.lock().ok()?;
+    // Made twice at once: the first kept.
+    if let Some(first) = mine(&made) {
+        return Some(first);
+    }
+    // The review changed while it was made, and its address names another
+    // file now (or none): not kept, nor handed over to be shown unheld.
+    if made.current.get(&key).map(PathBuf::as_path) != Some(path) {
+        return None;
+    }
+    made.stills.insert(key, (path.to_path_buf(), still.clone()));
+    Some(still)
+}
+
+/// The stills made for WebKit go on into `new`, the review's next revision:
+/// the same ones, less those whose file `new` no longer names there.
+fn carry_made_stills(old: &ServeData, new: &mut ServeData) {
+    new.made = old.made.clone();
+    if let Ok(mut made) = new.made.lock() {
+        made.current = new.stills.clone();
+        let Made { current, stills } = &mut *made;
+        stills.retain(|key, (from, _)| current.get(key) == Some(from));
+    }
+}
+
 fn build_serve_data(
+    document: Document,
     session_token: &str,
     review: &DesignReview,
 ) -> (ServeData, HashMap<(usize, usize), String>) {
@@ -690,9 +836,14 @@ fn build_serve_data(
                             let encoded = threadbear_web::preview_rules::encode_path(&site.page);
                             let card_url = format!("tb-card://{token}/{encoded}");
                             card_urls.insert((oi, si), card_url);
+                            let pictures = threadbear_web::pictures::Shelf::at(format!(
+                                "tb-card://{token}/{}",
+                                CARD_PICTURES.trim_end_matches('/')
+                            ));
                             cards.insert(
                                 token.clone(),
                                 CardEntry {
+                                    pictures,
                                     token,
                                     site: Arc::new(site),
                                     option: oi,
@@ -710,7 +861,9 @@ fn build_serve_data(
 
     (
         ServeData {
+            document,
             session_token: session_token.to_owned(),
+            made: made_stills(&stills),
             stills,
             media,
             cards,
@@ -719,7 +872,25 @@ fn build_serve_data(
     )
 }
 
+/// A review and the files its shots show, which is all the pane's document
+/// is served.
+fn pane_key(review: &DesignReview) -> String {
+    let mut key = review.id.clone();
+    for option in &review.options {
+        for shot in option.all_shots() {
+            key.push('\n');
+            key.push_str(&shot.image.path);
+            if let Some(media) = &shot.media {
+                key.push('\t');
+                key.push_str(&media.path);
+            }
+        }
+    }
+    key
+}
+
 pub(super) struct HtmlCanvas {
+    document: Document,
     instance_id: u64,
     session_token: String,
     handle: *mut c_void,
@@ -737,12 +908,32 @@ impl HtmlCanvas {
         parent: *mut c_void,
         review: &DesignReview,
     ) -> Option<(HtmlCanvas, mpsc::UnboundedReceiver<CanvasEvent>)> {
+        Self::open_document(Document::Board, parent, review)
+    }
+
+    /// The view for a review beside the thread: the pane's document, which
+    /// scrolls as a page does.
+    pub(super) fn open_pane(
+        parent: *mut c_void,
+        review: &DesignReview,
+    ) -> Option<(HtmlCanvas, mpsc::UnboundedReceiver<CanvasEvent>)> {
+        let opened = Self::open_document(Document::Pane, parent, review)?;
+        // SAFETY: the handle was made just now, on the main thread.
+        unsafe { tb_canvas_set_plain_scroll(opened.0.handle, true) };
+        Some(opened)
+    }
+
+    fn open_document(
+        document: Document,
+        parent: *mut c_void,
+        review: &DesignReview,
+    ) -> Option<(HtmlCanvas, mpsc::UnboundedReceiver<CanvasEvent>)> {
         if parent.is_null() || !supported() {
             return None;
         }
         let instance_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let session_token = random_token();
-        let (serve_data, card_urls) = build_serve_data(&session_token, review);
+        let (serve_data, card_urls) = build_serve_data(document, &session_token, review);
         let (tx, rx) = mpsc::unbounded();
         if let Ok(mut reg) = REGISTRY.lock() {
             reg.insert(instance_id, Arc::new(serve_data));
@@ -764,13 +955,17 @@ impl HtmlCanvas {
         }
         Some((
             HtmlCanvas {
+                document,
                 instance_id,
                 session_token,
                 handle,
                 ready: false,
                 frame: Cell::new((0., 0., 0., 0.)),
                 hidden: Cell::new(true),
-                review_key: format!("{}:{}", review.id, review.revision),
+                review_key: match document {
+                    Document::Board => format!("{}:{}", review.id, review.revision),
+                    Document::Pane => pane_key(review),
+                },
                 card_urls,
                 last_sync: String::new(),
                 pending_commands: Vec::new(),
@@ -850,8 +1045,10 @@ impl HtmlCanvas {
                 reg.insert(
                     self.instance_id,
                     Arc::new(ServeData {
+                        document: old.document,
                         session_token: old.session_token.clone(),
                         stills: old.stills.clone(),
+                        made: old.made.clone(),
                         media: old.media.clone(),
                         cards: new_cards,
                     }),
@@ -871,20 +1068,66 @@ impl HtmlCanvas {
         show_notes: bool,
         initial_focus: Option<(usize, usize)>,
     ) -> bool {
-        let next_key = format!("{}:{}", review.id, review.revision);
+        self.serve(review);
+        if !self.ready {
+            return false;
+        }
+        let payload = self.build_sync_payload(review, draft, dark, tool, show_notes, initial_focus);
+        self.send_sync(&payload)
+    }
+
+    /// What the pane's document shows: the review, which of its options, and
+    /// whether the agent's marks are drawn all the time. `colors` are the
+    /// app's own, as CSS, by the names the document knows them by.
+    pub(super) fn sync_pane(
+        &mut self,
+        review: &DesignReview,
+        option: usize,
+        marks: bool,
+        dark: bool,
+        colors: &Value,
+    ) -> bool {
+        self.serve(review);
+        if !self.ready {
+            return false;
+        }
+        let mut payload =
+            self.build_sync_payload(review, &ReviewDraft::default(), dark, "", true, None);
+        payload["option"] = json!(option);
+        payload["marks"] = json!(marks);
+        payload["colors"] = colors.clone();
+        self.send_sync(&payload)
+    }
+
+    /// The files this review's document may read, made again when the review changes.
+    fn serve(&mut self, review: &DesignReview) {
+        let next_key = match self.document {
+            Document::Board => format!("{}:{}", review.id, review.revision),
+            // A tick is a new revision, and new addresses for the option's
+            // pages would load them again under the pointer: the pane keeps
+            // them while the files are the same.
+            Document::Pane => pane_key(review),
+        };
         if next_key != self.review_key {
-            let (serve_data, card_urls) = build_serve_data(&self.session_token, review);
+            let (mut serve_data, card_urls) =
+                build_serve_data(self.document, &self.session_token, review);
             if let Ok(mut reg) = REGISTRY.lock() {
+                // The stills WebKit already has stay held in the books while
+                // their addresses still name the same files (a pick or a mark
+                // is a new revision, and WebKit keeps what it decoded: Gemini,
+                // Daybreak 236 review), and one still being made goes there too.
+                if let Some(old) = reg.get(&self.instance_id) {
+                    carry_made_stills(old, &mut serve_data);
+                }
                 reg.insert(self.instance_id, Arc::new(serve_data));
             }
             self.card_urls = card_urls;
             self.review_key = next_key;
             self.last_sync.clear();
         }
-        if !self.ready {
-            return false;
-        }
-        let payload = self.build_sync_payload(review, draft, dark, tool, show_notes, initial_focus);
+    }
+
+    fn send_sync(&mut self, payload: &Value) -> bool {
         let serialized = payload.to_string();
         if serialized == self.last_sync {
             return true;
@@ -1065,6 +1308,9 @@ impl HtmlCanvas {
                         if let Some(title) = &shot.title {
                             shot_obj["title"] = json!(title);
                         }
+                        if let Some(note) = &shot.note {
+                            shot_obj["note"] = json!(note);
+                        }
                         if let Some(m_src) = media_src {
                             shot_obj["media"] = json!(m_src);
                         }
@@ -1078,7 +1324,14 @@ impl HtmlCanvas {
                     "reference": opt.reference,
                     "shots": shots,
                 });
-                if let Some(note) = &opt.note {
+                // The board has one place for an option's words, so each
+                // shot's note goes there with it; the pane has a place
+                // under each shot.
+                let note = match self.document {
+                    Document::Board => opt.words(),
+                    Document::Pane => opt.note.clone(),
+                };
+                if let Some(note) = note {
                     opt_obj["note"] = json!(note);
                 }
                 opt_obj
@@ -1156,6 +1409,132 @@ mod tests {
             parse_range("bytes=0-", RANGE_CHUNK_MAX * 4),
             Some((0, RANGE_CHUNK_MAX - 1))
         );
+    }
+
+    // Daybreak 236: a review's still reaches WebKit only as a PNG the app
+    // made within its picture budget, held in the books while the review is
+    // open, never the file the agent named.
+    #[test]
+    fn native_review_stills_pass_through_the_shared_decoder_and_budget() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shot = dir.path().join("shot.png");
+        let mut bytes = Vec::new();
+        image::RgbImage::from_pixel(120, 80, image::Rgb([1, 2, 3]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Jpeg,
+            )
+            .expect("jpeg");
+        std::fs::write(&shot, &bytes).expect("write");
+        // A few hundred bytes of PNG claiming 9,000 square: 81 million pixels.
+        let bomb = dir.path().join("bomb.png");
+        let mut header = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        header.extend_from_slice(&9000u32.to_be_bytes());
+        header.extend_from_slice(&9000u32.to_be_bytes());
+        header.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0]);
+        std::fs::write(&bomb, &header).expect("write");
+
+        let named: std::collections::HashMap<_, _> =
+            [((0, 0), shot.clone()), ((0, 1), bomb.clone())].into();
+        let made = super::made_stills(&named);
+        let still = super::still_for_webkit(&made, (0, 0), &shot).expect("made");
+        assert!(still.png.starts_with(b"\x89PNG"), "a PNG the app made");
+        assert_ne!(still.png, bytes, "not the file as it came");
+        assert_eq!(still.size, (120, 80));
+        assert_eq!(
+            still.held.bytes(),
+            crate::fit_picture::browser_cost((120, 80), still.png.len() as u64)
+        );
+        // Made once, and held as long as the review's serving is.
+        let again = super::still_for_webkit(&made, (0, 0), &shot).expect("again");
+        assert!(std::sync::Arc::ptr_eq(&still, &again));
+        assert!(super::still_for_webkit(&made, (0, 1), &bomb).is_none());
+        // The scheme never serves a still's file as it is.
+        let source = include_str!("html_canvas.rs");
+        let serve = &source[source.find("if parts[0] == \"still\"").unwrap()..];
+        let serve = &serve[..serve.find("} else if parts[0] == \"media\"").unwrap()];
+        assert!(serve.contains("still_for_webkit(") && !serve.contains("serve_file_with_range"));
+    }
+
+    // Gemini's reviews: a new revision of the review kept the stills made
+    // for the last one only while WebKit still showed them, so each held
+    // twice, and one being made as the review changed was let go once made.
+    // A still whose file is the same carries over; a changed one doesn't.
+    #[test]
+    fn a_new_revision_keeps_the_stills_made_for_the_last() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (a, b) = (dir.path().join("a.png"), dir.path().join("b.png"));
+        for path in [&a, &b] {
+            image::RgbImage::from_pixel(4, 4, image::Rgb([9, 9, 9]))
+                .save(path)
+                .expect("png");
+        }
+        let data = |stills: Vec<((usize, usize), &std::path::Path)>| {
+            let stills: std::collections::HashMap<_, _> = stills
+                .into_iter()
+                .map(|(k, p)| (k, p.to_path_buf()))
+                .collect();
+            super::ServeData {
+                document: super::Document::Board,
+                session_token: "t".into(),
+                made: super::made_stills(&stills),
+                stills,
+                media: Default::default(),
+                cards: Default::default(),
+            }
+        };
+        let old = data(vec![((0, 0), &a), ((0, 1), &a), ((0, 2), &a)]);
+        let kept = super::still_for_webkit(&old.made, (0, 0), &a).expect("made");
+        super::still_for_webkit(&old.made, (0, 1), &a).expect("made");
+        let mut new = data(vec![((0, 0), &a), ((0, 1), &b), ((0, 2), &a)]);
+        super::carry_made_stills(&old, &mut new);
+        {
+            let made = new.made.lock().unwrap();
+            assert!(
+                std::sync::Arc::ptr_eq(&made.stills[&(0, 0)].1, &kept),
+                "the same file's still"
+            );
+            assert!(
+                !made.stills.contains_key(&(0, 1)),
+                "its file changed: made again when asked"
+            );
+        }
+        // One the last revision was still making when this one came, of the
+        // file this one shows there too, lands where this one keeps them...
+        let late = super::still_for_webkit(&old.made, (0, 2), &a).expect("made");
+        assert!(std::sync::Arc::ptr_eq(
+            &new.made.lock().unwrap().stills[&(0, 2)].1,
+            &late
+        ));
+        // ...but one of a file it no longer shows is neither kept nor handed
+        // over, before or after the new file's is made.
+        assert!(super::still_for_webkit(&old.made, (0, 1), &a).is_none());
+        let fresh = super::still_for_webkit(&new.made, (0, 1), &b).expect("made");
+        assert!(super::still_for_webkit(&old.made, (0, 1), &a).is_none());
+        let made = new.made.lock().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&made.stills[&(0, 1)].1, &fresh));
+        assert_eq!(made.stills[&(0, 1)].0, b);
+    }
+
+    // A review's html card is an agent's page too: its pictures come only
+    // from its own origin, which answers its data: pictures as the app made
+    // them, and never a data: or blob: one as written.
+    #[test]
+    fn a_cards_pictures_are_only_ones_the_app_made() {
+        let source = include_str!("html_canvas.rs");
+        let card = &source[source.find("// Sealed HTML option card").unwrap()..];
+        let card = &card[..card.find("fn parse_event").unwrap()];
+        assert!(card.contains("img-src tb-card://{token}/{CARD_PICTURES};"));
+        assert!(card.contains("threadbear_web::pictures::index(n)"));
+        assert!(
+            card.contains("card.pictures.made(n)")
+                && card.contains("card.pictures.take_from(text)")
+        );
+        let shelf =
+            threadbear_web::pictures::Shelf::at("tb-card://abc/__threadbear_picture".into());
+        let page = shelf.take_from("<img src=\"data:image/png;base64,iVBORw0KGgo=\">");
+        assert_eq!(page, "<img src=\"tb-card://abc/__threadbear_picture/0\">");
+        assert_eq!(super::CARD_PICTURES, "__threadbear_picture/");
     }
 
     #[test]

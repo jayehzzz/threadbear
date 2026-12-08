@@ -1084,6 +1084,8 @@ export const sleepIdleBoxes = machines.internalMutation({
 });
 
 // A command waiting for, or being run by, the box's runner: a reason to stay up. Its own save isn't.
+// One whose phone was signed out counts too, until the sweeps fail it (sync.ts dropSenderCommands:
+// at once on a revoke, within the hour on an expiry): one read a box keeps a page of boxes cheap.
 async function waitingFor(ctx: MutationCtx, runnerId: string): Promise<boolean> {
   for (const state of ['pending', 'taken'] as const) {
     for await (const c of ctx.db.query('commands').withIndex('by_runner_state', (q) => q.eq('runnerId', runnerId).eq('state', state))) if (c.kind !== 'save') return true;

@@ -604,6 +604,15 @@
       "expect": "<meta charset=\"utf-8\"><div><b>Done</b> <a href=\"https://x.dev/pr/1\">the PR</a><br><a href=\"https://x.dev\">https://x.dev</a><blockquote>quoted &lt;tag&gt;</blockquote></div>"
     },
     {
+      "name": "a Slack draft's bullet lines become a real HTML list with blank lines kept",
+      "input": {
+        "op": "html",
+        "kind": "slack",
+        "source": "*Update*\n\n• one <https://x.dev|link>\n- *two*\n\nThanks"
+      },
+      "expect": "<meta charset=\"utf-8\"><div><b>Update</b><br><ul><li>one <a href=\"https://x.dev\">link</a></li><li><b>two</b></li></ul><br>Thanks</div>"
+    },
+    {
       "name": "HTML nests italic, strike and code",
       "input": {
         "op": "html",

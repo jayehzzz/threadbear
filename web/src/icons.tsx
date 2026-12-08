@@ -163,6 +163,13 @@ export const Clock = () => (
     <path d="M8 4.5V8l2.5 1.5" />
   </svg>
 );
+// Another thread's message: an arrow turning down and right, as the Mac's
+// arrow.turn.down.right.
+export const TurnDownRight = () => (
+  <svg {...base}>
+    <path d="M3.5 2.5v5a2.5 2.5 0 0 0 2.5 2.5h7M10 7l3 3-3 3" />
+  </svg>
+);
 export const Stack = () => (
   <svg {...base}>
     <path d="m8 2 6 3-6 3-6-3zM2 8l6 3 6-3M2 11l6 3 6-3" />

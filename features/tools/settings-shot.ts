@@ -19,7 +19,7 @@ const [outArg, ...wanted] = process.argv.slice(2);
 if (!outArg) throw new Error('usage: settings-shot.ts <out folder> [section ...]');
 const out = path.resolve(outArg);
 fs.mkdirSync(out, { recursive: true });
-const sections = wanted.length ? wanted : ['general', 'models', 'pools', 'runners', 'devices', 'keyboard'];
+const sections = wanted.length ? wanted : ['general', 'appearance', 'notifications', 'keyboard', 'instructions', 'code-review', 'models', 'pools', 'runners', 'devices', 'advanced'];
 
 async function shoot(name: 'gpui', app: Driver): Promise<void> {
   await app.start();

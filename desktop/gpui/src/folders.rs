@@ -710,9 +710,7 @@ impl SidePane {
             self.folders.kept = Some((key.clone(), keeping));
         }
         if let Some((_, Keeping::Watch(watch))) = &mut self.folders.kept {
-            if watch.watching() != wanted {
-                watch.set(&wanted);
-            }
+            watch.set(&wanted);
         }
     }
 }
@@ -2100,6 +2098,25 @@ impl SidePane {
                 },
             ));
             items.push(MenuItem::separator());
+        } else if let Some(view) = view {
+            // The empty space stands for the folder that's showing.
+            if !thread.is_remote() && view.away.is_none() {
+                items.push(MenuItem::action(
+                    "Open in Finder",
+                    "arrow.up.forward.app",
+                    A::OpenEach {
+                        paths: vec![view.root.clone()],
+                    },
+                ));
+            }
+            items.push(MenuItem::action(
+                "Copy path",
+                "doc.on.doc",
+                A::Copy {
+                    text: view.root.clone(),
+                },
+            ));
+            items.push(MenuItem::separator());
         }
         let prefs = self.files.prefs;
         let (hidden, sort, mode) = (prefs.show_hidden, prefs.folder_sort, prefs.folder_mode);
@@ -2910,8 +2927,11 @@ impl Threadbear {
                     "Open in Finder".to_owned(),
                 )
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                // A folder panel of its own opens from a link's preview, so
+                // it opens as a link's file does (Daybreak 235; Gemini's
+                // review): an `.app` comes here too.
                 .on_click(move |_, _, cx| {
-                    crate::files::open_file_in_app(
+                    crate::open_gate::open_link_file(
                         &open_path,
                         crate::open_gate::Origin::ThisMac,
                         cx,

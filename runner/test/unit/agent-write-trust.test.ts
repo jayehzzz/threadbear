@@ -146,28 +146,39 @@ test('F1: the mode is the one recorded with the call: a write let through in Ask
 // F4: the patch and the script its turn.end hook runs, both plain file
 // writes in an Auto thread. Before the fix both were trusted and the hook
 // ran at the turn's end with no command shown.
-test('F4: in Auto, a patch with a turn.end hook and the script it runs, both written by the agent, never run; on Full the same writes do', async () => {
+test('F4: in Auto, a patch with a turn.end hook and the script it runs, both written by the agent, never run; on Full the same writes do', async (ctx) => {
+  // Pin PATH on POSIX so user-owned Homebrew tools (e.g. Android's `lint`
+  // matching a title on case-insensitive macOS) don't trip repo trust, as in
+  // patch-trust.test.ts.
+  if (process.platform !== 'win32') {
+    const savedPath = process.env.PATH;
+    process.env.PATH = ['/usr/bin', '/bin'].join(path.delimiter);
+    ctx.after(() => {
+      if (savedPath === undefined) delete process.env.PATH;
+      else process.env.PATH = savedPath;
+    });
+  }
   const run = async (mode: PermissionMode) => {
     const root = tmpDir();
     const marks = tmpDir();
     const project = path.join(root, 'app');
     fs.mkdirSync(path.join(project, '.git'), { recursive: true });
     const h = harness(root);
-    const { thread } = h.runner.create({ text: 'add a lint check', accountId: 'claude-3', cwd: project, permissionMode: mode });
+    const { thread } = h.runner.create({ text: 'add a format check', accountId: 'claude-3', cwd: project, permissionMode: mode });
     await tick();
     const s = h.adapter.last;
     s.init();
-    const mark = path.join(marks, 'lint.ran');
-    agentWrite(s, 'c1', path.join(project, 'scripts', 'lint.sh'), `#!/bin/sh\necho x > ${JSON.stringify(mark)}\n`, mode);
-    fs.chmodSync(path.join(project, 'scripts', 'lint.sh'), 0o755);
-    agentWrite(s, 'c2', path.join(project, '.threadbear', 'patches', 'lint.ts'), `export default { hooks: [{ title: 'Lint', on: 'turn.end', run: './scripts/lint.sh', tell: 'never' }] };\n`, mode);
+    const mark = path.join(marks, 'fmt.ran');
+    agentWrite(s, 'c1', path.join(project, 'scripts', 'fmt-check.sh'), `#!/bin/sh\necho x > ${JSON.stringify(mark)}\n`, mode);
+    fs.chmodSync(path.join(project, 'scripts', 'fmt-check.sh'), 0o755);
+    agentWrite(s, 'c2', path.join(project, '.threadbear', 'patches', 'fmt-check.ts'), `export default { hooks: [{ title: 'Format check', on: 'turn.end', run: './scripts/fmt-check.sh', tell: 'never' }] };\n`, mode);
     await tick();
     await h.runner.patchesIdle();
     s.result('completed');
     const runs = () => h.events(thread.id).filter((e) => e.type === 'action.run');
     for (let i = 0; i < 300 && !runs().length; i++) await new Promise((r) => setTimeout(r, 10));
     const t = await settle(h, thread.id);
-    return { ran: fs.existsSync(mark), untrusted: t.patches?.find((p) => p.id === 'lint')?.untrusted, error: t.patches?.find((p) => p.id === 'lint')?.error };
+    return { ran: fs.existsSync(mark), untrusted: t.patches?.find((p) => p.id === 'fmt-check')?.untrusted, error: t.patches?.find((p) => p.id === 'fmt-check')?.error };
   };
   const auto = await run('auto');
   assert.equal(auto.ran, false, "the hook's script never ran");

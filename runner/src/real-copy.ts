@@ -40,7 +40,7 @@ export function neutraliseCopied(rec: ThreadRecord, work: string): ThreadRecord 
     'nativeSessionId', 'sessionUsed', 'sessionCostTotal', 'contextUsage', 'turnId',
     'stoppedMidTurn', 'restartCarryOn', 'stoppedWork', 'stoppedWorkWakes',
     'waitingForRoom', 'limitHitTurn', 'limitHitKind', 'autoCarryOn', 'waitingForNetwork', 'netCarryOn',
-    'wakeWhen', 'lateChecks', 'wakeNews', 'waitingOn', 'pendingReview', 'reviewHeldForMike', 'hibernatedForApp', 'waitingOnRuns', 'ciRuns', 'labReviewOwed', 'handoff', 'moved', 'resumeAt',
+    'wakeWhen', 'lateChecks', 'wakeNews', 'waitingOn', 'pendingReview', 'reviewHeldForMike', 'hibernatedForApp', 'waitingOnRuns', 'ciRuns', 'labReviewOwed', 'handoff', 'moved', 'moving', 'resumeAt',
     'worktree', 'worktreePending', 'schedule', 'share', 'panelRequest', 'snoozedUntilRestart', 'untilRelease',
   ]) delete r[k];
   rec.queue = [];

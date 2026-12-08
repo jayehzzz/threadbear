@@ -125,12 +125,17 @@ there stick to `desktop/scripts/dev-app.sh`'s automation commands.
   (`CGEventSource.flagsState(.combinedSessionState)` includes `0x100000`).
   CGEvents built with a `nil` source inherit it, turning plain wheel notches
   into zooms. Clear it with a Command `keyUp` (virtual key `0x37`/`0x36`)
-  posted via `desk`; `tools/post-wheel.swift` and `tb_canvas_debug_wheel` set
-  flags explicitly, though other tools (`realdrag`, typing) may not.
+  posted via `desk`; `tools/post-wheel.swift`, `tools/post-gesture.swift`,
+  `tools/key-glass.swift` and `tb_canvas_debug_wheel` set flags explicitly,
+  though other tools (`realdrag`, typing) may not. On 4 Dec a stuck Command
+  turned key-glass's "q" into Command-Q, and the app quit mid-run with code 0.
 - **Stale BetterDisplay overlays:** after a display mode change, BetterDisplay
   can leave overlays sized for the old display (e.g. 1600x1000 on a 1920x1080
   screen). `tools/window-at.swift` lets a BetterDisplay overlay inside a
   display through only with AX proof that input reaches the window beneath it.
+  The pointer is listed as a window too (the window server's small "Cursor"
+  window at the cursor level), and doesn't count as covering anything: a press
+  there reaches the window under it (4 Dec).
 - **Synthetic NSEvents vs real HID wheel events:** synthetic `NSEvent`s handed
   straight to a `WKWebView` can scroll fine in a harness even when the real bug
   exists. Exercise the real path with `tools/post-wheel.swift` (HID events) or

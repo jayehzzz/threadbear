@@ -4,7 +4,7 @@
 // installed. A scenario tagged @web-runtime gets a folder shared by them all,
 // with the pinned build installed by the first that needs it (from
 // TB_WEB_RUNTIME_ARCHIVE, the archive downloaded once, so a run doesn't fetch
-// 135 MB per scenario), unless it's @web-runtime-fresh too.
+// 141 MB per scenario), unless it's @web-runtime-fresh too.
 //
 // Only the Mac has a runtime so far: @web-prompt and @web-runtime scenarios
 // are skipped elsewhere, and @web-runtime ones on a Mac without the archive,

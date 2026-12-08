@@ -49,6 +49,49 @@ struct InboxView: View {
                             Text("Anything you send waits until it's back.")
                         }
                     }
+                    if !model.artifactAccessRequests.isEmpty {
+                        Section {
+                            ForEach(model.artifactAccessRequests.prefix(4)) { req in
+                                let resolving = model.resolvingAccessRequests[req.id]
+                                VStack(alignment: .leading, spacing: 10) {
+                                    Label(req.headline, systemImage: "globe")
+                                        .font(.subheadline.weight(.medium))
+                                    HStack(spacing: 8) {
+                                        Button {
+                                            model.resolveArtifactAccessRequest(req, makePublic: true)
+                                        } label: {
+                                            if resolving == true {
+                                                ProgressView().controlSize(.small)
+                                            } else {
+                                                Text("Make public")
+                                            }
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .controlSize(.small)
+                                        .disabled(resolving != nil)
+                                        Button {
+                                            model.resolveArtifactAccessRequest(req, makePublic: false)
+                                        } label: {
+                                            if resolving == false {
+                                                ProgressView().controlSize(.small)
+                                            } else {
+                                                Text("Ignore")
+                                            }
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                        .disabled(resolving != nil)
+                                    }
+                                }
+                                .padding(.vertical, 4)
+                            }
+                            if let err = model.accessRequestError {
+                                Text(err)
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                            }
+                        }
+                    }
                     if query.trimmingCharacters(in: .whitespaces).isEmpty, !model.starting.isEmpty {
                         Section { ForEach(model.starting) { startingRow($0) } }
                     }
@@ -218,7 +261,11 @@ struct InboxView: View {
                 }
                 .onChange(of: model.openThreadId, initial: true) { _, id in
                     guard let id else { return }
-                    path = [id]
+                    if id.hasPrefix("artifact-access-") {
+                        path = []
+                    } else {
+                        path = [id]
+                    }
                     model.openThreadId = nil
                 }
                 // `-ThreadbearScrollTo`: once the rows are there.

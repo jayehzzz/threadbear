@@ -76,6 +76,7 @@ import com.mikerosoft.threadbear.android.knownThread
 import com.mikerosoft.threadbear.kit.ApprovalOption
 import com.mikerosoft.threadbear.kit.BackendApi
 import com.mikerosoft.threadbear.kit.CardMentions
+import com.mikerosoft.threadbear.kit.FoldedMessage
 import com.mikerosoft.threadbear.kit.Hibernate
 import com.mikerosoft.threadbear.kit.LabReviewText
 import com.mikerosoft.threadbear.kit.MessageImage
@@ -450,6 +451,7 @@ private fun Transcript(
     val loadMore = { if (paged) vm.loadChunk() else vm.loadEarlier(threadMessages.firstOrNull()?.seq) }
     val offline = remember(runners, thread.runnerId, now) { WaitingSends.offlineRunner(thread.runnerId, runners, now) }
     val macAsleep = runners.isNotEmpty() && runners.none { it.isOnline(now) }
+    val opening = remember(messages, canLoadMore) { FoldedMessage.opening(messages, canLoadMore) }
     val shown = remember(waiting, messages) { WaitingSends.shown(waiting, messages) }
     val listed = shown.map { it.commandId }.toSet()
     val pendingLocals = locals.filter { it.commandId == null || it.commandId !in listed }
@@ -507,6 +509,7 @@ private fun Transcript(
         LocalThreadLink provides ::follow,
         LocalThreadPictures provides pictures,
         LocalOpenPlan provides { planShown = it },
+        LocalOpeningMessage provides opening,
     ) {
         PageSwipes(back = leave) {
             LazyColumn(

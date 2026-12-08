@@ -137,3 +137,16 @@ test('relay response byte caps cancel oversized streams and preserve HTTP refusa
   const result = await relayResponse(url, {}, (async () => res) as typeof fetch);
   assert.equal(result.valid, false); assert.equal(result.status, 429); assert.equal(canceled, true);
 });
+
+test('relayResponse accepts upstream transport failure status 0 and rejects invalid status codes', async () => {
+  const url = `${SITE}/send`;
+  const zero = await relayResponse(url, {}, (async () => answered('{"ok":false,"status":0,"reason":"timeout"}', url, false)) as typeof fetch);
+  assert.equal(zero.valid, true);
+  assert.equal(zero.body.ok, false);
+  assert.equal(zero.body.status, 0);
+  assert.equal(zero.body.reason, 'timeout');
+  for (const bad of [-1, 99, 600, 1.5]) {
+    const r = await relayResponse(url, {}, (async () => answered(JSON.stringify({ ok: false, status: bad }), url, false)) as typeof fetch);
+    assert.equal(r.valid, false, `status ${bad} should be rejected`);
+  }
+});

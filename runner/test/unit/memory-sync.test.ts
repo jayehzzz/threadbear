@@ -433,6 +433,167 @@ test('a runner stopped mid-pass writes nothing after its backend answers', async
   assert.equal(fs.existsSync(path.join(bruce.data, 'memory-sync.json')), false);
 });
 
+// A put that commits but whose answer the main Mac never sees (lost, timed
+// out, or dropped by a handover's stop) must go again, or a file changed back
+// before the next pass stays on every runner in its newer form for good
+// (spec/memory-sync.qnt put_main, the 6-state TLC trace).
+test('a put whose answer is lost is sent again: a file deleted meanwhile goes as gone everywhere', async () => {
+  const { backend, misc, there, owner, other, both } = pair();
+  const file = path.join(misc, 'tmp.md');
+  write(file, 'v1\n');
+  const real = backend.as(true, 'm5');
+  // Scanned and queued, then deleted; the put commits and its answer is lost.
+  owner.attach({
+    ...real,
+    put: async (files) => {
+      fs.rmSync(file);
+      await real.put(files);
+      throw new Error('network');
+    },
+  });
+  await owner.tick();
+  assert.equal(backend.files.get('memory/~-dev-me-misc/tmp.md')?.text, 'v1\n');
+  await other.tick();
+  assert.equal(read(path.join(there(), 'tmp.md')), 'v1\n');
+  owner.attach(real);
+  await both();
+  assert.equal(backend.files.get('memory/~-dev-me-misc/tmp.md')?.gone, true);
+  assert.equal(read(path.join(there(), 'tmp.md')), undefined);
+});
+
+test('a put whose answer is lost is sent again: a file edited back meanwhile goes up as it is now', async () => {
+  const { backend, misc, there, owner, other, both } = pair();
+  const file = path.join(misc, 'a.md');
+  write(file, 'v1\n');
+  await both();
+  write(file, 'v2\n');
+  const real = backend.as(true, 'm5');
+  owner.attach({
+    ...real,
+    put: async (files) => {
+      write(file, 'v1\n');
+      await real.put(files);
+      throw new Error('network');
+    },
+  });
+  await owner.tick();
+  await other.tick();
+  assert.equal(read(path.join(there(), 'a.md')), 'v2\n');
+  owner.attach(real);
+  await both();
+  assert.equal(backend.files.get('memory/~-dev-me-misc/a.md')?.text, 'v1\n');
+  assert.equal(read(path.join(there(), 'a.md')), 'v1\n');
+});
+
+// A file sync wrote, changed here, whose path the main Mac deletes and later
+// makes again, is still sync's: offered, then replaced by the main Mac's new
+// version, never left alone for good as if it had been there first
+// (spec/memory-sync.qnt reconcile, inv_SyncWrittenNeverKept).
+test('an edited file whose path the main Mac deletes and makes again is offered, then replaced', async () => {
+  const { m5, misc, there, both, other } = pair();
+  write(path.join(misc, 'a.md'), 'v1\n');
+  await both();
+  write(path.join(there(), 'a.md'), 'v1\nedit\n');
+  await other.tick();
+  fs.rmSync(path.join(misc, 'a.md'));
+  await both();
+  assert.equal(read(path.join(there(), 'a.md')), 'v1\nedit\n', 'an edit stays while the main Mac has no file');
+  write(path.join(misc, 'a.md'), 'v2\n');
+  await both();
+  await both();
+  assert.ok(saved(m5, 'bruce', 'memory/~-dev-me-misc/a.md').includes('v1\nedit\n'));
+  assert.equal(read(path.join(there(), 'a.md')), 'v2\n');
+});
+
+// spec/memory-sync.qnt reconcile_keepReleased: the delete of a gone path's
+// file is skipped when it changes before the delete step, and its record must
+// stay with it.
+test('a file edited here just before sync deletes its gone path stays sync\'s: offered, then replaced', async () => {
+  const { backend, m5, misc, there, both, owner, other } = pair();
+  write(path.join(misc, 'a.md'), 'v1\n');
+  write(path.join(misc, 'b.md'), 'b\n');
+  await both();
+  fs.rmSync(path.join(misc, 'a.md'));
+  await owner.tick();
+  // b.md's offer is the wait between planning a.md's delete and doing it.
+  write(path.join(there(), 'b.md'), 'b\nedit\n');
+  backend.duringOffer = () => write(path.join(there(), 'a.md'), 'v1\nedit\n');
+  await other.tick();
+  assert.equal(read(path.join(there(), 'a.md')), 'v1\nedit\n', 'the edit is not deleted');
+  write(path.join(misc, 'a.md'), 'v2\n');
+  await both();
+  await both();
+  assert.ok(saved(m5, 'bruce', 'memory/~-dev-me-misc/a.md').includes('v1\nedit\n'));
+  assert.equal(read(path.join(there(), 'a.md')), 'v2\n');
+});
+
+test("a put answered after a handover's stop is sent again by the next runner", async () => {
+  const { backend, m5, misc, there, owner, other } = pair();
+  const file = path.join(misc, 'tmp.md');
+  write(file, 'v1\n');
+  const real = backend.as(true, 'm5');
+  // The answer comes back after stop(): this runner writes nothing more.
+  owner.attach({
+    ...real,
+    put: async (files) => {
+      const n = await real.put(files);
+      fs.rmSync(file);
+      owner.stop();
+      return n;
+    },
+  });
+  await owner.tick();
+  await other.tick();
+  assert.equal(read(path.join(there(), 'tmp.md')), 'v1\n');
+  const next = syncFor(m5);
+  next.attach(real);
+  await next.tick();
+  await other.tick();
+  assert.equal(backend.files.get('memory/~-dev-me-misc/tmp.md')?.gone, true);
+  assert.equal(read(path.join(there(), 'tmp.md')), undefined);
+});
+
+test('a put the backend turns down leaves nothing marked sent: once the file is deleted nothing more goes', async () => {
+  const { backend, misc, owner } = pair();
+  const file = path.join(misc, 'new.md');
+  write(file, 'v1\n');
+  const real = backend.as(true, 'm5');
+  let puts = 0;
+  // A path the deployed backend doesn't take yet (convex/memorySync.ts badMemoryFile).
+  owner.attach({
+    ...real,
+    put: async () => {
+      puts++;
+      throw Object.assign(new Error('not a memory path'), { data: { kind: 'badArgs' } });
+    },
+  });
+  await owner.tick();
+  assert.equal(puts, 1);
+  fs.rmSync(file);
+  await owner.tick();
+  assert.equal(puts, 1, 'no gone put for a path that never went');
+});
+
+test("a file at a gone path that can't be read as sync deletes it stays sync's: offered, then replaced", async () => {
+  const { backend, m5, misc, there, both, owner, other } = pair();
+  write(path.join(misc, 'a.md'), 'v1\n');
+  write(path.join(misc, 'b.md'), 'b\n');
+  await both();
+  fs.rmSync(path.join(misc, 'a.md'));
+  await owner.tick();
+  // Mid-write between planning a.md's delete and doing it: too big to read.
+  write(path.join(there(), 'b.md'), 'b\nedit\n');
+  backend.duringOffer = () => write(path.join(there(), 'a.md'), 'x'.repeat(MAX_MEMORY_FILE + 1));
+  await other.tick();
+  assert.ok(fs.existsSync(path.join(there(), 'a.md')), 'not deleted');
+  write(path.join(there(), 'a.md'), 'v1\nedit\n');
+  write(path.join(misc, 'a.md'), 'v2\n');
+  await both();
+  await both();
+  assert.ok(saved(m5, 'bruce', 'memory/~-dev-me-misc/a.md').includes('v1\nedit\n'));
+  assert.equal(read(path.join(there(), 'a.md')), 'v2\n');
+});
+
 test("a heartbeat during a pass doesn't start a second chain of passes", async () => {
   const backend = new FakeBackend();
   const m = mac('m5mike');

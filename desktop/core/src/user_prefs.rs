@@ -31,8 +31,18 @@ pub struct LastPickerPrefs {
 
 impl LastPickerPrefs {
     pub fn from_remembered(r: &Remembered) -> Self {
+        Self::from_remembered_for_pools(r, |_| false)
+    }
+
+    /// Portable subset of `Remembered`, dropping `last_pool` when it names a
+    /// pool kept for specific folders so a stale saved value never syncs out to
+    /// phones.
+    pub fn from_remembered_for_pools(r: &Remembered, folder_kept: impl Fn(&str) -> bool) -> Self {
         Self {
-            pool_id: r.last_pool.clone().filter(|s| !s.is_empty()),
+            pool_id: r
+                .last_pool
+                .clone()
+                .filter(|s| !s.is_empty() && !folder_kept(s)),
             pool_providers: r
                 .last_pool_providers
                 .iter()
@@ -966,5 +976,34 @@ mod tests {
         assert_eq!(eff.apply.accent.as_deref(), Some("fur"));
         let next = eff.send.expect("still sends queued recentSlash");
         assert_eq!(next.patch.recent_slash, Some(s(&["commit"])));
+    }
+
+    #[test]
+    fn from_remembered_for_pools_drops_folder_kept_pool_id() {
+        let mut r = Remembered {
+            last_pool: Some("convex".into()),
+            ..Default::default()
+        };
+        r.last_pool_providers
+            .insert("convex".into(), "opencode".into());
+        r.last_models
+            .insert("opencode".into(), "google/gemini-4-neon".into());
+        let prefs = LastPickerPrefs::from_remembered_for_pools(&r, |id| id == "convex");
+        assert_eq!(prefs.pool_id, None);
+        assert_eq!(
+            prefs.pool_providers.get("convex").map(String::as_str),
+            Some("opencode")
+        );
+        assert_eq!(
+            prefs.models.get("opencode").map(String::as_str),
+            Some("google/gemini-4-neon")
+        );
+        // Picking that folder-kept pool clears the stale last_pool while keeping its provider.
+        r.used_pool("convex", true, Some("claude"));
+        assert_eq!(r.last_pool, None);
+        assert_eq!(
+            r.last_pool_providers.get("convex").map(String::as_str),
+            Some("claude")
+        );
     }
 }

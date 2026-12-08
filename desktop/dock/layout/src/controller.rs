@@ -666,10 +666,24 @@ impl DockController {
         available: &dyn Fn(&str) -> bool,
         gap: f64,
     ) -> Option<Widened> {
+        self.widen_with(panel, width, &|_| keep, available, gap)
+    }
+
+    /// As [`Self::widen`], with each sibling panel's own minimum width from
+    /// `keep` (so a narrow threads list can give up room without crushing the
+    /// main thread).
+    pub fn widen_with(
+        &mut self,
+        panel: &str,
+        width: f64,
+        keep: &dyn Fn(&str) -> f64,
+        available: &dyn Fn(&str) -> bool,
+        gap: f64,
+    ) -> Option<Widened> {
         if self.bounds.width <= 0. {
             return None;
         }
-        let widened = widened(
+        let widened = widened_with(
             &self.layout.root,
             panel,
             width,
@@ -684,20 +698,10 @@ impl DockController {
 
     /// Puts back what `widen` changed, and says whether it did. Only while
     /// the split is still as `widen` left it: once a divider's been dragged,
-    /// or a panel has come or gone beside it, the sizes are ones chosen
+    /// or another panel has come or gone beside it, the sizes are ones chosen
     /// since and they stay.
     pub fn restore_width(&mut self, widened: &Widened) -> bool {
-        let untouched = split_in(&self.layout.root, &widened.split).is_some_and(|s| {
-            s.children.len() == widened.after.len()
-                && s.fractions
-                    .iter()
-                    .zip(&widened.after)
-                    .all(|(now, after)| (now - after).abs() < WIDEN_SAME)
-        });
-        if untouched {
-            self.layout.set_fractions(&widened.split, &widened.before);
-        }
-        untouched
+        widened.restore(&mut self.layout)
     }
 
     /// A rail button, VS Code's way: closes a panel that's showing, brings
@@ -1124,9 +1128,94 @@ fn shown_rects(
 #[derive(Clone, Debug, PartialEq)]
 pub struct Widened {
     pub split: String,
+    /// The child in `split` that was widened, so `restore` can still put the
+    /// remaining siblings' proportions back if closing the panel removed that
+    /// child altogether.
+    pub child: String,
+    /// Where `child` sat in `split.children` when it was widened.
+    pub index: usize,
     /// The split's fractions before and after, hidden children's included.
     pub before: Vec<f64>,
     pub after: Vec<f64>,
+}
+
+impl Widened {
+    /// Puts back what `widened` changed on `layout`, and says whether it did.
+    /// Leaves the layout alone once a divider there has been dragged, or when
+    /// another sibling has come or gone since.
+    pub fn restore(&self, layout: &mut DockLayout) -> bool {
+        let Some(s) = split_in(&layout.root, &self.split) else {
+            return false;
+        };
+        if s.children.len() == self.after.len()
+            && s.children
+                .get(self.index)
+                .is_some_and(|c| c.id() == self.child)
+            && s.fractions
+                .iter()
+                .zip(&self.after)
+                .all(|(now, after)| (now - after).abs() < WIDEN_SAME)
+        {
+            layout.set_fractions(&self.split, &self.before);
+            return true;
+        }
+        // The widened panel was the only one in its group, so closing it took
+        // that child out of the split and normalised the rest's widened
+        // fractions. If nobody dragged a divider meanwhile, put the remaining
+        // siblings' pre-widening proportions back.
+        if self.index < self.after.len()
+            && s.children.len() + 1 == self.after.len()
+            && s.children.iter().all(|c| c.id() != self.child)
+        {
+            let after_without: Vec<f64> = self
+                .after
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != self.index)
+                .map(|(_, f)| *f)
+                .collect();
+            let expected = DockLayout::normalised_fractions(&after_without);
+            if s.fractions
+                .iter()
+                .zip(&expected)
+                .all(|(now, exp)| (now - exp).abs() < WIDEN_SAME)
+            {
+                let before_without: Vec<f64> = self
+                    .before
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != self.index)
+                    .map(|(_, f)| *f)
+                    .collect();
+                layout.set_fractions(&self.split, &before_without);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Combines this widening with a follow-up widening on the same split when
+    /// nothing moved the split in between, so `restore` still puts back the
+    /// original pre-widening proportions.
+    pub fn chain(self, next: Self) -> Self {
+        if self.split == next.split
+            && self.child == next.child
+            && self.index == next.index
+            && self.after.len() == next.before.len()
+            && self
+                .after
+                .iter()
+                .zip(&next.before)
+                .all(|(a, b)| (a - b).abs() < WIDEN_SAME)
+        {
+            Self {
+                before: self.before,
+                ..next
+            }
+        } else {
+            next
+        }
+    }
 }
 
 /// A change of less than this many points isn't made: there'd be nothing to
@@ -1157,6 +1246,19 @@ pub fn widened(
     available: &dyn Fn(&str) -> bool,
     gap: f64,
 ) -> Option<Widened> {
+    widened_with(root, panel, width, &|_| keep, bounds, available, gap)
+}
+
+/// As [`widened`], with each sibling panel's own minimum width from `keep`.
+pub fn widened_with(
+    root: &DockNode,
+    panel: &str,
+    width: f64,
+    keep: &dyn Fn(&str) -> f64,
+    bounds: Rect,
+    available: &dyn Fn(&str) -> bool,
+    gap: f64,
+) -> Option<Widened> {
     let (split, index, length) = row_of(root, bounds, panel, available, gap, None)?;
     let shown = shown_indices(split, available);
     let at = shown.iter().position(|&i| i == index)?;
@@ -1170,11 +1272,18 @@ pub fn widened(
     .iter()
     .map(|f| f * room)
     .collect();
-    let keep = keep.max(MIN_PANEL);
-    let spare: Vec<f64> = sizes
+    let spare: Vec<f64> = shown
         .iter()
+        .zip(&sizes)
         .enumerate()
-        .map(|(k, size)| if k == at { 0. } else { (size - keep).max(0.) })
+        .map(|(k, (&child_i, size))| {
+            if k == at {
+                0.
+            } else {
+                let floor = child_keep(&split.children[child_i], keep, available, gap);
+                (size - floor).max(0.)
+            }
+        })
         .collect();
     let total: f64 = spare.iter().sum();
     let take = (width - sizes[at]).min(total);
@@ -1189,9 +1298,47 @@ pub fn widened(
         DockLayout::normalised_fractions(&merged(&normalized(&sizes), &split.fractions, &shown));
     Some(Widened {
         split: split.id.clone(),
+        child: split.children[index].id().to_owned(),
+        index,
         before: split.fractions.clone(),
         after,
     })
+}
+
+/// Minimum width a shown child of a horizontal split keeps while a sibling
+/// widens, from each panel's own minimum in `keep`.
+fn child_keep(
+    node: &DockNode,
+    keep: &dyn Fn(&str) -> f64,
+    available: &dyn Fn(&str) -> bool,
+    gap: f64,
+) -> f64 {
+    match node {
+        DockNode::Group(g) => {
+            let panel = if available(&g.selected) {
+                Some(g.selected.as_str())
+            } else {
+                g.panels.iter().find(|p| available(p)).map(String::as_str)
+            };
+            panel.map(keep).unwrap_or(MIN_PANEL).max(MIN_PANEL)
+        }
+        DockNode::Split(s) => {
+            let shown = shown_indices(s, available);
+            match s.axis {
+                SplitAxis::Vertical => shown
+                    .into_iter()
+                    .map(|i| child_keep(&s.children[i], keep, available, gap))
+                    .fold(MIN_PANEL, f64::max),
+                SplitAxis::Horizontal => {
+                    let sum: f64 = shown
+                        .iter()
+                        .map(|&i| child_keep(&s.children[i], keep, available, gap))
+                        .sum();
+                    (sum + gap * shown.len().saturating_sub(1) as f64).max(MIN_PANEL)
+                }
+            }
+        }
+    }
 }
 
 /// The nearest split above `panel`'s group that lays its children side by

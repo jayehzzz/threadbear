@@ -1415,6 +1415,9 @@ public final class FakeBackend: Backend, @unchecked Sendable {
                 // Another thread's agent writing in: drawn as a card, not Mike's bubble.
                 PhoneMessage(seq: 4, role: .user, text: "[Sent by the agent in the thread \"Upgrade the router\" (a6)]\nThe router upgrade lands tonight and changes the build config. Watch for a slower build.", at: ago(44)),
                 PhoneMessage(seq: 5, role: .assistant, text: "Noted. I'll compare tonight's build time with last week's.", at: ago(43)),
+                // Its schedule's check: folded to what the check found, as the message above is to its first sentence.
+                PhoneMessage(seq: 6, role: .user, text: "[Scheduled: \"Check the nightly build\", Every day at 8:00]\n\nLook at last night's build and say if anything changed.\n\nIts check found this:\n\n```\nBuild 1482 passed in 14m 10s, 3 minutes slower than last week.\n```", origin: "schedule", at: ago(42)),
+                PhoneMessage(seq: 7, role: .assistant, text: "The build passed but ran 3 minutes slower, which matches the router upgrade.", at: ago(41)),
             ],
         ]
         return (threads, messages, schedules)

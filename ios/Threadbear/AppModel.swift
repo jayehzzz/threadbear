@@ -83,6 +83,12 @@ final class AppModel {
     /// The token was refused (expired or revoked): the app shows pairing again.
     private(set) var authProblem: String?
     private(set) var lastError: String?
+    /// Pending visitor access requests for private hosted HTML pages (API 129).
+    private(set) var artifactAccessRequests: [ArtifactAccessRequest] = []
+    private(set) var accessRequestsLoaded = false
+    /// Request ids currently being answered (`true` = Make public, `false` = Ignore).
+    private(set) var resolvingAccessRequests: [String: Bool] = [:]
+    private(set) var accessRequestError: String?
     /// Set when the Mac's backend is older than this app needs.
     private(set) var backendProblem: String?
     /// The backend's API version once phone:me has answered (nil before).
@@ -366,7 +372,14 @@ final class AppModel {
             seed.recentSlash = recentSlashCommands
         }
         if lastServerUserPrefs.rev(for: "lastPicker") == 0, !lastPickerPrefs.isEmpty {
-            seed.lastPicker = lastPickerPrefs
+            var seeded = lastPickerPrefs
+            if let pid = seeded.poolId,
+               runners.contains(where: { ($0.usagePools ?? []).contains { $0.id == pid && $0.isFolderKept } }) {
+                seeded.poolId = nil
+            }
+            if !seeded.isEmpty {
+                seed.lastPicker = seeded
+            }
         }
         if lastServerUserPrefs.rev(for: "accent") == 0, accentChoice != .system {
             seed.accent = accentChoice.rawValue
@@ -527,11 +540,15 @@ final class AppModel {
         }
     }
 
-    func rememberNewThreadPicker(poolId: String?, provider: String?, modelId: String?, effort: String?) {
+    func rememberNewThreadPicker(poolId: String?, folderKept: Bool = false, provider: String?, modelId: String?, effort: String?) {
         let before = lastPickerPrefs
         var next = before
         if let poolId, !poolId.isEmpty {
-            next.poolId = poolId
+            if folderKept {
+                if next.poolId == poolId { next.poolId = nil }
+            } else {
+                next.poolId = poolId
+            }
             if let provider, !provider.isEmpty {
                 var pp = next.poolProviders ?? [:]
                 pp[poolId] = provider
@@ -1887,10 +1904,15 @@ final class AppModel {
                     }
                     if glides { model.popMarksAfterLanding(flying: Set(flying.keys)) }
                     model.inboxAnswers += 1
-                    // Notifications for threads that no longer need you come down.
+                    // Notifications for threads that no longer need you come down,
+                    // while keeping notifications for any pending page access requests.
                     if !model.isFake {
-                        let needing = Set(list.filter(\.needsYou).map(\.threadId))
-                        Task { await DeliveredNotifications.keepOnly(needingYou: needing) }
+                        var needing = Set(list.filter(\.needsYou).map(\.threadId))
+                        for req in model.artifactAccessRequests {
+                            if let pushId = req.pushId { needing.insert(pushId) }
+                        }
+                        let keepPrefix = model.accessRequestsLoaded ? nil : "artifact-access-"
+                        Task { await DeliveredNotifications.keepOnly(needingYou: needing, keepPrefix: keepPrefix) }
                     }
                 case .hibernating: model.hibernating = list
                 case .den: model.den = list
@@ -2047,6 +2069,10 @@ final class AppModel {
         wakes = [:]
         counts = nil
         loaded = []
+        artifactAccessRequests = []
+        accessRequestsLoaded = false
+        resolvingAccessRequests = [:]
+        accessRequestError = nil
     }
 
     func unpair() {
@@ -2084,6 +2110,10 @@ final class AppModel {
         wakes = [:]
         counts = nil
         loaded = []
+        artifactAccessRequests = []
+        accessRequestsLoaded = false
+        resolvingAccessRequests = [:]
+        accessRequestError = nil
     }
 
     func wentToBackground() {
@@ -2362,6 +2392,14 @@ final class AppModel {
                     model.receiveUserPrefs(remote)
                 })
             }
+            if (identity.apiVersion ?? 0) >= BackendCompatibility.artifactAccessRequestsAPIVersion, !Task.isCancelled, let self {
+                self.tasks.append(self.follow(backend.artifactAccessRequests()) { model, list in
+                    model.artifactAccessRequests = list
+                    model.accessRequestsLoaded = true
+                    let live = Set(list.map(\.id))
+                    model.resolvingAccessRequests = model.resolvingAccessRequests.filter { live.contains($0.key) }
+                })
+            }
         })
         for row in starting where row.failed == nil { watchStarting(row.id) }
         if registerPush, let apnsToken { register(apnsToken) }
@@ -2370,6 +2408,44 @@ final class AppModel {
     /// Which threads a schedule will message, for the Hibernating section.
     private func followWakes(_ backend: any Backend, small: Bool) {
         tasks.append(follow(small ? backend.wakes() : backend.schedules()) { $0.wakes = InboxSections.wakes($1) })
+    }
+
+    func resolveArtifactAccessRequest(_ req: ArtifactAccessRequest, makePublic: Bool) {
+        guard let backend, resolvingAccessRequests[req.id] == nil else { return }
+        accessRequestError = nil
+        resolvingAccessRequests[req.id] = makePublic
+        Task { [weak self] in
+            do {
+                let outcome = try await backend.resolveArtifactAccessRequest(
+                    id: req.id,
+                    makePublic: makePublic,
+                    expectedUpdatedAt: makePublic ? req.artifactUpdatedAt : nil
+                )
+                await MainActor.run {
+                    guard let self else { return }
+                    self.resolvingAccessRequests.removeValue(forKey: req.id)
+                    if !outcome.ok {
+                        self.accessRequestError = outcome.error ?? "Could not update page access."
+                    } else if outcome.visibility == "public" {
+                        self.artifactAccessRequests.removeAll { $0.slug == req.slug }
+                        if let pushId = req.pushId {
+                            Task { await DeliveredNotifications.clear(threadId: pushId) }
+                        }
+                    } else {
+                        self.artifactAccessRequests.removeAll { $0.id == req.id }
+                        if !makePublic, outcome.changed, let pushId = req.pushId {
+                            Task { await DeliveredNotifications.clear(threadId: pushId) }
+                        }
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    guard let self else { return }
+                    self.resolvingAccessRequests.removeValue(forKey: req.id)
+                    self.accessRequestError = error.localizedDescription
+                }
+            }
+        }
     }
 
     private func stop() {

@@ -568,32 +568,88 @@ test('refreshNow reads eligible stale logins in parallel, respects soft vs force
   await p4;
 });
 
-test("LimitRecheck: readLimits keeps the adapter as `this` for class methods", async () => {
+test('a first failed limit read retries once after FAILED_RETRY_MS, then backs off to RECHECK_MS', async () => {
+  const accounts = [codex('codex-main', { week: 0 })];
   const clock = new FakeClock(T0);
-  class ClassAdapter {
-    readonly provider = "codex" as const;
-    readonly limitsPollMs = POLL;
-    private readonly remaining = 55;
+  let calls = 0;
+  const recorded: UsageReading[] = [];
+  const adapter = {
+    provider: 'codex',
+    readLimits: async () => {
+      calls++;
+      if (calls <= 2) throw new Error('offline after sleep');
+      return { kind: 'limits', windows: [{ kind: 'weekly', title: 'Weekly', remainingPercent: 80 }], blocked: false };
+    },
+  } as unknown as AgentAdapter;
+  const r = new LimitRecheck({ clock, log: nullLogger, accounts: () => accounts, adapters: { codex: adapter }, record: (_id, reading) => recorded.push(reading) });
+  r.start();
+  clock.advance(FIRST_RECHECK_MS);
+  await settle();
+  assert.equal(calls, 1);
+
+  // Quick retry after 2 minutes.
+  clock.advance(FAILED_RETRY_MS);
+  await settle();
+  assert.equal(calls, 2, 'retries once quickly after first failure');
+
+  // Second failure does not trigger another 2-minute retry; waits for RECHECK_MS.
+  clock.advance(FAILED_RETRY_MS);
+  await settle();
+  assert.equal(calls, 2, 'backs off after second failure');
+
+  clock.advance(RECHECK_MS);
+  await settle();
+  clock.advance(RECHECK_MS);
+  await settle();
+  assert.equal(calls, 3);
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0].full, true);
+  r.stop();
+});
+
+test('refreshNow reads eligible logins in parallel, respects soft vs force cooldowns, and keeps adapter `this` binding', async () => {
+  const clock = new FakeClock(T0);
+  const accounts = [
+    codex('codex-stale', { week: 50, readAt: T0 - SOFT_REFRESH_MS - 1_000 }),
+    codex('codex-fresh', { week: 80, readAt: T0 - 5_000 }),
+    codex('codex-out', { week: 0, signedOut: true }),
+  ];
+  const reads: string[] = [];
+  class BoundCodexAdapter {
+    readonly provider = 'codex' as const;
+    private readonly nextPct = 77;
     async readLimits(account: Account) {
-      assert.equal(account.id, "codex-main");
+      reads.push(account.id);
       return {
-        kind: "limits" as const,
-        windows: [{ kind: "weekly" as const, title: "Weekly", remainingPercent: this.remaining }],
+        kind: 'limits' as const,
+        windows: [{ kind: 'weekly' as const, title: 'Weekly', remainingPercent: this.nextPct }],
         blocked: false,
       };
     }
   }
-  const recorded: number[] = [];
+  const recorded: { id: string; pct: number | undefined; full: boolean | undefined }[] = [];
   const r = new LimitRecheck({
     clock,
     log: nullLogger,
-    accounts: () => [codex("codex-main", { week: 10, readAt: T0 - POLL })],
-    adapters: { codex: new ClassAdapter() as unknown as AgentAdapter },
-    record: (_id, reading) => {
-      const pct = reading.windows[0]?.remainingPercent;
-      if (pct !== undefined) recorded.push(pct);
-    },
+    accounts: () => accounts,
+    adapters: { codex: new BoundCodexAdapter() as unknown as AgentAdapter },
+    record: (id, reading) => recorded.push({ id, pct: reading.windows[0]?.remainingPercent, full: reading.full }),
   });
+
+  // Soft refresh reads stale login only (skips fresh and signedOut).
+  await r.refreshNow({ force: false });
+  assert.deepEqual(reads, ['codex-stale']);
+  assert.deepEqual(recorded, [{ id: 'codex-stale', pct: 77, full: true }]);
+
+  // Immediate soft refresh is cooled down.
+  await r.refreshNow({ force: false });
+  assert.deepEqual(reads, ['codex-stale']);
+
+  // Force refresh reads fresh login too, skips recently tried stale login until cooldown elapses.
   await r.refreshNow({ force: true });
-  assert.deepEqual(recorded, [55]);
+  assert.deepEqual(reads, ['codex-stale', 'codex-fresh']);
+
+  clock.advance(FORCE_REFRESH_COOLDOWN_MS);
+  await r.refreshNow({ force: true });
+  assert.deepEqual(reads, ['codex-stale', 'codex-fresh', 'codex-stale', 'codex-fresh']);
 });

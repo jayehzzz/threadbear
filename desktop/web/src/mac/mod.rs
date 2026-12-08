@@ -1,4 +1,5 @@
 // CEF on a Mac. Windows and Linux come once this works (docs/gpui-port/PARITY.md).
+mod answer;
 pub mod helper;
 pub mod host;
 // Generated (../../scripts/gen-loader.mjs): rustfmt leaves it as written.

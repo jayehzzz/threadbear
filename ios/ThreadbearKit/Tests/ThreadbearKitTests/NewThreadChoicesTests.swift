@@ -219,4 +219,65 @@ import Testing
         #expect(wire.provider == "opencode")
         #expect(wire.model == "google/gemini-4-neon")
     }
+
+    @Test func newThreadPickerSkipsFolderKeptPoolsOnFallbackButAllowsExplicitPick() {
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        let pools = [
+            PhoneUsagePool(id: "convex", title: "Convex", accountIds: ["opencode-main"], folderKept: true),
+            PhoneUsagePool(id: "main", title: "Main", accountIds: ["claude-1"]),
+        ]
+        let accounts = [
+            PhoneAccount(id: "claude-1", runnerId: "mac", provider: "claude", title: "1", defaultModel: "opus",
+                         models: [PhoneModelChoice(id: "opus", title: "Opus")]),
+            PhoneAccount(id: "opencode-main", runnerId: "mac", provider: "opencode", title: "OpenCode",
+                         models: [PhoneModelChoice(id: "google/gemini-4-neon", title: "Gemini 4 Neon")]),
+        ]
+        let runner = PhoneRunner(
+            runnerId: "mac", name: "Mac", lastSeenAt: now,
+            usagePools: pools,
+            defaults: PhoneRunnerDefaults(poolId: "convex", accountId: "claude-1", models: ["claude": "opus"])
+        )
+        let remembered = LastPickerPrefs(
+            poolId: "convex",
+            poolProviders: ["convex": "opencode"],
+            models: ["opencode": "google/gemini-4-neon"]
+        )
+        let fallback = ModelPickerContext.forNewThread(
+            settings: NewThreadSettings(),
+            runner: runner,
+            accounts: accounts,
+            remembered: remembered,
+            now: now
+        )
+        #expect(fallback.poolId == "main")
+        #expect(fallback.provider == "claude")
+
+        let explicit = ModelPickerContext.forNewThread(
+            settings: NewThreadSettings(poolId: "convex"),
+            runner: runner,
+            accounts: accounts,
+            remembered: remembered,
+            now: now
+        )
+        #expect(explicit.poolId == "convex")
+        #expect(explicit.provider == "opencode")
+
+        // When every pool is folder-kept, skip remembered and prefer runner default (matching Mac).
+        let allKeptRunner = PhoneRunner(
+            runnerId: "mac", name: "Mac", lastSeenAt: now,
+            usagePools: [
+                PhoneUsagePool(id: "convex", title: "Convex", accountIds: ["opencode-main"], folderKept: true),
+                PhoneUsagePool(id: "work", title: "Work", accountIds: ["claude-1"], folderKept: true),
+            ],
+            defaults: PhoneRunnerDefaults(poolId: "work", accountId: "claude-1", models: ["claude": "opus"])
+        )
+        let allKept = ModelPickerContext.forNewThread(
+            settings: NewThreadSettings(),
+            runner: allKeptRunner,
+            accounts: accounts,
+            remembered: remembered,
+            now: now
+        )
+        #expect(allKept.poolId == "work")
+    }
 }

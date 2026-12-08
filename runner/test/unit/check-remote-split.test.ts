@@ -172,7 +172,7 @@ test('check.sh --part runs just the Linux steps or just the Mac ones, which toge
     put('runner/node_modules/.keep', '');
     put('runner/test/helpers/clean-env.ts', '');
     put('runner/test/unit/ok.test.ts', "import { test } from 'node:test';\ntest('ok', () => {});\n");
-    put('package.json', JSON.stringify({ scripts: { 'convex:typecheck': 'true', 'web:typecheck': 'true', 'web:test': 'true', lint: 'true', 'lint:files': 'true' } }));
+    put('package.json', JSON.stringify({ scripts: { 'convex:typecheck': 'true', 'web:typecheck': 'true', 'web:test': 'true', lint: 'true', 'lint:files': 'true', 'lint:mock-runner': 'true' } }));
     put('node_modules/.keep', '');
     put('mock-runner/ok.mjs', '');
     put('mock-runner/node_modules/.keep', '');

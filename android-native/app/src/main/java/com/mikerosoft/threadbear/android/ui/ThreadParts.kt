@@ -12,6 +12,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
@@ -47,6 +48,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,12 +69,14 @@ import androidx.compose.ui.unit.sp
 import com.mikerosoft.threadbear.kit.AgentHeader
 import com.mikerosoft.threadbear.kit.CardMentions
 import com.mikerosoft.threadbear.kit.DraftBlock
+import com.mikerosoft.threadbear.kit.FoldedMessage
 import com.mikerosoft.threadbear.kit.LabReviewText
 import com.mikerosoft.threadbear.kit.PhoneLabReview
 import com.mikerosoft.threadbear.kit.InlinePictures
 import com.mikerosoft.threadbear.kit.MessageImage
 import com.mikerosoft.threadbear.kit.PhoneMessage
 import com.mikerosoft.threadbear.kit.ReviewAnswer
+import com.mikerosoft.threadbear.kit.ScheduledHeader
 import com.mikerosoft.threadbear.kit.Role
 import com.mikerosoft.threadbear.kit.ThreadItem
 import com.mikerosoft.threadbear.kit.TurnGap
@@ -80,6 +84,7 @@ import com.mikerosoft.threadbear.kit.WaitingSend
 import com.mikerosoft.threadbear.kit.WaitingSends
 import com.mikerosoft.threadbear.kit.WorkedTurn
 import com.mikerosoft.threadbear.kit.agentHeader
+import com.mikerosoft.threadbear.kit.scheduledCard
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -117,10 +122,7 @@ fun ItemView(item: ThreadItem, pinned: Map<Int, List<MessageImage>> = emptyMap()
 @Composable
 fun MessageView(m: PhoneMessage, pinned: List<MessageImage> = emptyList()) {
     when (m.role) {
-        Role.USER -> {
-            val header = m.agentHeader
-            if (header != null) AgentMessageCard(header, m.seq) else UserBubble(m)
-        }
+        Role.USER -> UserMessageView(m)
         Role.ASSISTANT -> Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             MarkdownText(m.text, Modifier.fillMaxWidth(), seq = m.seq, buttons = m.buttons)
             for (image in pinned) PinnedPicture(image)
@@ -185,7 +187,7 @@ fun ReviewRow(review: PhoneLabReview) {
                     LabReviewText.Outcome.FIXED -> Line.CheckCircle to signals.done
                     LabReviewText.Outcome.DISPUTED -> Line.MessageAlert to signals.needsYou
                     LabReviewText.Outcome.LEFT -> Line.UserCircle to signals.accent
-                    LabReviewText.Outcome.NONE -> Line.Circle to colors.onSurfaceVariant
+                    LabReviewText.Outcome.PARKED, LabReviewText.Outcome.NONE -> Line.Circle to colors.onSurfaceVariant
                 }
                 Row(Modifier.semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.Top) {
                     Icon(icon, kind.words, Modifier.padding(top = 2.dp).size(16.dp), tint = tint)
@@ -263,7 +265,6 @@ private fun UserBubble(m: PhoneMessage) {
         for (draft in edited.drafts) EditedDraftChip(draft)
         when (m.origin) {
             "phone" -> PhoneMark()
-            "schedule" -> Text("Scheduled", style = MaterialTheme.typography.labelSmall, color = LocalSignals.current.faint)
             "runner" -> Text("From the runner", style = MaterialTheme.typography.labelSmall, color = LocalSignals.current.faint)
         }
     }
@@ -407,28 +408,110 @@ private fun PhoneMark() {
 }
 
 /**
+ * A user message: Mike's bubble, or a card for one a schedule or an agent
+ * wrote. A schedule's or another thread's folds to one line until tapped
+ * (FoldedMessage), and its card's top line folds it again. Open or not is
+ * the row's own, kept while it scrolls away, never saved.
+ */
+@Composable
+private fun UserMessageView(m: PhoneMessage) {
+    val folds = FoldedMessage.folds(m) && LocalOpeningMessage.current != m.seq
+    var open by rememberSaveable(m.seq) { mutableStateOf(false) }
+    val fold: (() -> Unit)? = if (folds) ({ open = false }) else null
+    val schedule = m.scheduledCard
+    val header = m.agentHeader
+    when {
+        folds && !open -> FoldedMessageLine(m) { open = true }
+        schedule != null -> ScheduledMessageCard(schedule.first, schedule.second, m.seq, fold)
+        header != null -> AgentMessageCard(header, m.seq, fold)
+        else -> UserBubble(m)
+    }
+}
+
+/**
+ * A schedule's or another thread's message folded to one line, as the Mac
+ * draws it (rows/folded_message.rs): the clock and the schedule's name, or
+ * the sending thread's chip, then the gist (what a check found, or the first
+ * sentence) and a chevron. The name keeps its width up to 40% of the line.
+ */
+@Composable
+private fun FoldedMessageLine(m: PhoneMessage, open: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val signals = LocalSignals.current
+    val header = m.agentHeader
+    val gist = remember(m.text) { FoldedMessage.gist(m) }
+    val style = MaterialTheme.typography.bodyMedium
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val most = maxWidth * 0.4f
+        Row(
+            Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClickLabel = "Show the whole message", onClick = open)
+                .padding(horizontal = 2.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(if (header != null) Line.CornerDownRight else Line.Clock, null, Modifier.size(14.dp), tint = signals.faint)
+            Spacer(Modifier.width(6.dp))
+            if (header != null) {
+                Text(
+                    header.title.ifEmpty { header.threadId }, style = style, color = signals.accent, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = most).clip(RoundedCornerShape(5.dp)).background(signals.accent.copy(alpha = 0.16f)).padding(horizontal = 5.dp),
+                )
+            } else {
+                // A schedule's message with no header line (an older runner's) has the clock alone, as on the Mac.
+                ScheduledHeader.parse(m.text)?.let { h ->
+                    Text(h.title.ifEmpty { "Untitled" }, style = style, color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = most))
+                    Spacer(Modifier.width(6.dp))
+                }
+            }
+            if (gist.isNotEmpty()) {
+                if (header != null) Spacer(Modifier.width(6.dp))
+                Text(gist, style = style, color = colors.onSurface.copy(alpha = 0.72f), maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+            }
+            Spacer(Modifier.width(3.dp))
+            Icon(Line.ChevronRight, null, Modifier.size(14.dp), tint = signals.faint)
+        }
+    }
+}
+
+/**
  * A message an agent wrote, not Mike: another thread's (its send_message or
  * create_thread) or this thread's own before a move. Full width in a quiet
  * card with who sent it on top, as the Mac draws it, so it never reads as
- * his bubble.
+ * his bubble. `fold`: opened from its folded line, whose top line folds it.
  */
 @Composable
-private fun AgentMessageCard(header: AgentHeader, seq: Int) {
+private fun AgentMessageCard(header: AgentHeader, seq: Int, fold: (() -> Unit)?) {
+    val from = header.movedTo?.let { "Left by this thread's agent when it moved to ${abbreviate(it)}" }
+        ?: "From the agent in ${header.title.ifEmpty { header.threadId }}"
+    MessageCard(if (header.movedTo == null) Line.CornerDownRight else Line.Folder, from, header.body, seq, fold)
+}
+
+/** A schedule's message: the clock, its name and when it runs on top, then its words, as the Mac and iPhone draw it. */
+@Composable
+private fun ScheduledMessageCard(label: String, body: String, seq: Int, fold: (() -> Unit)?) =
+    MessageCard(Line.Clock, label, body, seq, fold)
+
+@Composable
+private fun MessageCard(icon: androidx.compose.ui.graphics.vector.ImageVector, title: String, body: String, seq: Int, fold: (() -> Unit)?) {
     val colors = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(16.dp)
     Column(
         Modifier.fillMaxWidth().clip(shape).background(colors.surfaceContainer.copy(alpha = 0.5f)).border(1.dp, colors.surfaceContainerHigh, shape).padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(if (header.movedTo == null) Line.CornerDownRight else Line.Folder, null, Modifier.size(14.dp), tint = colors.onSurfaceVariant)
+        Row(
+            if (fold != null) Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClickLabel = "Fold to one line", onClick = fold) else Modifier,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(icon, null, Modifier.size(14.dp), tint = colors.onSurfaceVariant)
             Spacer(Modifier.width(6.dp))
-            val from = header.movedTo?.let { "Left by this thread's agent when it moved to ${abbreviate(it)}" }
-                ?: "From the agent in ${header.title.ifEmpty { header.threadId }}"
-            Text(from, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(title, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+            if (fold != null) {
+                Spacer(Modifier.width(3.dp))
+                Icon(Line.ChevronDown, null, Modifier.size(13.dp), tint = LocalSignals.current.faint)
+            }
         }
-        val body = header.body.trim()
-        if (body.isNotEmpty()) MarkdownText(body, Modifier.fillMaxWidth(), seq = seq)
+        val words = body.trim()
+        if (words.isNotEmpty()) MarkdownText(words, Modifier.fillMaxWidth(), seq = seq)
     }
 }
 

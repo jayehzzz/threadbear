@@ -1,22 +1,134 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use instant::Instant;
 
 use gpui::{
     App, Axis, BorderStyle, Bounds, ContentMask, Edges, Element, ElementId, GlobalElementId,
-    Hitbox, Hsla, InteractiveElement as _, IntoElement, IsZero as _, LayoutId, OngoingScroll,
-    PaintQuad, ParentElement as _, Point, Position, ScrollDelta, ScrollEvent, ScrollHandle,
-    StatefulInteractiveElement as _, Style, StyleRefinement, Styled as _, Window, div, px,
-    relative,
+    Hitbox, HitboxId, Hsla, InteractiveElement as _, IntoElement, IsZero as _, LayoutId,
+    OngoingScroll, PaintQuad, ParentElement as _, Point, Position, ScrollDelta, ScrollEvent,
+    ScrollHandle, StatefulInteractiveElement as _, Style, StyleRefinement, Styled as _, Window,
+    WindowId, div, px, relative,
 };
 use gpui::{Corners, Pixels};
 
 use crate::{AxisExt, OngoingScrollExt as _, ScrollbarHandle, StyledExt as _};
 
+struct HorizontalMaskEntry {
+    hitbox_id: HitboxId,
+    scroll_handle: Rc<dyn ScrollbarHandle>,
+    seen_seq: u64,
+}
+
+#[derive(Default)]
+struct WindowMaskRegistry {
+    entries: HashMap<GlobalElementId, HorizontalMaskEntry>,
+    in_paint_pass: bool,
+    pass_start_seq: u64,
+}
+
 thread_local! {
     static LAST_HORIZONTAL_SCROLL_CLAIM: Cell<Option<HorizontalScrollClaim>> =
         const { Cell::new(None) };
+    static HORIZONTAL_SCROLL_MASKS: RefCell<HashMap<WindowId, WindowMaskRegistry>> =
+        RefCell::new(HashMap::new());
+    static HORIZONTAL_MASK_SEQ: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How much horizontal scroll room sits under the pointer in a window.
+///
+/// Window-level capture handlers (such as a two-finger back/forward page
+/// swipe) check this before claiming a horizontal gesture, so an overflowing
+/// table or strip scrolls first while it still has room in the swipe's
+/// direction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HorizontalScrollRoom {
+    /// Content can move right (`delta.x > 0`), revealing what sits off the left edge.
+    pub can_scroll_left: bool,
+    /// Content can move left (`delta.x < 0`), revealing what sits off the right edge.
+    pub can_scroll_right: bool,
+}
+
+/// Reports whether any horizontal [`ScrollableMask`] under the pointer in
+/// `window` can still scroll left or right.
+pub fn horizontal_scroll_room(window: &Window) -> HorizontalScrollRoom {
+    let window_id = window.window_handle().window_id();
+    let mut room = HorizontalScrollRoom::default();
+    HORIZONTAL_SCROLL_MASKS.with(|masks| {
+        let masks = masks.borrow();
+        let Some(reg) = masks.get(&window_id) else {
+            return;
+        };
+        for entry in reg.entries.values() {
+            if !entry.hitbox_id.should_handle_scroll(window) {
+                continue;
+            }
+            let axis_max = (entry.scroll_handle.content_size().width
+                - entry.scroll_handle.viewport_bounds().size.width)
+                .max(px(0.));
+            if axis_max <= CLAIM_EPSILON {
+                continue;
+            }
+            let offset_x = entry.scroll_handle.offset().x.clamp(-axis_max, px(0.));
+            if offset_x < -CLAIM_EPSILON {
+                room.can_scroll_left = true;
+            }
+            if offset_x > -axis_max + CLAIM_EPSILON {
+                room.can_scroll_right = true;
+            }
+        }
+    });
+    room
+}
+
+fn record_horizontal_mask(
+    window: &mut Window,
+    cx: &mut App,
+    global_id: GlobalElementId,
+    hitbox_id: HitboxId,
+    scroll_handle: Rc<dyn ScrollbarHandle>,
+) {
+    let window_id = window.window_handle().window_id();
+    let seq = HORIZONTAL_MASK_SEQ.with(|counter| {
+        let next = counter.get().wrapping_add(1);
+        counter.set(next);
+        next
+    });
+    let schedule_prune = HORIZONTAL_SCROLL_MASKS.with(|masks| {
+        let mut masks = masks.borrow_mut();
+        let reg = masks.entry(window_id).or_default();
+        let first_in_pass = !reg.in_paint_pass;
+        if first_in_pass {
+            reg.in_paint_pass = true;
+            reg.pass_start_seq = seq;
+        }
+        reg.entries.insert(
+            global_id,
+            HorizontalMaskEntry {
+                hitbox_id,
+                scroll_handle,
+                seen_seq: seq,
+            },
+        );
+        first_in_pass
+    });
+    if schedule_prune {
+        window.defer(cx, move |_, _| {
+            HORIZONTAL_SCROLL_MASKS.with(|masks| {
+                let mut masks = masks.borrow_mut();
+                if let Some(reg) = masks.get_mut(&window_id) {
+                    reg.in_paint_pass = false;
+                    // Only prune entries from earlier frames, never anything
+                    // painted during the frame that just finished.
+                    if reg.entries.len() > 512 {
+                        let pass_start = reg.pass_start_seq;
+                        reg.entries.retain(|_, entry| entry.seen_seq >= pass_start);
+                    }
+                }
+            });
+        });
+    }
 }
 
 /// Offsets closer than this count as unchanged, so a sub-pixel residue left at
@@ -72,11 +184,25 @@ fn caller_id() -> ElementId {
 /// scrolling when there is no vertical overflow. This wrapper keeps the visual
 /// clipping and scroll offset, while delegating wheel input to [`ScrollableMask`]
 /// so vertical wheel events can continue bubbling to the parent scroller.
+#[cfg(test)]
 pub(crate) fn horizontal_scroll_area(
     id: impl Into<ElementId>,
     scroll_handle: &ScrollHandle,
     style: &StyleRefinement,
     child: impl IntoElement,
+) -> impl IntoElement {
+    horizontal_scroll_area_with_overlay(id, scroll_handle, style, child, None::<gpui::AnyElement>)
+}
+
+/// Like [`horizontal_scroll_area`], with an optional overlay painted over the
+/// scrolled content and under the [`RoundedFrameCover`] so rounded corners
+/// remain cleanly clipped.
+pub(crate) fn horizontal_scroll_area_with_overlay(
+    id: impl Into<ElementId>,
+    scroll_handle: &ScrollHandle,
+    style: &StyleRefinement,
+    child: impl IntoElement,
+    overlay: Option<impl IntoElement>,
 ) -> impl IntoElement {
     let id = id.into();
 
@@ -111,6 +237,7 @@ pub(crate) fn horizontal_scroll_area(
                 .child(child),
         )
         .child(ScrollableMask::new(Axis::Horizontal, scroll_handle).id(id))
+        .children(overlay)
         .child(frame)
 }
 
@@ -473,10 +600,21 @@ impl<H: ScrollbarHandle + Clone> Element for ScrollableMask<H> {
         _: &mut Self::RequestLayoutState,
         hitbox: &mut Self::PrepaintState,
         window: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) {
         let is_horizontal = self.axis.is_horizontal();
         let vertical_wheel = self.vertical_wheel;
+        if is_horizontal && !vertical_wheel {
+            if let Some(global_id) = global_id {
+                record_horizontal_mask(
+                    window,
+                    cx,
+                    global_id.clone(),
+                    hitbox.id,
+                    Rc::new(self.scroll_handle.clone()),
+                );
+            }
+        }
         let line_height = window.line_height();
         let bounds = hitbox.bounds;
         let ongoing_scroll = global_id
@@ -550,10 +688,33 @@ impl<H: ScrollbarHandle + Clone> Element for ScrollableMask<H> {
                         return;
                     }
 
+                    // Shift + vertical wheel scrolls horizontally when this area
+                    // overflows, covering mice without a tilt wheel or drivers
+                    // that keep the delta on Y when Shift is held.
+                    let mut shift_remapped = false;
+                    if is_horizontal
+                        && !vertical_wheel
+                        && event.modifiers.shift
+                        && delta.x.is_zero()
+                        && !delta.y.is_zero()
+                    {
+                        let axis_max = (scroll_handle.content_size().width
+                            - scroll_handle.viewport_bounds().size.width)
+                            .max(px(0.));
+                        if axis_max > CLAIM_EPSILON {
+                            delta.x = delta.y;
+                            delta.y = px(0.);
+                            shift_remapped = true;
+                        }
+                    }
+
                     // Lock the gesture to the axis it started on, so a diagonal
                     // trackpad swipe cannot flip which mask consumes it from one
                     // event to the next. Line deltas carry no touch phase.
-                    if event.delta.precise() {
+                    // Skip the lock when Shift explicitly redirects vertical
+                    // wheel deltas to horizontal so a prior vertical scroll
+                    // lock cannot swallow them.
+                    if event.delta.precise() && !shift_remapped {
                         ongoing_scroll
                             .borrow_mut()
                             .lock_axis(&mut delta, event.touch_phase);
@@ -1446,5 +1607,89 @@ mod tests {
         // A horizontal wheel reaches the strip's own listener.
         wheel(cx, ScrollDelta::Lines(point(-1., 0.)));
         assert_eq!(strip.offset().x, -line_height);
+    }
+
+    #[gpui::test]
+    fn horizontal_scroll_room_reports_directions_under_pointer(cx: &mut TestAppContext) {
+        let scroll_handle = ScrollHandle::new();
+        let cx = setup_horizontal_area_test(cx, &scroll_handle);
+
+        // Pointer over the 100px viewport with 300px content at x = 0: only right room.
+        cx.simulate_mouse_move(point(px(10.), px(10.)), None, gpui::Modifiers::default());
+        let room = cx.update(|window, _| horizontal_scroll_room(window));
+        assert_eq!(
+            room,
+            HorizontalScrollRoom {
+                can_scroll_left: false,
+                can_scroll_right: true,
+            }
+        );
+
+        // Scrolled partway (-80 of -200): room in both directions.
+        scroll_handle.set_offset(point(px(-80.), px(0.)));
+        let room = cx.update(|window, _| horizontal_scroll_room(window));
+        assert_eq!(
+            room,
+            HorizontalScrollRoom {
+                can_scroll_left: true,
+                can_scroll_right: true,
+            }
+        );
+
+        // At right edge (-200): only left room.
+        scroll_handle.set_offset(point(px(-200.), px(0.)));
+        let room = cx.update(|window, _| horizontal_scroll_room(window));
+        assert_eq!(
+            room,
+            HorizontalScrollRoom {
+                can_scroll_left: true,
+                can_scroll_right: false,
+            }
+        );
+
+        // Pointer outside the area: neither direction.
+        cx.simulate_mouse_move(point(px(250.), px(250.)), None, gpui::Modifiers::default());
+        let room = cx.update(|window, _| horizontal_scroll_room(window));
+        assert_eq!(room, HorizontalScrollRoom::default());
+    }
+
+    #[gpui::test]
+    fn horizontal_scroll_area_scrolls_with_shift_vertical_wheel(cx: &mut TestAppContext) {
+        let scroll_handle = ScrollHandle::new();
+        let list_state = ListState::new(10, ListAlignment::Top, px(0.));
+        let cx = setup_list_test(cx, &scroll_handle, &list_state, false);
+
+        // Shift + vertical wheel scrolls horizontally and does not scroll the
+        // parent vertical list.
+        cx.simulate_event(ScrollEvent {
+            position: point(px(10.), px(10.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-40.))),
+            modifiers: gpui::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(scroll_handle.offset().x, px(-40.));
+        let scroll_top = list_state.logical_scroll_top();
+        assert_eq!((scroll_top.item_ix, scroll_top.offset_in_item), (0, px(0.)));
+
+        // Even immediately after a smooth vertical wheel step (which locks
+        // ongoing_scroll vertically), pressing Shift redirects horizontally.
+        cx.simulate_event(ScrollEvent {
+            position: point(px(10.), px(10.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-2.))),
+            ..Default::default()
+        });
+        cx.simulate_event(ScrollEvent {
+            position: point(px(10.), px(10.)),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-20.))),
+            modifiers: gpui::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(scroll_handle.offset().x, px(-60.));
     }
 }

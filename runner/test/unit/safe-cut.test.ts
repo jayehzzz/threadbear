@@ -204,6 +204,8 @@ test('review round 2: taking punctuation off the end is checked too, and a model
     for (const n of next) assert.ok(!/aB7xD3q9(?!\.)/.test(n), n);
     assert.equal(cleanTitle('aB7xD3q9\nrT8vK6z2'), '');
     assert.equal(cleanTitle('Title: Fix the sync'), 'Fix the sync');
+    scrubber.known.add('Slack — private suffix');
+    assert.equal(cleanTitle('Slack title: Slack — private suffix'), '');
   } finally {
     useScrubForCuts(scrubText);
   }

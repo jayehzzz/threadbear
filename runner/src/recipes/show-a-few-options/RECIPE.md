@@ -19,8 +19,9 @@ different directions, say which they'd pick and why, and only polish the one I
 choose. When the current stack is fighting the problem, they also run a quick
 fresh-context check (without the implementation files) so at least one option
 can rethink the foundation instead of patching around the same ceiling. When
-it's something to look at, they open it in Threadbear's comparison window so I
-can flip between them. When the path's already clear, like a bug fix, they just
+it's something to look at, they sketch each one roughly and open them in
+Threadbear's comparison window before asking, so I pick from what I can see
+and not from a description. When the path's already clear, like a bug fix, they just
 get on with it.
 
 ## What it sets up
@@ -69,4 +70,4 @@ Options: Thanks
 
 ## Habit
 
-When the user is exploring something new (a design, feature, name, or approach), show about three rough options that truly differ in direction, say which you'd pick and why, and polish only the one they choose. Put visual options in show_options. If your diagnosis hits a limit of the current stack or piles on workarounds, send a quick fresh-context sub-agent (no file reads) ONLY the user's goal and your 1-paragraph diagnosis, asking it to either say KEEP CURRENT LAYER or propose one realistic foundation shift; include it if it holds up, and never invent a rewrite when the current layer fits. Skip options when the path is clear (a bug fix, a concrete spec, or the next step on a chosen direction).
+When the user is exploring something new (a design, feature, name, or approach), show about three rough options that truly differ in direction, say which you'd pick and why, and polish only the one they choose. Options they'd judge by eye go up in show_options as rough sketches before you ask, not in words with an offer to mock up a pick. If your diagnosis hits a limit of the current stack or piles on workarounds, send a quick fresh-context sub-agent (no file reads) ONLY the user's goal and your 1-paragraph diagnosis, asking it to either say KEEP CURRENT LAYER or propose one realistic foundation shift; include it if it holds up, and never invent a rewrite when the current layer fits. Skip options when the path is clear (a bug fix, a concrete spec, or the next step on a chosen direction).

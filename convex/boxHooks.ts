@@ -74,6 +74,9 @@ export async function wakeIfAsleep(ctx: MutationCtx, runnerId: string, kind: str
 export async function wakeIfPending(ctx: MutationCtx, runnerId: string, as: 'asleep' | 'gone' | 'shelved'): Promise<void> {
   // Found by what each would wake (wakeLevelOf), however many are waiting.
   const need = as === 'asleep' ? 1 : 2;
+  // One whose phone was signed out may wake it once before the sweeps fail
+  // it (sync.ts dropSenderCommands): it then idles to sleep, and its runner
+  // never takes that command (commandSender.ts).
   const waking = await ctx.db.query('commands').withIndex('by_runner_wake', (q) => q.eq('runnerId', runnerId).eq('state', 'pending').gte('wakeLevel', need)).first();
   if (waking) await ctx.scheduler.runAfter(0, internal.boxes.wakeFor, { runnerId });
 }

@@ -5,9 +5,13 @@
 import type { Runner } from '../runner.ts';
 import type { RunnerPart } from './part.ts';
 import type { Action, EventBody } from '../protocol.ts';
+import { ErrorCode, RpcError } from '../protocol.ts';
 import type { ThreadRecord } from '../store.ts';
 import { threadBinDir, threadEnv } from '../restart.ts';
-import { cleanUpWorktree, clearBuildCaches, git, mainCheckoutOf, makeWorktree, readPlainFile, realpath, sameSubfolder, stillCheckedOut, worktreeFolderNow, worktreeGone, type WorktreeRecord } from '../worktrees.ts';
+import { cleanUpWorktree, clearBuildCaches, git, mainCheckoutOf, makeWorktree, type MadeWorktree, previewFormatChanges, readPlainFile, realpath, sameSubfolder, stillCheckedOut, worktreeFolderNow, worktreeGone, type WorktreeRecord } from '../worktrees.ts';
+import { untrustedGit } from '../safe-git.ts';
+import { isMainVouched } from '../main-vouch.ts';
+import { landRefusal } from '../follow-origin.ts';
 import { atomicWriteFileSync, isDirectory } from '../fsutil.ts';
 import { CLICKS_ONLY_NOTE } from '../platform.ts';
 import { sweepBorrows } from '../borrows.ts';
@@ -142,6 +146,7 @@ export const worktreesPart = {
     // Made afresh from main (or a spare reset to it): what a move left
     // there is gone, so the checkout's own trust reaches it again.
     this.patchTrust.vouch?.(made.worktree.path);
+    this.madeFresh(made);
     // Archived while it was being made: the archive didn't know of it, so
     // its cleanup is owed (archiveWhenGone runs it once this is done).
     this.slot(st, { kind: 'made', worktree: made.worktree, owed: Boolean(rec.archivedAt) });
@@ -155,6 +160,31 @@ export const worktreesPart = {
     // point setting it up.
     if (rec.archivedAt) return;
     await this.setUpWorktree(st, made, patch, turnId);
+  },
+
+  // A worktree just made from main: its patch folder's look for writes
+  // Threadbear didn't make starts from then (patch-trust.ts madeFresh), when
+  // that main is one Threadbear landed or fetched itself (main-vouch.ts), not
+  // one a thread below Full access moved there. Not saved (a full disk,
+  // say) is only the old look, and the worktree still has to be recorded,
+  // so it's logged, not thrown.
+  madeFresh(this: Runner, made: Extract<MadeWorktree, { ok: true }>): void {
+    const primaryDir = path.dirname(path.dirname(made.patchFile));
+    const vouched = isMainVouched(this.cfg.home, made.worktree.mainCheckout, made.worktree.base);
+    const targets = made.asGitDirs?.length ? made.asGitDirs : [{ dir: primaryDir, ...(made.asGit ? { asGit: made.asGit } : {}) }];
+    for (const { dir, asGit } of targets) {
+      const rel = path.relative(made.worktree.path, dir);
+      const mainFolder = rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? path.join(made.worktree.mainCheckout, rel) : undefined;
+      try {
+        if (this.patchTrust.gateFresh) {
+          this.patchTrust.gateFresh(dir, { ...(asGit ? { asGit } : {}), vouched, ...(mainFolder ? { mainFolder } : {}) });
+        } else if (asGit && vouched) {
+          this.patchTrust.madeFresh?.(dir, asGit);
+        }
+      } catch (e) {
+        this.log.warn("couldn't record a new worktree's patch folder as made", { path: made.worktree.path, dir, error: String(e) });
+      }
+    }
   },
 
   // A new worktree's setup (the patch's `setup`), run from the worktree's
@@ -628,6 +658,7 @@ export const worktreesPart = {
       return undefined;
     }
     this.patchTrust.vouch?.(made.worktree.path);
+    this.madeFresh(made);
     return { made, patch };
   },
 
@@ -656,6 +687,265 @@ export const worktreesPart = {
   actionsOf(this: Runner, st: ThreadState, set: PatchSet): Action[] {
     const land = this.worktreeAction(st.rec);
     return land ? [...set.actions, land] : set.actions;
+  },
+
+  // Commit-pinned landing requested by a thread below Full access (`tb land`
+  // -> `threads.land`). Always puts up a human-only Mac approval card
+  // (`noReview: true`) naming the exact commit, re-verifies HEAD and a clean
+  // tree after approval, and runs `tb land --expect-commit <commit>` outside
+  // the agent's sandbox as the runner.
+  async requestLand(
+    this: Runner,
+    threadId: string,
+    params: { commit: string; full?: boolean; allowFormat?: string },
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; exitCode?: number; text: string; truncated?: boolean; durationMs?: number; denied?: boolean }> {
+    const st = this.mustGet(threadId);
+    const w = st.rec.worktree;
+    if (!w || w.removedAt) {
+      throw new RpcError(ErrorCode.badParams, "This thread doesn't have an active worktree of its own to land.");
+    }
+    if (!/^[0-9a-f]{40,64}$/.test(params.commit)) {
+      throw new RpcError(ErrorCode.badParams, 'commit must be a full git commit SHA.');
+    }
+    if (params.allowFormat !== undefined && !/^[0-9a-f]{8,64}$/.test(params.allowFormat)) {
+      throw new RpcError(ErrorCode.badParams, 'allowFormat must be a hex id.');
+    }
+    const refused = landRefusal(this.cfg.home, w.mainCheckout);
+    if (refused) throw new RpcError(ErrorCode.other, refused);
+
+    const running = (st.rt.runningActions ??= new Set());
+    if (running.has('worktree.land') || st.rt.landApprovalPending) {
+      throw new RpcError(ErrorCode.busy, 'Land is already running or waiting for approval.');
+    }
+
+    const short = params.commit.slice(0, 9);
+    const gitText = async (args: string[]): Promise<string | undefined> => {
+      const r = await untrustedGit(w.path, args);
+      return r.ok ? r.stdout.trim() : undefined;
+    };
+    const verifyCleanHead = async (): Promise<string | undefined> => {
+      const [branchNow, headNow, statusNow] = await Promise.all([
+        gitText(['rev-parse', '--abbrev-ref', 'HEAD']),
+        gitText(['rev-parse', 'HEAD']),
+        gitText(['status', '--porcelain', '--untracked-files=all']),
+      ]);
+      if (branchNow === w.branch && headNow === params.commit && statusNow === '') return undefined;
+      return `expected clean ${w.branch} at ${short}, found ${branchNow ?? '?'} at ${headNow?.slice(0, 9) ?? '?'}${statusNow ? ' with uncommitted changes' : statusNow === undefined ? ' (unreadable status)' : ''}`;
+    };
+
+    let approvedMainSha = '';
+    let resolvedCheckFrom = '';
+    const worktreePatchSubdir = (): string => {
+      if (w.patchFile && !path.isAbsolute(w.patchFile)) {
+        const parts = w.patchFile.split(/[\\/]/);
+        const idx = parts.findIndex((p) => p.toLowerCase() === '.threadbear');
+        if (idx > 0) return parts.slice(0, idx).join(path.sep);
+      }
+      return '';
+    };
+    const lookupDirInMain = (): string => {
+      if (isInside(st.rec.cwd, w.path)) {
+        const rel = path.relative(realpath(w.path), realpath(st.rec.cwd));
+        if (rel && !rel.startsWith('..')) return path.join(w.mainCheckout, rel);
+      }
+      const sub = worktreePatchSubdir();
+      return sub ? path.join(w.mainCheckout, sub) : w.mainCheckout;
+    };
+
+    st.rt.landApprovalPending = true;
+    try {
+      const beforeMismatch = await verifyCleanHead();
+      if (beforeMismatch) {
+        return { ok: false, exitCode: 1, text: `The worktree is not ready to land (${beforeMismatch}), so nothing ran. Run tb land again.` };
+      }
+      const [mainSha, countStr, logLines, changedDiff] = await Promise.all([
+        gitText(['rev-parse', '--verify', 'refs/heads/main']),
+        gitText(['rev-list', '--count', `refs/heads/main..${params.commit}`]),
+        gitText(['log', '--oneline', '-n', '10', `refs/heads/main..${params.commit}`]),
+        untrustedGit(w.path, ['diff', '-z', '--no-renames', '--name-only', `refs/heads/main...${params.commit}`]),
+      ]);
+      if (!mainSha || countStr === undefined || !changedDiff.ok) {
+        return { ok: false, exitCode: 1, text: `Couldn't read commits ahead of main in ${w.path}, so nothing ran.` };
+      }
+      if (countStr === '0') {
+        return { ok: true, exitCode: 0, text: `${w.branch} has nothing ahead of main.` };
+      }
+      approvedMainSha = mainSha;
+      const changedFiles = changedDiff.stdout.split('\0').filter(Boolean);
+      const patchFiles = changedFiles.filter((f) => /(^|\/)\.threadbear(\/|$)/i.test(f));
+      if (patchFiles.length) {
+        return {
+          ok: false,
+          exitCode: 1,
+          text: `This branch changes .threadbear/ patch files (${patchFiles.slice(0, 5).join(', ')}${patchFiles.length > 5 ? ` (+${patchFiles.length - 5} more)` : ''}), which cannot be landed via an approval card below Full access. Review those changes and click Land in Threadbear or switch this thread to Full access.`,
+        };
+      }
+      // Preserve nested patch lookup (e.g. pkg/.threadbear/patches/checks.ts)
+      // even when the thread's subfolder was deleted on the branch (#14).
+      let trustedPatch: WorktreePatch | undefined;
+      try {
+        trustedPatch = await findWorktreePatch(lookupDirInMain(), this.panelsRoot, this.patchCache, undefined, this.patchTrust, true);
+      } catch {
+        throw new RpcError(ErrorCode.other, "Didn't land: this repo's patches aren't trusted or couldn't load. Look in Patches.");
+      }
+      if (trustedPatch) {
+        const rel = path.relative(realpath(w.mainCheckout), realpath(trustedPatch.folder));
+        resolvedCheckFrom = rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel : '';
+      } else {
+        resolvedCheckFrom = worktreePatchSubdir();
+      }
+      let formatDetails: string[] | undefined;
+      const fc = await previewFormatChanges(w.path, mainSha, params.commit);
+      if (!fc) {
+        return { ok: false, exitCode: 1, text: `Couldn't read format changes on ${short}, so nothing ran.` };
+      }
+      const hasFormatChanges = fc.entries.length > 0 || fc.configs.length > 0;
+      if (hasFormatChanges && params.allowFormat !== fc.id) {
+        const q = (s: string) => JSON.stringify(s);
+        const lines = [
+          params.allowFormat
+            ? `The --allow-format id (${params.allowFormat}) does not match the post-rebase format changes on ${short}, so nothing ran:`
+            : `${w.branch} changes what later tb lands run on this Mac to format code (.git-blame-ignore-revs), so nothing ran:`,
+          ...fc.entries.map((e) => `  ${e.adds ? 'format-tool' : 'format-command'} ${q(e.command)} over ${e.paths.map(q).join(' ')}${e.config.length ? `, config ${e.config.map(q).join(' ')}` : ''} (${q(e.subject)})`),
+          ...fc.configs.map((p) => `  config file ${q(p)} changed`),
+          `If that's meant, land it with tb land --allow-format ${fc.id}.`,
+        ];
+        return { ok: false, exitCode: 1, text: lines.join('\n') };
+      }
+      if (!hasFormatChanges && params.allowFormat) {
+        return { ok: false, exitCode: 1, text: `No format changes remain on ${short} after rebasing; run tb land without --allow-format.` };
+      }
+      if (hasFormatChanges) {
+        formatDetails = [
+          ...fc.entries.map((e) => `${e.adds ? 'format-tool' : 'format-command'} ${JSON.stringify(e.command)} over ${e.paths.join(' ')} (${e.subject})`),
+          ...fc.configs.map((p) => `config file ${p} changed`),
+        ];
+      }
+      const check = trustedPatch?.check;
+      const setup = trustedPatch?.setup;
+      // Also inspect changes brought in from main when rebasing (mergeBase..mainSha)
+      // so edits committed to mainCheckout's check/setup scripts cannot hide behind
+      // the branch's three-dot diff (#15).
+      const mergeBase = (await gitText(['merge-base', mainSha, params.commit])) ?? mainSha;
+      let mainChangedFiles: string[] = [];
+      if (mergeBase !== mainSha) {
+        const mainDiff = await untrustedGit(w.path, ['diff', '-z', '--no-renames', '--name-only', `${mergeBase}..${mainSha}`]);
+        if (!mainDiff.ok) {
+          return { ok: false, exitCode: 1, text: `Couldn't read changes on main since ${mergeBase.slice(0, 9)}, so nothing ran.` };
+        }
+        mainChangedFiles = mainDiff.stdout.split('\0').filter(Boolean);
+      }
+      const commandTargets = [check, setup]
+        .filter((c): c is string => Boolean(c))
+        .flatMap((c) => c.split(/\s+/).map((tok) => tok.replace(/^['"]|['"]$/g, '').replace(/^\.\//, '')).filter(Boolean));
+      const allRebasedFiles = [...new Set([...changedFiles, ...mainChangedFiles])];
+      const modifiedCheckFiles = allRebasedFiles.filter((f) => commandTargets.some((t) => f === t || path.posix.basename(f) === t));
+      const count = Number(countStr) || 0;
+      const commits = count > 10 && logLines ? `${logLines}\n… and ${count - 10} more` : (logLines ?? '');
+      const filesSummary = changedFiles.length > 15
+        ? `${changedFiles.slice(0, 15).join(', ')} (+${changedFiles.length - 15} more)`
+        : changedFiles.join(', ');
+      const flags: string[] = [];
+      if (modifiedCheckFiles.length) flags.push(`modifies ${modifiedCheckFiles.slice(0, 2).join(', ')}`);
+      if (params.allowFormat) flags.push('--allow-format');
+      const title = `Land ${w.branch} (${short}) onto main${flags.length ? ` (${flags.join(', ')})` : ''}`;
+      const input: Record<string, unknown> = {
+        branch: w.branch,
+        commit: short,
+        base: mainSha.slice(0, 9),
+        ...(commits ? { commits } : {}),
+        ...(filesSummary ? { files: filesSummary } : {}),
+        ...(check ? { check } : {}),
+        ...(setup ? { setup } : {}),
+        ...(params.full ? { full: true } : {}),
+        ...(formatDetails?.length ? { formatChanges: formatDetails.join('\n') } : {}),
+        ...(modifiedCheckFiles.length ? { warning: `Rebasing onto main (${mainSha.slice(0, 9)}) modifies ${modifiedCheckFiles.join(', ')}, which runs outside the sandbox during landing.` } : {}),
+        note: check
+          ? `Runs ${check} on this branch's code (executes branch scripts and tests as you) in an isolated checkout outside the sandbox, then moves main to ${short}.`
+          : `Moves main to ${short} outside the sandbox.`,
+      };
+
+      const ans = await this.requestAgentApproval(threadId, { name: 'tb land', title, input, noReview: true, ...(signal ? { signal } : {}) });
+      if (ans.decision !== 'allow' && ans.decision !== 'allowAlways') {
+        if (ans.noApp) {
+          return { ok: false, exitCode: 1, denied: true, text: ans.message ?? 'No Mac app connected to approve landing. Click Land in Threadbear or switch to Full access.' };
+        }
+        if (ans.decision === 'expired') {
+          return { ok: false, exitCode: 1, denied: true, text: `Landing approval did not complete (${ans.message ?? 'expired'}), so nothing ran.` };
+        }
+        return { ok: false, exitCode: 1, denied: true, text: `Landing was declined${ans.message ? `: ${ans.message}` : ''}. Nothing ran.` };
+      }
+    } finally {
+      st.rt.landApprovalPending = false;
+    }
+
+    if (st.rt.deleted || st.rec.worktree?.removedAt) {
+      return { ok: false, exitCode: 1, text: 'The thread or its worktree was removed while waiting for approval, so nothing ran.' };
+    }
+    if (running.has('worktree.land')) {
+      throw new RpcError(ErrorCode.busy, 'Land is already running.');
+    }
+    const afterMismatch = await verifyCleanHead();
+    if (afterMismatch) {
+      return { ok: false, exitCode: 1, text: `The worktree changed while waiting for approval (${afterMismatch}), so nothing ran. Run tb land again.` };
+    }
+    const mainAfter = await gitText(['rev-parse', '--verify', 'refs/heads/main']);
+    if (!mainAfter || mainAfter !== approvedMainSha) {
+      return { ok: false, exitCode: 1, text: `main moved while waiting for approval (expected ${approvedMainSha.slice(0, 9)}, found ${mainAfter?.slice(0, 9) ?? '?'}), so nothing ran. Run tb land again.` };
+    }
+    const checkDirInMainAfter = resolvedCheckFrom ? path.join(w.mainCheckout, resolvedCheckFrom) : lookupDirInMain();
+    try {
+      await findWorktreePatch(checkDirInMainAfter, this.panelsRoot, this.patchCache, undefined, this.patchTrust, true);
+    } catch {
+      throw new RpcError(ErrorCode.other, "Didn't land: this repo's patches aren't trusted or couldn't load. Look in Patches.");
+    }
+
+    const tb = path.join(threadBinDir(), 'tb');
+    const quoted = /^[\w./-]+$/.test(tb) ? tb : `'${tb.replace(/'/g, `'\\''`)}'`;
+    const parts = [quoted, 'land', '--expect-commit', params.commit, '--expect-base', approvedMainSha];
+    if (params.full) parts.push('--full');
+    if (params.allowFormat) parts.push('--allow-format', params.allowFormat);
+    const command = parts.join(' ');
+    const env = {
+      ...process.env,
+      ...threadEnv(threadId, this.cfg.home),
+      ...(resolvedCheckFrom ? { THREADBEAR_LAND_CHECK_FROM: resolvedCheckFrom } : {}),
+    };
+
+    running.add('worktree.land');
+    try {
+      const outcome = await (this.landRun
+        ? this.landRun(command, { cwd: w.path, env, timeoutMs: 60 * 60_000 })
+        : runCommand(command, { cwd: w.path, env, shell: this.actionShell, timeoutMs: 60 * 60_000 }));
+      if (st.rt.deleted) {
+        return { ok: outcome.ok, exitCode: outcome.exitCode, text: outcome.text, truncated: outcome.truncated, durationMs: outcome.durationMs };
+      }
+      const body: EventBody = {
+        type: 'action.run',
+        actionId: 'worktree.land',
+        patch: 'worktree',
+        title: 'Land',
+        command,
+        ok: outcome.ok,
+        text: outcome.text,
+        truncated: outcome.truncated,
+        durationMs: outcome.durationMs,
+      };
+      if (outcome.exitCode !== undefined) body.exitCode = outcome.exitCode;
+      this.emit(st, body, st.rt.turn?.turnId);
+      st.rec.lastActivityAt = this.isoNow();
+      this.markDirty(st);
+      this.recheckLooseEnds(st);
+      if (st.rt.patches) {
+        this.dropFinishedLiveRuns();
+        this.rereadPatches(st);
+      }
+      return { ok: outcome.ok, exitCode: outcome.exitCode, text: outcome.text, truncated: outcome.truncated, durationMs: outcome.durationMs };
+    } finally {
+      running.delete('worktree.land');
+      if (running.size === 0) this.archiveWhenGone(st);
+    }
   },
 
   // At start (and when a thread is handed over): an archived thread whose

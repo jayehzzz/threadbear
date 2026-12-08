@@ -35,7 +35,7 @@ Feature: Drafts in a reply
     And I press the draft's Copy
     Then the draft's Copy reads "Copied"
     And the clipboard holds the lines "*Threadbear, 6 Nov*", "• one link (https://x.dev)" and "• two"
-    And the clipboard's HTML has '<b>Threadbear, 6 Nov</b><br>• one <a href="https://x.dev">link</a><br>• two'
+    And the clipboard's HTML has '<b>Threadbear, 6 Nov</b><ul><li>one <a href="https://x.dev">link</a></li><li>two</li></ul>'
 
   @rich.draft.select
   Scenario: Words in a draft can be selected, and Copy on the bar copies them

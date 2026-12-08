@@ -505,6 +505,27 @@ impl MetalRenderer {
         }
     }
 
+    /// Threadbear: whether presenting a frame waits for the display's next
+    /// refresh behind any frame already queued for it (on, the layer's
+    /// default), or replaces any frame the window server hasn't shown yet,
+    /// to be shown at its next composite (off). On, while every tick draws
+    /// (a reply streaming in), one frame that missed its refresh left each
+    /// one after it a refresh behind, and a typed letter took a refresh
+    /// longer to show (docs/gpui-port/perf-typing.md), so Threadbear's
+    /// windows turn it off while typing (gpui-pre-macos's `frames_queue`).
+    /// In full screen a window's layer can go to the display directly, where
+    /// off can tear.
+    #[cfg(target_os = "macos")]
+    pub fn set_display_sync(&self, display_sync: bool) {
+        // Read from the layer, not remembered: one handed in (`from_layer`)
+        // may start either way.
+        if let Some(layer) = &self.layer
+            && layer.displaySyncEnabled() != display_sync
+        {
+            layer.setDisplaySyncEnabled(display_sync);
+        }
+    }
+
     pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
         if let Some(layer) = &self.layer {
             layer.setDrawableSize(CGSize::new(size.width.0 as f64, size.height.0 as f64));

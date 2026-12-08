@@ -284,6 +284,29 @@ export const threadForPush = internalQuery({
   },
 });
 
+export const accessRequestForPush = internalQuery({
+  args: { slug: v.string() },
+  returns: v.union(v.null(), v.object({ title: v.string(), pushId: v.string(), atMac: v.boolean() })),
+  handler: async (ctx, { slug }) => {
+    const artifact = await ctx.db.query('artifacts').withIndex('by_slug', (q) => q.eq('slug', slug)).unique();
+    if (!artifact || (artifact.visibility ?? 'public') !== 'private') return null;
+    const pending = await ctx.db
+      .query('artifactAccessRequests')
+      .withIndex('by_slug_state', (q) => q.eq('slug', slug).eq('requestState.kind', 'pending'))
+      .first();
+    if (!pending) return null;
+    const now = Date.now();
+    let atMac = false;
+    for await (const runner of ctx.db.query('runners')) {
+      if (runner.byOwner && !(await hasLiveKey(ctx, runner.runnerId)) && runner.atMac && now - runner.lastSeenAt < PRESENCE_FRESH_MS) {
+        atMac = true;
+        break;
+      }
+    }
+    return { title: artifact.title, pushId: pending.pushId, atMac };
+  },
+});
+
 export const list = internalQuery({
   args: {},
   returns: v.array(v.object({ platform: v.string(), environment: v.string(), tokenName: v.string(), updatedAt: v.string(), tokenTail: v.string(), notify: v.string() })),

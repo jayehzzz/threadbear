@@ -25,7 +25,11 @@ let codes: [CGKeyCode] = [0, 2, 14, 46, 0, 15, 40, 12, 6]
 let source = CGEventSource(stateID: .hidSystemState)
 
 func key(_ code: CGKeyCode, _ down: Bool) {
-    CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down)?.post(tap: .cghidEventTap)
+    guard let e = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else { return }
+    // No modifiers, whatever the session holds: a stuck Command (Tinker
+    // Desk, 4 Dec) made the probe's "q" a Command-Q, which quit the app.
+    e.flags = []
+    e.post(tap: .cghidEventTap)
 }
 
 final class Watcher: NSObject, SCStreamOutput {

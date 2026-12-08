@@ -25,6 +25,10 @@ test('phone reviews keep choices and labels without exposing local paths or HTML
   assert.equal(dto.options[0].shots[0].title, 'Overview');
   const sound = phoneReview({ ...review, options: [{ ...review.options[0], shots: [{ image: review.options[0].image, media: { path: '/private/bed.m4a', mediaType: 'audio/mp4' } }] }] });
   assert.equal(sound.options[0].shots[0].kind, 'audio');
+  // A shot's own note has no place of its own on the phone: it follows the option's.
+  const noted = phoneReview({ ...review, options: [{ ...review.options[0], note: 'Keeps the menu.', shots: [review.options[0].shots![0], { image: review.options[0].image, note: 'A double knock.' }] }] });
+  assert.equal(noted.options[0].note, 'Keeps the menu.\n\n**2 of 2:** A double knock.');
+  assert.ok(!('note' in noted.options[0].shots[1]));
   assert.ok(!JSON.stringify(dto).includes('/private'));
   assert.deepEqual(dto.draft, { notes: {}, nextMark: 0, markCount: 0 });
   assert.equal(dto.canMark, true);

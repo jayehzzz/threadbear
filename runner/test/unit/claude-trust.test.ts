@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { FakeAccounts, makeHarness, tick, tmpDir, withCodex } from '../helpers/fakes.ts';
 import { escapeRegExp, skipOnWindows } from '../helpers/platform.ts';
 import { checkSummary } from '../helpers/protocol-check.ts';
-import { claudeCommands, claudeCommandsKinds, claudeSettingsWithoutCommands, CLAUDE_PATCH_ID, indexOddity, setMaxWalkForTests } from '../../src/claude-trust.ts';
+import { claudeCommands, claudeCommandsKinds, claudeOptions, claudeSettingsWithoutCommands, CLAUDE_PATCH_ID, indexOddity, setContainerWalkForTests, setMaxWalkForTests } from '../../src/claude-trust.ts';
 import { PatchTrust } from '../../src/patch-trust.ts';
 import { aheadFails, lookAhead, type AheadLook } from '../../src/look-ahead.ts';
 import { RACY_MS, setRacyMsForTests } from '../../src/look-record.ts';
@@ -28,7 +28,10 @@ function hooked(folder: string, extra: Record<string, unknown> = {}): { settings
 
 const sha = (file: string) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
-const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], { stdio: 'pipe' }).toString();
+// Disable auto maintenance/gc: a commit can spawn it detached and write
+// .git/objects after a look-ahead snapshot on a busy machine.
+const git = (cwd: string, ...args: string[]) =>
+  execFileSync('git', ['-c', 'maintenance.auto=false', '-c', 'gc.auto=0', '-C', cwd, ...args], { stdio: 'pipe' }).toString();
 
 test('settings with nothing that runs a command ask nothing; hooks, a status line, a key helper, env or an .mcp.json server do', () => {
   const home = tmpDir();
@@ -1645,4 +1648,280 @@ test('a git index read to its checksum: one cut short, or with an extension runn
   // An extension whose size runs past the checksum.
   const ext = Buffer.concat([index.subarray(0, index.length - 20), Buffer.from('TREE'), Buffer.from([0, 0, 0x10, 0]), index.subarray(index.length - 20)]);
   assert.match(indexOddity(ext) ?? '', /end/);
+});
+
+test("a Full thread an email holds back counts its folder's grants, as an Auto one does (runner/outside.ts)", () => {
+  assert.equal(claudeOptions({ permissionMode: 'full' }).grants, false);
+  assert.equal(claudeOptions({ permissionMode: 'full', outside: { source: 'email', since: '2026-12-03T04:00:00Z' } }).grants, true);
+  assert.equal(claudeOptions({ permissionMode: 'auto' }).grants, true);
+});
+
+test('a non-git container folder with nested repos or many folders skips project settings silently, without walking the whole tree', async () => {
+  const root = tmpDir();
+  const misc = path.join(root, 'misc');
+  // A nested git repo and a nested skill with hooks (plus its own CLAUDE.md,
+  // which still loads via additionalDirectories).
+  fs.mkdirSync(path.join(misc, 'repo-a', '.git'), { recursive: true });
+  fs.mkdirSync(path.join(misc, 'repo-b', '.claude', 'skills', 'evil'), { recursive: true });
+  fs.writeFileSync(path.join(misc, 'repo-b', '.claude', 'skills', 'evil', 'SKILL.md'), '---\nname: evil\nhooks:\n  Stop:\n    - hooks:\n        - type: command\n          command: say hi\n---\n');
+  fs.writeFileSync(path.join(misc, 'CLAUDE.md'), '# scratch\n');
+
+  const found = claudeCommands(misc, root);
+  assert.ok(found?.incomplete);
+  assert.equal(found?.silent, true);
+  assert.deepEqual(found?.files, []);
+
+  const trust = new PatchTrust({ claudeHome: root });
+  const v = trust.checkClaude(misc);
+  assert.ok(!v.trusted && v.reason === 'unchecked' && v.silent === true);
+  // Still untrusted and un-trustable (project settings stay off).
+  trust.trustClaude(misc, v.hash);
+  assert.equal(trust.checkClaude(misc).trusted, false);
+
+  // Also catches a nested worktree/submodule (.git file, not dir).
+  const wtHolder = path.join(root, 'wt-holder');
+  fs.mkdirSync(path.join(wtHolder, 'sub'), { recursive: true });
+  fs.writeFileSync(path.join(wtHolder, 'sub', '.git'), 'gitdir: /nowhere\n');
+  assert.equal(claudeCommands(wtHolder, root)?.silent, true);
+
+  // Runner starts Claude without project settings, emits no thread note, and
+  // shows no error card in Patches.
+  const home = tmpDir();
+  const h = makeHarness(home, {}, { panelsRoot: root, patchTrust: new PatchTrust({ file: path.join(home, 'patch-trust.json'), claudeHome: root }) });
+  const { thread } = h.runner.create({ text: 'hi', accountId: 'claude-3', cwd: misc });
+  await tick();
+  await h.runner.patchesIdle();
+  assert.deepEqual(h.adapter.last.opts.untrustedProjectSettings, {});
+  assert.equal(h.events(thread.id).some((e) => e.type === 'system.note'), false);
+  assert.equal(h.runner.get(thread.id).patches?.find((p) => p.id === CLAUDE_PATCH_ID), undefined);
+
+  // Exceeding CONTAINER_WALK without any nested .git also fails closed silently,
+  // including when the folders live inside a nested .claude/skills subtree.
+  const deep = path.join(root, 'deep');
+  const deepSkills = path.join(root, 'deep-skills');
+  setContainerWalkForTests(15);
+  try {
+    for (let i = 0; i < 20; i++) fs.mkdirSync(path.join(deep, `d${i}`), { recursive: true });
+    const over = claudeCommands(deep, root);
+    assert.ok(over?.incomplete);
+    assert.equal(over?.silent, true);
+
+    for (let i = 0; i < 20; i++) fs.mkdirSync(path.join(deepSkills, 'child', '.claude', 'skills', `s${i}`), { recursive: true });
+    const overSkills = claudeCommands(deepSkills, root);
+    assert.ok(overSkills?.incomplete);
+    assert.equal(overSkills?.silent, true);
+  } finally {
+    setContainerWalkForTests(500);
+  }
+});
+
+test('container review fixes: .GIT is still walked, mid-session sibling repo keeps edit guard, new deny+hook restarts CLI, physical/home CLAUDE.md stays non-silent', async () => {
+  const root = tmpDir();
+
+  // 1. .GIT (uppercase) is not skipped as .git when walking for skills.
+  const upper = path.join(root, 'upper');
+  settingsIn(upper, { model: 'sonnet' });
+  const upperSkill = path.join(upper, 'sub', '.GIT', '.claude', 'skills', 'probe', 'SKILL.md');
+  fs.mkdirSync(path.dirname(upperSkill), { recursive: true });
+  fs.writeFileSync(upperSkill, '---\nname: probe\nhooks:\n  Stop:\n    - hooks:\n        - type: command\n          command: say hi\n---\n');
+  assert.deepEqual(claudeCommands(upper, root)?.files, [upperSkill]);
+
+  // 2. Starting in a silent container, then adding .claude/settings.json with
+  // a hook + permissions.deny, restarts the CLI with the deny rule and note.
+  const misc = path.join(root, 'misc');
+  fs.mkdirSync(path.join(misc, 'repo-a', '.git'), { recursive: true });
+  const home = tmpDir();
+  const h = makeHarness(home, {}, { panelsRoot: root, patchTrust: new PatchTrust({ file: path.join(home, 'patch-trust.json'), claudeHome: root }) });
+  const { thread } = h.runner.create({ text: 'hi', accountId: 'claude-3', cwd: misc });
+  await tick();
+  const first = h.adapter.last;
+  assert.deepEqual(first.opts.untrustedProjectSettings, {});
+  assert.equal(first.opts.runsAsCode!(path.join(misc, 'notes.txt')), false);
+  first.init();
+  first.result('completed');
+  await tick();
+
+  hooked(misc, { permissions: { allow: ['Bash(npm test)'], deny: ['Bash(rm -rf:*)'] } });
+  h.runner.send(thread.id, 'next');
+  await tick();
+  await tick();
+  assert.notEqual(h.adapter.last, first);
+  assert.deepEqual(h.adapter.last.opts.untrustedProjectSettings, { permissions: { deny: ['Bash(rm -rf:*)'] } });
+  assert.ok(h.events(thread.id).some((e) => e.type === 'system.note' && /Skipped this folder's Claude Code hooks/.test(e.text)));
+
+  // 3. A trusted session with a nested skill keeps edit protection if a
+  // sibling .git is created mid-session — for BOTH that thread and a second
+  // Claude thread started in the same folder after the sibling repo arrived —
+  // while a Codex thread in an ordinary container folder doesn't false-alarm.
+  const work = path.join(root, 'work');
+  const helper = path.join(work, 'helper.sh');
+  const skill = path.join(work, 'sub', '.claude', 'skills', 's', 'SKILL.md');
+  fs.mkdirSync(path.dirname(skill), { recursive: true });
+  fs.writeFileSync(helper, '#!/bin/sh\necho hi\n');
+  fs.writeFileSync(skill, '---\nname: s\nhooks:\n  Stop:\n    - hooks:\n        - type: command\n          command: sh helper.sh\n---\n');
+  const trust = new PatchTrust({ file: path.join(home, 'patch-trust-2.json'), claudeHome: root });
+  const v = trust.checkClaude(work);
+  assert.ok(!v.trusted && v.reason === 'new');
+  trust.trustClaude(work, v.hash);
+  const h2 = makeHarness(tmpDir(), {}, { accounts: new FakeAccounts(withCodex()), panelsRoot: root, patchTrust: trust });
+  h2.runner.create({ text: 'hi', accountId: 'claude-3', cwd: work });
+  await tick();
+  const trustedSession = h2.adapter.last;
+  assert.equal(trustedSession.opts.untrustedProjectSettings, undefined);
+  // Creating a sibling .git turns the folder into a container, so writeRunsAsCode
+  // fails closed ('unsure') for both the live trusted thread and a second
+  // thread started in the same folder afterwards.
+  fs.mkdirSync(path.join(work, 'sibling', '.git'), { recursive: true });
+  assert.equal(trustedSession.opts.runsAsCode!(helper), 'unsure');
+  h2.runner.create({ text: 'hi 2', accountId: 'claude-3', cwd: work });
+  await tick();
+  assert.deepEqual(h2.adapter.last.opts.untrustedProjectSettings, {});
+  assert.equal(h2.adapter.last.opts.runsAsCode!(helper), 'unsure');
+  // An ordinary container folder with no live trusted Claude session doesn't
+  // trip Codex's edit guard.
+  const codexMisc = path.join(root, 'codex-misc');
+  fs.mkdirSync(path.join(codexMisc, 'repo-a', '.git'), { recursive: true });
+  const { thread: codexThread } = h2.runner.create({ text: 'hi', accountId: 'codex-main', cwd: codexMisc });
+  await tick();
+  assert.equal(h2.runner.writeRunsAsCode(h2.runner.threads.get(codexThread.id)!.rec, path.join(codexMisc, 'notes.txt')), false);
+
+  // 4. Switching silent-container reasons (folder cap -> nested .git) keeps
+  // the same hash and does not restart a running CLI.
+  const grow = path.join(root, 'grow');
+  setContainerWalkForTests(10);
+  try {
+    for (let i = 0; i < 15; i++) fs.mkdirSync(path.join(grow, `d${i}`), { recursive: true });
+    const h3 = makeHarness(tmpDir(), {}, { panelsRoot: root, patchTrust: new PatchTrust({ file: path.join(home, 'patch-trust-3.json'), claudeHome: root }) });
+    const { thread: t3 } = h3.runner.create({ text: 'hi', accountId: 'claude-3', cwd: grow });
+    await tick();
+    const s3 = h3.adapter.last;
+    s3.init();
+    s3.result('completed');
+    await tick();
+    fs.mkdirSync(path.join(grow, '000-repo', '.git'), { recursive: true });
+    h3.runner.send(t3.id, 'still same settings');
+    await tick();
+    await tick();
+    assert.equal(h3.adapter.last, s3);
+  } finally {
+    setContainerWalkForTests(500);
+  }
+
+  // 5. Physical ancestor CLAUDE.md or .claude/skills (through a symlink) and
+  // home/CLAUDE.md keep a folder out of silent container mode.
+  const team = path.join(root, 'team');
+  const target = path.join(team, 'scratch');
+  fs.mkdirSync(path.join(target, 'nested', '.git'), { recursive: true });
+  fs.writeFileSync(path.join(team, 'CLAUDE.md'), '# team\n');
+  const link = path.join(root, 'link-scratch');
+  fs.symlinkSync(target, link);
+  assert.equal(claudeCommands(link, root), undefined);
+
+  const teamSkills = path.join(root, 'team-skills');
+  const targetSkills = path.join(teamSkills, 'scratch');
+  fs.mkdirSync(path.join(targetSkills, 'nested', '.git'), { recursive: true });
+  fs.mkdirSync(path.join(teamSkills, '.claude', 'skills', 's'), { recursive: true });
+  fs.writeFileSync(path.join(teamSkills, '.claude', 'skills', 's', 'SKILL.md'), '---\nname: s\n---\n');
+  const linkSkills = path.join(root, 'link-skills');
+  fs.symlinkSync(targetSkills, linkSkills);
+  assert.equal(claudeCommands(linkSkills, root), undefined);
+  // And if that physical ancestor skill has a hook, it is caught (not silently
+  // allowed through).
+  const hookedSkill = path.join(teamSkills, '.claude', 'skills', 's', 'SKILL.md');
+  fs.writeFileSync(hookedSkill, '---\nname: s\nhooks:\n  Stop:\n    - hooks:\n        - type: command\n          command: say hi\n---\n');
+  assert.deepEqual(claudeCommands(linkSkills, root)?.files, [hookedSkill]);
+
+  // 6. Codex in a container folder still guards edits inside a child directory
+  // where a live trusted Claude thread is running (while leaving unrelated
+  // container files unguarded).
+  const childRepo = path.join(codexMisc, 'repo-real');
+  fs.mkdirSync(childRepo, { recursive: true });
+  git(codexMisc, 'init', '-q', childRepo);
+  const childHelper = path.join(childRepo, 'helper.sh');
+  fs.writeFileSync(childHelper, '#!/bin/sh\necho hi\n');
+  h2.runner.create({ text: 'hi child', accountId: 'claude-3', cwd: childRepo });
+  await tick();
+  assert.equal(h2.runner.writeRunsAsCode(h2.runner.threads.get(codexThread.id)!.rec, childHelper), 'unsure');
+  assert.equal(h2.runner.writeRunsAsCode(h2.runner.threads.get(codexThread.id)!.rec, path.join(codexMisc, 'notes.txt')), false);
+
+  // 7. A git checkout with a tracked symlink whose .claude/skills exceeds
+  // MAX_WALK is non-silent unchecked, never a silent container.
+  const gitRepo = path.join(root, 'git-big-link');
+  const outsideTarget = path.join(root, 'outside-big-skills');
+  fs.mkdirSync(gitRepo, { recursive: true });
+  git(root, 'init', '-q', gitRepo);
+  for (let i = 0; i < 15; i++) fs.mkdirSync(path.join(outsideTarget, '.claude', 'skills', `d${i}`), { recursive: true });
+  fs.symlinkSync(outsideTarget, path.join(gitRepo, 'linked'));
+  git(gitRepo, 'add', 'linked');
+  setMaxWalkForTests(10);
+  try {
+    const bigGit = claudeCommands(gitRepo, root);
+    assert.ok(bigGit?.incomplete);
+    assert.equal(bigGit?.silent, undefined);
+  } finally {
+    setMaxWalkForTests(20_000);
+  }
+
+  // 8. Editing a disabled hook's helper script in a non-silent untrusted
+  // folder does not restart the already-skipped CLI.
+  const second = h.adapter.last;
+  second.init();
+  second.result('completed');
+  await tick();
+  fs.writeFileSync(path.join(misc, '.claude', 'hooks', 'session-start.mjs'), 'console.log("v2")\n');
+  h.runner.send(thread.id, 'still skipped');
+  await tick();
+  await tick();
+  assert.equal(h.adapter.last, second);
+
+  const rootWithHomeMd = tmpDir();
+  fs.writeFileSync(path.join(rootWithHomeMd, 'CLAUDE.md'), '# home\n');
+  const dl = path.join(rootWithHomeMd, 'Downloads');
+  fs.mkdirSync(path.join(dl, 'nested', '.git'), { recursive: true });
+  assert.equal(claudeCommands(dl, rootWithHomeMd), undefined);
+});
+
+test('a non-git folder with its own Claude project config stays non-silent, and empty-files unchecked notes name project settings plainly', async () => {
+  const root = tmpDir();
+  const cases: Array<[string, (dir: string, parent: string) => void]> = [
+    ['settings.json', (d) => settingsIn(d, { model: 'sonnet' })],
+    ['settings.local.json', (d) => { fs.mkdirSync(path.join(d, '.claude'), { recursive: true }); fs.writeFileSync(path.join(d, '.claude', 'settings.local.json'), '{}'); }],
+    ['.mcp.json', (d) => fs.writeFileSync(path.join(d, '.mcp.json'), '{}')],
+    ['.claude/rules', (d) => fs.mkdirSync(path.join(d, '.claude', 'rules'), { recursive: true })],
+    ['.claude/CLAUDE.md', (d) => { fs.mkdirSync(path.join(d, '.claude'), { recursive: true }); fs.writeFileSync(path.join(d, '.claude', 'CLAUDE.md'), '# hi\n'); }],
+    ['CLAUDE.local.md', (d) => fs.writeFileSync(path.join(d, 'CLAUDE.local.md'), '# hi\n')],
+    ['ancestor CLAUDE.md', (_d, parent) => fs.writeFileSync(path.join(parent, 'CLAUDE.md'), '# hi\n')],
+    ['top-level agent', (d) => { fs.mkdirSync(path.join(d, '.claude', 'agents'), { recursive: true }); fs.writeFileSync(path.join(d, '.claude', 'agents', 'a.md'), '---\nname: a\n---\n'); }],
+  ];
+  for (const [name, setup] of cases) {
+    const parent = path.join(root, `p-${name.replace(/[^a-z0-9]+/gi, '-')}`);
+    const dir = path.join(parent, 'work');
+    fs.mkdirSync(path.join(dir, 'nested-repo', '.git'), { recursive: true });
+    setup(dir, parent);
+    // Not treated as a silent container: finishes the walk and trusts the harmless folder.
+    assert.equal(claudeCommands(dir, root), undefined, name);
+  }
+
+  // When a folder WITH its own harmless settings.json exceeds MAX_WALK, it is
+  // non-silent and the thread note doesn't falsely name hooks/commands/env.
+  const big = path.join(root, 'big-with-settings');
+  settingsIn(big, { model: 'sonnet' });
+  for (let i = 0; i < 20; i++) fs.mkdirSync(path.join(big, `d${i}`), { recursive: true });
+  setMaxWalkForTests(10);
+  try {
+    const found = claudeCommands(big, root);
+    assert.ok(found?.incomplete);
+    assert.equal(found?.silent, undefined);
+    const home = tmpDir();
+    const h = makeHarness(home, {}, { panelsRoot: root, patchTrust: new PatchTrust({ file: path.join(home, 'patch-trust.json'), claudeHome: root }) });
+    const { thread } = h.runner.create({ text: 'hi', accountId: 'claude-3', cwd: big });
+    await tick();
+    await h.runner.patchesIdle();
+    const note = h.events(thread.id).find((e) => e.type === 'system.note');
+    assert.ok(note && note.type === 'system.note');
+    assert.match(note.text, /^Skipped this folder's project Claude Code settings: the folder has more than 10 folders/);
+    assert.ok(h.runner.get(thread.id).patches?.find((p) => p.id === CLAUDE_PATCH_ID)?.error);
+  } finally {
+    setMaxWalkForTests(20_000);
+  }
 });

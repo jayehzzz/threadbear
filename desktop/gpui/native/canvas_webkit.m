@@ -295,6 +295,9 @@ static void tb_place_in_parent(NSView *view, NSRect slot) {
 @property(nonatomic, strong) NSMutableDictionary<NSString *, WKFrameInfo *> *cardFrames;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *cardScrolls;
 @property(nonatomic, copy) NSString *cardScrollsJSON;
+// A page that scrolls as any page does (a review beside the thread,
+// review_window/pane.rs), where the board takes the wheel to zoom and pan.
+@property(nonatomic, assign) BOOL plainScroll;
 @end
 
 @implementation TBCanvasWebView {
@@ -410,6 +413,10 @@ static const NSTimeInterval TBFlickMinAge = 0.18;
 }
 
 - (void)scrollWheel:(NSEvent *)event {
+  if (self.plainScroll) {
+    [super scrollWheel:event];
+    return;
+  }
   BOOL isWheel = (event.phase == NSEventPhaseNone && event.momentumPhase == NSEventPhaseNone);
   NSEventModifierFlags flags = event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
   BOOL zoomMod = (flags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) != 0;
@@ -510,6 +517,9 @@ static const NSTimeInterval TBFlickMinAge = 0.18;
 
 // Trackpad pinch-zoom works everywhere on the board, including over live HTML cards.
 - (void)magnifyWithEvent:(NSEvent *)event {
+  if (self.plainScroll) {
+    return;
+  }
   double mag = event.magnification;
   if (isfinite(mag) && mag != 0.0) {
     double factor = fmax(0.5, fmin(2.0, 1.0 + mag));
@@ -1107,6 +1117,14 @@ void tb_canvas_set_hidden(void *handle, bool hidden) {
   if (host.webView && host.webView.hidden != hidden) {
     host.webView.hidden = hidden;
   }
+}
+
+void tb_canvas_set_plain_scroll(void *handle, bool plain) {
+  if (!handle) {
+    return;
+  }
+  TBCanvasHost *host = (__bridge TBCanvasHost *)handle;
+  host.webView.plainScroll = plain;
 }
 
 void tb_canvas_eval(void *handle, const char *js) {

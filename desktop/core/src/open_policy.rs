@@ -59,14 +59,55 @@ pub const MAX_ASK_LINK: usize = 1_024;
 /// (Daybreak 167, 22 Nov 2026). Android and the iPhone ask Unicode for the
 /// same categories.
 pub fn hides_text(text: &str) -> bool {
-    text.chars().any(|c| {
-        c.is_control()
-            || matches!(c as u32,
-                0xAD | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x890..=0x891 | 0x8E2 | 0x180E
-                | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F
-                | 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F
-                | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
-    })
+    text.chars().any(hides)
+}
+
+/// One character `hides_text` looks for.
+fn hides(c: char) -> bool {
+    c.is_control()
+        || matches!(c as u32,
+            0xAD | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x890..=0x891 | 0x8E2 | 0x180E
+            | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F
+            | 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
+}
+
+/// A character that shows as nothing in a file's name, though it isn't one
+/// `hides_text` looks for: the rest of Unicode's default ignorables (the
+/// blank fillers, the combining grapheme joiner, Khmer's silent vowels,
+/// variation selectors, the unassigned ones a later Unicode may use),
+/// Braille's empty pattern and the object replacement character, which
+/// AppKit draws as nothing. A run of them reads as a gap that could push a
+/// name's real ending out of sight, or sits unseen in a name that then reads
+/// as another's (Codex's and Gemini's reviews of the Daybreak 235 fix).
+/// Spaces aren't among them: they show as what they are, and the Mac's own
+/// screenshots have a narrow no-break one (U+202F) before "PM".
+fn blank(c: char) -> bool {
+    let v = c as u32;
+    crate::reducer::card_text::is_default_ignorable(v) || v == 0x2800 || v == 0xFFFC
+}
+
+/// Whether a file's name or path has a character `visible` would spell out.
+pub fn hides_in_name(text: &str) -> bool {
+    text.chars().any(|c| hides(c) || blank(c))
+}
+
+/// `text` for a question or a note, with every character that hides or
+/// reorders text (`hides_text`, a blank filler) spelled out as `[U+202E]`,
+/// so a file's name, its folder or its app reads as the characters it has,
+/// in the order it has them: a right-to-left override in
+/// `report\u{202E}fdp.command` would show it as `reportdnammoc.pdf`, and a
+/// line break could start a line of its own (Daybreak 235, 7 Dec 2026).
+pub fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if hides(c) || blank(c) {
+            out.push_str(&format!("[U+{:04X}]", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// What `url` is. A link with no scheme is a path, relative or not; the
@@ -83,10 +124,7 @@ pub fn link_kind(url: &str) -> LinkKind {
     }
     match scheme(url) {
         // A link to a place in the page itself (`#usage`) names no file.
-        None => match url_path(url) {
-            path if path.is_empty() => LinkKind::Refuse,
-            path => LinkKind::File(path),
-        },
+        None => file_kind(url_path(url)),
         Some(s) if s == "http" || s == "https" => {
             if crate::reducer::event::is_web_address(url) {
                 LinkKind::Web(url.to_owned())
@@ -117,19 +155,13 @@ pub fn link_kind(url: &str) -> LinkKind {
             } else {
                 path
             };
-            if path.is_empty() {
-                LinkKind::Refuse
-            } else {
-                LinkKind::File(path)
-            }
+            file_kind(path)
         }
         // A Windows path's drive letter reads as a one-letter scheme.
-        Some(s) if s.len() == 1 && url[2..].starts_with(['/', '\\']) => {
-            LinkKind::File(url.to_owned())
-        }
+        Some(s) if s.len() == 1 && url[2..].starts_with(['/', '\\']) => file_kind(url.to_owned()),
         // A drive-relative path is still a file, never an app's scheme.
         // Its missing root (or an embedded device name) is refused below.
-        Some(s) if cfg!(windows) && s.len() == 1 => LinkKind::File(url.to_owned()),
+        Some(s) if cfg!(windows) && s.len() == 1 => file_kind(url.to_owned()),
         // Counted as the phones and the website count it (UTF-16).
         // One that asks is printable ASCII only: a space, a blank filler
         // (U+2800, U+3164) or a run of wide letters could push the rest of
@@ -139,6 +171,18 @@ pub fn link_kind(url: &str) -> LinkKind {
             LinkKind::Refuse
         }
         Some(_) => LinkKind::Ask(url.to_owned()),
+    }
+}
+
+/// A link's file, looked at again once decoded: `%0A`, `%09` or
+/// `%E2%80%AE` is printable ASCII in the link and a line break, a tab or a
+/// right-to-left override in the name, and a byte that isn't UTF-8 decodes
+/// to U+FFFD, which another file's name could have (Daybreak 235).
+fn file_kind(path: String) -> LinkKind {
+    if path.is_empty() || hides_in_name(&path) || path.contains('\u{FFFD}') {
+        LinkKind::Refuse
+    } else {
+        LinkKind::File(path)
     }
 }
 
@@ -1009,11 +1053,14 @@ fn runs(
     app: Option<OpeningApp>,
 ) -> (Option<String>, Option<TrustedOpener>) {
     let name = file.to_string_lossy();
+    // What's said here is shown in the question, so every name in it is
+    // `visible` (Daybreak 235).
+    let app_name = app.as_ref().map(|a| visible(&a.name)).unwrap_or_default();
     if runs_code(&name) {
         return (
             Some(format!(
                 "It's a .{} file, which runs when it's opened.",
-                extension(file)
+                visible(&extension(file))
             )),
             None,
         );
@@ -1038,7 +1085,7 @@ fn runs(
         }
         if app.bundle_id.as_deref().is_some_and(is_code_runner) {
             return (
-                Some(format!("It opens in {}, which runs it.", app.name)),
+                Some(format!("It opens in {app_name}, which runs it.")),
                 None,
             );
         }
@@ -1056,8 +1103,7 @@ fn runs(
         {
             return (
                 Some(format!(
-                    "It opens in {}, which opens what's inside it.",
-                    app.name
+                    "It opens in {app_name}, which opens what's inside it."
                 )),
                 None,
             );
@@ -1065,7 +1111,7 @@ fn runs(
         // And one pointed at an app that runs scripts or installs what it's given.
         if RUNS_WHAT_ITS_GIVEN.contains(&id.as_str()) {
             return (
-                Some(format!("It opens in {}, which may run it.", app.name)),
+                Some(format!("It opens in {app_name}, which may run it.")),
                 None,
             );
         }
@@ -1077,9 +1123,9 @@ fn runs(
             let folder = app
                 .path
                 .parent()
-                .map(|p| p.to_string_lossy().into_owned())
+                .map(|p| visible(&p.to_string_lossy()))
                 .unwrap_or_default();
-            return (Some(format!("It opens in {}, an app in {folder}, not one installed where apps go, so opening it would run that app.", app.name)), None);
+            return (Some(format!("It opens in {app_name}, an app in {folder}, not one installed where apps go, so opening it would run that app.")), None);
         }
     }
     // A plain folder goes to the file browser.
@@ -1097,7 +1143,7 @@ fn runs(
     }
     let trustable = app.as_ref().and_then(|a| TrustedOpener::new(file, a));
     let opener = app
-        .map(|a| format!(" It opens in {},", a.name))
+        .map(|_| format!(" It opens in {app_name},"))
         .unwrap_or_default();
     (Some(format!("Threadbear can't tell what this kind of file does when it's opened.{opener} which may run what's in it.")), trustable)
 }
@@ -1345,7 +1391,10 @@ pub fn decide_file_trusting(
     app_for: &dyn Fn(&Path) -> Option<OpeningApp>,
     trusted: &[TrustedOpener],
 ) -> FileVerdict {
-    let name = crate::highlights::last_component(path).to_owned();
+    // Every name shown, in a question or a refusal, is `visible`: one a
+    // thread or a project gave could hold a line break or a right-to-left
+    // override that makes it read as something else (Daybreak 235).
+    let name = visible(crate::highlights::last_component(path));
     if origin == Origin::OtherMac {
         return FileVerdict::Refuse(format!("{} is on another Mac, so Threadbear doesn't open it here. It shows in the pane instead.", if name.is_empty() { "That file" } else { &name }));
     }
@@ -1372,7 +1421,7 @@ pub fn decide_file_trusting(
         let real = look
             .resolved
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
+            .map(|n| visible(&n.to_string_lossy()))
             .unwrap_or_default();
         return FileVerdict::Refuse(format!("Threadbear can't open {real} on Windows yet: its path is too long, or it's on a network drive."));
     }
@@ -1395,8 +1444,9 @@ pub fn decide_file_trusting(
             let real = look
                 .resolved
                 .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
+                .map(|n| visible(&n.to_string_lossy()))
                 .unwrap_or_default();
+            let resolved = visible(&look.resolved.to_string_lossy());
             let link = if look.linked {
                 format!("\n\n{name} is a link to {real}.")
             } else {
@@ -1406,15 +1456,18 @@ pub fn decide_file_trusting(
                 // The app first, as that's what's being trusted, and a way
                 // not to be asked again for this kind (Mike, 19 Nov: asked
                 // every time for his own Tandem's projects).
-                (Some(kind), Some(app)) => Question {
-                    title: format!("Open in {}?", app.name),
-                    detail: format!("{real} came from a thread. Threadbear doesn't know .{ext} files, and {app} may run what's in them.{link}\n\n{}", look.resolved.to_string_lossy(), ext = kind.extension, app = app.name),
-                    yes: "Open".to_owned(),
-                    always: Some(format!("Always open .{} in {}", kind.extension, app.name)),
-                },
+                (Some(kind), Some(app)) => {
+                    let (app, ext) = (visible(&app.name), visible(&kind.extension));
+                    Question {
+                        title: format!("Open in {app}?"),
+                        detail: format!("{real} came from a thread. Threadbear doesn't know .{ext} files, and {app} may run what's in them.{link}\n\n{resolved}"),
+                        yes: "Open".to_owned(),
+                        always: Some(format!("Always open .{ext} in {app}")),
+                    }
+                }
                 _ => Question {
                     title: format!("Open {real}?"),
-                    detail: format!("{why} It's from a thread, so Threadbear asks before running it.{link}\n\n{}", look.resolved.to_string_lossy()),
+                    detail: format!("{why} It's from a thread, so Threadbear asks before running it.{link}\n\n{resolved}"),
                     yes: "Open".to_owned(),
                     always: None,
                 },
@@ -1427,6 +1480,75 @@ pub fn decide_file_trusting(
             }
         }
     }
+}
+
+/// The longest path a link may open, counted as it's shown: the question
+/// names the real file's whole path, in an alert that doesn't scroll
+/// (`MAX_ASK_LINK`). A Mac's own limit is 1,024 bytes, so none there is cut.
+pub const MAX_LINK_PATH: usize = 1_024;
+
+/// `decide_file` for a file a link names: a reply's link or the path in its
+/// inline code, a page's, a pin's or a patch's link, a path in Terminal.
+/// Both the path as given (decoded already) and the real file it resolves
+/// to, every symlink followed, must have nothing that hides or reorders text
+/// (`hides_in_name`) and fit in `MAX_LINK_PATH`, or it isn't opened: decoding
+/// a `file:` URL, an inline-code path or a Terminal path could otherwise hand
+/// the question a name that reads as another (Daybreak 235, 7 Dec 2026).
+/// Anything else (a folder Mike's browsing) still opens such a file, its
+/// question spelling the name out (`visible`).
+pub fn decide_link_file(
+    path: &str,
+    origin: Origin,
+    app_for: &dyn Fn(&Path) -> Option<OpeningApp>,
+) -> FileVerdict {
+    if let Some(why) = unshowable(path) {
+        return FileVerdict::Refuse(why);
+    }
+    let verdict = decide_file(path, origin, app_for);
+    let (FileVerdict::Open { look, .. } | FileVerdict::Ask { look, .. }) = &verdict else {
+        return verdict;
+    };
+    // A name that isn't Unicode would be shown with a stand-in (U+FFFD),
+    // like another file's that has that character (Codex's review).
+    let Some(resolved) = look.resolved.to_str() else {
+        return FileVerdict::Refuse(format!(
+            "{} has a name that can't be shown as it is, so Threadbear doesn't open it from a link.",
+            visible(&look.resolved.to_string_lossy()),
+        ));
+    };
+    if let Some(why) = unshowable(resolved) {
+        return FileVerdict::Refuse(why);
+    }
+    // And the app it would open in, which the question names with its folder.
+    if let Some(app) = &look.app {
+        let shown = app.path.to_str().map(|p| format!("{p}/{}", app.name));
+        if shown.as_deref().is_none_or(|s| unshowable(s).is_some()) {
+            return FileVerdict::Refuse(format!(
+                "The app {} would open in has a name or folder that hides, reorders or stands in for text, or is too long to show, so Threadbear doesn't open it from a link.",
+                visible(crate::highlights::last_component(resolved)),
+            ));
+        }
+    }
+    verdict
+}
+
+/// Why a link's file at `path` isn't opened, if it isn't.
+fn unshowable(path: &str) -> Option<String> {
+    let name = crate::highlights::last_component(path);
+    let name = if name.is_empty() {
+        "That file".to_owned()
+    } else {
+        visible(name)
+    };
+    if hides_in_name(path) || path.contains('\u{FFFD}') {
+        return Some(format!("{name} has a character in its name or folder that hides, reorders or stands in for text, so Threadbear doesn't open it from a link: what it showed might not be what opened."));
+    }
+    if path.encode_utf16().count() > MAX_LINK_PATH {
+        return Some(format!(
+            "{name} has too long a path to show whole, so Threadbear doesn't open it from a link."
+        ));
+    }
+    None
 }
 
 /// Right before anything opens (after a yes, and for a document straight
@@ -1965,6 +2087,7 @@ pub fn shown(url: &str, limit: usize) -> String {
 /// what it says to do could hide (Daybreak 167). `link_kind` keeps one that
 /// asks short enough to show whole.
 pub fn link_question(url: &str, app: &str) -> Question {
+    let (url, app) = (visible(url), visible(app));
     Question {
         title: format!("Open this link in {app}?"),
         detail: format!("It isn't a web page: it starts {app}, which acts on what the link says. It's from a thread, so Threadbear asks first.\n\n{url}"),
@@ -1984,9 +2107,9 @@ pub fn link_question_for(url: &str, app: &OpeningApp) -> Question {
         let folder = app
             .path
             .parent()
-            .map(|p| p.to_string_lossy().into_owned())
+            .map(|p| visible(&p.to_string_lossy()))
             .unwrap_or_default();
-        question.detail = format!("It isn't a web page: it starts {}, an app in {folder}, not one installed where apps go, so opening it would run that app. It's from a thread, so Threadbear asks first.\n\n{url}", app.name);
+        question.detail = format!("It isn't a web page: it starts {}, an app in {folder}, not one installed where apps go, so opening it would run that app. It's from a thread, so Threadbear asks first.\n\n{}", visible(&app.name), visible(url));
     }
     question
 }
@@ -3968,5 +4091,279 @@ mod tests {
         assert_eq!(absolute("~/a.md", "/w", "/h/"), Some("/h/a.md".into()));
         assert_eq!(absolute("/x", "", "/h"), Some("/x".into()));
         assert_eq!(absolute("a.md", "", "/h"), None);
+    }
+
+    /// Daybreak 235, first test: a `file:` URL (or a bare path) whose
+    /// percent-encoding decodes to a line break, a tab or a right-to-left
+    /// override is refused. Each is printable ASCII in the link itself.
+    #[test]
+    fn a_link_that_decodes_to_hidden_text_is_refused() {
+        for url in [
+            "file:///tmp/a%0Ab.command",
+            "file:///tmp/a%09b.command",
+            "file:///tmp/report%E2%80%AEfdp.command",
+            "file://localhost/tmp/report%E2%80%AEfdp.command",
+            "file:/tmp/a%0Db.command",
+            "file:///tmp/a%E2%80%8Bb.command",
+            "file:///tmp/a%E3%85%A4%E3%85%A4.command",
+            "report%E2%80%AEfdp.command",
+            "docs/a%0A.md",
+            // Unassigned default ignorables and the object replacement
+            // character, drawn as nothing (Gemini's review).
+            "file:///tmp/report%E2%81%A5.command",
+            "file:///tmp/report%EF%BF%B0.command",
+            "file:///tmp/report%F3%A0%80%80.command",
+            "file:///tmp/report%EF%BF%BC.command",
+            // A byte that isn't UTF-8, and a Windows path with a filler.
+            "file:///tmp/run%FF.md",
+            "C:\\work\\notes\u{3164}.md",
+            "C:/work/notes\u{17B4}.md",
+        ] {
+            assert_eq!(link_kind(url), LinkKind::Refuse, "{url}");
+        }
+        // Ordinary escapes still decode into the file's name.
+        assert_eq!(
+            link_kind("file:///tmp/My%20Notes%23.md"),
+            LinkKind::File("/tmp/My Notes#.md".into())
+        );
+        assert_eq!(
+            link_kind("file:///tmp/caf%C3%A9.md"),
+            LinkKind::File("/tmp/café.md".into())
+        );
+    }
+
+    /// Daybreak 235, second test: a path from a link that's already decoded
+    /// (an inline-code path, `tbpath:`) or from Terminal, whose real file's
+    /// name has a bidi or format character, isn't opened, nor one that only
+    /// reaches such a file through a symlink with a plain name.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_or_terminal_path_to_a_hidden_text_name_is_refused() {
+        let s = Scratch::new("hidden-names");
+        let names = [
+            "report\u{202E}fdp.command",
+            "a\u{2066}b\u{2069}.command",
+            "a\u{200B}b.command",
+            "notes\u{FEFF}.md",
+            "line\nbreak.command",
+            "tab\tbed.command",
+            "gap\u{3164}\u{3164}.command",
+            "notes\u{17B4}.command",
+            "pick\u{FE0F}.command",
+            "stand\u{FFFD}in.command",
+        ];
+        for (i, name) in names.into_iter().enumerate() {
+            let real = s.file(name, "echo hi");
+            let path = real.to_string_lossy().into_owned();
+            // Not refused anywhere else: Mike's own browsing still asks.
+            assert!(
+                !matches!(
+                    decide_file(&path, Origin::ThisMac, &none),
+                    FileVerdict::Refuse(_)
+                ),
+                "{name:?}"
+            );
+            assert!(
+                matches!(decide_link_file(&path, Origin::ThisMac, &none), FileVerdict::Refuse(why) if why.contains("hides, reorders") && !hides_in_name(&why)),
+                "{name:?}"
+            );
+            // Through Terminal: its path is the file, and the gate refuses it.
+            let Some(crate::terminal::Link::File(found)) =
+                crate::terminal::link_target(name, &s.0.to_string_lossy(), "/h", |p| {
+                    Path::new(p).exists()
+                })
+            else {
+                panic!("{name:?}")
+            };
+            assert!(
+                matches!(
+                    decide_link_file(&found, Origin::ThisMac, &none),
+                    FileVerdict::Refuse(_)
+                ),
+                "{name:?}"
+            );
+            // A plain name that's a symlink to it: the real file is checked.
+            let plain = s.path(&format!("plain-{i}.md"));
+            std::os::unix::fs::symlink(&real, &plain).unwrap();
+            assert!(
+                matches!(
+                    decide_link_file(&plain.to_string_lossy(), Origin::ThisMac, &none),
+                    FileVerdict::Refuse(_)
+                ),
+                "{name:?}"
+            );
+            // And one in a folder whose name hides text.
+            let folder = s.path(&format!("in{i}"));
+            fs::create_dir_all(&folder).unwrap();
+            let inside = s.file(
+                &format!(
+                    "{}/ok.command",
+                    folder.file_name().unwrap().to_string_lossy()
+                ),
+                "x",
+            );
+            let hidden_folder = s.path(&format!("dir-{name}"));
+            fs::rename(&folder, &hidden_folder).unwrap();
+            let inside = hidden_folder.join(inside.file_name().unwrap());
+            assert!(
+                matches!(
+                    decide_link_file(&inside.to_string_lossy(), Origin::ThisMac, &none),
+                    FileVerdict::Refuse(_)
+                ),
+                "{name:?}"
+            );
+        }
+        // A plain name still asks, and a document still opens, from a link.
+        let script = s.file("go.command", "x");
+        assert!(matches!(
+            decide_link_file(&script.to_string_lossy(), Origin::ThisMac, &none),
+            FileVerdict::Ask { .. }
+        ));
+        // Accents, CJK, emoji and the Mac's own screenshot names still open.
+        for name in [
+            "café notes.md",
+            "日本語 メモ.md",
+            "\u{1F680} launch.md",
+            "Screenshot 2026-12-07 at 1.32.06\u{202F}PM.png",
+        ] {
+            let doc = s.file(name, "x");
+            assert!(
+                matches!(
+                    decide_link_file(&doc.to_string_lossy(), Origin::ThisMac, &none),
+                    FileVerdict::Open { .. }
+                ),
+                "{name:?}"
+            );
+        }
+        // Too long to show whole is refused too.
+        let long = format!("/{}", "a/".repeat(MAX_LINK_PATH / 2 + 1));
+        assert!(
+            matches!(decide_link_file(&long, Origin::ThisMac, &none), FileVerdict::Refuse(why) if why.contains("too long"))
+        );
+    }
+
+    /// Daybreak 235, third test: a file reached any other way (a folder
+    /// being browsed) still asks, and every field of its question spells out
+    /// each control, bidi or format character in its name, its link's name,
+    /// its folder and its app, rather than showing them.
+    #[cfg(unix)]
+    #[test]
+    fn a_question_spells_out_hidden_characters() {
+        let s = Scratch::new("spelled");
+        let real = s.file("report\u{202E}fdp\n\u{200B}.command", "x");
+        let link = s.path("see\u{2067}this.command");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let FileVerdict::Ask { question, .. } =
+            decide_file(&link.to_string_lossy(), Origin::ThisMac, &none)
+        else {
+            panic!()
+        };
+        // The detail's own paragraph breaks are the only line breaks in it.
+        let fields = [question.title.as_str(), question.yes.as_str()];
+        for part in question.detail.split("\n\n").chain(fields) {
+            assert!(!hides_in_name(part), "{part:?}");
+        }
+        assert!(
+            question
+                .title
+                .contains("report[U+202E]fdp[U+000A][U+200B].command"),
+            "{}",
+            question.title
+        );
+        assert!(
+            question.detail.contains("see[U+2067]this.command"),
+            "{}",
+            question.detail
+        );
+
+        // An app in a folder that hides text, with a name that does.
+        let app_dir = s.path("apps\u{202E}x");
+        fs::create_dir_all(&app_dir).unwrap();
+        let doc = s.file("thing.weird", "x");
+        let app_for = |_: &Path| {
+            Some(OpeningApp {
+                path: app_dir.join("Pre\u{202E}view.app"),
+                bundle_id: Some("com.example.x".into()),
+                name: "Pre\u{202E}view\u{3164}".into(),
+            })
+        };
+        let FileVerdict::Ask { question, .. } =
+            decide_file(&doc.to_string_lossy(), Origin::ThisMac, &app_for)
+        else {
+            panic!()
+        };
+        for part in question
+            .detail
+            .split("\n\n")
+            .chain([question.title.as_str(), question.yes.as_str()])
+        {
+            assert!(!hides_in_name(part), "{part:?}");
+        }
+        assert!(
+            question.detail.contains("Pre[U+202E]view[U+3164]"),
+            "{}",
+            question.detail
+        );
+        assert!(
+            question.detail.contains("apps[U+202E]x"),
+            "{}",
+            question.detail
+        );
+
+        // A link's question, and the app it names.
+        let q = link_question_for(
+            "x-app:go",
+            &OpeningApp {
+                path: app_dir.join("Go.app"),
+                bundle_id: None,
+                name: "G\u{202E}o".into(),
+            },
+        );
+        for part in q
+            .detail
+            .split("\n\n")
+            .chain([q.title.as_str(), q.yes.as_str()])
+        {
+            assert!(!hides_in_name(part), "{part:?}");
+        }
+        assert_eq!(visible("a\u{202E}b\tc"), "a[U+202E]b[U+0009]c");
+        assert_eq!(visible("a\u{2065}\u{FFFC}"), "a[U+2065][U+FFFC]");
+
+        // From a link, a file whose app's name or folder hides text isn't
+        // opened at all (Gemini's review).
+        let FileVerdict::Refuse(why) =
+            decide_link_file(&doc.to_string_lossy(), Origin::ThisMac, &app_for)
+        else {
+            panic!()
+        };
+        assert!(why.contains("The app thing.weird would open in"), "{why}");
+        assert!(!hides_in_name(&why), "{why}");
+        assert_eq!(visible("café 日本"), "café 日本");
+    }
+
+    /// A real file whose name isn't Unicode (Linux allows any bytes) would be
+    /// shown with U+FFFD standing in, like another file's: refused from a
+    /// link, through a plain-named symlink too (Codex's review of the
+    /// Daybreak 235 fix). A Mac's disk refuses such a name, so it's skipped.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_name_that_isnt_unicode_is_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        let s = Scratch::new("not-unicode");
+        let real = s.0.join(std::ffi::OsStr::from_bytes(b"run\xff.command"));
+        if fs::write(&real, "x").is_err() {
+            return;
+        }
+        let plain = s.path("plain.command");
+        std::os::unix::fs::symlink(&real, &plain).unwrap();
+        assert!(matches!(
+            decide_link_file(&plain.to_string_lossy(), Origin::ThisMac, &none),
+            FileVerdict::Refuse(_)
+        ));
+        assert_eq!(link_kind("file:///tmp/run%FF.command"), LinkKind::Refuse);
+        assert!(matches!(
+            decide_link_file("/tmp/run\u{FFFD}.command", Origin::ThisMac, &none),
+            FileVerdict::Refuse(_)
+        ));
     }
 }

@@ -1,4 +1,4 @@
-// Settings › Plugins (agentPlugins experiment): load local agent-plugins.org
+// Settings › Plugins: load local agent-plugins.org
 // v1.0.0 folders, approve their MCP servers, toggle them on or off, and
 // inspect their skills, MCP servers and validation diagnostics.
 use super::{plain_note, row_with, section, SettingsWindow};
@@ -21,7 +21,7 @@ use threadbear_core::new_thread::abbreviate_home;
 /// Plugins tab state while the Settings window is open.
 #[derive(Default)]
 pub(crate) struct PluginsDraft {
-    snapshot: Option<PluginsSnapshot>,
+    pub(super) snapshot: Option<PluginsSnapshot>,
     loaded: bool,
     unsupported: bool,
     error: Option<String>,

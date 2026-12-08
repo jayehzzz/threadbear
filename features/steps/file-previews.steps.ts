@@ -212,11 +212,11 @@ Then('it was copied as a picture', function (this: ThreadbearWorld) {
   assert.match(this.lastAnswer ?? '', /copied (png|public\.png)/);
 });
 
-// A local page in the pane (file.htmlpreview, file.runthem): the bar's words
-// are the dump's `previewNote`, and the page's own title, which the mock's
-// page sets from what its script could fetch, is in `webPanels.pages`.
-Then("the pane's page says {string}", async function (this: ThreadbearWorld, words: string) {
-  await this.until(`the bar over the page to say "${words}"`, (d) => pane(d)?.previewNote === words);
+// A local page in the pane (file.htmlpreview): the page's own title, which
+// the mock's page sets from what its script could fetch, is in
+// `webPanels.pages`.
+Then("the pane's page has no scripts bar", async function (this: ThreadbearWorld) {
+  await this.until('no scripts bar over the page', (d) => pane(d)?.previewKind === 'web' && !pane(d)?.previewNote);
 });
 
 type LocalPage = { key: string; title: string; hidden: boolean; loading: boolean };
@@ -230,11 +230,6 @@ Then('the local page in the pane is titled {string}', { timeout: 120_000 }, asyn
     const d = await this.app.dump();
     throw new Error(`${(e as Error).message}\nwebRuntime: ${JSON.stringify((d as { webRuntime?: unknown }).webRuntime)}\nwebPanels: ${JSON.stringify((d as { webPanels?: unknown }).webPanels)}\npane: ${JSON.stringify(pane(d))}`);
   }
-});
-
-When('I press Run them over the page in the pane', async function (this: ThreadbearWorld) {
-  await this.until('the bar asking to run its scripts', (d) => pane(d)?.previewNote === 'This page has scripts');
-  await this.app.do({ cmd: 'preview', runScripts: true });
 });
 
 When('the owner runner can publish HTML', async function (this: ThreadbearWorld) {
@@ -255,6 +250,29 @@ Then('the preview has a {word} link', async function (this: ThreadbearWorld, vis
 
 Then('the preview has no web link', async function (this: ThreadbearWorld) {
   await this.until('the preview to have no web link', (d) => pane(d)?.artifactReady === true && pane(d)?.artifactUrl === null);
+});
+
+When('a visitor {string} requests access to the private page {string}', async function (this: ThreadbearWorld, requesterName: string, title: string) {
+  await this.app.do({ cmd: 'mock', method: 'accessRequest', params: { requesterName, title } });
+});
+
+Then('the access request banner shows {string} for {string}', async function (this: ThreadbearWorld, requesterName: string, title: string) {
+  await this.until(
+    `the access request banner for ${requesterName} on ${title}`,
+    (d) => (d.artifactAccessRequests ?? []).some((r) => r.requesterName === requesterName && r.title === title),
+  );
+});
+
+When('I make the requested page public', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', tip: 'Switch this page to Anyone with link' });
+});
+
+When('I ignore the access request', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', tip: 'Dismiss this access request and keep the page private' });
+});
+
+Then('there are no access request banners', async function (this: ThreadbearWorld) {
+  await this.until('access request banners to clear', (d) => (d.artifactAccessRequests ?? []).length === 0);
 });
 
 // A note in place of the file (one that only opens in its app, or one waiting

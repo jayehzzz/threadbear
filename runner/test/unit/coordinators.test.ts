@@ -2448,6 +2448,11 @@ test('a turn finishing on a draining runner’s spawned thread reaches the coord
   c.reportPeerTurn(peerThreads.get('peer-thread')!, 't3');
   assert.equal(row.reports?.length, 2);
   assert.deepEqual(row.seen, ['peer-thread:t1', 'peer-thread:t3']);
+  assert.equal(row.reports![1]!.outside, undefined);
+  // One an email holds back there holds the coordinator back too, by its summary.
+  peerThreads.set('peer-thread', { ...peerThreads.get('peer-thread')!, outside: { source: 'email', since: '2026-12-03T04:00:00Z' } });
+  c.reportPeerTurn(peerThreads.get('peer-thread')!, 't4');
+  assert.equal(row.reports?.at(-1)?.outside, 'email');
   c.stop();
 });
 
@@ -4699,4 +4704,48 @@ test("a coordinator's board moves into the project's tasks once, and its board a
   assert.match(refused.content[0]!.text, /update_tasks/);
   const got = await coord.handler({ action: 'get' }, {});
   assert.notEqual(got.isError, true, got.content[0]!.text);
+});
+
+// Outside content (runner/outside.ts): a coordinator an email holds back
+// holds its helper back too, and a held-back helper's report holds back its
+// coordinator (Gemini's review, 3 Dec 2026).
+test('outside content: the hold passes from a coordinator to its helper and from a helper back', async () => {
+  const { h, c, project, claude } = setup();
+  const { coordinator } = c.create({ projectId: project.id, accountId: 'claude-3' });
+  await tick();
+  claude.sessions.find((s) => s.opts.threadId === coordinator.threadId)!.result('completed');
+  await tick();
+  const inner = h.runner as unknown as { threads: Map<string, unknown>; markOutside(st: unknown, source: string): void; liftOutside(st: unknown): void };
+  inner.markOutside(inner.threads.get(coordinator.threadId), 'email');
+  const started = c.startHelper(project.id, { title: 'Check pantry', doneWhen: 'Inventory reported', brief: 'Read current inventory' });
+  for (let i = 0; i < 20 && !h.runner.get(started.helperId).outside; i++) await tick();
+  assert.equal(h.runner.get(started.helperId).outside?.source, 'email', 'the helper starts held back');
+
+  // The coordinator's hold lifts; the helper's report still holds it back.
+  inner.liftOutside(inner.threads.get(coordinator.threadId));
+  assert.equal(h.runner.get(coordinator.threadId).outside, undefined);
+  const helper = claude.sessions.find((s) => s.opts.threadId === started.helperId)!;
+  helper.text('m1', 'Inventory checked.');
+  helper.result('completed');
+  for (let i = 0; i < 20 && !h.runner.get(coordinator.threadId).outside; i++) await tick();
+  assert.equal(h.runner.get(coordinator.threadId).outside?.source, 'email', "the helper's report holds it back");
+  c.stop();
+});
+
+test('helpersWorking and projectForThread skip enabled() for ordinary threads', () => {
+  let enabledCalls = 0;
+  const { h, c, project } = setup(undefined, () => {
+    enabledCalls++;
+    return true;
+  });
+  const plain = h.runner.create({ text: 'Regular thread', accountId: 'claude-3' }).thread;
+  const { coordinator } = c.create({ projectId: project.id, accountId: 'claude-3' });
+  enabledCalls = 0;
+  assert.equal(c.helpersWorking(plain.id), 0);
+  assert.equal(c.projectForThread(plain.id), undefined);
+  assert.equal(enabledCalls, 0);
+  assert.equal(c.projectForThread(coordinator.threadId), project.id);
+  assert.equal(c.helpersWorking(coordinator.threadId), 0);
+  assert.equal(enabledCalls, 2);
+  c.stop();
 });

@@ -27,6 +27,8 @@ import { dirKey, hashFileCached, inspectPathEntry, isStandardRuntimeBinary, look
 import { allowCommand } from './shell-allowlist.ts';
 import { IS_WINDOWS, realPath } from './platform.ts';
 import { recording } from './look-record.ts';
+import { heldMode } from './runner/outside.ts';
+import type { OutsideMark } from './protocol.ts';
 
 // The id the folder's entry has in a thread's `patches`.
 export const CLAUDE_PATCH_ID = 'claude-settings';
@@ -121,10 +123,18 @@ const MAX_NAMED = 300;
 // At most this many folders are looked through for nested skills outside
 // git; more can't be checked.
 let MAX_WALK = 20_000;
+// Outside git, a folder with no Claude project config of its own stops much
+// sooner (or at the first nested git repo) and runs without the project
+// source, like home, rather than spending seconds walking a scratch folder.
+let CONTAINER_WALK = 500;
 
 // For tests, which can't make 20,000 folders quickly on a busy Mac.
 export function setMaxWalkForTests(n: number): void {
   MAX_WALK = n;
+}
+
+export function setContainerWalkForTests(n: number): void {
+  CONTAINER_WALK = n;
 }
 
 export type ClaudeCommands = {
@@ -144,6 +154,10 @@ export type ClaudeCommands = {
   // Set when the hash can't cover what would run (a hook runs code it
   // can't follow): then no stored hash vouches for it, and it never loads.
   incomplete?: string;
+  // Set for a non-git container folder with no Claude project config of its
+  // own: project settings stay off (like home) without a Patches card or
+  // thread note.
+  silent?: true;
 };
 
 export type ClaudeOptions = {
@@ -152,12 +166,13 @@ export type ClaudeOptions = {
   grants?: boolean;
 };
 
-// A thread's options: grants count unless it's in Full. A thread switched
-// out of Full gets a fresh CLI at its next message when its folder's
-// grants aren't trusted (runner.deliver), as a mode change applies from
-// the next turn.
-export function claudeOptions(rec: { permissionMode: PermissionMode }): ClaudeOptions {
-  return { grants: rec.permissionMode !== 'full' };
+// A thread's options: grants count unless it's in Full (the mode its agent
+// works on: held below Full after an email, runner/outside.ts). A thread
+// switched out of Full gets a fresh CLI at its next message when its
+// folder's grants aren't trusted (runner.deliver), as a mode change applies
+// from the next turn.
+export function claudeOptions(rec: { permissionMode: PermissionMode; outside?: OutsideMark }): ClaudeOptions {
+  return { grants: heldMode(rec) !== 'full' };
 }
 
 // What in `cwd`'s Claude Code settings runs a command (or, with `grants`,
@@ -217,8 +232,10 @@ function commandsOf(cwd: string, home: string, opts: ClaudeOptions, findMarkdown
     add(file, frontmatterParts(bytes.toString('utf8'), grants), sha256(bytes));
   }
   // Nothing found, unless the look for nested skills couldn't finish:
-  // then what it missed can't be vouched for either.
-  if (!files.length) return incomplete ? { files: [], named: [], hash: sha256(incomplete), read: {}, incomplete } : undefined;
+  // then what it missed can't be vouched for either. Silent container folders
+  // share one stable hash so switching between "too many folders" and "holds
+  // git repos" doesn't restart a running CLI whose settings didn't change.
+  if (!files.length) return incomplete ? { files: [], named: [], hash: sha256(md.silent ? 'threadbear-claude-container-1' : incomplete), read: {}, incomplete, ...(md.silent ? { silent: true as const } : {}) } : undefined;
   if (grants) incomplete ??= threadbearGrant(parts);
   const follow = reachedFiles(parts, dir, files);
   incomplete ??= follow.problem;
@@ -348,12 +365,50 @@ function upToHome(dir: string, home: string): string[] {
 // file there. Under git, nested skills are what git lists (tracked or
 // not ignored), as Claude skips ignored ones; elsewhere a walk, which
 // can't vouch for a folder too big to walk.
-type MarkdownFound = { files: string[]; problem?: string };
+type MarkdownFound = { files: string[]; problem?: string; silent?: true };
+
+// True when `p` exists (file, folder, link, etc.) or can't be proved absent:
+// conservative, so unreadable config is never silently treated as absent.
+function pathExists(p: string): boolean {
+  try {
+    fs.lstatSync(p);
+    return true;
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    return code !== 'ENOENT' && code !== 'ENOTDIR';
+  }
+}
+
+// Whether `dir` (or an ancestor up to `home`, following both lexical and
+// physical paths) has any Claude Code project config of its own that leaving
+// out the `project` source would skip, apart from `dir/CLAUDE.md` (which
+// comes back as an extra directory).
+function hasOwnClaudeProjectConfig(dir: string, home: string, hasTopLevelMd: boolean): boolean {
+  if (hasTopLevelMd) return true;
+  if (
+    pathExists(path.join(dir, '.claude', 'settings.json')) ||
+    pathExists(path.join(dir, '.claude', 'settings.local.json')) ||
+    pathExists(path.join(dir, '.claude', 'CLAUDE.md')) ||
+    pathExists(path.join(dir, 'CLAUDE.local.md')) ||
+    pathExists(path.join(home, 'CLAUDE.md')) ||
+    pathExists(path.join(home, 'CLAUDE.local.md'))
+  ) return true;
+  const realDir = realpath(dir);
+  const dirs = new Set<string>([...upToHome(dir, home), ...upToHome(realDir, home)]);
+  for (const d of dirs) {
+    if (pathExists(path.join(d, '.mcp.json')) || pathExists(path.join(d, '.claude', 'rules'))) return true;
+    const isSelf = d === dir || d === realDir;
+    if (!isSelf && (pathExists(path.join(d, 'CLAUDE.md')) || pathExists(path.join(d, '.claude', 'CLAUDE.md')) || pathExists(path.join(d, 'CLAUDE.local.md')))) return true;
+  }
+  return false;
+}
 
 function markdownFiles(dir: string, home: string): MarkdownFound {
   const out = new Set<string>();
   try {
-    for (const d of upToHome(dir, home)) {
+    // Both lexical and physical ancestors up to home, so a symlinked folder's
+    // real ancestors' agents, commands and skills are scanned too.
+    for (const d of new Set([...upToHome(dir, home), ...upToHome(realpath(dir), home)])) {
       for (const sub of ['agents', 'commands', 'skills']) {
         for (const f of sub === 'skills' ? skillFiles(path.join(d, '.claude', sub)) : walkMarkdown(path.join(d, '.claude', sub))) out.add(f);
       }
@@ -362,24 +417,28 @@ function markdownFiles(dir: string, home: string): MarkdownFound {
     if (!(e instanceof TooBig)) throw e;
     return { files: [...out].sort(), problem: `${e.message} has more than ${MAX_WALK} folders, too many to look through for agents, skills and commands Claude would load.` };
   }
-  let nested: { files: string[]; problem?: string };
+  const container = !hasOwnClaudeProjectConfig(dir, home, out.size > 0);
+  let nested: { files: string[]; problem?: string; container?: true };
   try {
-    nested = nestedSkills(dir);
+    nested = nestedSkills(dir, 0, container);
   } catch (e) {
     if (!(e instanceof TooBig)) throw e;
     return { files: [...out].sort(), problem: `${e.message} has more than ${MAX_WALK} folders, too many to look through for skills Claude would load.` };
   }
+  if (nested.container) return { files: [], problem: nested.problem, silent: true };
   for (const f of nested.files) out.add(f);
   return { files: [...out].sort(), ...(nested.problem ? { problem: nested.problem } : {}) };
 }
 
 // Every .md file under `root`, bounded; nothing when it isn't a folder.
 // More folders than the bound throws: what's past it can't be vouched for.
-function walkMarkdown(root: string): string[] {
+type WalkBudget = { seen: number; limit: number };
+
+function walkMarkdown(root: string, budget?: WalkBudget): string[] {
   const out: string[] = [];
   const queue = [root];
   for (let seen = 0; queue.length; seen++) {
-    if (seen >= MAX_WALK) throw new TooBig(root);
+    if (budget ? ++budget.seen > budget.limit : seen >= MAX_WALK) throw new TooBig(root);
     const d = queue.shift()!;
     let entries: Dirent[];
     try {
@@ -409,7 +468,7 @@ function isSkillFile(f: string): boolean {
   return p.endsWith('/skill.md') && `/${p.slice(0, -'skill.md'.length)}`.includes('/.claude/skills/');
 }
 
-function nestedSkills(dir: string, depth = 0): { files: string[]; problem?: string } {
+function nestedSkills(dir: string, depth = 0, container = false): { files: string[]; problem?: string; container?: true } {
   const git = (...args: string[]): string | undefined => {
     try {
       // Not plain git: the folder's own .git/config could name an fsmonitor
@@ -494,7 +553,7 @@ function nestedSkills(dir: string, depth = 0): { files: string[]; problem?: stri
       if (path.dirname(d) === d) break;
     }
   }
-  return walkForSkills(dir, false);
+  return walkForSkills(dir, false, container);
 }
 
 // Why a git index (formats 2 to 4, SHA-1) is one a look taken ahead
@@ -709,16 +768,23 @@ function inCheckout(dir: string): boolean {
 // with `self`, or when it's a skills folder by a link), all but
 // node_modules (left out, or every folder with packages in it would be too
 // big to look through), following links to folders as Claude does.
-function walkForSkills(root: string, self: boolean): { files: string[]; problem?: string } {
+// With `container`, a non-git folder with no Claude project config of its
+// own stops at the first nested `.git` or `CONTAINER_WALK` folders and
+// leaves project settings off silently (like home).
+function walkForSkills(root: string, self: boolean, container = false): { files: string[]; problem?: string; container?: true } {
   const files: string[] = [];
   const base = path.basename(root).toLowerCase();
   if (self && base === 'skills' && path.basename(path.dirname(root)).toLowerCase() === '.claude') return { files: skillFiles(root) };
   if (self && base === '.claude') return { files: skillFiles(path.join(root, 'skills')) };
   const queue = [root];
   const seenDirs = new Set<string>();
+  const budget: WalkBudget | undefined = container ? { seen: 0, limit: Math.min(MAX_WALK, CONTAINER_WALK) } : undefined;
   let seen = 0;
   while (queue.length) {
-    if (++seen > MAX_WALK) return { files, problem: `the folder has more than ${MAX_WALK} folders, too many to look through for skills Claude would load.` };
+    if (budget ? ++budget.seen > budget.limit : ++seen > MAX_WALK) {
+      if (budget) return { files: [], problem: `the folder has more than ${budget.limit} folders, so its project settings stay off.`, container: true };
+      return { files, problem: `the folder has more than ${MAX_WALK} folders, too many to look through for skills Claude would load.` };
+    }
     const d = queue.shift()!;
     const real = realpath(d);
     if (seenDirs.has(real)) continue;
@@ -731,9 +797,20 @@ function walkForSkills(root: string, self: boolean): { files: string[]; problem?
     }
     for (const e of entries) {
       const p = path.join(d, e.name);
-      if (!(e.isDirectory() || (e.isSymbolicLink() && isDir(p))) || e.name === '.git' || e.name === 'node_modules') continue;
+      if (e.name.toLowerCase() === '.git') {
+        if (container && d !== root) return { files: [], problem: 'the folder holds git repositories, so its project settings stay off.', container: true };
+        if (e.name === '.git') continue;
+      }
+      if (!(e.isDirectory() || (e.isSymbolicLink() && isDir(p))) || e.name === 'node_modules') continue;
       if (e.name.toLowerCase() === '.claude') {
-        if (d !== root || self) files.push(...skillFiles(path.join(p, 'skills')));
+        if (d !== root || self) {
+          try {
+            files.push(...skillFiles(path.join(p, 'skills'), budget));
+          } catch (err) {
+            if (budget && err instanceof TooBig) return { files: [], problem: `${err.message} has more than ${budget.limit} folders, so its project settings stay off.`, container: true };
+            throw err;
+          }
+        }
       } else queue.push(p);
     }
   }
@@ -748,8 +825,8 @@ function isLink(p: string): boolean {
   }
 }
 
-function skillFiles(root: string): string[] {
-  return walkMarkdown(root).filter((f) => path.basename(f).toLowerCase() === 'skill.md');
+function skillFiles(root: string, budget?: WalkBudget): string[] {
+  return walkMarkdown(root, budget).filter((f) => path.basename(f).toLowerCase() === 'skill.md');
 }
 
 // The frontmatter keys of an agent, skill or command file that run

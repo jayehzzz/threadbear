@@ -44,7 +44,7 @@ export const highlightsPart = {
   // first time, so pinning the same page again after an edit showed
   // nothing, and nor did a pin made while Mike was on another thread
   // (8 Nov 2026).
-  async pin(this: Runner, threadId: string, target: { path?: string; url?: string; title?: string; note?: string; show?: boolean }, waitMs = PANEL_ACK_WAIT_MS): Promise<{ id: string; scriptsOff?: true; shown?: boolean }> {
+  async pin(this: Runner, threadId: string, target: { path?: string; url?: string; title?: string; note?: string; show?: boolean }, waitMs = PANEL_ACK_WAIT_MS): Promise<{ id: string; shown?: boolean }> {
     const st = this.mustGet(threadId);
     if (Boolean(target.path) === Boolean(target.url)) throw new RpcError(ErrorCode.badParams, 'Pin a path or a url, one of the two.');
     let file: string | undefined;
@@ -63,7 +63,7 @@ export const highlightsPart = {
     state.removed = state.removed?.filter((id) => id !== item.id);
     upsertHighlight(state, item);
     this.highlightsChanged(st);
-    const out: { id: string; scriptsOff?: true; shown?: boolean } = file && pageHasScripts(file) ? { id: item.id, scriptsOff: true } : { id: item.id };
+    const out: { id: string; shown?: boolean } = { id: item.id };
     if (target.show) {
       const title = state.items.find((h) => h.id === item.id)?.title ?? item.title;
       out.shown = await this.requestPanel(st, { id: crypto.randomUUID(), panel: 'highlights', title, highlight: item.id, at: this.isoNow() }, waitMs);
@@ -158,15 +158,10 @@ export const highlightsPart = {
 
 export type HighlightsPart = RunnerPart<typeof highlightsPart>;
 
-// A local page the Mac app previews runs none of its own scripts until Mike
-// chooses Run them over it (Daybreak finding 6), so a page that draws itself
-// shows as empty boxes at first. `pin` tells the agent (6 Nov 2026). The app's note over the page uses the same
-// test (LocalPreviewSite.hasScripts): a `<script`, an `on...=` handler or a
-// `javascript:` link. Opened without blocking and checked on the open file,
-// so a FIFO swapped in after pin's stat can't hang the runner (Codex review).
-// The test is `/<script|<[^>]*\son[a-z]+\s*=|javascript:/i`, read in one pass
-// (hasScriptMarks): as a regex, a page of 4 MB of "<" with no ">" started
-// a scan to its end at every "<", which held the runner for hours.
+// Check whether a local HTML page contains inline scripts (`<script`,
+// `on...=` handlers or `javascript:` links), opened without blocking so a FIFO
+// can't hang the runner. Read in one pass (`hasScriptMarks`) so pathological
+// `<` runs stay linear.
 export function pageHasScripts(file: string): boolean {
   if (!/\.html?$/i.test(file)) return false;
   let fd: number | undefined;

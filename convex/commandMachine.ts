@@ -40,7 +40,7 @@ export const command = unlessStepping('commandState', () => defineMachine(
     events: {
       sender: { QUEUE: {} },
       phone: { CANCEL: {} },
-      runner: { TAKE: { attempt: v.optional(v.string()) }, FINISH: { ok: v.boolean() }, THREAD_ELSEWHERE: {} },
+      runner: { TAKE: { attempt: v.optional(v.string()) }, FINISH: { ok: v.boolean() }, THREAD_ELSEWHERE: {}, SENDER_GONE: {} },
       server: { EXPIRE: {}, LAPSE: {} },
     },
     guards: {
@@ -58,6 +58,7 @@ export const command = unlessStepping('commandState', () => defineMachine(
           TAKE: { to: 'taken', effect: 'take', description: 'Its runner takes it, once: any other take is refused.' },
           CANCEL: { to: 'failed', effect: 'cancel', description: 'The phone takes the message back before its runner has it.' },
           THREAD_ELSEWHERE: { to: 'failed', effect: 'elsewhere', description: 'Its thread moved to another runner or was deleted before it was taken, so this runner never runs it.' },
+          SENDER_GONE: { to: 'failed', effect: 'senderGone', description: 'The phone or browser that asked was signed out, or its sign-in ran out, before its runner took it: nothing it asked for runs after that.' },
           EXPIRED: { to: 'failed', effect: 'expire', description: 'Nobody took it in two weeks.' },
           EXPIRE: { to: 'failed', effect: 'expire', description: 'The sweep finds it waiting past two weeks (rows from before timers).' },
         },
@@ -77,7 +78,7 @@ export const command = unlessStepping('commandState', () => defineMachine(
         on: { FINISH: finish },
       },
       done: { description: 'Its runner ran it and it worked.' },
-      failed: { description: "It didn't happen or didn't work: its runner said so, the phone took it back, nobody took it in time, or its thread moved or went." },
+      failed: { description: "It didn't happen or didn't work: its runner said so, the phone took it back, nobody took it in time, its thread moved or went, or the phone or browser that asked was signed out." },
     },
   },
   {
@@ -93,6 +94,7 @@ export const command = unlessStepping('commandState', () => defineMachine(
       failed: async (ctx, { id }) => legacy(ctx, id, { kind: 'failed', doneAt: Date.now() }),
       cancel: async (ctx, { id }) => legacy(ctx, id, { kind: 'failed', doneAt: Date.now() }),
       elsewhere: async (ctx, { id }) => legacy(ctx, id, { kind: 'failed', doneAt: Date.now() }),
+      senderGone: async (ctx, { id }) => legacy(ctx, id, { kind: 'failed', doneAt: Date.now() }),
       // Its words and photos go, and it says why (sync.ts commandEnded):
       // scheduled, as sync.ts sends this machine its events.
       expire: async (ctx, { id }) => {

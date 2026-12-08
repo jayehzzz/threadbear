@@ -21,7 +21,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::inbox::{parse_ms, Project, QuietlyArchived, ThreadSummary};
+use crate::inbox::{parse_ms, OutsideMark, Project, QuietlyArchived, ThreadSummary};
 
 /// How long a confirmed update shields against stale snapshots on Desktop
 /// while the remote runner's `ThreadIndex` (1 s batch) catches up or a local
@@ -50,6 +50,7 @@ pub enum Field {
     Title,
     Detached,
     PermissionMode,
+    Outside,
     Model,
     Effort,
     Account,
@@ -62,13 +63,14 @@ pub enum Field {
 }
 
 impl Field {
-    pub const ALL: [Field; 15] = [
+    pub const ALL: [Field; 16] = [
         Field::Archived,
         Field::Starred,
         Field::Snooze,
         Field::Title,
         Field::Detached,
         Field::PermissionMode,
+        Field::Outside,
         Field::Model,
         Field::Effort,
         Field::Account,
@@ -112,6 +114,7 @@ impl Field {
             Field::Title => FieldValue::Title(t.title.clone()),
             Field::Detached => FieldValue::Detached(t.detached),
             Field::PermissionMode => FieldValue::PermissionMode(t.permission_mode.clone()),
+            Field::Outside => FieldValue::Outside(t.outside.clone()),
             Field::Model => FieldValue::Model {
                 model: t.model.clone(),
                 in_use: None,
@@ -200,6 +203,7 @@ pub enum FieldValue {
     Title(String),
     Detached(Option<bool>),
     PermissionMode(String),
+    Outside(Option<OutsideMark>),
     Model {
         model: Option<String>,
         /// `None` leaves `model_in_use` untouched; `Some(v)` sets it (used to
@@ -232,6 +236,7 @@ impl FieldValue {
             FieldValue::Title(_) => Field::Title,
             FieldValue::Detached(_) => Field::Detached,
             FieldValue::PermissionMode(_) => Field::PermissionMode,
+            FieldValue::Outside(_) => Field::Outside,
             FieldValue::Model { .. } => Field::Model,
             FieldValue::Effort { .. } => Field::Effort,
             FieldValue::Account { .. } => Field::Account,
@@ -272,6 +277,7 @@ impl FieldValue {
             FieldValue::Title(v) => t.title = v.clone(),
             FieldValue::Detached(v) => t.detached = *v,
             FieldValue::PermissionMode(v) => t.permission_mode = v.clone(),
+            FieldValue::Outside(v) => t.outside = v.clone(),
             FieldValue::Model { model, in_use } => {
                 t.model = model.clone();
                 if let Some(v) = in_use {
@@ -459,6 +465,7 @@ pub fn matches_value(
         (FieldValue::Title(a), FieldValue::Title(b)) => a == b,
         (FieldValue::Detached(a), FieldValue::Detached(b)) => a == b,
         (FieldValue::PermissionMode(a), FieldValue::PermissionMode(b)) => a == b,
+        (FieldValue::Outside(a), FieldValue::Outside(b)) => a == b,
         (FieldValue::Model { model: a, .. }, FieldValue::Model { model: b, .. }) => a == b,
         (FieldValue::Effort { effort: a, .. }, FieldValue::Effort { effort: b, .. }) => a == b,
         (
@@ -2139,5 +2146,35 @@ mod tests {
         assert!(p
             .confirm_untracked_projects(&t_new, &stale_reply, 1_000)
             .is_none());
+    }
+
+    #[test]
+    fn switching_to_full_access_shields_and_rolls_back_outside_hold() {
+        let mut p = PendingUpdates::default();
+        let mut before = local_thread("t1");
+        before.permission_mode = "auto".into();
+        before.outside = Some(OutsideMark {
+            source: "email".into(),
+            since: "2026-12-07T19:12:38Z".into(),
+            saved_mode: Some("full".into()),
+        });
+        let mut after = before.clone();
+        after.permission_mode = "full".into();
+        after.outside = None;
+
+        let tok = p.begin(&before, &after, false).unwrap();
+
+        // Stale snapshot while RPC is in flight must not restore the email hold.
+        let mut stale = before.clone();
+        p.dress(&mut stale, 1_000);
+        assert_eq!(stale.permission_mode, "full");
+        assert_eq!(stale.outside, None);
+
+        // On RPC failure, rollback restores both permission_mode and outside.
+        let rollback = p.fail("t1", tok, 1_500);
+        let mut rolled = after.clone();
+        apply_fields(&mut rolled, &rollback);
+        assert_eq!(rolled.permission_mode, "auto");
+        assert_eq!(rolled.outside, before.outside);
     }
 }

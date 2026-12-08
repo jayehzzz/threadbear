@@ -87,6 +87,8 @@ export async function followOrigin(checkout: string): Promise<OriginResult> {
     const common = await run(checkout, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
     if (!refs.ok || !common.ok) throw new Error(refs.err || common.err || 'Could not read Git metadata.');
     if (refs.out || fs.existsSync(path.join(common.out, 'info/grafts'))) throw new Error('This checkout has replacement refs or grafts; remove them before following origin.');
+    const dotGit = path.join(checkout, '.git');
+    if (fs.lstatSync(dotGit).isDirectory() && fs.existsSync(path.join(dotGit, 'commondir'))) throw new Error('This checkout has an unexpected .git/commondir file; remove it before following origin.');
   } catch (e) { return { problem: { kind: 'stuck', message: cleanGitError(String(e)) } }; }
   // Spelled out with the `+`, as a clone's fetch refspec can be narrower and
   // a rewritten main on GitHub shouldn't stop this one for good.
@@ -95,6 +97,9 @@ export async function followOrigin(checkout: string): Promise<OriginResult> {
   const fetchProblem: OriginProblem | undefined = fetched.ok ? undefined : { kind: 'fetch', message: cleanGitError(fetched.err) || 'git fetch origin failed' };
   if (!tip) return { problem: fetchProblem ?? { kind: 'fetch', message: 'origin has no main to follow' } };
   const out: OriginResult = { ref: ORIGIN_MAIN, ...(fetchProblem ? { problem: fetchProblem } : {}) };
+  // When git fetch failed, never advance local main to a local refs/remotes/origin/main
+  // that was not freshly confirmed from GitHub (the updater's provenance gate checks it).
+  if (fetchProblem) return out;
   const local = await rev(checkout, LOCAL_MAIN);
   if (!local || local === tip) return out;
   try { await verifyGitObjects(checkout, [local, tip], true); }

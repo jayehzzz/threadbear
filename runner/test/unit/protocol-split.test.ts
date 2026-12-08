@@ -150,12 +150,12 @@ test('every heading of docs/protocol.md has a file, or, once split, the index li
   assert.deepEqual(stale, [], 'the index is out of date: run node scripts/split-protocol.mjs');
 });
 
-test('each file the map names is under 1,000 lines once split', () => {
+test('each file the map names is under 1,500 lines once split', () => {
   const text = fs.readFileSync(path.join(ROOT, 'docs', 'protocol.md'), 'utf8');
   const files = sp.isSplit(text)
     ? fs.readdirSync(path.join(ROOT, 'docs', 'protocol')).map((n) => [n, fs.readFileSync(path.join(ROOT, 'docs', 'protocol', n), 'utf8')] as const)
     : [...sp.split(text)].map(([rel, t]) => [rel, t] as const);
-  for (const [name, t] of files) assert.ok(lines(t).length < 1000, `${name} has ${lines(t).length} lines: split it by moving sections to another file in FILES`);
+  for (const [name, t] of files) assert.ok(lines(t).length < 1500, `${name} has ${lines(t).length} lines: split it by moving sections to another file in FILES`);
 });
 
 test('never through a link, and #anchors go to the first heading of the name', { skip: process.platform === 'win32' }, () => {

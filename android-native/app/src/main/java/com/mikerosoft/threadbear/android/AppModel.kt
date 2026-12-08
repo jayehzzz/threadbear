@@ -364,11 +364,21 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         lastServerUserPrefs = cur
     }
 
-    private fun buildLocalUserPrefsSeed(): UserPrefsPatch = UserPrefsPatch(
-        recentSlash = if (lastServerUserPrefs.rev("recentSlash") == 0 && _recentSlash.value.isNotEmpty()) _recentSlash.value else null,
-        lastPicker = if (lastServerUserPrefs.rev("lastPicker") == 0 && !lastPickerPrefs.isEmpty) lastPickerPrefs else null,
-        accent = if (lastServerUserPrefs.rev("accent") == 0 && accentChoice != AccentChoice.SYSTEM) accentChoice.wire else null,
-    )
+    private fun buildLocalUserPrefsSeed(): UserPrefsPatch {
+        val seededPicker = if (lastServerUserPrefs.rev("lastPicker") == 0 && !lastPickerPrefs.isEmpty) {
+            val pid = lastPickerPrefs.poolId
+            val isFolderKept = pid != null && runners.value.any { r ->
+                r.usagePools.orEmpty().any { it.id == pid && it.folderKept }
+            }
+            val cleaned = if (isFolderKept) lastPickerPrefs.copy(poolId = null) else lastPickerPrefs
+            if (cleaned.isEmpty) null else cleaned
+        } else null
+        return UserPrefsPatch(
+            recentSlash = if (lastServerUserPrefs.rev("recentSlash") == 0 && _recentSlash.value.isNotEmpty()) _recentSlash.value else null,
+            lastPicker = seededPicker,
+            accent = if (lastServerUserPrefs.rev("accent") == 0 && accentChoice != AccentChoice.SYSTEM) accentChoice.wire else null,
+        )
+    }
 
     private fun receiveUserPrefs(remote: UserPrefsSnapshot?) {
         if (remote != null) {
@@ -513,14 +523,18 @@ class AppModel(context: Context, private val scope: CoroutineScope) {
         }
     }
 
-    fun rememberNewThreadPicker(poolId: String?, provider: String?, modelId: String?, effort: String?) {
+    fun rememberNewThreadPicker(poolId: String?, provider: String?, modelId: String?, effort: String?, folderKept: Boolean = false) {
         val before = lastPickerPrefs
         var nextPool = before.poolId
         val nextPP = before.poolProviders.toMutableMap()
         val nextModels = before.models.toMutableMap()
         val nextEfforts = before.efforts.toMutableMap()
         if (!poolId.isNullOrEmpty()) {
-            nextPool = poolId
+            if (folderKept) {
+                if (nextPool == poolId) nextPool = null
+            } else {
+                nextPool = poolId
+            }
             if (!provider.isNullOrEmpty()) nextPP[poolId] = provider
         }
         if (!provider.isNullOrEmpty()) {

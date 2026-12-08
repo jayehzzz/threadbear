@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { makeHarness, tick } from '../helpers/fakes.ts';
 import { makePng } from '../helpers/png.ts';
 import { buildThreadbearTools } from '../../src/threadbear-mcp.ts';
@@ -50,6 +51,56 @@ test('review validation leaves no partial card or copied assets', () => {
   }
   assert.equal(h.runner.events(thread.id).events.length,count);
   assert.equal(h.runner.get(thread.id).pendingReviews,undefined);
+});
+
+// A 1-bit grey PNG of side x side: a few KB compressed whatever it declares.
+function sparsePng(side: number) {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(side, 0);
+  ihdr.writeUInt32BE(side, 4);
+  ihdr[8] = 1;
+  ihdr[9] = 0;
+  const chunk = (type: string, data: Buffer) => {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length);
+    return Buffer.concat([len, Buffer.from(type), data, Buffer.alloc(4)]);
+  };
+  const raw = zlib.deflateSync(Buffer.alloc((Math.ceil(side / 8) + 1) * side));
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ihdr), chunk('IDAT', raw), chunk('IEND', Buffer.alloc(0))]);
+}
+
+// Daybreak 236: a compressed PNG declaring more pixels than the desktop
+// decodes is refused when the review is made, not left for WebKit.
+test('review refuses a compressed picture over 64 million pixels', () => {
+  const {h, thread, input} = fixture();
+  const bomb = sparsePng(9000); // 81 million pixels
+  assert.ok(bomb.length < 100 * 1024, `${bomb.length}`);
+  const file = path.join(h.home, 'bomb.png');
+  fs.writeFileSync(file, bomb);
+  const count = h.runner.events(thread.id).events.length;
+  assert.throws(() => h.runner.createReview(thread.id, {...input, options: [{id: 'A', title: 'Bomb', path: file}, input.options[1]]}), /million pixels/);
+  assert.equal(h.runner.events(thread.id).events.length, count);
+  // Right at the limit is still a picture.
+  const edge = path.join(h.home, 'edge.png');
+  const ok = Buffer.from(bomb);
+  ok.writeUInt32BE(8192, 16);
+  ok.writeUInt32BE(8192, 20);
+  fs.writeFileSync(edge, ok);
+  assert.doesNotThrow(() => h.runner.createReview(thread.id, {...input, options: [{id: 'A', title: 'Edge', path: edge}, input.options[1]]}));
+  // Nor does a moved review bring one: its pictures are held to the same limit.
+  const id = '0f9e8d7c-1111-4222-8333-444455556666';
+  const rid = '5a4b3c2d-aaaa-4bbb-8ccc-ddddeeeeffff';
+  const now = path.join(h.home, 'moved', 'media');
+  fs.mkdirSync(path.join(now, 'reviews', rid), {recursive: true});
+  fs.writeFileSync(path.join(now, 'reviews', rid, 'bomb.png'), bomb);
+  fs.writeFileSync(path.join(now, 'reviews', rid, 'edge.png'), ok);
+  // A WebP whose size isn't where it's read from: refused, not let through unmeasured.
+  const unsized = Buffer.concat([Buffer.from('RIFF'), Buffer.from([30, 0, 0, 0]), Buffer.from('WEBPJUNK'), Buffer.alloc(22)]);
+  fs.writeFileSync(path.join(now, 'reviews', rid, 'unsized.webp'), unsized);
+  const theirs = (f: string) => ({path: `/home/someone/.threadbear/threads/${id}/media/reviews/${rid}/${f}`, mediaType: 'image/png'});
+  const moved = fitReview({id: rid, title: 'T', status: 'pending', revision: 1, createdAt: 'c', updatedAt: 'c', draft: {notes: {}},
+    options: [{id: 'bomb', title: 'Bomb', image: theirs('bomb.png')}, {id: 'edge', title: 'Edge', image: theirs('edge.png')}, {id: 'unsized', title: 'Unsized', image: {...theirs('unsized.webp'), mediaType: 'image/webp', width: 10, height: 10}}]}, {threadId: id, now, final: now})!;
+  assert.deepEqual(moved.options.map(o => o.id), ['edge']);
 });
 
 test('review rejects stale writes, unknown IDs and reference picks, supports notes-only and cancel', () => {
@@ -324,10 +375,13 @@ test('an option keeps its shots and url, and old single-image options are unchan
   const {h,thread,source}=fixture();
   const {review}=h.runner.createReview(thread.id,{title:'Diagrams',options:[
     {id:'A',title:'Board',path:source,url:'http://localhost:5190/a',shots:[{path:source,title:'Mid-drag'},{path:source,title:'Detail'}]},
-    {id:'B',title:'Dossier',shots:[{path:source,title:'Overview'},{path:source}]},
+    {id:'B',title:'Dossier',shots:[{path:source,title:'Overview'},{path:source,note:'How it **sounds** when one lands.'}]},
     {id:'C',title:'Map',path:source},
   ]});
   const [a,b,c]=review.options;
+  // A shot's own note, for one that points at no part of a picture (Mike, 4 Dec).
+  assert.deepEqual(b.shots?.map(s=>s.note),[undefined,'How it **sounds** when one lands.']);
+  assert.deepEqual(a.shots?.map(s=>s.note),[undefined,undefined,undefined]);
   assert.equal(a.shots?.length,3);
   assert.equal(a.shots?.[0].image.path,a.image.path,'image is the first shot, for clients that show one');
   assert.deepEqual(a.shots?.map(s=>s.title),[undefined,'Mid-drag','Detail']);

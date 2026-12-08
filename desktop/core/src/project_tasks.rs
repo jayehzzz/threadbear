@@ -186,6 +186,56 @@ pub fn decode_list(value: &Value) -> Vec<ProjectTask> {
         .collect()
 }
 
+/// Merges a `tasks.list` reply into the current per-project map without
+/// clobbering any project that already received a newer `tasks.updated`
+/// notification while `tasks.list` was in flight, preserving optimistic
+/// `pending:` creates and single-task optimistic edits (when the loaded row
+/// isn't strictly newer).
+pub fn merge_loaded_tasks(
+    current: &std::collections::HashMap<String, Vec<ProjectTask>>,
+    mut loaded: std::collections::HashMap<String, Vec<ProjectTask>>,
+    updated_projects: &std::collections::HashSet<String>,
+    optimistic_tasks: &std::collections::HashMap<String, ProjectTask>,
+) -> std::collections::HashMap<String, Vec<ProjectTask>> {
+    for project_id in updated_projects {
+        match current.get(project_id) {
+            Some(newer) => {
+                loaded.insert(project_id.clone(), newer.clone());
+            }
+            None => {
+                loaded.remove(project_id);
+            }
+        }
+    }
+    for (project_id, existing) in current {
+        if updated_projects.contains(project_id) {
+            continue;
+        }
+        let pending: Vec<ProjectTask> = existing
+            .iter()
+            .filter(|t| t.id.starts_with("pending:"))
+            .cloned()
+            .collect();
+        if !pending.is_empty() {
+            loaded
+                .entry(project_id.clone())
+                .or_default()
+                .extend(pending);
+        }
+    }
+    for opt in optimistic_tasks.values() {
+        if updated_projects.contains(&opt.project_id) {
+            continue;
+        }
+        if let Some(list) = loaded.get_mut(&opt.project_id) {
+            if let Some(slot) = list.iter_mut().find(|t| t.id == opt.id && t.rev <= opt.rev) {
+                *slot = opt.clone();
+            }
+        }
+    }
+    loaded
+}
+
 /// One row of a grouped list: the task and how deep it nests.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row<'a> {
@@ -396,5 +446,70 @@ mod tests {
             .map(|(t, _)| t.number)
             .collect();
         assert_eq!(rows, vec![3, 2, 1, 6]);
+    }
+
+    #[test]
+    fn merge_loaded_tasks_preserves_newer_updates_and_pending_items() {
+        use std::collections::{HashMap, HashSet};
+        let mk = |project: &str, id: &str, num: u32, title: &str| {
+            serde_json::from_value::<ProjectTask>(json!({
+                "id": id,
+                "number": num,
+                "projectId": project,
+                "type": "task",
+                "title": title,
+                "state": "todo",
+                "threadIds": [],
+                "order": num,
+                "by": "agent",
+                "rev": 1,
+                "createdAt": "c",
+                "updatedAt": "u",
+            }))
+            .unwrap()
+        };
+        let current = HashMap::from([
+            ("p_a".into(), vec![mk("p_a", "t_a_new", 2, "Newer A")]),
+            ("p_cleared".into(), Vec::new()),
+            (
+                "p_c".into(),
+                vec![mk("p_c", "pending:1", 0, "Local pending")],
+            ),
+        ]);
+        let loaded = HashMap::from([
+            ("p_a".into(), vec![mk("p_a", "t_a_old", 1, "Stale A")]),
+            (
+                "p_cleared".into(),
+                vec![mk("p_cleared", "t_old", 1, "Deleted")],
+            ),
+            ("p_b".into(), vec![mk("p_b", "t_b", 1, "Project B")]),
+            ("p_c".into(), vec![mk("p_c", "t_c", 1, "Project C")]),
+        ]);
+        let updated = HashSet::from(["p_a".to_owned(), "p_cleared".to_owned()]);
+        let mut opt_c = mk("p_c", "t_c", 1, "Project C");
+        opt_c.state = State::Done;
+        let mut opt_stale = mk("p_b", "t_b", 1, "Stale optimistic B");
+        opt_stale.state = State::Done;
+        let mut loaded = loaded;
+        loaded.get_mut("p_b").unwrap()[0].rev = 2; // server moved ahead on another device
+        let optimistic = HashMap::from([("t_c".to_owned(), opt_c), ("t_b".to_owned(), opt_stale)]);
+
+        let merged = merge_loaded_tasks(&current, loaded, &updated, &optimistic);
+        assert_eq!(
+            merged["p_a"]
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["t_a_new"]
+        );
+        assert!(merged["p_cleared"].is_empty());
+        assert_eq!(merged["p_b"][0].state, State::Todo); // newer server rev 2 wins over rev 1 optimistic
+        assert_eq!(
+            merged["p_c"]
+                .iter()
+                .map(|t| (t.id.as_str(), t.state))
+                .collect::<Vec<_>>(),
+            vec![("t_c", State::Done), ("pending:1", State::Todo)]
+        );
     }
 }

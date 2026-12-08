@@ -1,7 +1,7 @@
 // The What's new page's cards for a fork's Updates panel (src/changelog.ts).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CHANGELOG_SITES, changelogFor, readFeed } from '../../src/changelog.ts';
+import { CHANGELOG_SITES, changelogFor, fetchFeed, readFeed } from '../../src/changelog.ts';
 import { commit, git, signedTag, upstreamFor, world } from '../helpers/upstream-harness.ts';
 
 const SITE = 'https://threadbear.mikecann.app';
@@ -113,4 +113,85 @@ test("a fork's available release carries the page's cards for the releases main 
   s = await upstreamFor(w.theirs, w.home, undefined, { changelog: async (_k: string, tags: string[]) => (asked.push(tags), cards) }).check();
   assert.equal(s.state, 'idle');
   assert.deepEqual(asked, []);
+});
+
+// Finding 227 (Daybreak, 3 Dec 2026): the feed was read whole before its
+// size was checked, so an origin streaming without end filled the runner's memory.
+const LIMIT = 512 * 1024;
+function streamed(chunks: () => Iterator<Uint8Array>, headers: Record<string, string> = {}) {
+  let pulled = 0;
+  let cancelled = false;
+  const it = chunks();
+  const body = new ReadableStream<Uint8Array>({
+    pull(c) {
+      const n = it.next();
+      if (n.done) return c.close();
+      pulled += n.value.byteLength;
+      c.enqueue(n.value);
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const fetchFn = (async () => new Response(body, { headers: { 'content-type': 'application/json', ...headers } })) as typeof fetch;
+  return { fetchFn, pulled: () => pulled, cancelled: () => cancelled };
+}
+
+test('finding 227: a feed streamed past the limit with no Content-Length is cut off at the limit', async () => {
+  const chunk = new Uint8Array(64 * 1024).fill(0x20);
+  const s = streamed(function* () {
+    for (;;) yield chunk;
+  });
+  await assert.rejects(fetchFeed(SITE, 15_000, s.fetchFn), /too big/);
+  assert.equal(s.cancelled(), true, 'the download was stopped');
+  assert.ok(s.pulled() <= LIMIT + 2 * chunk.byteLength, `read ${s.pulled()} bytes`);
+});
+
+test('finding 227: a declared Content-Length over the limit is refused before reading', async () => {
+  const s = streamed(function* () {
+    yield new TextEncoder().encode('{}');
+  }, { 'content-length': String(LIMIT + 1) });
+  await assert.rejects(fetchFeed(SITE, 15_000, s.fetchFn), /too big/);
+  assert.equal(s.cancelled(), true, 'the body was dropped unread');
+});
+
+test('finding 227: multibyte text split across chunks is counted in bytes and decoded whole', async () => {
+  const json = new TextEncoder().encode(JSON.stringify({ releases: [], note: 'café 🐻 naïve' }));
+  const s = streamed(function* () {
+    for (let i = 0; i < json.length; i += 3) yield json.slice(i, i + 3);
+  });
+  assert.deepEqual(await fetchFeed(SITE, 15_000, s.fetchFn), { releases: [], note: 'café 🐻 naïve' });
+  // Just under the limit in characters but over it in bytes: refused.
+  const wide = new TextEncoder().encode(`"${'é'.repeat(LIMIT / 2)}"`);
+  const t = streamed(function* () {
+    for (let i = 0; i < wide.length; i += 4096) yield wide.slice(i, i + 4096);
+  });
+  await assert.rejects(fetchFeed(SITE, 15_000, t.fetchFn), /too big/);
+});
+
+test('finding 227: a small feed reads as before, and a stalled one still times out', async () => {
+  const s = streamed(function* () {
+    yield new TextEncoder().encode(JSON.stringify(feed));
+  });
+  assert.deepEqual(await fetchFeed(SITE, 15_000, s.fetchFn), feed);
+  // A leading BOM is dropped, as Response.text() dropped it.
+  const bom = streamed(function* () {
+    yield new Uint8Array([0xef, 0xbb, 0xbf, ...new TextEncoder().encode('{"releases":[]}')]);
+  });
+  assert.deepEqual(await fetchFeed(SITE, 15_000, bom.fetchFn), { releases: [] });
+  const stalled = (async (_u: unknown, init?: RequestInit) => {
+    const signal = init?.signal;
+    return new Response(new ReadableStream({
+      start(c) {
+        signal?.addEventListener('abort', () => c.error(signal.reason));
+      },
+    }));
+  }) as typeof fetch;
+  // AbortSignal.timeout's timer doesn't keep Node running by itself.
+  const alive = setTimeout(() => undefined, 5_000);
+  try {
+    await assert.rejects(fetchFeed(SITE, 50, stalled), (e: Error) => e.name === 'TimeoutError');
+  } finally {
+    clearTimeout(alive);
+  }
 });

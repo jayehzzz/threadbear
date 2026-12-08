@@ -2,28 +2,36 @@ import type { HighlightState } from './highlights.ts';
 import type { CiRunsState } from './ci-runs.ts';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { WaitingForRoom, Ask, AskAnswer, NeedsWho, DesignReview, ReplyButton, ReviewDraft, EffortLevel, MessageOrigin, PanelRequest, PermissionMode, ThreadShare, PersistedEvent, Provider, ArchivedBy, ArchiveVerdict, Subagent, ThreadProject, ThreadSchedule, ThreadStartedBy, ThreadStatus, ImageRef, LooseEnd, ContextUsage, LabReviewLedger, ReviewFinding } from './protocol.ts';
+import type { WaitingForRoom, Ask, AskAnswer, NeedsWho, DesignReview, ReplyButton, ReviewDraft, EffortLevel, MessageOrigin, PanelRequest, PermissionMode, ThreadShare, PersistedEvent, Provider, ArchivedBy, ArchiveVerdict, Subagent, ThreadProject, ThreadSchedule, ThreadStartedBy, ThreadStatus, OutsideMark, ImageRef, LooseEnd, ContextUsage, LabReviewLedger, ReviewFinding } from './protocol.ts';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
 import { paths } from './config.ts';
 import type { WorktreeRecord } from './worktrees.ts';
 import type { LateChecks, WakeWhen } from './wake-when.ts';
 import type { RuleAsk } from './rule-cards.ts';
+import type { ThreadMoving } from './moves.ts';
+import type { SiblingNote } from './cross-thread.ts';
 
 // Review by another lab's ledger as the runner keeps it: what goes on the
 // card (LabReviewLedger), plus where it is. delivered: the latest round's
 // findings went to the agent; answered: the round whose answers the
 // agent's turn gave (and the card showed).
-export type LabLedger = LabReviewLedger & { delivered?: number; answered?: number };
+// baseLines, fixLines: a fix-size cap's counts, gone since 7 Dec 2026; kept
+// in the type so ledgerCard still strips them from older records.
+// cause: the reviewer's word on whether the change caused a finding or it
+// was there before. The runner's own: the card and the backend don't get it.
+export type LedgerFinding = ReviewFinding & { cause?: 'change' | 'before' };
+export type LabLedger = Omit<LabReviewLedger, 'findings'> & { findings: LedgerFinding[]; delivered?: number; answered?: number; baseLines?: number; fixLines?: number; basePanel?: true };
 // A reviewer's verdict: its findings, none when nothing holds up.
-export type ReviewVerdict = { findings: Pick<ReviewFinding, 'severity' | 'claim' | 'where' | 'case'>[] };
+export type ReviewVerdict = { findings: Pick<LedgerFinding, 'severity' | 'claim' | 'where' | 'case' | 'cause'>[] };
 
-export type QueuedSend = { helperRunId?: string; beforeMessage?: true; retryAfterInterrupt?: true; preserveSchedule?: boolean; scheduledSince?: number; waitForRoom?: 'reset' | 'message'; turnId: string; text: string; images: ImageRef[]; videos?: ImageRef[]; origin?: MessageOrigin; wakeReason?: string; scheduleId?: string; reviewId?: string; reviewResponse?: ReviewDraft; answers?: AskAnswer[]; editOf?: number; ceiling?: PermissionMode; seq?: number };
+export type QueuedSend = { helperRunId?: string; beforeMessage?: true; retryAfterInterrupt?: true; preserveSchedule?: boolean; scheduledSince?: number; waitForRoom?: 'reset' | 'message'; turnId: string; text: string; images: ImageRef[]; videos?: ImageRef[]; origin?: MessageOrigin; wakeReason?: string; scheduleId?: string; reviewId?: string; reviewResponse?: ReviewDraft; answers?: AskAnswer[]; editOf?: number; ceiling?: PermissionMode; seq?: number; outside?: string; byOwner?: true };
 
 // What thread.json holds: the public summary fields plus a few internal ones.
 // A report held for a thread from one it started (runner/nested.ts).
 // `ceiling`: the most access the starter may have when it's passed on
 // (runner/ceiling.ts).
-export type HeldReport = { from: string; text: string; at: string; ceiling?: PermissionMode };
+// `outside`: written while its sender read an email (runner/outside.ts).
+export type HeldReport = { from: string; text: string; at: string; ceiling?: PermissionMode; outside?: string };
 // An email kept for a thread's next turn (runner/mail.ts).
 export type HeldMail = { text: string; at: string };
 export type PressNote = { id: string; line: string; told?: { seq: number; inFlight?: boolean } };
@@ -147,6 +155,7 @@ export function normaliseRecord(rec: Record<string, unknown>, trackChanged = tru
     // One saved by a thread in the old sandbox (`confined: true`) counts as the least too.
     for (const w of waits) {
       if (w.by !== undefined && !(isObject(w.by) && ['ask', 'plan', 'auto', 'full'].includes(w.by.mode) && (w.by as { confined?: unknown }).confined !== true)) delete w.by;
+      if (w.seq !== undefined && !(Number.isInteger(w.seq) && w.seq >= 0)) delete w.seq;
       if (field === 'pendingReview') w.review = true;
     }
     if (field === 'pendingReview' && !waits.length) delete rec.pendingReview;
@@ -154,6 +163,7 @@ export function normaliseRecord(rec: Record<string, unknown>, trackChanged = tru
   }
   // What it said last, which a wait on it carries.
   if (isObject(rec.finished) && rec.finished.reply !== undefined && typeof rec.finished.reply !== 'string') delete rec.finished.reply;
+  if (isObject(rec.finished) && rec.finished.outside !== undefined && typeof rec.finished.outside !== 'string') delete rec.finished.outside;
   if (isObject(rec.reviewVerdict) && !Array.isArray(rec.reviewVerdict.findings)) delete rec.reviewVerdict;
   if (rec.presses !== undefined) {
     const presses = cleanPresses(rec.presses);
@@ -171,6 +181,10 @@ export function normaliseRecord(rec: Record<string, unknown>, trackChanged = tru
     if (!ok) delete rec.wakeNews;
   }
   if (rec.title !== undefined && typeof rec.title !== 'string') rec.title = String(rec.title);
+  // A mark that isn't the shape the runner writes still marks it: the
+  // thread is held to less until Mike writes, never let off by a bad file.
+  if (rec.outside !== undefined && !(isObject(rec.outside) && typeof rec.outside.source === 'string' && rec.outside.source.trim() && typeof rec.outside.since === 'string')) rec.outside = { source: 'outside', since: '' };
+  if (rec.outsideAt !== undefined && typeof rec.outsideAt !== 'string') rec.outsideAt = '';
   return before !== undefined && JSON.stringify(rec) !== before;
 }
 
@@ -294,10 +308,13 @@ export type ThreadRecord = {
   // work since), been archived or been deleted.
   // `until`: waits for something in particular, which the librarian
   // judges from its looks at that thread (met), not for any finish.
+  // `seq`: with `until`, that thread's last seq when the wait was asked for:
+  // only what it says after that counts (hibernation.ts, waitMet). None on
+  // a wait from before 3 Dec 2026, where all of it counts, as it did then.
   // `review`: the thread is a review of this one's change (runner/lab-review.ts).
   // `by`: the waiting thread's access when it said to wait (hibernation.ts,
   // mayHear): what it asked to hear isn't passed on once it has more.
-  waitingOn?: { threadId: string; title: string; until?: string; review?: true; by?: { mode: PermissionMode }; done?: { at: string; how: 'finished' | 'met' | 'archived' | 'deleted'; reply?: string; why?: string; verdict?: ReviewVerdict; edited?: string[] } }[];
+  waitingOn?: { threadId: string; title: string; until?: string; seq?: number; review?: true; by?: { mode: PermissionMode }; done?: { at: string; how: 'finished' | 'met' | 'archived' | 'deleted'; reply?: string; why?: string; verdict?: ReviewVerdict; edited?: string[]; outside?: string } }[];
   // Hibernating until Mike's app restarts onto what its turn landed
   // (wait_for_app_restart), not for him: sent as awaitingAppRestart, so the
   // app keeps it under Running. Cleared with the rest of a wait.
@@ -312,7 +329,7 @@ export type ThreadRecord = {
   // turn's reply, for threads waiting on it, including on a runner it
   // moves to (runner/hibernation.ts, reconcileWaits). Cleared by any new
   // work (a message, a turn its CLI opens), so no clock is compared.
-  finished?: { at: string; reply?: string };
+  finished?: { at: string; reply?: string; outside?: string };
   // Review by another lab (runner/lab-review.ts): reviewOf is set on a
   // review thread (the thread whose change it checks), which never gets a
   // review of its own; labReviews counts the reviews since Mike last wrote.
@@ -339,8 +356,17 @@ export type ThreadRecord = {
   // A review a draining, restarting or stopping runner couldn't start (it
   // makes no threads), for the runner that adopts or loads this one to start.
   // `seq`: where that turn's events end, which its diff is read back from.
-  labReviewOwed?: { turnId: string; seq?: number; reply?: string };
+  labReviewOwed?: { turnId: string; seq?: number; reply?: string; outside?: string };
+  // The turn the review under way checks, as labReviewOwed keeps one: a
+  // reviewer whose login turns out to be out of usage hands the same round
+  // to the next one with room, and its brief is built again from this
+  // (lab-review.ts, replaceReviewer). `ask`: Mike's message it answered,
+  // as the brief gave it; `cwd`: its folder then (moved since, it isn't
+  // handed on); `reviewers`: who the round is on now; `tried`:
+  // logins that turned out out of usage or wouldn't start, this round.
+  labReviewSource?: { turnId: string; seq: number; cwd?: string; reply?: string; ask?: string; reviewers?: { threadId: string; accountId: string; provider: Provider }[]; tried?: string[] };
   snoozedByAgent?: true; // its snooze until a time was its agent's, not Mike's (place.ts)
+  wakeOnEmptyInbox?: true; // Mike's "or if inbox empties": the Inbox emptying wakes it before its time (inbox-empty.ts)
   snoozedAt?: string; // when it was last put away, for how long it slept; may be stale once awake
   woke?: { at: string; since?: string }; // woke by itself and not looked at yet (since = snoozedAt)
   archivedAt?: string;
@@ -375,6 +401,11 @@ export type ThreadRecord = {
   wakeCeiling?: { said: string; ceiling: PermissionMode };
   // Emails about its work, kept for its agent's next turn (runner/mail.ts).
   heldMail?: HeldMail[];
+  // Outside content started its agent's work without Mike since he last
+  // wrote, and when outside content last reached it so
+  // (docs/protocol/outside.md, "Outside content"; runner/outside.ts).
+  outside?: OutsideMark;
+  outsideAt?: string;
   starredAt?: string; // Mike starred it: the Starred section, oldest star first
   preview: string;
   lastSeq: number;
@@ -401,6 +432,10 @@ export type ThreadRecord = {
   // itself (Codex) is waiting for the next turn, which says so. The
   // session carries on; there's no handoff.
   moved?: { fromCwd: string };
+  // Persisted while a cross-runner move is actively freezing this thread on S,
+  // so a runner restart mid-move keeps it frozen until Convex settles the move
+  // (Moves F3). Stripped when packed or adopted on T.
+  moving?: ThreadMoving;
   sessionUsed?: boolean; // nativeSessionId has a transcript, so the next start resumes it
   codexSessionMode?: 'regular' | 'web'; // tool format of the saved Codex session
   clearedAtSeq?: number; // /clear excludes earlier events from future handoffs
@@ -473,6 +508,19 @@ export type ThreadRecord = {
   // a move); `told` once a message carried it, `inFlight` until that turn
   // completes, and `seq` so an edit back past that message tells it again.
   presses?: PressNote[];
+  // Related recent threads handed to a fresh thread with its first message
+  // (cross-thread.ts, crossThreadSharing experiment). `inFlight` until that
+  // turn completes; `text`/`ceiling` kept only while inFlight for session retry.
+  siblingsTold?: { seq: number; inFlight?: true; text?: string; ceiling?: PermissionMode };
+  // Passive cross-thread updates queued by the librarian for this thread's
+  // next message (cross-thread.ts, crossThreadSharing experiment).
+  siblingNotes?: SiblingNote[];
+  // Highest event seq of a direct user message from Mike, for anti-ping-pong
+  // checks in cross-thread relays (cross-thread.ts).
+  lastMikeSeq?: number;
+  // Thread previously ran in a private folder (cross-thread.ts): stays set
+  // after moving out so earlier private messages are never shared.
+  wasPrivate?: true;
   // Highlights (highlights.ts): what's been found and pinned, and the
   // event it had read up to. Brought up to date when a client asks.
   highlights?: HighlightState;

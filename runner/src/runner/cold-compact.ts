@@ -184,7 +184,7 @@ export const coldCompactPart = {
       this.noteInterruptedCeiling(st, seq, msg.ceiling);
       this.emit(st, { type: 'system.note', savedMessage: true, text: 'Your stopped message and pictures are saved for your next message.' }, turn.turnId);
     } else if (!isAutomaticInput(msg)) {
-      rec.queue.unshift({ turnId: crypto.randomUUID(), retryAfterInterrupt: true, text: msg.text, images: msg.images, ...(seq !== undefined ? { seq } : {}), ...(msg.origin ? { origin: msg.origin } : {}), ...(msg.ceiling !== undefined ? { ceiling: msg.ceiling } : {}) });
+      rec.queue.unshift({ turnId: crypto.randomUUID(), retryAfterInterrupt: true, text: msg.text, images: msg.images, ...(seq !== undefined ? { seq } : {}), ...(msg.origin ? { origin: msg.origin } : {}), ...(msg.ceiling !== undefined ? { ceiling: msg.ceiling } : {}), ...(msg.outside ? { outside: msg.outside } : {}) });
       this.emit(st, { type: 'system.note', text: 'Queued an unread message again after the CLI interrupted its delivery.' }, turn.turnId);
     }
     this.markDirty(st);
@@ -221,6 +221,14 @@ export const coldCompactPart = {
     }
     // Raised above its ceiling while it compacted (runner/ceiling.ts).
     if (this.heldAtDispatch(st, pre.msg)) return;
+    // Login removed while /compact ran (Login pools F4): drop the session
+    // instead of dispatching the held prompt on a revoked token.
+    if (this.accountRemoved(rec.accountId)) {
+      this.releaseSession(st);
+      turn.precompact = pre;
+      this.failTurn(st, `Account ${rec.accountId} isn't available on this Mac.`);
+      return;
+    }
     try {
       pre.send();
     } catch (e) {

@@ -2,7 +2,7 @@ import { ConvexError, v } from 'convex/values';
 import { components, internal } from './_generated/api';
 import { env, internalMutation, type MutationCtx, type QueryCtx } from './_generated/server';
 import type { Id } from './_generated/dataModel';
-import { ARTIFACT_PATH, ARTIFACT_SLUG, MAX_ARTIFACT_BYTES, slugFromUrl } from './artifactPage';
+import { ARTIFACT_PATH, ARTIFACT_SLUG, MAX_ARTIFACT_BYTES, sanitizeRequesterName, slugFromUrl } from './artifactPage';
 import {
   UNREAD_DECLARATION,
   canPerformTableOp,
@@ -12,6 +12,7 @@ import {
   type ArtifactTableSpec,
 } from '../runner/src/artifact-tables';
 import { checkPhoneToken, sha256 } from './lib';
+import { artifactAccessRequest } from './machines';
 import { utf8Bytes } from './runnerAccess';
 
 export const artifactVisibility = v.union(v.literal('private'), v.literal('public'));
@@ -70,6 +71,12 @@ export const artifactDataRequest = v.union(
 export const artifactDataResponse = v.union(
   v.object({ ok: v.literal(true), status: v.number(), result: v.any() }),
   v.object({ ok: v.literal(false), status: v.number(), error: v.string() }),
+);
+// A read through the data URL also says whose read limits it went against.
+const readCounted = v.optional(v.union(v.literal('owner'), v.literal('visitor')));
+export const artifactDataReadResponse = v.union(
+  v.object({ ok: v.literal(true), status: v.number(), result: v.any(), counted: readCounted }),
+  v.object({ ok: v.literal(false), status: v.number(), error: v.string(), counted: readCounted }),
 );
 
 const INLINE_HTML_LIMIT = 512 * 1024;
@@ -400,6 +407,7 @@ export async function manageArtifact(
       await ctx.runMutation(components.artifactData.lib.purgeArtifact, { slug: oldSlug });
       await revokeDataTokensForSlug(ctx, oldSlug);
     }
+    await settlePendingAccessRequests(ctx, oldSlug, 'EXPIRE');
     return { url: null, visibility: null, digest: null, hasTables: false, changed: true };
   }
 
@@ -412,6 +420,9 @@ export async function manageArtifact(
       visibility: change.visibility,
       updatedAt: Date.now(),
     });
+    if (change.visibility === 'public') {
+      await settlePendingAccessRequests(ctx, current.slug, 'APPROVE');
+    }
     return { url, visibility: change.visibility, digest, hasTables, changed: true };
   }
 
@@ -431,6 +442,9 @@ export async function manageArtifact(
     // Return validation errors instead of throwing so any freed storageId deletion commits.
     if (!saved.ok) {
       return { url, visibility, digest, hasTables, changed: false, error: saved.error };
+    }
+    if (saved.visibility === 'public' && current) {
+      await settlePendingAccessRequests(ctx, current.slug, 'APPROVE');
     }
     return { url: saved.url, visibility: saved.visibility, digest: saved.digest, hasTables: saved.hasTables, changed: true };
   }
@@ -543,6 +557,11 @@ type DataRequest = typeof artifactDataRequest.type;
 type DataResult = { ok: true; status: number; result: unknown } | { ok: false; status: number; error: string };
 export const isReadRequest = (req: DataRequest) => req.op === 'tables' || req.op === 'list';
 
+const NO_TABLES: DataResult = { ok: false, status: 404, error: 'This artifact has no data tables.' };
+// The same answer for a page that isn't there, told apart only so a read of
+// one doesn't count (and leave limits behind for a made-up slug).
+const NO_PAGE: DataResult = { ...NO_TABLES };
+
 // Who's asking and whether they may: the page, its tables, and the table the
 // request names, or the answer to send instead.
 async function authorize(
@@ -552,7 +571,8 @@ async function authorize(
   req: DataRequest,
 ): Promise<{ ok: false; res: DataResult } | { ok: true; visibility: ArtifactVisibility; tables: ArtifactTableSpec[]; spec?: ArtifactTableSpec }> {
   const current = await bySlug(ctx, slug);
-  if (!current || !current.hasTables) return { ok: false, res: { ok: false, status: 404, error: 'This artifact has no data tables.' } };
+  if (!current) return { ok: false, res: NO_PAGE };
+  if (!current.hasTables) return { ok: false, res: NO_TABLES };
   const visibility = current.visibility ?? 'public';
   if (!isOwner && visibility !== 'public') return { ok: false, res: { ok: false, status: 401, error: 'Owner sign-in is required.' } };
   const tables = await ctx.runQuery(components.artifactData.lib.listTables, { slug });
@@ -588,37 +608,67 @@ export async function readArtifactData(ctx: QueryCtx, opts: { slug: string; isOw
   return { ok: true, status: 200, result: { rows: res.rows, ...(res.cursor ? { cursor: res.cursor } : {}) } };
 }
 
-export async function runArtifactData(ctx: MutationCtx, opts: { slug: string; isOwner: boolean; req: DataRequest }): Promise<DataResult> {
-  const { slug, isOwner, req } = opts;
+// `limits`, when given, are the ones this write counts against: a visitor's,
+// or the owner's budget for writes through the page (ownerWriteLimits). The
+// owner's own Data view in the app (sync:artifactData) gives none.
+export async function runArtifactData(ctx: MutationCtx, opts: { slug: string; isOwner: boolean; req: DataRequest; visitor?: Visitor; limits?: Limit[] }): Promise<DataResult> {
+  const { slug, isOwner, req, visitor } = opts;
   if (isReadRequest(req)) return readArtifactData(ctx, opts);
+  if (isOwner && visitor === undefined && opts.limits !== undefined) return ownerWrite(ctx, slug, req, opts.limits);
   const allowed = await authorize(ctx, slug, isOwner, req);
   if (!allowed.ok) return allowed.res;
+  if (visitor === undefined) return (await writeRow(ctx, slug, req, allowed, isOwner, undefined)).result;
+  const limits = visitorLimits(slug, visitor);
+  const room = await ctx.runMutation(components.artifactData.lib.checkWrite, { limits });
+  if (!room.ok) return tooMany(room.retryAfterMs);
+  const res = await writeRow(ctx, slug, req, allowed, isOwner, visitor.who);
+  if (res.changed) await ctx.runMutation(components.artifactData.lib.countWrite, { limits });
+  return res.result;
+}
+
+// The owner's write through a page: the page's scripts make these, so every
+// one tried counts, before it's looked at (a missing table included), not
+// just changes. The token already proved the page is there.
+async function ownerWrite(ctx: MutationCtx, slug: string, req: DataRequest, limits: Limit[]): Promise<DataResult> {
+  const room = await ctx.runMutation(components.artifactData.lib.checkWrite, { limits });
+  if (!room.ok) return tooMany(room.retryAfterMs);
+  await ctx.runMutation(components.artifactData.lib.countWrite, { limits });
+  const allowed = await authorize(ctx, slug, true, req);
+  if (!allowed.ok) return allowed.res;
+  return (await writeRow(ctx, slug, req, allowed, true, undefined)).result;
+}
+
+// The write itself, and whether it changed anything: only a change counts
+// against a visitor's limits.
+async function writeRow(ctx: MutationCtx, slug: string, req: DataRequest, allowed: { visibility: ArtifactVisibility; spec?: ArtifactTableSpec }, isOwner: boolean, visitor: string | undefined): Promise<{ result: DataResult; changed: boolean }> {
+  const done = (result: DataResult, changed = result.ok) => ({ result, changed });
   if (req.op === 'add') {
     // A visitor who can add but not list gets the same answer whether or not
     // the id was there already, so adding can't be used to read rows.
     const blind = !canPerformTableOp({ visibility: allowed.visibility, access: allowed.spec!.access, isOwner, op: 'list' });
     // Ids are for callers who can read the table: a blind add with an id
     // could still learn whether that id exists (from the room left after it).
-    if (blind && req.id !== undefined) return { ok: false, status: 400, error: 'Only add with an id to a table you can list.' };
+    if (blind && req.id !== undefined) return done({ ok: false, status: 400, error: 'Only add with an id to a table you can list.' });
     const res = await ctx.runMutation(components.artifactData.lib.addRow, {
       slug,
       table: req.table,
       data: req.data,
       ...(req.id !== undefined ? { id: req.id } : {}),
       ...(blind ? { blind: true } : {}),
+      ...(visitor !== undefined ? { source: visitor, sourceMax: visitorShare(allowed.spec!.maxRows) } : {}),
     });
-    if (!res.ok) return { ok: false, status: res.code === 'missing' ? 404 : res.code === 'full' ? 409 : 400, error: res.error };
-    return { ok: true, status: 200, result: { row: res.row, deduplicated: res.deduplicated } };
+    if (!res.ok) return done({ ok: false, status: res.code === 'missing' ? 404 : res.code === 'full' ? 409 : res.code === 'share' ? 429 : 400, error: res.error });
+    return done({ ok: true, status: 200, result: { row: res.row, deduplicated: res.deduplicated } }, !res.deduplicated);
   }
   if (req.op === 'update') {
     const res = await ctx.runMutation(components.artifactData.lib.updateRow, { slug, table: req.table, id: req.id, patch: req.patch });
-    if (!res.ok) return { ok: false, status: res.code === 'missing' ? 404 : 400, error: res.error };
-    return { ok: true, status: 200, result: { row: res.row } };
+    if (!res.ok) return done({ ok: false, status: res.code === 'missing' ? 404 : 400, error: res.error });
+    return done({ ok: true, status: 200, result: { row: res.row } });
   }
-  if (req.op !== 'remove') return { ok: false, status: 400, error: 'Unknown operation.' };
+  if (req.op !== 'remove') return done({ ok: false, status: 400, error: 'Unknown operation.' });
   const res = await ctx.runMutation(components.artifactData.lib.removeRow, { slug, table: req.table, id: req.id, ...(req.tableId !== undefined ? { tableId: req.tableId } : {}), ...(req.createdAt !== undefined ? { createdAt: req.createdAt } : {}) });
-  if (!res.ok) return { ok: false, status: res.code === 'missing' ? 404 : 400, error: res.error };
-  return { ok: true, status: 200, result: { removed: res.removed } };
+  if (!res.ok) return done({ ok: false, status: res.code === 'missing' ? 404 : 400, error: res.error });
+  return done({ ok: true, status: 200, result: { removed: res.removed } }, res.removed);
 }
 
 async function visitorIsOwner(ctx: QueryCtx, slug: string, token: string | undefined): Promise<boolean | null> {
@@ -628,17 +678,138 @@ async function visitorIsOwner(ctx: QueryCtx, slug: string, token: string | undef
 
 const SESSION_EXPIRED: DataResult = { ok: false, status: 401, error: 'Owner session expired. Reload the page to sign in again.' };
 
-export async function readArtifactDataHttp(ctx: QueryCtx, opts: { slug: string; token?: string; req: DataRequest }): Promise<DataResult> {
+// A read through the data URL, once its limits allow it (readLimits), checked
+// before anything of the page is read. `counted` says whose limits it went
+// against, for the HTTP route to count it by (countArtifactRead); a page
+// that isn't there counts against none.
+export async function readArtifactDataHttp(ctx: QueryCtx, opts: { slug: string; token?: string; source?: string; req: DataRequest }): Promise<DataResult & { counted?: 'owner' | 'visitor' }> {
   const isOwner = await visitorIsOwner(ctx, opts.slug, opts.token);
   if (isOwner === null) return SESSION_EXPIRED;
-  return readArtifactData(ctx, { slug: opts.slug, isOwner, req: opts.req });
+  const room = await ctx.runQuery(components.artifactData.lib.checkLimits, { limits: await readLimits(opts.slug, isOwner, opts.source) });
+  if (!room.ok) return tooMany(room.retryAfterMs, 'requests');
+  const res = await readArtifactData(ctx, { slug: opts.slug, isOwner, req: opts.req });
+  return res === NO_PAGE ? res : { ...res, counted: isOwner ? 'owner' : 'visitor' };
 }
 
-export async function runArtifactDataHttp(ctx: MutationCtx, opts: { slug: string; token?: string; req: DataRequest }): Promise<DataResult> {
+// Writes from visitors without owner access (Daybreak 233), so one visitor
+// can't fill a page's table and lock everyone else out:
+// - a source (where the request came from, as the HTTP route saw it) may
+//   hold a share of a table's rows (visitorShare) and make 30 changes in ten
+//   minutes and 100 a day to a page (a quarter of its day), and 100 in ten
+//   minutes across all of them (so one address can't use
+//   up the deployment's allowance for every page). Requests with no address
+//   all count as one source;
+// - a page takes 200 changes in ten minutes and 400 a day from visitors,
+//   however many sources they come from;
+// - the deployment takes 1000 in ten minutes.
+// Limits are checked once the request is allowed, and only a write that
+// changed something counts, so requests for missing pages, tables or rights,
+// repeated adds and removes of rows already gone cost nothing. The owner's
+// writes never count here (they have a budget of their own, OWNER_WRITE_LIMITS).
+const MINUTE = 60_000;
+export const VISITOR_WRITE_LIMITS = {
+  source: [{ max: 30, windowMs: 10 * MINUTE }, { max: 100, windowMs: 24 * 60 * MINUTE }],
+  sourceAnywhere: { max: 100, windowMs: 10 * MINUTE },
+  share: { fraction: 0.1, min: 5 },
+  page: [{ max: 200, windowMs: 10 * MINUTE }, { max: 400, windowMs: 24 * 60 * MINUTE }],
+  everyone: { max: 1000, windowMs: 10 * MINUTE },
+} as const;
+
+// Keyed with the owner key, so the hash can't be turned back into an address.
+// One hash for the page (rows and its limits go with it), one for anywhere.
+type Visitor = { who: string; anywhere: string };
+async function visitorSource(slug: string, source: string): Promise<Visitor> {
+  const key = process.env.RUNNER_KEY ?? '';
+  return { who: await sha256(`${key}\n${slug}\n${source}`), anywhere: await sha256(`${key}\n*\n${source}`) };
+}
+
+type Limit = { key: string; slug?: string; max: number; windowMs: number };
+function visitorLimits(slug: string, { who, anywhere }: Visitor): Limit[] {
+  const { source, sourceAnywhere, page, everyone } = VISITOR_WRITE_LIMITS;
+  return [
+    ...source.map((l) => ({ key: `source:${l.windowMs}:${who}`, slug, ...l })),
+    { key: `visitor:${anywhere}`, ...sourceAnywhere },
+    ...page.map((l) => ({ key: `page:${l.windowMs}:${slug}`, slug, ...l })),
+    { key: 'everyone', ...everyone },
+  ];
+}
+
+// Rows one source may hold at once: a tenth of the table, at least 5 (a
+// household on one address), but never more than half of it.
+export function visitorShare(maxRows: number): number {
+  const { fraction, min } = VISITOR_WRITE_LIMITS.share;
+  return Math.min(Math.max(min, Math.ceil(maxRows * fraction)), Math.max(1, Math.floor(maxRows / 2)));
+}
+
+function tooMany(retryAfterMs: number, what: 'changes' | 'requests' = 'changes'): { ok: false; status: number; error: string } {
+  const minutes = Math.max(1, Math.ceil(retryAfterMs / MINUTE));
+  const hours = Math.ceil(minutes / 60);
+  const wait = minutes === 1 ? 'a minute' : minutes <= 60 ? `${minutes} minutes` : hours === 1 ? 'an hour' : `${hours} hours`;
+  return { ok: false, status: 429, error: `Too many ${what} to this page right now. Try again in ${wait}.` };
+}
+
+// Reads through a page's data URL (Daybreak 244): a page's scripts, or anyone
+// with its link on a public page, could otherwise ask without end. Counting
+// every read would put a write behind each one, so the route counts one read
+// in READ_SAMPLE, as READ_SAMPLE reads: the counts are right on average, and
+// a limit is checked on every read (so reads at the same moment near a limit,
+// or a count lost to a busy moment, can go a little over). Per ten minutes: a
+// source may make 1200 reads of a page (2 a second, what the viewer lets one
+// page's scripts make) and 3000 across all pages, a page takes 6000 from
+// visitors, the deployment 30000 in all, and the
+// owner's reads through a page 1200 of their own, so visitors can't use up
+// the owner's. The app's own Data view (sync:artifactData) never counts.
+export const READ_SAMPLE = 10;
+export const READ_LIMITS = {
+  source: { max: 1200, windowMs: 10 * MINUTE },
+  sourceAnywhere: { max: 3000, windowMs: 10 * MINUTE },
+  page: { max: 6000, windowMs: 10 * MINUTE },
+  everyone: { max: 30_000, windowMs: 10 * MINUTE },
+  owner: { max: 1200, windowMs: 10 * MINUTE },
+} as const;
+
+async function readLimits(slug: string, isOwner: boolean, source: string | undefined): Promise<Limit[]> {
+  const { owner, source: perSource, sourceAnywhere, page, everyone } = READ_LIMITS;
+  if (isOwner) return [{ key: `read:owner:${slug}`, slug, ...owner }];
+  const { who, anywhere } = await visitorSource(slug, source ?? '');
+  return [
+    { key: `read:source:${who}`, slug, ...perSource },
+    { key: `read:visitor:${anywhere}`, ...sourceAnywhere },
+    { key: `read:page:${slug}`, slug, ...page },
+    { key: 'read:everyone', ...everyone },
+  ];
+}
+
+export async function countArtifactRead(ctx: MutationCtx, opts: { slug: string; source?: string; counted: 'owner' | 'visitor' }): Promise<null> {
+  const limits = await readLimits(opts.slug, opts.counted === 'owner', opts.source);
+  await ctx.runMutation(components.artifactData.lib.countWrite, { limits, by: READ_SAMPLE });
+  return null;
+}
+
+// The owner's writes through a page (Daybreak 244): the page's scripts make
+// them with the owner's token, so a page an agent wrote could change rows
+// without end. 1000 every ten minutes (a full table's worth) and 5000 a day,
+// apart from visitors', each write tried counting whether or not it changed
+// anything. The app's Data view never counts.
+export const OWNER_WRITE_LIMITS = [{ max: 1000, windowMs: 10 * MINUTE }, { max: 5000, windowMs: 24 * 60 * MINUTE }] as const;
+const ownerWriteLimits = (slug: string): Limit[] => OWNER_WRITE_LIMITS.map((l) => ({ key: `owner:${l.windowMs}:${slug}`, slug, ...l }));
+
+export async function runArtifactDataHttp(ctx: MutationCtx, opts: { slug: string; token?: string; source?: string; req: DataRequest }): Promise<DataResult> {
   const isOwner = await visitorIsOwner(ctx, opts.slug, opts.token);
   if (isOwner === null) return SESSION_EXPIRED;
-  return runArtifactData(ctx, { slug: opts.slug, isOwner, req: opts.req });
+  if (isOwner) return runArtifactData(ctx, { slug: opts.slug, isOwner, req: opts.req, limits: ownerWriteLimits(opts.slug) });
+  const visitor = await visitorSource(opts.slug, opts.source ?? '');
+  return runArtifactData(ctx, { slug: opts.slug, isOwner, req: opts.req, visitor });
 }
+
+export const pruneWriteLimits = internalMutation({
+  args: {},
+  returns: v.null(),
+  handler: async (ctx) => {
+    if (await ctx.runMutation(components.artifactData.lib.pruneWriteLimits, {})) await ctx.scheduler.runAfter(0, internal.artifacts.pruneWriteLimits, {});
+    return null;
+  },
+});
 
 async function deleteUnusedArtifactBlob(ctx: MutationCtx, storageId: Id<'_storage'>) {
   if (await ctx.db.query('artifacts').withIndex('by_storageId', (q) => q.eq('storageId', storageId)).first()) return;
@@ -672,6 +843,9 @@ export const publish = internalMutation({
       },
     );
     if (!saved.ok) throw new ConvexError({ kind: 'badArgs', message: saved.error });
+    if (saved.visibility === 'public' && slug) {
+      await settlePendingAccessRequests(ctx, slug, 'APPROVE');
+    }
     return saved.url;
   },
 });
@@ -690,6 +864,7 @@ export const unpublish = internalMutation({
       await ctx.runMutation(components.artifactData.lib.purgeArtifact, { slug });
       await revokeDataTokensForSlug(ctx, slug);
     }
+    await settlePendingAccessRequests(ctx, slug, 'EXPIRE');
     return true;
   },
 });
@@ -724,4 +899,291 @@ export async function readArtifactTables(ctx: QueryCtx, slug: string): Promise<A
   const current = await bySlug(ctx, slug);
   if (!current || !current.hasTables) return [];
   return ctx.runQuery(components.artifactData.lib.listTables, { slug });
+}
+
+// ------------------------------------------------ private page access requests (API 129)
+
+export const ARTIFACT_ACCESS_PUSH_PREFIX = 'artifact-access-';
+
+export const ACCESS_REQUEST_LIMITS = {
+  perSourceSlugHour: 3,
+  perSourceGlobalHour: 10,
+  perSlugPending: 10,
+  perSlugHour: 15,
+  // High deployment-wide hourly ceiling against pure DoS; never shares a small
+  // pending cap across unrelated pages so one leaked slug cannot lock out others.
+  deploymentHour: 200,
+  windowMs: 60 * 60_000,
+  pushCooldownMs: 10 * 60_000,
+  maxPendingPages: 10,
+  maxPendingScan: 200,
+  keepResolvedMs: 7 * 24 * 60 * 60_000,
+} as const;
+
+export const artifactAccessRequestItem = v.object({
+  id: v.string(),
+  slug: v.string(),
+  title: v.string(),
+  pushId: v.string(),
+  count: v.number(),
+  requesterName: v.optional(v.string()),
+  requestedAt: v.number(),
+  artifactUpdatedAt: v.optional(v.number()),
+});
+
+export const artifactAccessResolveAction = v.union(v.literal('makePublic'), v.literal('ignore'));
+
+export const artifactAccessResolveResult = v.object({
+  ok: v.boolean(),
+  slug: v.optional(v.string()),
+  visibility: v.optional(artifactVisibility),
+  changed: v.boolean(),
+  error: v.optional(v.string()),
+});
+
+export type ArtifactAccessRequestItem = {
+  id: string;
+  slug: string;
+  title: string;
+  pushId: string;
+  count: number;
+  requesterName?: string;
+  requestedAt: number;
+  artifactUpdatedAt?: number;
+};
+
+async function accessRequestHashes(slug: string, source: string): Promise<{ sourceHash: string; globalSourceHash: string; pushId: string }> {
+  const key = process.env.RUNNER_KEY ?? '';
+  return {
+    sourceHash: await sha256(`${key}\naccess-req\n${slug}\n${source}`),
+    globalSourceHash: await sha256(`${key}\naccess-req-all\n${source}`),
+    pushId: `${ARTIFACT_ACCESS_PUSH_PREFIX}${(await sha256(`${key}\naccess-push\n${slug}`)).slice(0, 24)}`,
+  };
+}
+
+async function settlePendingAccessRequests(ctx: MutationCtx, slug: string, eventType: 'APPROVE' | 'IGNORE' | 'EXPIRE'): Promise<number> {
+  const pending = await ctx.db
+    .query('artifactAccessRequests')
+    .withIndex('by_slug_state', (q) => q.eq('slug', slug).eq('requestState.kind', 'pending'))
+    .take(50);
+  let settled = 0;
+  let pushId: string | undefined;
+  for (const row of pending) {
+    pushId ??= row.pushId;
+    const r = await artifactAccessRequest.send(ctx, row._id, { type: eventType });
+    if (r.status === 'done') settled++;
+  }
+  if (settled > 0 && pushId) {
+    await ctx.scheduler.runAfter(0, internal.push.clear, { threadId: pushId });
+  }
+  return settled;
+}
+
+export async function requestArtifactAccess(
+  ctx: MutationCtx,
+  opts: { slug: string; name?: string; source?: string },
+): Promise<
+  | { ok: true; status: 200; state: 'public' | 'pending' }
+  | { ok: false; status: 404 | 429; error: string }
+> {
+  const current = await bySlug(ctx, opts.slug);
+  if (!current) return { ok: false, status: 404, error: 'This page is unavailable.' };
+  const visibility = current.visibility ?? 'public';
+  if (visibility === 'public') return { ok: true, status: 200, state: 'public' };
+
+  const requesterName = sanitizeRequesterName(opts.name);
+  const now = Date.now();
+  const since = now - ACCESS_REQUEST_LIMITS.windowMs;
+  const { sourceHash, globalSourceHash, pushId } = await accessRequestHashes(opts.slug, opts.source ?? '');
+
+  // Idempotent across the full 24h TTL: if this source already has a pending
+  // request for this page, reuse it without duplicating or re-notifying.
+  const existingPending = await ctx.db
+    .query('artifactAccessRequests')
+    .withIndex('by_slug_sourceHash_state', (q) =>
+      q.eq('slug', opts.slug).eq('sourceHash', sourceHash).eq('requestState.kind', 'pending'),
+    )
+    .first();
+  if (existingPending) {
+    return { ok: true, status: 200, state: 'pending' };
+  }
+
+  const recentBySourceSlug = await ctx.db
+    .query('artifactAccessRequests')
+    .withIndex('by_sourceHash_requestedAt', (q) => q.eq('sourceHash', sourceHash).gte('requestedAt', since))
+    .take(ACCESS_REQUEST_LIMITS.perSourceSlugHour);
+  if (recentBySourceSlug.length >= ACCESS_REQUEST_LIMITS.perSourceSlugHour) {
+    return { ok: false, status: 429, error: 'Too many requests right now. Try again later.' };
+  }
+
+  const recentBySourceGlobal = await ctx.db
+    .query('artifactAccessRequests')
+    .withIndex('by_globalSourceHash_requestedAt', (q) => q.eq('globalSourceHash', globalSourceHash).gte('requestedAt', since))
+    .take(ACCESS_REQUEST_LIMITS.perSourceGlobalHour);
+  if (recentBySourceGlobal.length >= ACCESS_REQUEST_LIMITS.perSourceGlobalHour) {
+    return { ok: false, status: 429, error: 'Too many requests right now. Try again later.' };
+  }
+
+  const pendingForSlug = await ctx.db
+    .query('artifactAccessRequests')
+    .withIndex('by_slug_state', (q) => q.eq('slug', opts.slug).eq('requestState.kind', 'pending'))
+    .take(ACCESS_REQUEST_LIMITS.perSlugPending);
+  if (pendingForSlug.length >= ACCESS_REQUEST_LIMITS.perSlugPending) {
+    return { ok: false, status: 429, error: 'Too many requests right now. Try again later.' };
+  }
+
+  const recentForSlug = await ctx.db
+    .query('artifactAccessRequests')
+    .withIndex('by_slug_requestedAt', (q) => q.eq('slug', opts.slug).gte('requestedAt', since))
+    .take(ACCESS_REQUEST_LIMITS.perSlugHour);
+  if (recentForSlug.length >= ACCESS_REQUEST_LIMITS.perSlugHour) {
+    return { ok: false, status: 429, error: 'Too many requests right now. Try again later.' };
+  }
+
+  const recentDeployment = await ctx.db
+    .query('artifactAccessRequests')
+    .withIndex('by_requestedAt', (q) => q.gte('requestedAt', since))
+    .take(ACCESS_REQUEST_LIMITS.deploymentHour);
+  if (recentDeployment.length >= ACCESS_REQUEST_LIMITS.deploymentHour) {
+    return { ok: false, status: 429, error: 'Too many requests right now. Try again later.' };
+  }
+
+  const made = await artifactAccessRequest.create(
+    ctx,
+    {
+      slug: opts.slug,
+      artifactTitle: current.title,
+      pushId,
+      ...(requesterName ? { requesterName } : {}),
+      sourceHash,
+      globalSourceHash,
+      requestedAt: now,
+    } as never,
+    { type: 'REQUEST' },
+  );
+  if (made.status !== 'done') {
+    return { ok: false, status: 429, error: 'Could not send request. Try again later.' };
+  }
+
+  if (now - (current.lastAccessPushAt ?? 0) >= ACCESS_REQUEST_LIMITS.pushCooldownMs) {
+    await ctx.db.patch('artifacts', current._id, { lastAccessPushAt: now });
+    await ctx.scheduler.runAfter(0, internal.push.notifyAccessRequest, {
+      slug: opts.slug,
+      ...(requesterName ? { requesterName } : {}),
+    });
+  }
+  return { ok: true, status: 200, state: 'pending' };
+}
+
+export async function readArtifactAccessStatus(ctx: QueryCtx, slug: string): Promise<{ exists: boolean; isPublic: boolean }> {
+  const current = await bySlug(ctx, slug);
+  if (!current) return { exists: false, isPublic: false };
+  return { exists: true, isPublic: (current.visibility ?? 'public') === 'public' };
+}
+
+export async function readArtifactVisibility(ctx: QueryCtx, slug: string): Promise<ArtifactVisibility | null> {
+  const current = await bySlug(ctx, slug);
+  return current ? (current.visibility ?? 'public') : null;
+}
+
+// Grouped one banner per private page (using the artifact's live title so an
+// approval never publishes replacement content under an old title).
+export async function listPendingArtifactAccessRequests(ctx: QueryCtx): Promise<ArtifactAccessRequestItem[]> {
+  const rows = await ctx.db
+    .query('artifactAccessRequests')
+    .withIndex('by_state_requestedAt', (q) => q.eq('requestState.kind', 'pending'))
+    .order('desc')
+    .take(ACCESS_REQUEST_LIMITS.maxPendingScan);
+  const grouped = new Map<string, { id: string; slug: string; pushId: string; count: number; requesterName?: string; requestedAt: number; fallbackTitle: string }>();
+  for (const row of rows) {
+    const existing = grouped.get(row.slug);
+    if (existing) {
+      existing.count++;
+      if (!existing.requesterName && row.requesterName) existing.requesterName = row.requesterName;
+    } else if (grouped.size < ACCESS_REQUEST_LIMITS.maxPendingPages) {
+      grouped.set(row.slug, {
+        id: row._id,
+        slug: row.slug,
+        pushId: row.pushId,
+        count: 1,
+        ...(row.requesterName ? { requesterName: row.requesterName } : {}),
+        requestedAt: row.requestedAt,
+        fallbackTitle: row.artifactTitle,
+      });
+    }
+  }
+  const out: ArtifactAccessRequestItem[] = [];
+  for (const item of grouped.values()) {
+    const current = await bySlug(ctx, item.slug);
+    if (!current || (current.visibility ?? 'public') !== 'public') {
+      if (!current) continue;
+      out.push({
+        id: item.id,
+        slug: item.slug,
+        title: current.title || item.fallbackTitle,
+        pushId: item.pushId,
+        count: item.count,
+        ...(item.requesterName ? { requesterName: item.requesterName } : {}),
+        requestedAt: item.requestedAt,
+        ...(current.updatedAt !== undefined ? { artifactUpdatedAt: current.updatedAt } : {}),
+      });
+    }
+  }
+  return out;
+}
+
+export async function resolveArtifactAccessRequest(
+  ctx: MutationCtx,
+  opts: { id: string; action: 'makePublic' | 'ignore'; expectedUpdatedAt?: number },
+): Promise<{ ok: boolean; slug?: string; visibility?: ArtifactVisibility; changed: boolean; error?: string }> {
+  const normalized = ctx.db.normalizeId('artifactAccessRequests', opts.id);
+  if (!normalized) return { ok: false, changed: false, error: 'Access request not found.' };
+  const row = await ctx.db.get('artifactAccessRequests', normalized);
+  if (!row) return { ok: false, changed: false, error: 'Access request not found.' };
+  const current = await bySlug(ctx, row.slug);
+  const currentVisibility = current ? (current.visibility ?? 'public') : undefined;
+  if (row.requestState.kind !== 'pending') {
+    return {
+      ok: true,
+      slug: row.slug,
+      ...(currentVisibility ? { visibility: currentVisibility } : {}),
+      changed: false,
+    };
+  }
+
+  if (opts.action === 'ignore') {
+    await settlePendingAccessRequests(ctx, row.slug, 'IGNORE');
+    return {
+      ok: true,
+      slug: row.slug,
+      ...(currentVisibility ? { visibility: currentVisibility } : {}),
+      changed: true,
+    };
+  }
+
+  if (!current) {
+    await settlePendingAccessRequests(ctx, row.slug, 'EXPIRE');
+    return { ok: false, slug: row.slug, changed: false, error: 'This page was removed.' };
+  }
+  if (
+    opts.expectedUpdatedAt !== undefined &&
+    current.updatedAt !== undefined &&
+    current.updatedAt !== opts.expectedUpdatedAt
+  ) {
+    return {
+      ok: false,
+      slug: row.slug,
+      visibility: currentVisibility,
+      changed: false,
+      error: 'This page was updated. Check the latest version and try again.',
+    };
+  }
+  if (currentVisibility !== 'public') {
+    await ctx.db.patch('artifacts', current._id, {
+      visibility: 'public',
+      updatedAt: Date.now(),
+    });
+  }
+  await settlePendingAccessRequests(ctx, row.slug, 'APPROVE');
+  return { ok: true, slug: row.slug, visibility: 'public', changed: true };
 }

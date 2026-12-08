@@ -179,8 +179,24 @@ export type SyncConfig = {
 // lower one means its backend hasn't been deployed since this runner was:
 // said in runner.status, tb status and the log rather than stopping, since
 // the runner only adds to what it sends while the number stays the same.
-export const BACKEND_API_VERSION = 127;
-const SHARED_PREVIEWS_API_VERSION = 127;
+export const BACKEND_API_VERSION = 131;
+const SHARED_PREVIEWS_API_VERSION = 131;
+// API 130: usagePools entries carry optional `folderKept: true` for pools tied
+// to specific folders, so phones skip them as defaults and don't remember them.
+export const POOL_FOLDER_KEPT_API_VERSION = 130;
+// From this one sync:artifactAccessRequests and sync:resolveArtifactAccessRequest
+// carry visitor access requests for private hosted HTML pages.
+export const ARTIFACT_ACCESS_REQUESTS_API_VERSION = 129;
+// From this one sync:threadsOf, messageHeads, sharedThreads and prune go a
+// page at a time (`cursor`), as a runner key's whole lists can be more than
+// one call may read (Daybreak 230).
+export const LIST_PAGES_API_VERSION = 128;
+// The most pages one of those reads before giving up: 3,000 threads (a
+// runner key's most) at 64 a page is 47, and the main Mac's are its own.
+const MAX_LIST_PAGES = 1_000;
+const OLD_BACKEND = Symbol('a backend from before list pages');
+export const SCHEDULE_SAFE_SAVE_API_VERSION = 127;
+export const MOVE_LOOKUP_API_VERSION = 127;
 // From this one project tasks live in Convex (project-tasks-store.ts).
 export const PROJECT_TASKS_API_VERSION = 122;
 // Schedule saves, deletes, run requests and claims compare execution
@@ -587,6 +603,17 @@ export const REPLY_IMAGES_LOOKBACK_MS = 14 * 24 * 60 * 60 * 1000;
 // Logs read per flush, so a start with many threads doesn't hold the runner up.
 export const REPLY_IMAGES_SCANS_PER_FLUSH = 3;
 
+export type ArtifactAccessRequest = {
+  id: string;
+  slug: string;
+  title: string;
+  pushId?: string;
+  count?: number;
+  requesterName?: string;
+  requestedAt: number;
+  artifactUpdatedAt?: number;
+};
+
 export type SyncStatus = {
   state: 'off' | 'ok' | 'error';
   reason?: string; // why it's off
@@ -872,10 +899,11 @@ export type CommandHost = {
   // `accounts.useReset` from the main Mac (rpc.ts useResetElsewhere).
   useReset?: (accountId: string) => Promise<unknown>;
   // The Mac's Runners panel's Use this Mac's Claude logins (login-share.ts):
-  // this runner's public sealing key, and the main Mac's logins sealed to it.
-  // Never on a box.
+  // this runner's public sealing key, and the main Mac's logins sealed to it,
+  // with when the backend queued them (an older one than the newest applied
+  // is refused). Never on a box.
   loginsSealKey?: () => string;
-  loginsShare?: (logins: { email: unknown; box: unknown }[]) => Promise<unknown>;
+  loginsShare?: (logins: { email: unknown; box: unknown }[], sentAt: number) => Promise<unknown>;
   // The phone's Reviews sheet (API 86).
   listReviews?: (threadId: string) => unknown;
   getReview?: (threadId: string, reviewId: string) => unknown;
@@ -931,6 +959,9 @@ export type SyncDeps = {
   sharedUsage?: { setShared(rows: SharedReading[]): void };
   // This machine's figures (runner-stats.ts). Absent in tests, which report none.
   sample?: () => Promise<MachineStats>;
+  // Called when a sync flush fails because of a transport/network error, so
+  // the runner knows connectivity was disrupted.
+  onNetworkError?: () => void;
   // What this machine has to say about following GitHub's main, for the
   // heartbeat (update.ts, status().followProblem).
   followProblem?: () => string | undefined;
@@ -1665,8 +1696,9 @@ export function toMessageDoc(threadId: string, e: PersistedEvent, scrub: (text: 
   if (e.type === 'system.note') {
     // A move to or from Hibernating or the archive too (place-notes.ts), a
     // recreated box thread's loss warning (boxLost), and a gone folder's move
-    // to the default one (folder), so the phone and other Macs show it.
-    const text = e.login || e.folder || e.savedMessage || e.boxLost || isPlaceNote(e.text) ? scrub(e.text).trim().slice(0, NOTE_CHARS) : '';
+    // to the default one (folder), and careful mode's start and end after an
+    // email (outside, runner/outside.ts), so the phone and other Macs show it.
+    const text = e.login || e.folder || e.savedMessage || e.boxLost || e.outside || isPlaceNote(e.text) ? scrub(e.text).trim().slice(0, NOTE_CHARS) : '';
     return text ? { threadId, seq: e.seq, role: 'note', text, ...turn, at: e.ts } : undefined;
   }
   if (e.type === 'plan.proposed') {
@@ -2104,6 +2136,8 @@ export class ConvexSync {
   private userPrefsHeard = false;
   private userPrefsSeedState: 'idle' | 'seeding' | 'done' = 'idle';
   private userPrefsSeedTimer?: TimerHandle;
+  private unsubAccessRequests?: () => void;
+  private accessRequestsVal: ArtifactAccessRequest[] = [];
   private heartbeatRefused?: string;
   private keyRejected = false;
   private restartAsked = false;
@@ -2326,6 +2360,12 @@ export class ConvexSync {
     this.starredSeedState = 'idle';
     this.unsubUserPrefs?.();
     this.unsubUserPrefs = undefined;
+    this.unsubAccessRequests?.();
+    this.unsubAccessRequests = undefined;
+    if (this.accessRequestsVal.length) {
+      this.accessRequestsVal = [];
+      this.deps.publish?.({ method: 'artifacts.accessRequests', params: { requests: [] } });
+    }
     this.userPrefsSeedTimer?.cancel();
     this.userPrefsSeedTimer = undefined;
     this.userPrefsVal = undefined;
@@ -2405,6 +2445,7 @@ export class ConvexSync {
     }
     if (v >= STARRED_MODELS_API_VERSION && this.running) this.watchStarredModels();
     if (v >= USER_PREFS_API_VERSION && this.running) this.watchUserPrefs();
+    if (v >= ARTIFACT_ACCESS_REQUESTS_API_VERSION && this.running) this.watchArtifactAccessRequests();
   }
 
   status(): SyncStatus {
@@ -2965,7 +3006,9 @@ export class ConvexSync {
       }
       if (!(revs.lastPicker! > 0)) {
         const lp: LastPickerPrefs = {};
-        if (validPrefStr(raw.lastPool, 100)) lp.poolId = raw.lastPool;
+        if (validPrefStr(raw.lastPool, 100) && !this.deps.runner.listPools?.().pools.find((p) => p.id === raw.lastPool)?.folders?.length) {
+          lp.poolId = raw.lastPool;
+        }
         const cleanMap = (v: unknown, maxK: number, maxV: number) => {
           if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
           const out: Record<string, string> = {};
@@ -3051,6 +3094,100 @@ export class ConvexSync {
     );
   }
 
+  private parseAccessRequests(value: unknown): ArtifactAccessRequest[] {
+    if (!Array.isArray(value)) return [];
+    const out: ArtifactAccessRequest[] = [];
+    for (const item of value) {
+      if (!item || typeof item !== 'object') continue;
+      const r = item as Record<string, unknown>;
+      if (typeof r.id !== 'string' || typeof r.slug !== 'string' || typeof r.title !== 'string' || typeof r.requestedAt !== 'number') continue;
+      out.push({
+        id: r.id,
+        slug: r.slug,
+        title: r.title,
+        ...(typeof r.pushId === 'string' && r.pushId ? { pushId: r.pushId } : {}),
+        ...(typeof r.count === 'number' && Number.isInteger(r.count) && r.count > 0 ? { count: r.count } : {}),
+        ...(typeof r.requesterName === 'string' && r.requesterName ? { requesterName: r.requesterName } : {}),
+        requestedAt: r.requestedAt,
+        ...(typeof r.artifactUpdatedAt === 'number' ? { artifactUpdatedAt: r.artifactUpdatedAt } : {}),
+      });
+    }
+    return out;
+  }
+
+  private watchArtifactAccessRequests(): void {
+    if (this.unsubAccessRequests || !this.running || !this.subscriber || !this.ownerKey() || this.deps.box) return;
+    if ((this.backendApiVersion ?? 0) < ARTIFACT_ACCESS_REQUESTS_API_VERSION) return;
+    this.unsubAccessRequests = this.subscriber.subscribe(
+      'sync:artifactAccessRequests',
+      { key: this.deps.key },
+      (value) => {
+        const prevSlugs = new Set(this.accessRequestsVal.map((r) => r.slug));
+        const next = this.parseAccessRequests(value);
+        const nextSlugs = new Set(next.map((r) => r.slug));
+        this.accessRequestsVal = next;
+        this.deps.publish?.({ method: 'artifacts.accessRequests', params: { requests: next } });
+        // If a pending page vanished (e.g. approved from iPhone or web), check
+        // whether it is now public so open Mac previews update their badge.
+        for (const slug of prevSlugs) {
+          if (nextSlugs.has(slug)) continue;
+          void this.backend('query', 'sync:artifactVisibilityOf', { key: this.deps.key, slug })
+            .then((vis) => {
+              if (vis === 'public') {
+                this.deps.publish?.({ method: 'artifacts.visibilityChanged', params: { slug, visibility: 'public' } });
+              }
+            })
+            .catch(() => {});
+        }
+      },
+      (error) => {
+        this.deps.log.warn('the artifact access requests subscription failed', { error: String(error) });
+      },
+    );
+  }
+
+  artifactAccessRequests(): ArtifactAccessRequest[] {
+    return this.accessRequestsVal;
+  }
+
+  async resolveArtifactAccessRequest(
+    id: string,
+    action: 'makePublic' | 'ignore',
+    expectedUpdatedAt?: number,
+  ): Promise<{ ok: boolean; slug?: string; visibility?: 'private' | 'public'; changed: boolean; error?: string }> {
+    this.mustBeOn();
+    if (!this.ownerKey()) throw new Error('Only the owner Mac can answer page access requests.');
+    if ((this.backendApiVersion ?? 0) < ARTIFACT_ACCESS_REQUESTS_API_VERSION) {
+      throw new Error('Update the Threadbear backend before answering page access requests.');
+    }
+    const res = (await this.backend('mutation', 'sync:resolveArtifactAccessRequest', {
+      key: this.deps.key,
+      id,
+      action,
+      ...(expectedUpdatedAt !== undefined ? { expectedUpdatedAt } : {}),
+    })) as { ok?: boolean; slug?: string; visibility?: 'private' | 'public'; changed?: boolean; error?: string };
+    const out = {
+      ok: Boolean(res?.ok),
+      ...(typeof res?.slug === 'string' ? { slug: res.slug } : {}),
+      ...(res?.visibility === 'public' || res?.visibility === 'private' ? { visibility: res.visibility } : {}),
+      changed: Boolean(res?.changed),
+      ...(typeof res?.error === 'string' ? { error: res.error } : {}),
+    };
+    if (out.ok) {
+      // Only remove by slug once the page is actually public; on ignore, remove
+      // only this id so a newer request arriving concurrently is never hidden.
+      this.accessRequestsVal =
+        out.slug && out.visibility === 'public'
+          ? this.accessRequestsVal.filter((r) => r.slug !== out.slug)
+          : this.accessRequestsVal.filter((r) => r.id !== id);
+      this.deps.publish?.({ method: 'artifacts.accessRequests', params: { requests: this.accessRequestsVal } });
+      if (out.slug && out.visibility === 'public') {
+        this.deps.publish?.({ method: 'artifacts.visibilityChanged', params: { slug: out.slug, visibility: 'public' } });
+      }
+    }
+    return out;
+  }
+
   async listTokens(): Promise<Device[]> {
     this.mustBeOn();
     const r = await this.backend('query', 'sync:listTokens', { key: this.deps.key });
@@ -3102,6 +3239,10 @@ export class ConvexSync {
     return {
       watch: (onMoves, onError) => subscriber.subscribe('moves:moves', { key, runnerId: this.runnerId }, (value) => onMoves(Array.isArray(value) ? (value as MoveRow[]) : []), onError),
       call: (fn, args) => this.post(fn === 'moveChunks' ? 'query' : 'mutation', `moves:${fn}`, { key, ...args }),
+      move:
+        (this.backendApiVersion ?? 0) >= MOVE_LOOKUP_API_VERSION
+          ? (moveId, threadId) => this.post('query', 'moves:move', { key, moveId, threadId }) as Promise<{ move: MoveRow | null; owner?: string }>
+          : undefined,
       upload: (url, bytes) => this.upload(url, bytes, 'application/octet-stream'),
       download: (url) => moveDownload(url),
       stream: (url) => moveStream(url),
@@ -3986,12 +4127,71 @@ export class ConvexSync {
     this.scheduleFlush();
   }
 
+  // A list over all of this runner's rows: a page at a time from
+  // LIST_PAGES_API_VERSION, whole before it. A backend answering a page
+  // with the whole list (a plain array) is taken as having said it all.
+  // Asked for in pages unless the backend is known to be older, and the old
+  // way after all when a backend turns down `cursor` (the first flush can go
+  // before the heartbeat says which backend it is, Gemini's review).
+  private pagesFirst(): boolean {
+    return this.backendApiVersion === undefined || this.backendApiVersion >= LIST_PAGES_API_VERSION;
+  }
+
+  private async paged(kind: 'query' | 'mutation', fn: string, args: Record<string, unknown>, cursor: string | null): Promise<unknown> {
+    try {
+      return await this.post(kind, fn, { ...args, cursor });
+    } catch (e) {
+      if (cursor === null && /ArgumentValidationError|cursor/i.test(String(e))) return OLD_BACKEND;
+      throw e;
+    }
+  }
+
+  private async listPages(fn: string, args: Record<string, unknown>): Promise<unknown[] | null> {
+    if (!this.pagesFirst()) return (await this.post('query', fn, args)) as unknown[] | null;
+    const out: unknown[] = [];
+    let cursor: string | null = null;
+    for (let i = 0; i < MAX_LIST_PAGES; i++) {
+      const got = await this.paged('query', fn, args, cursor);
+      if (got === OLD_BACKEND) return (await this.post('query', fn, args)) as unknown[] | null;
+      const res = got as { page?: unknown; cursor?: unknown; done?: unknown } | unknown[] | null;
+      if (Array.isArray(res)) return [...out, ...res];
+      if (!res || !Array.isArray(res.page)) return out.length ? out : (res as null);
+      out.push(...res.page);
+      if (res.done !== false || typeof res.cursor !== 'string') return out;
+      cursor = res.cursor;
+    }
+    throw new Error(`${fn}: more than ${MAX_LIST_PAGES} pages`);
+  }
+
+  // Its rows the mirror has that it no longer knows go, a page at a time
+  // from LIST_PAGES_API_VERSION (each call drops a bounded few and says
+  // where to go on from), in one call before it.
+  private async prune(key: string | undefined, keep: string[]): Promise<void> {
+    const args = { key, runnerId: this.runnerId, keep };
+    if (!this.pagesFirst()) {
+      await this.post('mutation', 'sync:prune', args);
+      return;
+    }
+    let cursor: string | null = null;
+    for (let i = 0; i < MAX_LIST_PAGES; i++) {
+      const got = await this.paged('mutation', 'sync:prune', args, cursor);
+      if (got === OLD_BACKEND) {
+        await this.post('mutation', 'sync:prune', args);
+        return;
+      }
+      const res = got as { cursor?: unknown; done?: unknown } | number | null;
+      if (!res || typeof res !== 'object' || res.done !== false || (res.cursor !== null && typeof res.cursor !== 'string')) return;
+      cursor = res.cursor as string | null;
+    }
+    throw new Error(`sync:prune: more than ${MAX_LIST_PAGES} pages`);
+  }
+
   // The mirror's rows shared by link, against this runner's threads: one that
   // isn't here goes, and one here that isn't shared is written again, so
   // anyone with its slug stops being able to read it whatever went wrong
   // with the write that stopped it.
   private async reconcileShares(key: string | undefined): Promise<void> {
-    const ids = await this.post('query', 'sync:sharedThreads', { key, runnerId: this.runnerId });
+    const ids = await this.listPages('sync:sharedThreads', { key, runnerId: this.runnerId });
     this.sharesDue = false;
     this.sharesCheckedAt = this.deps.clock.now();
     for (const id of Array.isArray(ids) ? ids : []) {
@@ -4213,6 +4413,7 @@ export class ConvexSync {
     let row: ThreadDoc | undefined;
     const done = await this.rowTurn();
     try {
+      if (this.deps.movedAway?.(threadId)) return;
       this.mark(this.getThread(threadId), true);
       const doc = this.dirty.get(threadId);
       if (!doc) return;
@@ -4627,7 +4828,7 @@ export class ConvexSync {
         const keep = [...new Set([...this.allIds(), ...(this.deps.elsewhereIds?.() ?? [])])];
         // Not a box: its key can't prune (BOX_CALLS), and it has one thread,
         // which the backend keeps to that thread anyway (ownThreadOnly).
-        if (!this.deps.box) await this.post('mutation', 'sync:prune', { key, runnerId: this.runnerId, keep });
+        if (!this.deps.box) await this.prune(key, keep);
         prependAll(messages, await this.catchUp());
         this.full = false;
         this.fullAt = this.deps.clock.now();
@@ -4714,6 +4915,9 @@ export class ConvexSync {
       this.backoffMs = this.backoffMs ? Math.min(this.backoffMs * 2, BACKOFF_MAX_MS) : BACKOFF_MIN_MS;
       this.retryAt = this.deps.clock.now() + this.backoffMs;
       this.lastError = String((e as Error)?.message ?? e);
+      if (/\b(ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|ENETDOWN|EADDRNOTAVAIL|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET)\b/i.test(this.lastError)) {
+        this.deps.onNetworkError?.();
+      }
       if (this.lastError !== this.lastLogged) {
         this.lastLogged = this.lastError;
         this.deps.log.warn('convex sync failed; will retry', { error: this.lastError, pending: this.dirty.size + this.removed.size + this.messages.length, retryInMs: this.backoffMs });
@@ -5089,7 +5293,7 @@ export class ConvexSync {
   private async catchUp(): Promise<MessageDoc[]> {
     const filled = this.filledThreads();
     if (!filled.size) return [];
-    const heads = (await this.post('query', 'sync:messageHeads', { key: this.deps.key, runnerId: this.runnerId })) as { threadId: string; lastSeq: number }[] | null;
+    const heads = (await this.listPages('sync:messageHeads', { key: this.deps.key, runnerId: this.runnerId })) as { threadId: string; lastSeq: number }[] | null;
     const have = new Map((heads ?? []).map((h) => [h.threadId, h.lastSeq]));
     const listed = this.deps.runner.list(ALL);
     const lastSeqs = new Map(listed.map((t) => [t.id, t.lastSeq]));
@@ -5163,8 +5367,17 @@ export class ConvexSync {
     const filled = this.filledThreads();
     const docs: MessageDoc[] = [];
     const threadIds: string[] = [];
-    for (const t of this.deps.runner.list(ALL)) {
-      if (filled.has(t.id) || this.closedHistories.has(t.id) || this.heldForRow.has(t.id)) continue;
+    let targets: ThreadSummary[];
+    if (this.deps.runner.ids) {
+      const ids = this.deps.runner.ids().filter((id) => !filled.has(id) && !this.closedHistories.has(id) && !this.heldForRow.has(id));
+      if (!ids.length) return { docs, threadIds };
+      targets = ids
+        .map((id) => this.getThread(id))
+        .sort((a, b) => (a.lastActivityAt < b.lastActivityAt ? 1 : a.lastActivityAt > b.lastActivityAt ? -1 : 0));
+    } else {
+      targets = this.deps.runner.list(ALL).filter((t) => !filled.has(t.id) && !this.closedHistories.has(t.id) && !this.heldForRow.has(t.id));
+    }
+    for (const t of targets) {
       const got = this.messagesAfter(t, 0, true);
       if (!got) continue;
       appendAll(docs, got);
@@ -5361,7 +5574,15 @@ export class ConvexSync {
       draining: false,
       threadCount: this.allIds().length,
       ...((this.backendApiVersion ?? 0) >= INDEX_POOL_API_VERSION && this.deps.runner.listPools
-        ? { usagePools: this.deps.runner.listPools().pools.map(({ id, title, accountIds, backup }) => ({ id, title, accountIds, ...((this.backendApiVersion ?? 0) >= POOL_BACKUPS_API_VERSION && backup ? { backup } : {}) })) }
+        ? {
+            usagePools: this.deps.runner.listPools().pools.map(({ id, title, accountIds, backup, folders }) => ({
+              id,
+              title,
+              accountIds,
+              ...((this.backendApiVersion ?? 0) >= POOL_BACKUPS_API_VERSION && backup ? { backup } : {}),
+              ...((this.backendApiVersion ?? 0) >= POOL_FOLDER_KEPT_API_VERSION && folders?.length ? { folderKept: true } : {}),
+            })),
+          }
         : {}),
       ...((this.backendApiVersion ?? 0) >= MOBILE_PICKER_API_VERSION && this.deps.runner.defaults
         ? (() => {
@@ -5731,12 +5952,18 @@ export class ConvexSync {
         }
         return subscriber.subscribe('sync:schedules', { key }, (v) => onRows(Array.isArray(v) ? (v as StoredSchedule[]) : []), onError);
       },
-      save: async (sc, expectedAuthority) => {
+      save: async (sc, expectedAuthority, opts) => {
         if (expectedAuthority !== undefined && (this.backendApiVersion ?? 0) < SCHEDULE_AUTHORITY_API_VERSION) throw new Error('The backend needs an update before restricted schedule edits are safe.');
         if (sc.modelFallback && (this.backendApiVersion ?? 0) < SCHEDULE_MODEL_FALLBACK_API_VERSION) {
           throw new Error('The backend needs an update before this schedule can fall back to another model.');
         }
-        await call('mutation', 'sync:saveSchedule', { schedule: toOwnedScheduleDoc(sc, this.backendApiVersion ?? 0), ...(expectedAuthority !== undefined ? { expectedAuthority } : {}) });
+        const safeSave = (this.backendApiVersion ?? 0) >= SCHEDULE_SAFE_SAVE_API_VERSION;
+        await call('mutation', 'sync:saveSchedule', {
+          schedule: toOwnedScheduleDoc(sc, this.backendApiVersion ?? 0),
+          ...(expectedAuthority !== undefined ? { expectedAuthority } : {}),
+          ...(opts?.mustExist && safeSave ? { mustExist: true } : {}),
+          ...(opts?.rearm && safeSave ? { rearm: true } : {}),
+        });
       },
       remove: async (scheduleId, expectedAuthority) => {
         if (expectedAuthority !== undefined && (this.backendApiVersion ?? 0) < SCHEDULE_AUTHORITY_API_VERSION) throw new Error('The backend needs an update before restricted schedule deletes are safe.');
@@ -5757,7 +5984,12 @@ export class ConvexSync {
         await call('mutation', 'sync:releaseSchedule', { scheduleId, holder });
       },
       ran: async (p) => {
-        await call('mutation', 'sync:scheduleRan', { holder, ...p });
+        const { expectAt, ...rest } = p;
+        await call('mutation', 'sync:scheduleRan', {
+          holder,
+          ...rest,
+          ...(expectAt !== undefined && (this.backendApiVersion ?? 0) >= SCHEDULE_SAFE_SAVE_API_VERSION ? { expectAt } : {}),
+        });
       },
       requestRun: async (scheduleId, at, authority, by) => {
         if ((this.backendApiVersion ?? 0) < SCHEDULE_AUTHORITY_API_VERSION) throw new Error('The backend needs an update before remote schedule runs are safe.');
@@ -6387,7 +6619,7 @@ export class ConvexSync {
           }
           if (!host.loginsShare) throw new Error("This runner can't take another Mac's logins.");
           if (!Array.isArray(params.logins)) throw new Error('Which logins?');
-          return { result: await host.loginsShare(params.logins as { email: unknown; box: unknown }[]) };
+          return { result: await host.loginsShare(params.logins as { email: unknown; box: unknown }[], c.createdAt) };
         }
         if (a.method === 'accounts.yearToken') {
           if (!host.yearToken) throw new Error("This runner can't make tokens from another Mac.");

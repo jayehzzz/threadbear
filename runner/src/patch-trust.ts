@@ -66,7 +66,7 @@ export type TrustVerdict =
   // `guard`: for one trusted whatever it holds (home's, Threadbear's own),
   // the `.threadbear` folder its imports must stay in, and a version id
   // for what that folder holds now (patch-imports.ts).
-  | { trusted: true; files?: string[]; bins?: string[]; blocked?: Record<string, string>; hash?: string; guard?: { dir: string; version: string } }
+  | { trusted: true; files?: string[]; bins?: string[]; blocked?: Record<string, string>; hash?: string; guard?: { dir: string; version: string }; digests?: Record<string, string> }
   // 'new': the repo isn't trusted. 'changed': it is, but this folder waits
   // for you again (`changes.note` says why), or a script it runs by itself
   // changed since you approved it (`changes.files`).
@@ -83,7 +83,7 @@ export type ClaudeVerdict =
   | { trusted: true }
   // `read`: each file the hash was made from, by the hash of the bytes read.
   | { trusted: false; reason: 'new' | 'changed'; hash: string; files: string[]; named: string[]; read: Record<string, string>; grants?: string[] }
-  | { trusted: false; reason: 'unchecked'; problem: string; hash: string; files: string[]; named: string[]; read: Record<string, string>; grants?: string[] };
+  | { trusted: false; reason: 'unchecked'; problem: string; hash: string; files: string[]; named: string[]; read: Record<string, string>; grants?: string[]; silent?: true };
 
 // Claude settings hashes go in the same per-folder list as patch files',
 // with this in front, so a runner from before them keeps them when it
@@ -128,6 +128,8 @@ export const MAX_HELPERS = 100;
 export const EXPOSED = 'Changed while a thread without Full access could have written it';
 export const MOVED_IN = 'This worktree came from another Mac with changes to what Threadbear trusts';
 export const MIGRATED_CHANGED = 'Changed since you last trusted it';
+export const GIT_MISMATCH = "This worktree's .threadbear folder didn't match its git commit";
+export const UNVOUCHED_MAIN = 'This worktree checked out .threadbear changes from an unvouched main branch';
 // A `.threadbear` folder made after its repo was trusted is checked for
 // writes from this long after it was made (git writes it in one go).
 const FRESH_MS = 10_000;
@@ -151,6 +153,14 @@ export interface PatchTrustStore extends PatchGate {
   // repo's trust (PatchTrust).
   unvouch?(dir: string): void;
   vouch?(dir: string): void;
+  // A worktree's `.threadbear` Threadbear just checked out from main itself,
+  // as git has it from `at` on, holding `fp` then (worktrees.ts asGitFrom).
+  madeFresh?(folder: string, asGit: { at: number; fp: string }): void;
+  // Gates a freshly checked-out worktree's `.threadbear` folder (Worktrees F1):
+  // clears an old hold only when `asGit` verified every object on a vouched
+  // main; holds the folder when `asGit` fails (corrupted git objects) or when
+  // an unvouched main brings `.threadbear` contents not already vouched/trusted.
+  gateFresh?(folder: string, opts: { asGit?: { at: number; fp: string }; vouched: boolean; mainFolder?: string }): void;
   // Whether the list of those is one this runner can rely on: written by
   // a runner that keeps it (version 2), and readable. When it isn't, the
   // runner works the list out again from its threads before anything
@@ -253,6 +263,111 @@ export type ClaudeLook = { cwd: string; grants: boolean; found: ClaudeCommands |
 
 const UNVOUCHED_VERSION = 2;
 
+const CHANGE_CACHE_TTL_MS = 30_000;
+const CHANGE_CACHE_MAX = 256;
+const SAFE_GIT_REF = /^refs\/[A-Za-z0-9._/@+-]+$/;
+
+// Lightweight, non-blocking stamp of a repo's current Git HEAD / ref / reftable
+// / index state so scriptChanges() invalidates immediately when an uncommitted
+// edit is staged, committed, or moved by a ref update with identical file bytes.
+// Every file read uses readHead() (O_NONBLOCK + fstat.isFile() + 8 KB cap) so a
+// planted FIFO or device path can never block the runner's event loop.
+function gitStateStamp(folder: string): string | undefined {
+  let dir = path.resolve(folder);
+  let gitDir: string | undefined;
+  for (;;) {
+    const dotGit = path.join(dir, '.git');
+    let st: Stats | undefined;
+    try {
+      st = fs.lstatSync(dotGit);
+    } catch {
+      // keep walking up
+    }
+    if (st) {
+      if (st.isDirectory()) {
+        gitDir = dotGit;
+        break;
+      }
+      if (st.isFile() || st.isSymbolicLink()) {
+        try {
+          const target = fs.statSync(dotGit);
+          if (target.isDirectory()) {
+            gitDir = dotGit;
+            break;
+          }
+          if (target.isFile()) {
+            const p = gitdirLine(readHead(dotGit));
+            if (p) gitDir = path.resolve(dir, p);
+          }
+        } catch {
+          return undefined;
+        }
+        break;
+      }
+      return undefined;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  if (!gitDir) return 'nogit';
+  const readOptional = (p: string): { ok: true; text?: string } | { ok: false } => {
+    try {
+      return { ok: true, text: readHead(p).trim() };
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      return code === 'ENOENT' || code === 'ENOTDIR' ? { ok: true } : { ok: false };
+    }
+  };
+  let commonDir = gitDir;
+  const commonRead = readOptional(path.join(gitDir, 'commondir'));
+  if (!commonRead.ok) return undefined;
+  if (commonRead.text) commonDir = path.resolve(gitDir, commonRead.text);
+  const statStamp = (p: string): string => {
+    try {
+      const st = fs.statSync(p);
+      return `${st.mtimeMs}:${st.size}`;
+    } catch {
+      return '-';
+    }
+  };
+  const headRead = readOptional(path.join(gitDir, 'HEAD'));
+  if (!headRead.ok) return undefined;
+  const head = headRead.text ?? '';
+  let refVal = '';
+  if (head.startsWith('ref:')) {
+    const ref = head.slice(4).trim();
+    if (!SAFE_GIT_REF.test(ref) || ref.includes('..') || ref.includes('//')) return undefined;
+    const readRefIn = (base: string): { ok: true; text?: string } | { ok: false } => {
+      const realBase = realpath(base);
+      const candidate = path.resolve(realBase, ref);
+      if (!isInside(candidate, realBase)) return { ok: false };
+      let realCandidate: string;
+      try {
+        realCandidate = realpath(candidate);
+      } catch {
+        return { ok: true };
+      }
+      if (!isInside(realCandidate, realBase)) return { ok: false };
+      return readOptional(realCandidate);
+    };
+    const r1 = readRefIn(gitDir);
+    if (!r1.ok) return undefined;
+    if (r1.text !== undefined) refVal = r1.text;
+    else if (commonDir !== gitDir) {
+      const r2 = readRefIn(commonDir);
+      if (!r2.ok) return undefined;
+      refVal = r2.text ?? '';
+    }
+  }
+  // Git's reftable backend updates reftable/tables.list atomically on every ref change.
+  const rt1 = readOptional(path.join(gitDir, 'reftable', 'tables.list'));
+  if (!rt1.ok) return undefined;
+  const rt2 = commonDir !== gitDir ? readOptional(path.join(commonDir, 'reftable', 'tables.list')) : { ok: true as const, text: '' };
+  if (!rt2.ok) return undefined;
+  return `${gitDir}\0${head}\0${refVal}\0${rt1.text ?? ''}\0${rt2.text ?? ''}\0${statStamp(path.join(commonDir, 'packed-refs'))}\0${statStamp(path.join(gitDir, 'index'))}`;
+}
+
 export class PatchTrust implements PatchTrustStore {
   private file?: string;
   private folders = new Map<string, string[]>();
@@ -261,6 +376,13 @@ export class PatchTrust implements PatchTrustStore {
   private claudeHome?: string;
   // Each patch file's hash, cached while nothing it was made from changes.
   private hashes = new Map<string, HashEntry>();
+  // Cached card-diff descriptions from describeChanges() and in-flight dedup:
+  // loadPatchSet polls every 15 s across open threads, so an unapproved script
+  // change would otherwise spawn dozens of git calls per poll. Purely UI card
+  // text (the trust verdict is already false before scriptChanges runs).
+  private changeCache = new Map<string, { at: number; value: PatchChanges | undefined }>();
+  private changeInFlight = new Map<string, Promise<PatchChanges | undefined>>();
+  private changeCacheGen = 0;
   // Bytes, by real path and SHA-256, that a Full access agent's verified
   // edit wrote, or that were part of a folder's Claude settings trusted
   // while this runner has run. A script a trusted patch runs is approved
@@ -391,6 +513,122 @@ export class PatchTrust implements PatchTrustStore {
     if (this.legacyUnvouched.delete(real)) this.save();
   }
 
+  // A `.threadbear` folder in a worktree Threadbear just made from main (or
+  // a spare it reset to main), holding what git has there and nothing else
+  // from `at` on, and `fp` then (read before git looked, so a write since
+  // isn't taken in with it). What was there before went with the reset, and a hold on
+  // it with that: its look for writes it didn't make (heldWhy) starts again
+  // from `at`, so a window some other thread had open while git rewrote it
+  // doesn't keep the next thread's setup from running (THREADBEAR-3P, 4 Dec
+  // 2026). Only for a repo already trusted; a link isn't the folder. Not
+  // where trust goes by what a folder holds (Windows): a fingerprint read
+  // apart from git's look can't say it was git's, and a setup doesn't run
+  // there by itself anyway. The record changes only once it's saved.
+  madeFresh(folder: string, { at, fp }: { at: number; fp: string }): void {
+    if (this.byContent) return;
+    let real: string;
+    try {
+      const st = fs.lstatSync(folder);
+      if (!st.isDirectory() || st.isSymbolicLink()) return;
+      real = realpath(path.resolve(folder));
+    } catch {
+      return;
+    }
+    if (this.repos.status === 'broken') return;
+    const key = folderKeyOfDir(path.dirname(path.resolve(folder)));
+    const rec = this.repos.get(key) ?? (this.alwaysFor(key, real) ? this.repos.ensure(key, 0) : undefined);
+    if (!rec) return;
+    const beforeDirs = rec.dirs;
+    const beforeVouched = rec.vouchedFps ? [...rec.vouchedFps] : undefined;
+    rec.dirs = { ...beforeDirs };
+    this.repos.setDir(rec, real, { at, fp, seen: at });
+    this.repos.vouchFp(rec, fp);
+    try {
+      this.repos.save();
+    } catch (e) {
+      rec.dirs = beforeDirs;
+      if (beforeVouched) rec.vouchedFps = beforeVouched;
+      else delete rec.vouchedFps;
+      throw e;
+    }
+  }
+
+  // Gates a freshly checked-out worktree's `.threadbear` folder (Worktrees F1).
+  // - If `asGit` is missing (tampered/corrupted git objects, symlink, untracked
+  //   file): hold the folder so the runner never imports unverified git data.
+  // - If `asGit` verified every object and `vouched` is true (`tb land` or
+  //   `followOrigin`): record the fingerprint as vouched and clear any old hold
+  //   via `madeFresh`.
+  // - If `asGit` verified every object on an unvouched `main`: never clear an
+  //   existing hold, and hold the folder unless its `.threadbear` fingerprint
+  //   already matches a vouched/trusted version or the clean main checkout.
+  gateFresh(folder: string, { asGit, vouched, mainFolder }: { asGit?: { at: number; fp: string }; vouched: boolean; mainFolder?: string }): void {
+    let real: string;
+    try {
+      const st = fs.lstatSync(folder);
+      // A symlinked `.threadbear` is already refused as unchecked by patchFolderOf /
+      // alwaysDir; never resolve it and put a hold on its target (e.g. mainCheckout's).
+      if (!st.isDirectory() || st.isSymbolicLink()) return;
+      real = realpath(path.resolve(folder));
+    } catch {
+      return;
+    }
+    if (this.repos.status === 'broken') return;
+    const key = folderKeyOfDir(path.dirname(path.resolve(folder)));
+    const rec = this.repos.get(key) ?? (this.alwaysFor(key, real) ? this.repos.ensure(key, 0) : undefined);
+    if (!rec) return;
+
+    // Keep the hold in memory even if saving to disk fails (e.g. ENOSPC), so a
+    // failed save never fails open.
+    const holdWith = (why: string, fp?: string) => {
+      const now = Date.now();
+      const d = rec.dirs[real];
+      this.repos.setDir(rec, real, { ...(d ?? { at: now }), held: why, heldAt: now, heldFp: fp ?? folderFp(real) });
+      this.repos.save();
+    };
+
+    if (!asGit) {
+      holdWith(GIT_MISMATCH);
+      return;
+    }
+    if (vouched) {
+      if (this.byContent) {
+        const beforeVouched = rec.vouchedFps ? [...rec.vouchedFps] : undefined;
+        this.repos.vouchFp(rec, asGit.fp);
+        try {
+          this.repos.save();
+        } catch (e) {
+          if (beforeVouched) rec.vouchedFps = beforeVouched;
+          else delete rec.vouchedFps;
+          throw e;
+        }
+      } else {
+        this.madeFresh(folder, asGit);
+      }
+      return;
+    }
+    // Unvouched main: never clear an existing hold, and only allow through if
+    // `.threadbear`'s verified fingerprint already matches a trusted version or
+    // the clean main checkout's `.threadbear`.
+    const knownByStore = Boolean(rec.vouchedFps?.includes(asGit.fp) || Object.values(rec.dirs).some((d) => !d.held && d.fp === asGit.fp));
+    if (knownByStore) return;
+    if (mainFolder) {
+      try {
+        const st = fs.lstatSync(mainFolder);
+        if (st.isDirectory() && !st.isSymbolicLink()) {
+          const mainReal = realpath(path.resolve(mainFolder));
+          if (mainReal !== real && this.heldWhy(rec, mainReal) === undefined) {
+            const scan = folderScan(mainReal);
+            if (scan.complete && scan.fp === asGit.fp) return;
+          }
+        }
+      } catch {
+        // Missing or unreadable main checkout patch folder: fall through to hold.
+      }
+    }
+    holdWith(UNVOUCHED_MAIN, asGit.fp);
+  }
+
   unvouchedKnown(): boolean {
     this.loadUnvouched();
     return this.unvouchedState === 'read';
@@ -502,7 +740,12 @@ export class PatchTrust implements PatchTrustStore {
       const changes = await this.scriptChanges(file, entry);
       return waits('changed', changes ?? { files: pending.map((d) => ({ path: d.name, was: 'changed' as const })) });
     }
-    return { trusted: true, files: [...deps.map((d) => d.path), ...(entry.bins ?? [])], hash, ...(entry.bins ? { bins: entry.bins } : {}), ...(entry.blocked ? { blocked: entry.blocked } : {}) };
+    const digests: Record<string, string> = Object.create(null) as Record<string, string>;
+    digests[realpath(entry.root)] = entry.own;
+    for (const d of deps) {
+      if (d.sha256 && isInside(d.path, entry.dir)) digests[realpath(d.path)] = d.sha256;
+    }
+    return { trusted: true, files: [...deps.map((d) => d.path), ...(entry.bins ?? [])], hash, digests, ...(entry.bins ? { bins: entry.bins } : {}), ...(entry.blocked ? { blocked: entry.blocked } : {}) };
   }
 
   // Home's patches and Threadbear's own checkout's load whatever they hold,
@@ -536,8 +779,16 @@ export class PatchTrust implements PatchTrustStore {
     const had = this.repos.get(key);
     const rec = this.repos.ensure(key, 0);
     if (!had && this.repos.status !== 'broken') this.repos.save();
+    // Read and hash the folder bytes BEFORE checking ctimes in `heldWhy`, so a
+    // write landing during an exposure window can't sneak its new bytes into
+    // `digests` after `heldWhy` already passed (Worktrees F4). Pass `digests`
+    // whenever every entry was walked (`!scan.more`) so an unrelated >32 MiB
+    // file in `.threadbear` cannot bypass digest verification of JS/TS files.
+    const scan = folderScan(dir);
     const held = this.heldWhy(rec, dir);
-    if (!held) return { trusted: true, guard: { dir, version: folderFp(dir) } };
+    if (!held) {
+      return { trusted: true, guard: { dir, version: scan.fp }, ...(!scan.more ? { digests: scan.digests } : {}) };
+    }
     const card = cardOf(fileSha(path.resolve(file)) ?? '', dir);
     if (!card) return { trusted: false, reason: 'unchecked', problem: TOO_BIG };
     return { trusted: false, reason: 'changed', hash: card, changes: { note: held } };
@@ -570,7 +821,38 @@ export class PatchTrust implements PatchTrustStore {
       if (!last) return undefined;
       const was = Object.fromEntries(Object.entries(last.files).filter(([p]) => Object.hasOwn(files, p)));
       if (!Object.keys(files).some((p) => was[p] !== files[p])) return undefined;
-      return await describeChanges({ ...last, files: fileShas(Object.entries(was)) }, files, folder);
+      const stamp = gitStateStamp(folder);
+      if (stamp === undefined) return await describeChanges({ ...last, files: fileShas(Object.entries(was)) }, files, folder);
+      const cacheKey = `${folder}\0${key}\0${last.at}\0${last.head ?? ''}\0${stamp}\0${stringify(Object.entries(files).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))}`;
+      const now = Date.now();
+      const cached = this.changeCache.get(cacheKey);
+      if (cached && now - cached.at < CHANGE_CACHE_TTL_MS) return cached.value;
+      const pending = this.changeInFlight.get(cacheKey);
+      if (pending) return await pending;
+      const gen = this.changeCacheGen;
+      const run = describeChanges({ ...last, files: fileShas(Object.entries(was)) }, files, folder)
+        .then((value) => {
+          if (this.changeCacheGen === gen) {
+            const storedAt = Date.now();
+            if (this.changeCache.size >= CHANGE_CACHE_MAX) {
+              for (const [k, v] of this.changeCache) {
+                if (storedAt - v.at >= CHANGE_CACHE_TTL_MS) this.changeCache.delete(k);
+              }
+            }
+            // Keep existing live entries when at capacity so an ordered scan
+            // above CHANGE_CACHE_MAX retains hits instead of thrashing every key.
+            if (this.changeCache.has(cacheKey) || this.changeCache.size < CHANGE_CACHE_MAX) {
+              this.changeCache.set(cacheKey, { at: storedAt, value });
+            }
+          }
+          return value;
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          if (this.changeInFlight.get(cacheKey) === run) this.changeInFlight.delete(cacheKey);
+        });
+      this.changeInFlight.set(cacheKey, run);
+      return await run;
     } catch {
       return undefined;
     }
@@ -693,7 +975,7 @@ export class PatchTrust implements PatchTrustStore {
     const known = (this.folders.get(key) ?? []).filter((h) => h.startsWith(CLAUDE_PREFIX));
     const base = { hash: found.hash, files: found.files, named: found.named, read: found.read, ...(found.grants ? { grants: found.grants } : {}) };
     // Before the stored hashes: a yes can't vouch for code the hash didn't see.
-    if (found.incomplete) return { trusted: false, reason: 'unchecked', problem: found.incomplete, ...base };
+    if (found.incomplete) return { trusted: false, reason: 'unchecked', problem: found.incomplete, ...(found.silent ? { silent: true as const } : {}), ...base };
     // Windows, for now (platform.ts, clicksOnly): they'd run by themselves,
     // so they stay off whatever was trusted.
     if (clicksOnly()) return { trusted: false, reason: 'unchecked', problem: "on Windows, a folder's Claude Code hooks and settings that run commands stay off for now.", ...base };
@@ -822,7 +1104,10 @@ export class PatchTrust implements PatchTrustStore {
       if (!dir || cardOf(fileSha(path.resolve(file)) ?? '', dir) !== hash) return false;
       return this.lift(always, file, dir, () => {
         const now = trustedAt(dir);
-        this.repos.setDir(this.repos.ensure(always, 0), dir, { at: now, fp: folderFp(dir), seen: now });
+        const rec = this.repos.ensure(always, 0);
+        const fp = folderFp(dir);
+        this.repos.setDir(rec, dir, { at: now, fp, seen: now });
+        this.repos.vouchFp(rec, fp);
       });
     }
     let entry: HashEntry;
@@ -865,6 +1150,8 @@ export class PatchTrust implements PatchTrustStore {
     }
     approve();
     this.repos.save();
+    this.changeCacheGen++;
+    this.changeCache.clear();
     return true;
   }
 
@@ -875,6 +1162,8 @@ export class PatchTrust implements PatchTrustStore {
     const had = this.repos.remove(key);
     if (had) this.repos.save();
     this.hashes.clear();
+    this.changeCacheGen++;
+    this.changeCache.clear();
     return had;
   }
 
@@ -905,6 +1194,7 @@ export class PatchTrust implements PatchTrustStore {
     const fp = folderFp(dir);
     const at = trustedAt(dir);
     this.repos.setDir(rec, dir, { at, fp, seen: at, ...(explicit && this.isUnvouched(dir) ? { pinned: fp } : {}) });
+    this.repos.vouchFp(rec, fp);
   }
 
   // A runner from before repo trust kept a hash per patch version

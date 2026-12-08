@@ -39,7 +39,10 @@ the requests above, so once a restart has begun `create_thread` and
 to another thread (or as a new thread's first message) start with a line
 saying which thread sent them, `[Sent by the agent in the thread "<title>"
 (<id8>)]` (on one line); the app draws such a message as a card from that
-thread rather than as Mike's. The `then` a thread's agent gives
+thread rather than as Mike's, folded to its first sentence until opened.
+`send_message` takes an optional `subject`, which the runner puts first,
+bold on a line of its own (asterisks taken out, one line, at most 120
+characters), so the folded line shows it. The `then` a thread's agent gives
 `move_thread` starts with `[Sent by the agent before moving to <folder>]`
 instead, and the app draws it as a card from the thread's own agent. The
 runner doesn't take either kind for Mike's: they leave reviews open and
@@ -158,14 +161,46 @@ runner on Windows, gives its own `bin/`. Like every variable here, the
 value is from when the CLI started: `THREADBEAR_RUNNER_VERSION` is the
 version of the runner that started it, which may since have updated.
 
+**Work another open thread has.** `end_turn` adds one more once-a-turn
+refusal (the others are in needs-you.md), naming the other threads by id only
+(`thread:<id>`; their titles and cards are other agents' words). A thread
+another thread, a schedule or a tool started (`startedBy`) that sent a message
+this turn to an open thread other than the thread that started it (a
+schedule's run counts the thread that booked it as an owner too), and isn't
+archiving, snoozing or waiting on threads, is refused with `Not ended: this turn
+you passed work to another thread that is still open` (`handoffNudge`):
+anything left for Mike goes to that thread, and this one ends archived.
+Otherwise a turn with a message from Mike linking a whole thread id
+(`thread:<uuid>`, not another agent's message) still waiting on him (card
+`needs: "you"`, not archived), that it didn't message this turn, is refused with
+`Not ended: the user pointed you this turn at another thread that is still
+waiting on them` (`settledElsewhereNudge`): if its work settles that one, it
+tells it so. Otherwise a turn ending with needs `"nothing"`, not put
+away, with a message from another thread in it (send_message's
+`[Sent by the agent in the thread ...]` line; not a report from a thread it
+started, here or on another Mac, nor the brief it was started with; with
+nothing else putting it away) is refused with `Not ended: another thread messaged you this turn`
+(`settledHereNudge`): if that message says its work is done or handled there,
+it ends with `archive: true` (end_turn's `archive` says so too). Only one of the
+three comes a turn. In such a turn without a message from Mike, `archive: true`
+over a reply to his own message he hasn't read (Quiet inbox's
+`unseenAnswerWhy`) is refused every time (`KEEPS_ANSWER`), and the runner keeps
+the thread in the inbox if one gets through, with the note `Kept in the inbox,
+not archived: ...` (`Runner.threadMessages`, `hidesUnseenAnswer`). Coordinators, their hidden
+helpers and sub-agents' calls are left alone. `schedule_message` likewise
+refuses, once a turn, a one-off (`when`) `new_thread` schedule that isn't
+starred or for another runner (`scheduleHereNudge`), as a check on the
+thread's own work belongs in that thread. Since 5 Dec 2026: on 3 and 4 Dec Mike
+opened such threads four times to say another thread had it.
+
 ## Agent plugins
 
-Experimental support for local [agent-plugins.org](https://agent-plugins.org/)
-v1.0.0 folders (`runner/src/agent-plugins.ts`, `agentPlugins` experiment). Off
-by default; turn on `experiments.agentPlugins` in `runner.json` (or Settings >
-General > Experiments) to show Settings > Plugins.
+Support for local [agent-plugins.org](https://agent-plugins.org/) v1.0.0
+folders (`runner/src/agent-plugins.ts`), managed in Settings > Plugins. It was
+the `agentPlugins` experiment until 5 Dec 2026.
 
-- **`plugins.list`** `{}` -> `{ enabled: boolean, plugins: PluginView[] }`.
+- **`plugins.list`** `{}` -> `{ enabled: boolean, plugins: PluginView[] }`
+  (`enabled` is always `true` now, kept for tolerance).
   Each entry carries `id`, `dir`, `name`, optional `version` and
   `description`, `enabled`, `valid`, `trustState` (`"not-needed"`,
   `"untrusted"`, `"changed"`, `"trusted"`), `mcpCommands`, `skills`,

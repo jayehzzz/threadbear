@@ -75,7 +75,9 @@ export const nestedPart = {
     // before it's passed on, Mike reads it instead, unless its sender has
     // been raised as far (Daybreak finding 164).
     const ceiling = opts.ceiling ? lowerMode(opts.ceiling, this.agentCeiling(st)) : this.agentCeiling(st);
-    (st.rec.heldReports ??= []).push({ from: child.rec.id, text, at: this.isoNow(), ceiling });
+    // One written while its sender read an email holds the starter back too
+    // as it's passed on (runner/outside.ts).
+    (st.rec.heldReports ??= []).push({ from: child.rec.id, text, at: this.isoNow(), ceiling, ...(opts.outside ? { outside: opts.outside } : {}) });
     this.markDirty(st);
     this.log.info('nested threads: held a report for the thread that started it', { threadId: st.rec.id, from: child.rec.id });
     return true;
@@ -112,7 +114,7 @@ export const nestedPart = {
   // ceiling it hasn't been raised above since, or whose sender has as much
   // access as it has now. The rest are Mike's to read, with a note. One
   // saved before ceilings (22 Nov 2026) has only the second.
-  takeHeld(this: Runner, st: ThreadState): string | undefined {
+  takeHeld(this: Runner, st: ThreadState): { text: string; outside?: string } | undefined {
     const held = st.rec.heldReports;
     if (!held?.length) return undefined;
     delete st.rec.heldReports;
@@ -131,16 +133,17 @@ export const nestedPart = {
       this.log.info('nested threads: held back reports from threads with less access', { threadId: st.rec.id, from: kept.map((h) => h.from) });
     }
     if (!pass.length) return undefined;
-    return `${HELD_HEAD}\n\n${pass.map((h) => h.text).join('\n\n')}`;
+    const outside = pass.find((h) => h.outside)?.outside;
+    return { text: `${HELD_HEAD}\n\n${pass.map((h) => h.text).join('\n\n')}`, ...(outside ? { outside } : {}) };
   },
 
   deliverHeld(this: Runner, st: ThreadState): void {
-    const text = this.takeHeld(st);
-    if (!text) return;
+    const held = this.takeHeld(st);
+    if (!held) return;
     this.log.info('nested threads: passed on held reports', { threadId: st.rec.id });
     // Checked against its access now (takeHeld): raised again while this
     // waits in the queue, it's held back as it leaves.
-    this.sendTo(st, text, [], { origin: 'runner', queue: true, wakeReason: 'The threads it started reported back', ceiling: this.authorityNow(st.rec.id).mode });
+    this.sendTo(st, held.text, [], { origin: 'runner', queue: true, wakeReason: 'The threads it started reported back', ceiling: this.authorityNow(st.rec.id).mode, ...(held.outside ? { outside: held.outside } : {}) });
   },
 
   // At a start: anything held while the runner was down, whose threads

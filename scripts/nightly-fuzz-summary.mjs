@@ -53,8 +53,10 @@ for (const r of rounds) {
   }
 }
 
-// Times rounds waited because file making on the check folder was held up by
-// an unanswered macOS prompt on Tinker Desk's screen (nightly-fuzz.sh's volume_held).
-const held = lines(path.join(night, 'held.jsonl')).map((x) => ({ at: new Date(x.at * 1000).toISOString(), prompt: x.prompt }));
+// Times the night waited, or a round was stopped, because macOS kept file
+// making on the check folder waiting for an unanswered privacy prompt on
+// Tinker Desk's screen (nightly-fuzz.sh's volume_held and its round watch):
+// why it said so, the prompt, and a stopped round's log.
+const held = lines(path.join(night, 'held.jsonl')).map((x) => ({ at: new Date(x.at * 1000).toISOString(), why: x.why, prompt: x.prompt, log: x.log || undefined }));
 const summary = { night: path.basename(night), done: Boolean(done), updated: new Date().toISOString(), busyWaits: Number(busyWaits), held, ran, findings };
 fs.writeFileSync(path.join(night, 'summary.json'), JSON.stringify(summary, null, 2));

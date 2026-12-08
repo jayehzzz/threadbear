@@ -58,7 +58,7 @@ function checkout() {
   put('runner/src/one.ts', 'export const one = 1;\n');
   put('runner/test/unit/one.test.ts', `import '../../src/one.ts';\n${PASSES}`);
   put('runner/test/unit/two.test.ts', PASSES);
-  put('package.json', JSON.stringify({ scripts: { 'convex:typecheck': 'true', 'web:typecheck': 'true', 'web:test': 'true', lint: 'true', 'lint:files': 'true' } }));
+  put('package.json', JSON.stringify({ scripts: { 'convex:typecheck': 'true', 'web:typecheck': 'true', 'web:test': 'true', lint: 'true', 'lint:files': 'true', 'lint:mock-runner': 'true' } }));
   put('node_modules/.package-lock.json', '{}');
   put('mock-runner/ok.mjs', '');
   put('mock-runner/node_modules/.package-lock.json', '{}');

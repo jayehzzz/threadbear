@@ -6,6 +6,7 @@ use crate::composer::Composer;
 use crate::style::{self, size};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::dialog::DialogButtonProps;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Selectable, Sizable as _};
@@ -17,11 +18,14 @@ use crate::style::px;
 use crate::tips::Tip as _;
 use gpui_kit::component::WindowExt as _;
 use serde_json::json;
+use std::rc::Rc;
 use threadbear_core::composer::{effort_porridge, effort_title, ContextMeter};
 use threadbear_core::inbox::ThreadSummary;
 use threadbear_core::logins::{
-    is_model_starred, permission_help, permission_title, toggle_starred_model, ChipSettings,
-    PickerRow, PickerSection, RunnerLogins, StarredPickerRow, STARRED_PROVIDER, UNPOOLED_COLUMN,
+    is_model_starred, outside_full_badge, outside_full_help, outside_lift_confirm_copy,
+    outside_permission_chip_help, permission_help, permission_title, toggle_starred_model,
+    ChipSettings, PickerRow, PickerSection, RunnerLogins, StarredPickerRow, STARRED_PROVIDER,
+    UNPOOLED_COLUMN,
 };
 
 /// What a chip row needs to know, read when it's drawn.
@@ -189,18 +193,79 @@ impl Composer {
     }
 
     pub(crate) fn set_permission(&mut self, mode: &'static str, cx: &mut App) {
+        self.set_permission_lifting(mode, None, cx);
+    }
+
+    fn set_permission_lifting(
+        &mut self,
+        mode: &'static str,
+        lift_outside_since: Option<String>,
+        cx: &mut App,
+    ) {
+        let mut params = json!({ "permissionMode": mode });
+        if let Some(since) = lift_outside_since.filter(|s| !s.is_empty()) {
+            params["liftOutsideSince"] = json!(since);
+        }
         self.change_thread(
-            move |t| t.permission_mode = mode.to_owned(),
-            json!({ "permissionMode": mode }),
+            move |t| {
+                t.permission_mode = mode.to_owned();
+                if mode == "full" {
+                    t.outside = None;
+                } else if let Some(outside) = &mut t.outside {
+                    outside.saved_mode = None;
+                }
+            },
+            params,
             cx,
         );
     }
 
-    fn set_model(&self, model: Option<String>, cx: &mut App) {
-        let local = model.clone();
-        self.change_thread(move |t| t.model = local, json!({ "model": model }), cx);
+    /// Picks a permission mode from the composer menu: lifting an outside-content
+    /// hold while a turn is active (`starting`, `running`, `waiting`) asks first
+    /// via a cross-platform dialog and sends `liftOutsideSince` scoped to that
+    /// hold's `since` timestamp only on confirm.
+    fn pick_permission(&mut self, mode: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        if mode == "full" {
+            let data = self.chip_data(cx);
+            if let Some(summary) = data.summary.as_ref() {
+                if let Some(outside) = summary.outside.as_ref() {
+                    if matches!(summary.status.as_str(), "starting" | "running" | "waiting") {
+                        let (title, detail) = outside_lift_confirm_copy(outside);
+                        let since = summary
+                            .outside_at
+                            .clone()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| outside.since.clone());
+                        let entity = cx.entity().downgrade();
+                        window.open_alert_dialog(cx, move |alert, _, _| {
+                            let (entity, since) = (entity.clone(), since.clone());
+                            alert
+                                .title(title)
+                                .description(detail)
+                                .button_props(
+                                    DialogButtonProps::default()
+                                        .ok_text("Switch to Full access")
+                                        .show_cancel(true),
+                                )
+                                .on_ok(move |_, _, cx| {
+                                    let since = since.clone();
+                                    entity
+                                        .update(cx, move |this, cx| {
+                                            this.set_permission_lifting("full", Some(since), cx)
+                                        })
+                                        .ok();
+                                    true
+                                })
+                        });
+                        return;
+                    }
+                }
+            }
+        }
+        self.set_permission(mode, cx);
     }
 
+    #[cfg(feature = "automation")]
     fn set_effort(&self, level: String, cx: &mut App) {
         let local = level.clone();
         self.change_thread(
@@ -224,9 +289,7 @@ impl Composer {
         );
     }
 
-    /// A pick from a provider column or pool that isn't the thread's own
-    /// (ThreadSettings.pick): the model moves with it. Without pools a
-    /// provider's column moves the thread to that provider's account.
+    #[cfg(feature = "automation")]
     fn pick_model(
         &self,
         row: &PickerRow,
@@ -235,120 +298,8 @@ impl Composer {
         data: &ChipData,
         cx: &mut App,
     ) {
-        let Some(settings) = data.settings() else {
-            return;
-        };
-        let model = (!row.is_default).then(|| row.id.clone());
-        if settings.uses_pools() {
-            if column == UNPOOLED_COLUMN {
-                if settings.is_pinned_to_unpooled() && provider == settings.provider {
-                    return self.set_model(model, cx);
-                }
-                let Some(account_id) = threadbear_core::new_thread::pick_unpooled_login(
-                    &data.logins.pools,
-                    &data.logins.accounts,
-                    provider,
-                    None,
-                ) else {
-                    return;
-                };
-                // Name the row's model explicitly on a move so the star
-                // (runner's default for that provider) isn't cleared onto the
-                // login's own default.
-                let model = Some(row.id.clone());
-                if data.is_new {
-                    return self.change_thread(
-                        |_| {},
-                        json!({ "accountId": account_id, "model": model }),
-                        cx,
-                    );
-                }
-                let switched = (provider != settings.provider)
-                    .then(|| provider_defaults(&data.logins, provider.to_owned()));
-                let (guess_id, guess_model) = (account_id.clone(), model.clone());
-                self.change_thread(
-                    move |t| {
-                        t.account_id = guess_id;
-                        t.pool_id = None;
-                        if let Some(to) = switched {
-                            switch_provider(t, to);
-                        }
-                        t.model = guess_model;
-                    },
-                    json!({ "accountId": account_id, "model": model }),
-                    cx,
-                );
-                return;
-            }
-            // The thread's own pool and provider, or its pinned login: just
-            // the model (ThreadSettings.pick).
-            if column == PINNED_COLUMN
-                || (settings.pool().is_some_and(|p| p.id == column)
-                    && provider == settings.provider)
-            {
-                return self.set_model(model, cx);
-            }
-            // A move names the row's model even when it's the starred one:
-            // the star is the runner's default for that provider, and a null
-            // model on a move clears it, so the thread would land on the
-            // login's own default instead (Codex's and Gemini's review, 20 Nov).
-            let model = Some(row.id.clone());
-            // On a new thread the draft moves to that pool and the provider
-            // of the section picked from (AppModel.choosePool); the model is
-            // remembered under it.
-            if data.is_new {
-                return self.change_thread(
-                    |_| {},
-                    json!({ "poolId": column, "provider": provider, "model": model }),
-                    cx,
-                );
-            }
-            // Picks the pool, and in it the model, on the provider of the
-            // section picked from: a pool with several providers' logins
-            // would otherwise keep the thread's own, and model null (the
-            // default row) names none.
-            // A guess only on the thread's own provider: which login of
-            // another one the runner picks can't be known, so its chip spins
-            // as it was until the move lands, rather than pairing the new
-            // pool or model with the old login's model and effort.
-            let (pool, guess_pool, guess_model, same_provider) = (
-                column.to_owned(),
-                column.to_owned(),
-                model.clone(),
-                provider == settings.provider,
-            );
-            self.change_thread(
-                move |t| {
-                    if same_provider {
-                        t.pool_id = Some(guess_pool);
-                        t.model = guess_model;
-                    }
-                },
-                json!({ "poolId": pool, "provider": provider, "model": model }),
-                cx,
-            );
-            return;
-        }
-        let provider = settings.provider;
-        if column == provider {
-            return self.set_model(model, cx);
-        }
-        if let Some((account_id, model)) = unpooled_provider_switch(row, column, &data.logins) {
-            let (id, guess_id, guess_provider, guess_model) = (
-                account_id.clone(),
-                account_id,
-                column.to_owned(),
-                Some(model.clone()),
-            );
-            self.change_thread(
-                move |t| {
-                    t.account_id = guess_id;
-                    t.provider = guess_provider;
-                    t.model = guess_model;
-                },
-                json!({ "accountId": id, "model": model }),
-                cx,
-            );
+        if let Some(change) = model_pick(row, column, provider, data) {
+            self.change_thread(change.guess, change.params, cx);
         }
     }
 
@@ -661,11 +612,20 @@ impl Composer {
             }
             // This Mac: "+", then the machine chip on a new thread.
             (None, _) => {
+                let attach_key = self.app.upgrade().and_then(|a| {
+                    a.read(cx)
+                        .shortcut_display(threadbear_core::shortcuts::ShortcutCommand::AttachFiles)
+                });
                 row = row.child(
                     div()
+                        .relative()
                         .flex_none()
                         .ml(px(-7.))
-                        .child(self.render_plus(&data, window, cx)),
+                        .child(self.render_plus(&data, window, cx))
+                        .children(crate::key_hints::hint(
+                            attach_key,
+                            crate::key_hints::Placement::Above,
+                        )),
                 );
                 let others = self.app.upgrade().is_some_and(|a| {
                     let remote = &a.read(cx).remote;
@@ -772,14 +732,27 @@ impl Composer {
                 .app
                 .upgrade()
                 .is_some_and(|a| a.read(cx).schedules_supported);
+        let attach_key = self.app.upgrade().and_then(|a| {
+            a.read(cx)
+                .shortcut_display(threadbear_core::shortcuts::ShortcutCommand::AttachFiles)
+        });
+        let plus_tip = match &attach_key {
+            Some(key) => {
+                format!(
+                    "Attach images or Markdown, change the folder or schedule the message ({key})"
+                )
+            }
+            None => "Attach images or Markdown, change the folder or schedule the message".into(),
+        };
         let trigger = ChipTrigger {
             busy: self.chips_busy(cx).1,
             badge: None,
+            amber: false,
             id: "composer-plus-button".into(),
             kind: TriggerKind::Plus,
             title: SharedString::default(),
             icon: None,
-            tip: "Attach images or Markdown, change the folder or schedule the message".into(),
+            tip: plus_tip.into(),
             selected: false,
         };
         // Spinning while a folder change lands, and no menu till then.
@@ -796,11 +769,12 @@ impl Composer {
                 let (popover2, c2) = (popover.clone(), composer.clone());
                 v_flex()
                     .w(gpui_kit::px(260.))
-                    .child(menu_row(
+                    .child(menu_row_with_shortcut(
                         "attach",
                         Some(IconName::Image),
                         "Attach images or Markdown…",
                         None,
+                        attach_key.as_deref(),
                         false,
                         window,
                         cx,
@@ -894,25 +868,38 @@ impl Composer {
             .map(|t| t.provider.as_str())
             .unwrap_or_default();
         let has_auto = data.logins.has_auto_mode(provider);
+        let outside = (!data.is_new)
+            .then(|| data.summary.as_ref().and_then(|t| t.outside.clone()))
+            .flatten();
+        let held = outside.is_some();
+        let chip_icon = if outside.as_ref().is_some_and(|o| o.source == "email") {
+            crate::icons::symbol("envelope")
+        } else if mode == "full" {
+            crate::icons::symbol("lock.open")
+        } else {
+            Icon::from(icon)
+        };
+        let chip_tip = match outside.as_ref() {
+            Some(o) => outside_permission_chip_help(o),
+            None => help,
+        };
         // Another runner's thread: what it really has (its row's
         // permissionMode), with no menu, as a mode can't be changed from
         // here (relay.ts refuses it): a pick would only fail.
         if let (false, Some(away)) = (data.is_new, data.away.as_ref()) {
             let tip = format!(
-                "{help}. Its access can only be changed in the Threadbear app on {}",
+                "{}. Its access can only be changed in the Threadbear app on {}",
+                chip_tip.trim_end_matches('.'),
                 away.name
             );
             return ChipTrigger {
                 busy: false,
                 badge: None,
+                amber: held,
                 id: "composer-permission-chip".into(),
                 kind: TriggerKind::Label,
                 title: title.into(),
-                icon: Some(if mode == "full" {
-                    crate::icons::symbol("lock.open")
-                } else {
-                    Icon::from(icon)
-                }),
+                icon: Some(chip_icon),
                 tip: tip.into(),
                 selected: false,
             }
@@ -925,15 +912,12 @@ impl Composer {
             .trigger(ChipTrigger {
                 busy: false,
                 badge: None,
+                amber: held,
                 id: "composer-permission-chip".into(),
                 kind: TriggerKind::Chip,
                 title: title.into(),
-                icon: Some(if mode == "full" {
-                    crate::icons::symbol("lock.open")
-                } else {
-                    Icon::from(icon)
-                }),
-                tip: help.into(),
+                icon: Some(chip_icon),
+                tip: chip_tip.into(),
                 selected: false,
             })
             .content(move |_, window, cx| {
@@ -944,22 +928,33 @@ impl Composer {
                     &["full", "ask", "plan"]
                 };
                 v_flex()
-                    .w(gpui_kit::px(320.))
+                    .w(gpui_kit::px(332.))
                     .children(modes.iter().map(|m| {
                         let m = *m;
                         let (popover, composer) = (popover.clone(), composer.clone());
-                        menu_row(
+                        let subtitle = match (m, outside.as_ref()) {
+                            ("full", Some(o)) => outside_full_help(o),
+                            _ => permission_help(m),
+                        };
+                        let badge = match (m, outside.as_ref()) {
+                            ("full", Some(o)) => Some(outside_full_badge(o)),
+                            _ => None,
+                        };
+                        let amber_icon = m == "auto" && outside.is_some();
+                        permission_menu_row(
                             m,
-                            Some(permission_icon(m)),
+                            permission_icon(m),
+                            amber_icon,
                             permission_title(m),
-                            Some(permission_help(m)),
+                            badge,
+                            subtitle,
                             m == mode,
                             window,
                             cx,
                             move |window, cx| {
                                 popover.update(cx, |s, cx| s.dismiss(window, cx));
                                 if let Some(c) = composer.upgrade() {
-                                    c.update(cx, |c, cx| c.set_permission(m, cx));
+                                    c.update(cx, |c, cx| c.pick_permission(m, window, cx));
                                 }
                             },
                         )
@@ -978,6 +973,7 @@ impl Composer {
         let trigger = ChipTrigger {
             busy: self.chips_busy(cx).0,
             badge: settings.account_badge(),
+            amber: false,
             id: "composer-account-chip".into(),
             kind: TriggerKind::Chip,
             title: title.into(),
@@ -1016,6 +1012,7 @@ impl Composer {
         let trigger = ChipTrigger {
             busy: self.chips_busy(cx).0,
             badge: settings.model_chip_badge(),
+            amber: false,
             id: "composer-model-chip".into(),
             kind: TriggerKind::Chip,
             title: title.into(),
@@ -1095,6 +1092,7 @@ impl Composer {
             .trigger(ChipTrigger {
                 busy: false,
                 badge: None,
+                amber: false,
                 id: "composer-context-ring".into(),
                 kind: TriggerKind::Ring(meter),
                 title: SharedString::default(),
@@ -1287,8 +1285,8 @@ impl Composer {
         if let Some(picker) = &self.model_picker {
             return picker.clone();
         }
-        let composer = cx.entity().downgrade();
-        let picker = cx.new(|cx| ModelPickerView::new(composer, window, cx));
+        let host = PickerHost::Composer(cx.entity().downgrade());
+        let picker = cx.new(|cx| ModelPickerView::new(host, window, cx));
         self.model_picker = Some(picker.clone());
         picker
     }
@@ -1303,9 +1301,9 @@ impl Composer {
         if let Some(picker) = &self.limit_picker {
             return picker.clone();
         }
-        let composer = cx.entity().downgrade();
+        let host = PickerHost::Composer(cx.entity().downgrade());
         let picker = cx.new(|cx| {
-            let mut p = ModelPickerView::new(composer, window, cx);
+            let mut p = ModelPickerView::new(host, window, cx);
             p.from_limit = true;
             p.login_expanded = true;
             p
@@ -1386,6 +1384,9 @@ struct ChipTrigger {
     /// A change it shows hasn't landed: a spinner in place of its icon, and
     /// it takes no clicks (`ComposerChip.busy`, PlusButton's `.busy`).
     busy: bool,
+    /// Amber tint for the permission chip while outside content holds the
+    /// thread back (docs/protocol/outside.md).
+    amber: bool,
 }
 
 impl Selectable for ChipTrigger {
@@ -1455,65 +1456,105 @@ impl RenderOnce for ChipTrigger {
                 .hover(|s| s.bg(style::hover_fill(cx)))
                 .child(context_ring(meter, cx))
                 .into_any_element(),
-            TriggerKind::Chip | TriggerKind::Label => base
-                .min_w_0()
-                .h(px(26.))
-                .px(px(7.))
-                .gap(px(4.))
-                .rounded(px(7.))
-                .when(!busy && menu, |d| {
-                    d.hover(|s| s.bg(style::chip_hover_fill(cx)))
-                })
-                .when(busy, |s| {
-                    s.child(div().flex_none().child(spinner(size::CHIP)))
-                })
-                .when_some(self.icon.filter(|_| !busy), |s, icon| {
-                    s.child(
-                        div().flex_none().flex().child(
-                            icon.with_size(px(size::CHIP - 1.))
-                                .text_color(style::faint_icon(cx)),
-                        ),
-                    )
-                })
-                // Its title is what gives way, ending "…", as a SwiftUI
-                // Text with lineLimit(1) does.
-                .when(!self.title.is_empty(), |s| {
-                    s.child(
-                        div()
-                            .min_w_0()
-                            .text_size(px(size::CHIP))
-                            .text_color(style::quiet_text(cx))
-                            .truncate()
-                            .child(self.title.clone()),
-                    )
-                })
-                .when_some(self.badge.clone(), |s, badge| {
-                    let color = if badge.is_stop() {
-                        cx.theme().danger
-                    } else {
-                        style::needs_you(cx)
-                    };
-                    s.child(
-                        div()
-                            .flex_none()
-                            .text_size(px(size::CHIP))
-                            .text_color(color)
-                            .whitespace_nowrap()
-                            .child(badge_words(&badge)),
-                    )
-                })
-                .when(menu && !self.title.is_empty(), |s| {
-                    s.child(
-                        div().flex_none().flex().child(
-                            Icon::from(IconName::ChevronDown)
-                                .with_size(px(9.))
-                                .text_color(style::faint_icon(cx)),
-                        ),
-                    )
-                })
-                .into_any_element(),
+            TriggerKind::Chip | TriggerKind::Label => {
+                let amber = self.amber.then(|| style::recommended_star(cx));
+                let icon_color = amber.unwrap_or_else(|| style::faint_icon(cx));
+                let text_color = amber.unwrap_or_else(|| style::quiet_text(cx));
+                let caret_color = amber
+                    .map(|c| c.opacity(0.65))
+                    .unwrap_or_else(|| style::faint_icon(cx));
+                base.min_w_0()
+                    .h(px(26.))
+                    .px(px(7.))
+                    .gap(px(4.))
+                    .rounded(px(7.))
+                    .when_some(amber, |d, c| d.bg(c.opacity(0.10)))
+                    .when(!busy && menu, |d| {
+                        let hover = amber
+                            .map(|c| c.opacity(0.17))
+                            .unwrap_or_else(|| style::chip_hover_fill(cx));
+                        d.hover(move |s| s.bg(hover))
+                    })
+                    .when(busy, |s| {
+                        s.child(div().flex_none().child(spinner(size::CHIP)))
+                    })
+                    .when_some(self.icon.filter(|_| !busy), |s, icon| {
+                        s.child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .child(icon.with_size(px(size::CHIP - 1.)).text_color(icon_color)),
+                        )
+                    })
+                    // Its title is what gives way, ending "…", as a SwiftUI
+                    // Text with lineLimit(1) does.
+                    .when(!self.title.is_empty(), |s| {
+                        s.child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(size::CHIP))
+                                .text_color(text_color)
+                                .truncate()
+                                .child(self.title.clone()),
+                        )
+                    })
+                    .when_some(self.badge.clone(), |s, badge| {
+                        let color = if badge.is_stop() {
+                            cx.theme().danger
+                        } else {
+                            style::needs_you(cx)
+                        };
+                        s.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(size::CHIP))
+                                .text_color(color)
+                                .whitespace_nowrap()
+                                .child(badge_words(&badge)),
+                        )
+                    })
+                    .when(menu && !self.title.is_empty(), |s| {
+                        s.child(
+                            div().flex_none().flex().child(
+                                Icon::from(IconName::ChevronDown)
+                                    .with_size(px(9.))
+                                    .text_color(caret_color),
+                            ),
+                        )
+                    })
+                    .into_any_element()
+            }
         }
     }
+}
+
+/// A form's model control (the schedule editor's, a reviewer's in
+/// Settings): `button` saying what `host` has, as the model chip does,
+/// opening the composer's own model picker under it. `picker` gives the
+/// picker as it opens, made once and kept so its search stays. `retitle`
+/// shortens the chip's words where the row already says part of them.
+pub(crate) fn picker_button(
+    id: impl Into<ElementId>,
+    button: gpui_kit::component::button::Button,
+    host: &PickerHost,
+    retitle: impl FnOnce(String) -> String,
+    picker: impl Fn(&mut Window, &mut App) -> Entity<ModelPickerView> + 'static,
+    cx: &App,
+) -> AnyElement {
+    let data = host.data(cx);
+    let Some(settings) = data.settings() else {
+        return button.into_any_element();
+    };
+    let button = button
+        .label(retitle(settings.model_chip_title()))
+        .icon(model_chip_icon(&settings))
+        .dropdown_caret(true)
+        .tooltip(settings.model_chip_help());
+    Popover::new(id)
+        .anchor(Anchor::TopLeft)
+        .trigger(button)
+        .content(move |_, window, cx| div().m(gpui_kit::px(-12.)).child(picker(window, cx)))
+        .into_any_element()
 }
 
 /// The pool's own icon when one was picked for it, a pinned login's person,
@@ -1766,6 +1807,24 @@ fn menu_row(
     cx: &mut App,
     action: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    menu_row_with_shortcut(id, icon, title, subtitle, None, checked, window, cx, action)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches menu_row plus an optional right-aligned shortcut label"
+)]
+fn menu_row_with_shortcut(
+    id: impl Into<ElementId>,
+    icon: Option<IconName>,
+    title: &str,
+    subtitle: Option<&str>,
+    shortcut: Option<&str>,
+    checked: bool,
+    window: &mut Window,
+    cx: &mut App,
+    action: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
     let _ = window;
     style::menu::row(id, icon.map(Icon::from), cx)
         // Found by its words, as scripts click a menu's line.
@@ -1788,6 +1847,84 @@ fn menu_row(
                     )
                 }),
         )
+        .when_some(shortcut, |s, key| {
+            s.child(
+                div()
+                    .flex_none()
+                    .ml(gpui_kit::px(10.))
+                    .text_size(gpui_kit::px(11.5))
+                    .text_color(cx.theme().muted_foreground)
+                    .whitespace_nowrap()
+                    .child(key.to_owned()),
+            )
+        })
+        .when(checked, |s| s.child(style::menu::tick(cx)))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches menu_row plus an optional amber icon tint and inline badge for outside-held threads"
+)]
+fn permission_menu_row(
+    id: impl Into<ElementId>,
+    icon: IconName,
+    amber_icon: bool,
+    title: &str,
+    badge: Option<&str>,
+    subtitle: &str,
+    checked: bool,
+    window: &mut Window,
+    cx: &mut App,
+    action: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let _ = window;
+    let amber = style::recommended_star(cx);
+    let row = if amber_icon {
+        style::menu::row(id, None, cx).child(
+            Icon::from(icon)
+                .with_size(gpui_kit::component::menu::mac_look::ICON_SIZE)
+                .text_color(amber),
+        )
+    } else {
+        style::menu::row(id, Some(Icon::from(icon)), cx)
+    };
+    row.test_support()
+        .role(Role::MenuItem)
+        .aria_label(title.to_owned())
+        .on_click(move |_, window, cx| action(window, cx))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(gpui_kit::px(6.))
+                        .child(div().truncate().child(title.to_owned()))
+                        .when_some(badge, |s, badge| {
+                            s.child(
+                                div()
+                                    .flex_none()
+                                    .px(gpui_kit::px(6.))
+                                    .py(gpui_kit::px(1.))
+                                    .rounded_full()
+                                    .bg(amber.opacity(0.14))
+                                    .text_size(gpui_kit::px(10.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(amber)
+                                    .whitespace_nowrap()
+                                    .child(badge.to_owned()),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(gpui_kit::px(11.))
+                        .text_color(cx.theme().muted_foreground)
+                        .line_clamp(2)
+                        .child(subtitle.to_owned()),
+                ),
+        )
         .when(checked, |s| s.child(style::menu::tick(cx)))
 }
 
@@ -1795,7 +1932,7 @@ fn menu_row(
 /// pools are in use), Provider icon rail down the left, then search, the
 /// active provider's models, effort levels and Login line on the right.
 pub(crate) struct ModelPickerView {
-    composer: WeakEntity<Composer>,
+    host: PickerHost,
     search: Entity<InputState>,
     /// Selected pool id (or PINNED_COLUMN), None for the thread's own.
     pool: Option<String>,
@@ -1825,7 +1962,7 @@ struct PickerListing {
 }
 
 impl ModelPickerView {
-    fn new(composer: WeakEntity<Composer>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(host: PickerHost, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search models"));
         let sub = cx.subscribe_in(
             &search,
@@ -1839,7 +1976,7 @@ impl ModelPickerView {
             },
         );
         ModelPickerView {
-            composer,
+            host,
             search,
             pool: None,
             provider: None,
@@ -1867,12 +2004,29 @@ impl ModelPickerView {
         cx.notify();
     }
 
+    pub(crate) fn host(&self) -> &PickerHost {
+        &self.host
+    }
+
     fn starred_models(&self, cx: &App) -> Vec<String> {
-        self.composer
-            .upgrade()
-            .and_then(|c| c.read(cx).app.upgrade())
+        self.host
+            .app(cx)
+            .and_then(|a| a.upgrade())
             .map(|a| a.read(cx).new_thread.prefs.starred_models.clone())
             .unwrap_or_default()
+    }
+
+    fn select_pool(&mut self, pool_id: String, cx: &mut Context<Self>) {
+        let data = self.host.data(cx);
+        let current_provider = self
+            .listed(&data, cx)
+            .and_then(|listing| listing.active_provider);
+        self.pool = Some(pool_id.clone());
+        self.login_expanded = false;
+        self.provider = data
+            .settings()
+            .and_then(|s| s.provider_after_pool_switch(&pool_id, current_provider.as_deref()));
+        cx.notify();
     }
 
     fn toggle_star(
@@ -1887,11 +2041,7 @@ impl ModelPickerView {
         if self.provider.is_none() {
             self.provider = current_tab;
         }
-        if let Some(app) = self
-            .composer
-            .upgrade()
-            .and_then(|c| c.read(cx).app.upgrade())
-        {
+        if let Some(app) = self.host.app(cx).and_then(|a| a.upgrade()) {
             app.update(cx, |app, cx| {
                 let before = app.new_thread.prefs.starred_models.clone();
                 toggle_starred_model(&mut app.new_thread.prefs.starred_models, &provider, &id);
@@ -1947,10 +2097,7 @@ impl ModelPickerView {
     /// Return in the search: the first model listed, as a click on it would.
     /// Nothing listed, nothing happens (the Swift guard).
     fn pick_first(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(composer) = self.composer.upgrade() else {
-            return;
-        };
-        let data = composer.read(cx).chip_data(cx);
+        let data = self.host.data(cx);
         let pools = data.settings().is_some_and(|s| s.uses_pools());
         let Some(listing) = self.listed(&data, cx) else {
             return;
@@ -1981,19 +2128,15 @@ impl ModelPickerView {
         self.pool = None;
         self.provider = None;
         self.login_expanded = false;
-        pick_on(&composer, self.from_limit, cx, |c, cx| {
-            c.pick_model(&first, &column, &provider, &data, cx)
-        });
+        self.host
+            .pick_model(&first, &column, &provider, &data, self.from_limit, cx);
         window.dispatch_action(Box::new(gpui_kit::base::actions::Cancel), cx);
     }
 }
 
 impl Render for ModelPickerView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(composer) = self.composer.upgrade() else {
-            return div().into_any_element();
-        };
-        let data = composer.read(cx).chip_data(cx);
+        let data = self.host.data(cx);
         let Some(settings) = data.settings() else {
             return div().into_any_element();
         };
@@ -2139,8 +2282,6 @@ impl ModelPickerView {
                     logins.len(),
                     threadbear_core::new_thread::best_room_of(&logins),
                 );
-                let pool_providers =
-                    threadbear_core::new_thread::pool_providers(p, &data.logins.accounts);
                 let this = this.clone();
                 h_flex()
                     .id(("picker-pool", i))
@@ -2158,15 +2299,7 @@ impl ModelPickerView {
                     .on_click(move |_, _, cx| {
                         if let Some(this) = this.upgrade() {
                             this.update(cx, |this, cx| {
-                                this.pool = Some(pool_id.clone());
-                                this.login_expanded = false;
-                                let keep = this.provider.as_deref().is_some_and(|p| {
-                                    p == STARRED_PROVIDER || pool_providers.iter().any(|x| x == p)
-                                });
-                                if !keep {
-                                    this.provider = None;
-                                }
-                                cx.notify();
+                                this.select_pool(pool_id.clone(), cx);
                             });
                         }
                     })
@@ -2185,10 +2318,6 @@ impl ModelPickerView {
             let tip_sub = format_tip_sub(
                 unpooled.len(),
                 threadbear_core::new_thread::best_room_of(&unpooled),
-            );
-            let providers = threadbear_core::new_thread::unpooled_providers(
-                &data.logins.pools,
-                &data.logins.accounts,
             );
             strip = strip
                 .child(
@@ -2216,15 +2345,7 @@ impl ModelPickerView {
                         .on_click(move |_, _, cx| {
                             if let Some(this) = this.upgrade() {
                                 this.update(cx, |this, cx| {
-                                    this.pool = Some(UNPOOLED_COLUMN.to_owned());
-                                    this.login_expanded = false;
-                                    let keep = this.provider.as_deref().is_some_and(|p| {
-                                        p == STARRED_PROVIDER || providers.iter().any(|x| x == p)
-                                    });
-                                    if !keep {
-                                        this.provider = None;
-                                    }
-                                    cx.notify();
+                                    this.select_pool(UNPOOLED_COLUMN.to_owned(), cx);
                                 });
                             }
                         })
@@ -2418,7 +2539,7 @@ impl ModelPickerView {
                         show_provider_sub: bool,
                         is_starred: bool,
                         cx: &App| {
-            let composer = self.composer.clone();
+            let host = self.host.clone();
             let this_pick = this.clone();
             let this_star = this.clone();
             let column = if pools {
@@ -2445,11 +2566,7 @@ impl ModelPickerView {
                             this.login_expanded = false;
                         });
                     }
-                    if let Some(c) = composer.upgrade() {
-                        pick_on(&c, carry_on, cx, |c, cx| {
-                            c.pick_model(&picked, &column, &section, &data_snap, cx)
-                        });
-                    }
+                    host.pick_model(&picked, &column, &section, &data_snap, carry_on, cx);
                     window.dispatch_action(Box::new(gpui_kit::base::actions::Cancel), cx);
                 },
                 move |_window, cx| {
@@ -2599,7 +2716,7 @@ impl ModelPickerView {
         chosen: Option<String>,
         cx: &App,
     ) -> AnyElement {
-        let composer_for_effort = self.composer.clone();
+        let host_for_effort = self.host.clone();
         h_flex()
             .mx(px(12.))
             .my(px(9.))
@@ -2611,7 +2728,7 @@ impl ModelPickerView {
                 let active = chosen.as_deref() == Some(level.as_str());
                 let title = effort_title(&level);
                 let tip = effort_porridge(&level).unwrap_or(&title).to_owned();
-                let (composer, level2) = (composer_for_effort.clone(), level.clone());
+                let (host, level2) = (host_for_effort.clone(), level.clone());
                 div()
                     .id(SharedString::from(format!("effort-{level}")))
                     .role(Role::Button)
@@ -2636,25 +2753,14 @@ impl ModelPickerView {
                     .child(title)
                     .tip(tip)
                     .on_click(move |_, _, cx| {
-                        if let Some(c) = composer.upgrade() {
-                            c.update(cx, |c, cx| c.set_effort(level2.clone(), cx));
-                        }
+                        host.set_effort(level2.clone(), cx);
                     })
             }))
             .into_any_element()
     }
 
     fn chip_snapshot(&self, cx: &App) -> ChipData {
-        self.composer
-            .upgrade()
-            .map(|c| c.read(cx).chip_data(cx))
-            .unwrap_or(ChipData {
-                summary: None,
-                logins: RunnerLogins::default(),
-                is_new: false,
-                away: None,
-                runner: None,
-            })
+        self.host.data(cx)
     }
 
     /// Flat inline login pills (Option C3): hidden when a single login is on
@@ -2746,7 +2852,7 @@ impl ModelPickerView {
             (pool_id, plan)
         };
 
-        let app = self.composer.upgrade().map(|c| c.read(cx).app.clone())?;
+        let app = self.host.app(cx)?;
         let carry_on = self.from_limit;
         let this_weak = cx.entity().downgrade();
 
@@ -2791,7 +2897,7 @@ impl ModelPickerView {
         if show_auto {
             pills.push(auto_login_pill(
                 auto_selected,
-                self.composer.clone(),
+                self.host.clone(),
                 this_weak.clone(),
                 pool_id.clone(),
                 carry_on,
@@ -2800,8 +2906,8 @@ impl ModelPickerView {
         }
 
         for row in visible {
-            let (composer, this, pool_id, login) = (
-                self.composer.clone(),
+            let (host, this, pool_id, login) = (
+                self.host.clone(),
                 this_weak.clone(),
                 pool_id.clone(),
                 row.id.clone(),
@@ -2816,11 +2922,7 @@ impl ModelPickerView {
                             this.login_expanded = false;
                         });
                     }
-                    if let Some(c) = composer.upgrade() {
-                        pick_on(&c, carry_on, cx, |c, cx| {
-                            c.pick_login(login.clone(), &pool_id, cx)
-                        });
-                    }
+                    host.pick_login(login.clone(), &pool_id, carry_on, cx);
                     window.dispatch_action(Box::new(gpui_kit::base::actions::Cancel), cx);
                 })
                 .into_any_element(),
@@ -2933,16 +3035,14 @@ impl ModelPickerView {
         if column != PINNED_COLUMN {
             return data.logins.pool(column).map(|p| p.id.clone());
         }
-        self.composer
-            .upgrade()
-            .and_then(|c| c.read(cx).unpin_pool(data, cx))
+        self.host.unpin_pool(data, cx)
     }
 }
 
 /// The `Auto` pill at the start of a pool's inline login bar.
 fn auto_login_pill(
     selected: bool,
-    composer: WeakEntity<Composer>,
+    host: PickerHost,
     this: WeakEntity<ModelPickerView>,
     pool_id: String,
     carry_on: bool,
@@ -2992,9 +3092,7 @@ fn auto_login_pill(
                     this.login_expanded = false;
                 });
             }
-            if let Some(c) = composer.upgrade() {
-                pick_on(&c, carry_on, cx, |c, cx| c.pick_login(None, &pool_id, cx));
-            }
+            host.pick_login(None, &pool_id, carry_on, cx);
             window.dispatch_action(Box::new(gpui_kit::base::actions::Cancel), cx);
         })
         .child("Auto")
@@ -3231,137 +3329,372 @@ fn login_pill(
 }
 
 impl Composer {
-    /// The pool Auto puts a pinned thread in (Pools.unpinTarget): one holding
-    /// its login, so it stays where it is until that login runs dry; on the
-    /// new-thread page, the pool a new thread starts in.
+    #[cfg(feature = "automation")]
+    /// The pool Auto puts a pinned thread in (`unpin_pool`).
     fn unpin_pool(&self, data: &ChipData, cx: &App) -> Option<String> {
-        let thread = data.summary.as_ref()?;
-        let home = crate::files::home_dir();
-        let last = self
-            .app
-            .upgrade()
-            .and_then(|a| a.read(cx).new_thread.prefs.remembered.last_pool.clone());
-        threadbear_core::login_picker::unpin_target(
-            &data.logins.pools,
-            &thread.account_id,
-            &thread.cwd,
-            &home,
-            last.as_deref(),
-        )
+        unpin_pool(data, &self.app, cx)
     }
 
-    /// A pick from the Login list. A login pins the thread to it
-    /// (`threads.update { accountId }`, which clears its pool; one of another
-    /// provider moves the thread to that provider, its model and effort
-    /// back to that provider's defaults). Auto puts it in `pool`, the one the
-    /// list showed, unless it's already there.
+    #[cfg(feature = "automation")]
+    /// A pick from the Login list (`login_pick`).
     pub(crate) fn pick_login(&self, login: Option<String>, pool: &str, cx: &mut App) {
         let data = self.chip_data(cx);
-        let Some(settings) = data.settings() else {
-            return;
+        if let Some(change) = login_pick(login, pool, &data) {
+            self.change_thread(change.guess, change.params, cx);
+        }
+    }
+}
+
+/// A pick from the Login list. A login pins the thread to it
+/// (`threads.update { accountId }`, which clears its pool; one of another
+/// provider moves the thread to that provider, its model and effort
+/// back to that provider's defaults). Auto puts it in `pool`, the one the
+/// list showed, unless it's already there.
+pub(crate) fn login_pick(login: Option<String>, pool: &str, data: &ChipData) -> Option<PickChange> {
+    let settings = data.settings()?;
+    let accounts = &data.logins.accounts;
+    let Some(login) = login else {
+        if settings.pool().is_some_and(|p| p.id == pool) {
+            return None;
+        }
+        let target = data.logins.pool(pool)?;
+        // The thread's provider while the pool has it, so a mixed pool
+        // keeps a Codex thread on Codex (Codex's review, 12 Nov).
+        let providers = threadbear_core::new_thread::pool_providers(target, accounts);
+        let keeps = providers.contains(&settings.provider);
+        if data.is_new {
+            // None lets the draft fall back on the provider it last
+            // used in that pool, rather than overwriting it.
+            let provider = keeps.then(|| settings.provider.clone());
+            return pick_change(|_| {}, json!({ "poolId": pool, "provider": provider }));
+        }
+        // The runner moves it onto one of the pool's logins if its own
+        // isn't one; guess which, so the chip is right straight away.
+        // As the runner picks: the thread's provider first, then the
+        // pool's others, the first with a login that has room; else the
+        // first login it would try.
+        let stays = target.account_ids.contains(&settings.account);
+        let moved = (!stays)
+            .then(|| {
+                let now_ms = threadbear_core::chrono::Local::now().timestamp_millis();
+                let order = std::iter::once(settings.provider.clone())
+                    .filter(|_| keeps)
+                    .chain(
+                        providers
+                            .iter()
+                            .filter(|p| **p != settings.provider)
+                            .cloned(),
+                    );
+                let picks: Vec<String> = order
+                    .filter_map(|p| {
+                        threadbear_core::new_thread::pick_login(target, accounts, &p, None, now_ms)
+                    })
+                    .collect();
+                picks
+                    .iter()
+                    .find(|id| {
+                        data.logins
+                            .account(id)
+                            .is_some_and(threadbear_core::new_thread::has_room)
+                    })
+                    .or(picks.first())
+                    .cloned()
+            })
+            .flatten();
+        let provider = moved
+            .as_deref()
+            .and_then(|id| data.logins.account(id))
+            .map_or_else(|| settings.provider.clone(), |a| a.provider_id().to_owned());
+        let switched =
+            (provider != settings.provider).then(|| provider_defaults(&data.logins, provider));
+        let guess = (pool.to_owned(), moved, switched);
+        return pick_change(
+            move |t| {
+                let (pool, moved, switched) = guess;
+                t.pool_id = Some(pool);
+                if let Some(login) = moved {
+                    t.account_id = login;
+                }
+                if let Some(to) = switched {
+                    switch_provider(t, to);
+                }
+            },
+            json!({ "poolId": pool }),
+        );
+    };
+    if settings.pool().is_none() && settings.account == login {
+        return None;
+    }
+    let provider = data
+        .logins
+        .account(&login)
+        .map(|a| a.provider_id().to_owned());
+    let switched = provider
+        .filter(|p| *p != settings.provider)
+        .map(|p| provider_defaults(&data.logins, p));
+    let guess = login.clone();
+    pick_change(
+        move |t| {
+            t.account_id = guess;
+            t.pool_id = None;
+            if let Some(provider) = switched {
+                switch_provider(t, provider);
+            }
+        },
+        json!({ "accountId": login }),
+    )
+}
+
+/// The pool Auto puts a pinned thread in (Pools.unpinTarget): one holding
+/// its login, so it stays where it is until that login runs dry; on the
+/// new-thread page, the pool a new thread starts in.
+fn unpin_pool(data: &ChipData, app: &WeakEntity<Threadbear>, cx: &App) -> Option<String> {
+    let thread = data.summary.as_ref()?;
+    let home = crate::files::home_dir();
+    let last = app
+        .upgrade()
+        .and_then(|a| a.read(cx).new_thread.prefs.remembered.last_pool.clone());
+    threadbear_core::login_picker::unpin_target(
+        &data.logins.pools,
+        &thread.account_id,
+        &thread.cwd,
+        &home,
+        last.as_deref(),
+    )
+}
+
+/// What a model picker picks for. Every model choice in the app opens the
+/// same picker (Mike, 3 Dec 2026): a composer's for its thread or the
+/// new-thread draft, and a form's (the schedule editor, a reviewer in
+/// Settings) for settings of its own.
+#[derive(Clone)]
+pub(crate) enum PickerHost {
+    Composer(WeakEntity<Composer>),
+    Form(Rc<dyn PickerForm>),
+}
+
+/// A form a model picker picks for: what it shows, as a new thread's
+/// settings would be (`ChipData::is_new`), and its picks, as the
+/// `threads.update` params a new thread's draft takes (`accountId`,
+/// `poolId` with `provider`, `model`, `effort`).
+pub(crate) trait PickerForm {
+    fn data(&self, cx: &App) -> ChipData;
+    fn app(&self) -> WeakEntity<Threadbear>;
+    fn apply(&self, params: serde_json::Value, cx: &mut App);
+}
+
+impl PickerHost {
+    pub(crate) fn data(&self, cx: &App) -> ChipData {
+        let data = match self {
+            PickerHost::Composer(c) => c.upgrade().map(|c| c.read(cx).chip_data(cx)),
+            PickerHost::Form(f) => Some(f.data(cx)),
         };
-        let accounts = &data.logins.accounts;
-        let Some(login) = login else {
-            if settings.pool().is_some_and(|p| p.id == pool) {
-                return;
+        data.unwrap_or(ChipData {
+            summary: None,
+            logins: RunnerLogins::default(),
+            is_new: false,
+            away: None,
+            runner: None,
+        })
+    }
+
+    fn app(&self, cx: &App) -> Option<WeakEntity<Threadbear>> {
+        match self {
+            PickerHost::Composer(c) => c.upgrade().map(|c| c.read(cx).app.clone()),
+            PickerHost::Form(f) => Some(f.app()),
+        }
+    }
+
+    /// `carry_on`: the limit box opened the picker (`pick_on`).
+    fn apply(&self, change: PickChange, carry_on: bool, cx: &mut App) {
+        match self {
+            PickerHost::Composer(c) => {
+                if let Some(c) = c.upgrade() {
+                    pick_on(&c, carry_on, cx, |c, cx| {
+                        c.change_thread(change.guess, change.params, cx);
+                    });
+                }
             }
-            let Some(target) = data.logins.pool(pool) else {
-                return;
-            };
-            // The thread's provider while the pool has it, so a mixed pool
-            // keeps a Codex thread on Codex (Codex's review, 12 Nov).
-            let providers = threadbear_core::new_thread::pool_providers(target, accounts);
-            let keeps = providers.contains(&settings.provider);
+            PickerHost::Form(f) => f.apply(change.params, cx),
+        }
+    }
+
+    fn pick_model(
+        &self,
+        row: &PickerRow,
+        column: &str,
+        provider: &str,
+        data: &ChipData,
+        carry_on: bool,
+        cx: &mut App,
+    ) {
+        if let Some(change) = model_pick(row, column, provider, data) {
+            self.apply(change, carry_on, cx);
+        }
+    }
+
+    fn pick_login(&self, login: Option<String>, pool: &str, carry_on: bool, cx: &mut App) {
+        let data = self.data(cx);
+        if let Some(change) = login_pick(login, pool, &data) {
+            self.apply(change, carry_on, cx);
+        }
+    }
+
+    fn set_effort(&self, level: String, cx: &mut App) {
+        let local = level.clone();
+        let change = PickChange {
+            guess: Box::new(move |t| t.effort = Some(local)),
+            params: json!({ "effort": level }),
+        };
+        self.apply(change, false, cx);
+    }
+
+    fn unpin_pool(&self, data: &ChipData, cx: &App) -> Option<String> {
+        unpin_pool(data, &self.app(cx)?, cx)
+    }
+}
+
+/// A pick's change to a thread: a guess at its settings, shown at once,
+/// and the `threads.update` params that make it (a draft's or a form's
+/// picks use only the params).
+pub(crate) struct PickChange {
+    pub(crate) guess: Box<dyn FnOnce(&mut ThreadSummary)>,
+    pub(crate) params: serde_json::Value,
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "each pick path returns the Option model_pick and login_pick do"
+)]
+fn pick_change(
+    guess: impl FnOnce(&mut ThreadSummary) + 'static,
+    params: serde_json::Value,
+) -> Option<PickChange> {
+    Some(PickChange {
+        guess: Box::new(guess),
+        params,
+    })
+}
+
+/// Just the model, on the login and pool it's on.
+fn model_change(model: Option<String>) -> PickChange {
+    let local = model.clone();
+    PickChange {
+        guess: Box::new(move |t| t.model = local),
+        params: json!({ "model": model }),
+    }
+}
+
+/// A pick from a provider column or pool that isn't the thread's own
+/// (ThreadSettings.pick): the model moves with it. Without pools a
+/// provider's column moves the thread to that provider's account.
+pub(crate) fn model_pick(
+    row: &PickerRow,
+    column: &str,
+    provider: &str,
+    data: &ChipData,
+) -> Option<PickChange> {
+    let settings = data.settings()?;
+    let model = (!row.is_default).then(|| row.id.clone());
+    if settings.uses_pools() {
+        if column == UNPOOLED_COLUMN {
+            if settings.is_pinned_to_unpooled() && provider == settings.provider {
+                return Some(model_change(model));
+            }
+            let account_id = threadbear_core::new_thread::pick_unpooled_login(
+                &data.logins.pools,
+                &data.logins.accounts,
+                provider,
+                None,
+            )?;
+            // Name the row's model explicitly on a move so the star
+            // (runner's default for that provider) isn't cleared onto the
+            // login's own default.
+            let model = Some(row.id.clone());
             if data.is_new {
-                // None lets the draft fall back on the provider it last
-                // used in that pool, rather than overwriting it.
-                let provider = keeps.then(|| settings.provider.clone());
-                return self.change_thread(
-                    |_| {},
-                    json!({ "poolId": pool, "provider": provider }),
-                    cx,
-                );
+                return pick_change(|_| {}, json!({ "accountId": account_id, "model": model }));
             }
-            // The runner moves it onto one of the pool's logins if its own
-            // isn't one; guess which, so the chip is right straight away.
-            // As the runner picks: the thread's provider first, then the
-            // pool's others, the first with a login that has room; else the
-            // first login it would try.
-            let stays = target.account_ids.contains(&settings.account);
-            let moved = (!stays)
-                .then(|| {
-                    let now_ms = threadbear_core::chrono::Local::now().timestamp_millis();
-                    let order = std::iter::once(settings.provider.clone())
-                        .filter(|_| keeps)
-                        .chain(
-                            providers
-                                .iter()
-                                .filter(|p| **p != settings.provider)
-                                .cloned(),
-                        );
-                    let picks: Vec<String> = order
-                        .filter_map(|p| {
-                            threadbear_core::new_thread::pick_login(
-                                target, accounts, &p, None, now_ms,
-                            )
-                        })
-                        .collect();
-                    picks
-                        .iter()
-                        .find(|id| {
-                            data.logins
-                                .account(id)
-                                .is_some_and(threadbear_core::new_thread::has_room)
-                        })
-                        .or(picks.first())
-                        .cloned()
-                })
-                .flatten();
-            let provider = moved
-                .as_deref()
-                .and_then(|id| data.logins.account(id))
-                .map_or_else(|| settings.provider.clone(), |a| a.provider_id().to_owned());
-            let switched =
-                (provider != settings.provider).then(|| provider_defaults(&data.logins, provider));
-            let guess = (pool.to_owned(), moved, switched);
-            return self.change_thread(
+            let switched = (provider != settings.provider)
+                .then(|| provider_defaults(&data.logins, provider.to_owned()));
+            let (guess_id, guess_model) = (account_id.clone(), model.clone());
+            return pick_change(
                 move |t| {
-                    let (pool, moved, switched) = guess;
-                    t.pool_id = Some(pool);
-                    if let Some(login) = moved {
-                        t.account_id = login;
-                    }
+                    t.account_id = guess_id;
+                    t.pool_id = None;
                     if let Some(to) = switched {
                         switch_provider(t, to);
                     }
+                    t.model = guess_model;
                 },
-                json!({ "poolId": pool }),
-                cx,
+                json!({ "accountId": account_id, "model": model }),
             );
-        };
-        if settings.pool().is_none() && settings.account == login {
-            return;
         }
-        let provider = data
-            .logins
-            .account(&login)
-            .map(|a| a.provider_id().to_owned());
-        let switched = provider
-            .filter(|p| *p != settings.provider)
-            .map(|p| provider_defaults(&data.logins, p));
-        let guess = login.clone();
-        self.change_thread(
+        // The thread's own pool and provider, or its pinned login: just
+        // the model (ThreadSettings.pick).
+        if column == PINNED_COLUMN
+            || (settings.pool().is_some_and(|p| p.id == column) && provider == settings.provider)
+        {
+            return Some(model_change(model));
+        }
+        // A move names the row's model even when it's the starred one:
+        // the star is the runner's default for that provider, and a null
+        // model on a move clears it, so the thread would land on the
+        // login's own default instead (Codex's and Gemini's review, 20 Nov).
+        let model = Some(row.id.clone());
+        // On a new thread the draft moves to that pool and the provider
+        // of the section picked from (AppModel.choosePool); the model is
+        // remembered under it.
+        if data.is_new {
+            return pick_change(
+                |_| {},
+                json!({ "poolId": column, "provider": provider, "model": model }),
+            );
+        }
+        // Picks the pool, and in it the model, on the provider of the
+        // section picked from: a pool with several providers' logins
+        // would otherwise keep the thread's own, and model null (the
+        // default row) names none.
+        // A guess only on the thread's own provider: which login of
+        // another one the runner picks can't be known, so its chip spins
+        // as it was until the move lands, rather than pairing the new
+        // pool or model with the old login's model and effort.
+        let (pool, guess_pool, guess_model, same_provider) = (
+            column.to_owned(),
+            column.to_owned(),
+            model.clone(),
+            provider == settings.provider,
+        );
+        return pick_change(
             move |t| {
-                t.account_id = guess;
-                t.pool_id = None;
-                if let Some(provider) = switched {
-                    switch_provider(t, provider);
+                if same_provider {
+                    t.pool_id = Some(guess_pool);
+                    t.model = guess_model;
                 }
             },
-            json!({ "accountId": login }),
-            cx,
+            json!({ "poolId": pool, "provider": provider, "model": model }),
         );
     }
+    let provider = settings.provider;
+    if column == provider {
+        return Some(model_change(model));
+    }
+    if let Some((account_id, model)) = unpooled_provider_switch(row, column, &data.logins) {
+        let (id, guess_id, guess_provider, guess_model) = (
+            account_id.clone(),
+            account_id,
+            column.to_owned(),
+            Some(model.clone()),
+        );
+        return pick_change(
+            move |t| {
+                t.account_id = guess_id;
+                t.provider = guess_provider;
+                t.model = guess_model;
+            },
+            json!({ "accountId": id, "model": model }),
+        );
+    }
+    None
 }
 
 /// Where a move to another provider's login leaves the model and effort:
@@ -3810,11 +4143,20 @@ pub(crate) fn permission_lines(summary: &ThreadSummary, logins: &RunnerLogins) -
     permission_modes(summary, logins)
         .into_iter()
         .map(|m| {
+            let help = match (m, summary.outside.as_ref()) {
+                ("full", Some(o)) => outside_full_help(o),
+                _ => permission_help(m),
+            };
+            let badge = match (m, summary.outside.as_ref()) {
+                ("full", Some(o)) => format!(" [{}]", outside_full_badge(o)),
+                _ => String::new(),
+            };
             format!(
-                "{}{} - {}",
+                "{}{}{} - {}",
                 if m == current { "[x] " } else { "[ ] " },
                 permission_title(m),
-                permission_help(m)
+                badge,
+                help
             )
         })
         .collect()

@@ -28,17 +28,19 @@ data class PhoneModelChoice(
     }
 }
 
-/** One usage pool mirrored on a runner row (backend API 107). */
+/** One usage pool mirrored on a runner row (backend API 107; `folderKept` since API 130). */
 data class PhoneUsagePool(
     val id: String,
     val title: String,
     val accountIds: List<String> = emptyList(),
+    val folderKept: Boolean = false,
 ) {
     companion object {
         fun read(o: JsonObject) = PhoneUsagePool(
             id = o.needStr("id"),
             title = o.str("title") ?: o.needStr("id"),
             accountIds = o.strings("accountIds") ?: emptyList(),
+            folderKept = o.bool("folderKept") == true,
         )
     }
 }

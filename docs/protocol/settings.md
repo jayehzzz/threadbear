@@ -361,128 +361,13 @@ thread, gone on quit); each follow-up sends the earlier answers again as
 `earlier`. Private folders, the pool and the budget apply as for any
 model call.
 
-## Hibernate in words
-
-Besides the presets and a picked time, Mike can say when a thread should
-come back in his own words: "tomorrow morning", "Friday 9am", "at the
-weekend", "in a few weeks", "next time I talk about woodworking". Plain
-time expressions (relative durations like "2h" or "in 2 weeks", times of
-day, "tomorrow", "tonight", "at the weekend", weekdays, calendar dates
-and ISO timestamps) are worked out locally right away (`parseWakeTime` in
-`wake-when.ts`), with no model call, so they still work when every login
-is out of room or models are off. Topics, events and fuzzy phrases
-hibernate the thread straight away (`snoozedUntil` 9999-12-31,
-`wakeWhen: { said, pending: true }`), then ask the pool's strong model
-(job `decide`: Opus on Claude first, spilling over to other small-job
-providers in the pool if Claude is out of room; feature `wake-when`) with
-the local time and time zone, the thread's title, first message and
-brief, and his words. It answers with a time, a topic, or both:
-
-- **A time** becomes `snoozedUntil`, and the thread wakes as any snooze
-  does.
-- **A topic** ("woodworking") waits for the librarian. While any thread is
-  waiting on one, every look lists them, and its answer's `wake` names the
-  ones Mike's own messages in the looked-at thread are about. One wakes only
-  if a second opinion on the strong model, shown that wait and the thread
-  as the look saw it, says yes (`Librarian.checkWakes`). Each wakes,
-  unread, with a `system.note` saying where ("Woke up: you talked about
-  woodworking in "Router table jig"."). A topic with no time has the far-off
-  `snoozedUntil`; with one, whichever comes first wakes it.
-
-The thread's own agent can ask the same in end_turn's snooze ("until the
-new release ships"). Then the model is told it's an agent
-waiting for something to happen, and a topic is that thing said as done
-("the new release has shipped"). The runner keeps who asked
-(`by: 'agent'`, never in a `ThreadSummary`), the librarian's look lists
-those separately and wakes one only when the looked-at thread shows it has
-happened, not when it's planned or talked about, and the thread wakes
-("Woke up: to check whether …, from "GPUI Port Coordinator".") with a
-runner message giving the agent a turn to check for itself and snooze again
-with the same words if it hasn't. That message names the other thread's id
-only when send_message would let it without a card.
-
-**A check is quiet.** Both wakes that give the agent a turn to check (the
-librarian's, above, and one at a wait's latest time, below) go through
-`Runner.wakeToCheck`. The wake doesn't mark the thread unread (no `woke`
-on its summary, no notification or push): on 20 Nov 2026 a wrong guess by
-the librarian woke a thread for 26 seconds and pinged Mike's phone. How
-the check's turn ends says whether he's needed. Back to sleep (a snooze,
-`waitFor`, an archive): nothing. Anything else leaves it in the inbox,
-unread and with its "Woke up", whatever `needs` it ended with, as the
-thing has happened or the agent wants him; so does a snooze that doesn't
-take, and a turn that ends with the check still owed (it failed, or was
-stopped as it finished). Not while the runner is about to carry the turn
-on (a full login, a lost network), nor after a turn Mike's own message
-was in, and a helper thread that archives itself (A quiet inbox) is marked
-only if it stays. A mark left from before the thread slept is cleared as
-the check wakes it. A check that can't start (behind a queued message or a move, or
-held for Mike because the thread has more access than when it wrote its
-words, `runner/src/runner/ceiling.ts`) is unread at once, as any wake is. Until the check's
-turn completes, the record keeps why it woke as a line for the agent
-(`wakeNews`, with `check`: the check's message id), which goes in front of
-any other message: one that runs ahead of a check still queued is told the
-check comes next, and one after a check that never reached the agent (its
-folder gone, a restart while it was queued, Stop) is told to do the check
-then.
-
-**The latest time passing.** A wait in words with a time as well wakes at
-that time if nothing else woke it first (`Runner.wakeAtTime`; the words
-and numbers are in `wake-when.ts`):
-
-- **Mike's own** comes back as it always has, in the inbox with no turn,
-  but its `system.note` says why ("Woke up after 2 days: you haven't
-  talked about woodworking, and this was the latest it would wait
-  (Saturday 31 October, 9 am).").
-- **Its agent's** gets a turn to check for itself, as when the librarian
-  thinks it has happened: a note ("Woke up after 18 hours: still no sign
-  that …, and this was the latest it would wait (…). Its agent is checking
-  for itself.") and a runner message (`wakeReason` "The latest it would
-  wait passed") that says the time ran out with nothing seen, to check the
-  work itself, to snooze again with the same words if it hasn't happened,
-  or to end the turn with no snooze and `needs: "you"` if it never will or
-  Mike should chase it. It's quiet, as above. No check starts while the runner is still
-  starting, handing its threads over or waiting to restart: the thread
-  sleeps on, its time passed, and the next runner (or this one, a minute
-  on) gives it. The record counts these (`lateChecks: { n, waitedMs,
-  since, backOff? }`, never in a `ThreadSummary`) until Mike next writes to
-  the thread, whatever words the agent snoozes with. A snooze in words at
-  the end of the check's own turn (or of one the runner carried it on
-  with) has a latest time at least twice as far off as the last sleep was
-  meant to be, a week at most (the model's own when that is later). While
-  checks are counted a wait in words always has a latest time, even when
-  the model gives none, and a snooze that doesn't take leaves the thread
-  unread. After three checks in a row the next latest time runs no turn:
-  the thread lands in the inbox, its note adding how long it has waited
-  and that it's Mike's to decide.
-- A wake at a latest time that ran no turn is kept as a line for the agent
-  (`wakeNews`, "Note from Threadbear: this thread woke by itself on …"),
-  which goes in front of the thread's next message as news of a button
-  press does, is told again if that turn doesn't complete or the thread
-  moves to a fresh session within three days, and is dropped when the
-  thread next sleeps. A check keeps one too until its turn completes, so a
-  check that never reached the agent (its folder gone, a restart while it
-  was queued, Stop) is said with the next message, which asks for the
-  check then; a message that runs ahead of a check still queued is told
-  the check comes next.
-
-A thread archived while it slept ends its sleep quietly, as before. A
-runner that was down at the latest time gives the check once it's
-listening. A time alone (a preset, "2h", words read as only a time) wakes
-as before.
-
-The thread gets a `system.note` saying what was worked out ("Hibernating
-until Saturday 31 October, 9 am. You said "at the weekend"."). A model
-that can't say (no pool room, an answer that isn't a time or a topic)
-puts the thread back and fails the call. A private folder's thread is
-asked about with his words alone. Any other snooze, a wake or a message
-clears `wakeWhen`, and a runner that restarts while one is pending wakes
-the thread, as the answer is lost.
-
 ## Usage history
 
-The Usage panel shows more than what's left: tokens spent and how limits
-moved over the week. `usage.stats` returns cached history; `usage.refresh`
-runs an immediate tally pass and on-demand limit re-reads first:
+The Usage panel shows more than what's left: how many tokens each login
+has spent today, how fast, and how its limits have gone down over the
+week. `usage.stats` answers with what the runner has kept, and
+`usage.refresh` refreshes token counts and readable login limits on demand
+before returning the same `UsageStats`:
 
 ```ts
 type UsageStats = {
@@ -607,7 +492,9 @@ thread to another login when the one it's on runs out of room.
   window, and `usage.source` is `"shared"` when another runner's was the
   newest. A shared reading Token Stats called stale is left out, and one
   that says `blocked`, taken after this runner last read the login,
-  blocks it here too until a window at its limit resets. Only readings
+  blocks it here too until a window at its limit resets, or, with none
+  at its limit to say, for 30 minutes after it was read (that runner's
+  row can say blocked for good once it's away). Only readings
   marked `byOwnerKey` (backend API 53) count, the ones the main Mac's key
   wrote; a runner key's go to nobody, and a runner takes no unmarked one
   (all of them, from an older backend). Which logins a runner key's
@@ -617,7 +504,12 @@ thread to another login when the one it's on runs out of room.
   `poolId` if given, else the pool whose `folders` holds `cwd` (the
   longest match), else `defaults.poolId` (`runner.json`'s, the pool last
   named in a `threads.create`; failing that, the pool holding
-  `defaults.accountId`). When a `model` is named, the runner looks for
+  `defaults.accountId`). A pool with `folders` is never that default, and
+  naming it isn't saved as `defaults.poolId` (nor a login only such pools
+  hold as `defaults.accountId`, nor picked as the default login): it's
+  for its folders' threads and the one it was named for, and a named
+  `model` doesn't spill over into it from another folder. The Mac app
+  keeps the same rule for its own last pool, its synced `lastPicker` and for Unpin. Runner heartbeats carry `folderKept: true` on `usagePools` entries with `folders` (backend API 130) so phones skip them when falling back and never remember them as `lastPicker.poolId` either. When a `model` is named, the runner looks for
   logins listing that model. With a named pool it looks inside that pool,
   using `provider` if given. Otherwise it tries the preferred pool first,
   then the other pools in order, looking for a matching login with room.
@@ -721,7 +613,12 @@ thread to another login when the one it's on runs out of room.
     another runner. A box (virtual runner) refuses them. The runner refuses
     either call once it's over 5 minutes old (by the command's
     `createdAt`): one left waiting in the backend while it was away could
-    otherwise put back logins switched off since.
+    otherwise put back logins switched off since. It also refuses a
+    `logins.share` older than the newest one it has applied (by
+    `createdAt`, kept in `accounts/.shared-newest.json`, so across a
+    restart too): a take whose answer was lost goes again with the next
+    heartbeat, maybe after a later share landed, and would otherwise put
+    back logins switched off or removed by that later one.
   - **On that runner.** It opens each box with its private key (one that
     doesn't open, or isn't what it should be, is `failed` and the rest
     go on; the error never quotes it), tells the scrubber the token at
@@ -963,20 +860,24 @@ thread to another login when the one it's on runs out of room.
 - **A turn that lost the network.** Not only pool threads: any turn
   that ends `failed` with `errorKind: "network"` (the CLI couldn't reach
   the API at all, after its own retries: DNS, no route, a dropped or
-  refused connection) waits, with a `system.note` ("Lost the connection
-  to the API partway through that turn. This thread carries on by itself
-  once it's back."). The runner probes the provider's API host (a TCP
-  connection to api.anthropic.com or chatgpt.com on 443, or a CONNECT
-  through `HTTPS_PROXY`, over TLS with its certificate checked when that's
-  an `https://` URL; each probe gets 5 seconds in all and reads at most
-  1 KB of the proxy's answer) 5, 10, 20, 40 seconds apart and then every
-  minute, and once it answers sends a runner-origin message: "The
-  connection to the API dropped partway through that turn and is back
-  now. Carry on from where you left off." A carry-on that can't get
-  through either waits again, with no new note; after five carry-ons, or
-  six hours from the first failure, it stops with a note saying to send
-  a message. A message already queued goes instead of a carry-on, and
-  any turn ends the wait. The thread's summary has
+  refused connection, a TLS/captive-portal failure, or an ACP turn whose
+  silence watchdog fired while offline or after laptop sleep) waits, with
+  a `system.note` ("Lost the connection to the API partway through that
+  turn. This thread carries on by itself once it's back."). The runner
+  probes the provider's API host (a verified TLS handshake to the host on
+  443 — for OpenCode, the selected model vendor's API host when known,
+  otherwise `opencode.ai` — or a CONNECT through `HTTPS_PROXY`, over TLS
+  with its certificate checked when that's an `https://` URL; each probe
+  gets 5 seconds in all and reads at most 1 KB of the proxy's answer) 5,
+  10, 20, 40 seconds apart and then every minute (resetting to 5 seconds
+  when the Mac wakes from sleep), and once it answers sends a
+  runner-origin message: "The connection to the API dropped partway
+  through that turn and is back now. Carry on from where you left off."
+  A carry-on that can't get through either waits again, with no new note;
+  after five carry-ons, or 24 hours from the first failure, it stops with
+  a note saying to send a message. A message already queued goes instead
+  of a carry-on, saved unread messages stay for the user's next message,
+  and any turn ends the wait. The thread's summary has
   `waitingForNetwork: { since }` while it waits, kept in `thread.json`
   so it survives a restart. Other failures never
   retry by themselves.

@@ -213,7 +213,7 @@ test("an \"any\" command the main key finishes can't name a keyed runner's threa
     ['M', undefined],
     ['L', 'L'],
   ] as const) {
-    const commandId = await machinesModule.queued(s.ctx, { runnerId: 'any', kind: 'create', args: { text: 'go', cwd: '/w' }, createdAt: Date.now() });
+    const commandId = await machinesModule.queued(s.ctx, { runnerId: 'any', kind: 'create', args: { text: 'go', cwd: '/w', from: 'mac' }, createdAt: Date.now() });
     assert.equal(await s.fn(sync.takeCommand, { key: OWNER, commandId }), true);
     await s.fn(sync.finishCommand, { key: OWNER, commandId, ok: true, resultThreadId: made });
     assert.equal((await s.ctx.db.get(commandId))!.resultThreadId, kept);

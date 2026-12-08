@@ -214,6 +214,10 @@ test('backAt and blockedUntil: when a login has room again', () => {
   const codexOk = acct('codex-2', { provider: 'codex', week: 40 });
   const codexPool: Pool = { id: 'codex', title: 'Codex', accountIds: ['codex-main', 'codex-2'] };
   assert.deepEqual(standInFor([codexPool], [codexOut, codexOk], 'codex-main', '/tmp'), { poolId: 'codex', accountId: 'codex-2' });
+  // A pool kept for certain folders stands in only in them.
+  const keptPool: Pool = { ...codexPool, id: 'work', folders: ['/srv/work'] };
+  assert.equal(standInFor([keptPool], [codexOut, codexOk], 'codex-main', '/tmp'), undefined);
+  assert.deepEqual(standInFor([keptPool], [codexOut, codexOk], 'codex-main', '/srv/work/app'), { poolId: 'work', accountId: 'codex-2' });
 });
 
 test('limitWhy and poolLine: the words in move notes and list_accounts', () => {

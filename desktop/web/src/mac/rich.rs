@@ -245,19 +245,64 @@ pub async fn draw_page(html: &str, zoom: u32, scale: f32) -> Result<Drawn, Strin
         PAGE_MAX_WIDTH / zoom,
         f64::from(scale) * zoom,
     );
+    // Its data: pictures taken onto a shelf of their own, which hands
+    // Chromium only what the app made of them (pictures.rs, Daybreak 237),
+    // and goes once the page is pictured.
+    let shelf = crate::pictures::Shelf::new();
     let page = rich::html_page(html);
-    view.load(&data_url(&page))
+    let drawn = draw_looks(
+        &view,
+        &shelf.take_from(&page),
+        zoom,
+        css_width,
+        max_css_width,
+        pixels,
+        scale,
+    )
+    .await;
+    // Let go of the agent's page until the next one, and then its pictures
+    // (on a failure too: Gemini, Daybreak 237 review).
+    let _ = view.load("about:blank").await;
+    drop(shelf);
+    let mut looks = drawn?;
+    let (light, dark) = (
+        looks.pop().ok_or("no picture")?,
+        looks.pop().ok_or("no picture")?,
+    );
+    Ok(Drawn {
+        width: dark.0.max(light.0),
+        height: dark.1.max(light.1),
+        clipped: dark.2 || light.2,
+        window_page: page,
+        dark: dark.3,
+        light: light.3,
+    })
+}
+
+type Look = (f32, f32, bool, Vec<u8>);
+
+/// `page` loaded into `view` and pictured in both looks.
+async fn draw_looks(
+    view: &Offscreen,
+    page: &str,
+    zoom: f64,
+    css_width: f64,
+    max_css_width: f64,
+    pixels: f64,
+    scale: f32,
+) -> Result<Vec<Look>, String> {
+    view.load(&data_url(page))
         .await
         .map_err(|_| "the page went away".to_owned())??;
     let mut looks = Vec::new();
     for dark in [true, false] {
-        call(&view, "Emulation.setEmulatedMedia", json!({ "features": [{ "name": "prefers-color-scheme", "value": if dark { "dark" } else { "light" } }] })).await?;
+        call(view, "Emulation.setEmulatedMedia", json!({ "features": [{ "name": "prefers-color-scheme", "value": if dark { "dark" } else { "light" } }] })).await?;
         // A view a point tall to measure in: the content's never measured
         // shorter than the view, so a tall one would make a short page that tall.
         view.resize_and_paint(css_width.ceil() as i32, 1, pixels as f32)
             .await
             .map_err(|_| "the page went away".to_owned())??;
-        let mut metrics = call(&view, "Page.getLayoutMetrics", json!({})).await?;
+        let mut metrics = call(view, "Page.getLayoutMetrics", json!({})).await?;
         let content_width = metrics["cssContentSize"]["width"]
             .as_f64()
             .or_else(|| metrics["contentSize"]["width"].as_f64())
@@ -268,7 +313,7 @@ pub async fn draw_page(html: &str, zoom: u32, scale: f32) -> Result<Drawn, Strin
             view.resize_and_paint(shown_width as i32, 1, pixels as f32)
                 .await
                 .map_err(|_| "the page went away".to_owned())??;
-            metrics = call(&view, "Page.getLayoutMetrics", json!({})).await?;
+            metrics = call(view, "Page.getLayoutMetrics", json!({})).await?;
         }
         let height = metrics["cssContentSize"]["height"]
             .as_f64()
@@ -282,7 +327,7 @@ pub async fn draw_page(html: &str, zoom: u32, scale: f32) -> Result<Drawn, Strin
         let capture_scale = (PAGE_MAX_PIXELS / points_area.max(1.))
             .sqrt()
             .min(f64::from(scale) * 1.5);
-        let png = capture(&view, shown_width, shown_height, capture_scale * zoom).await?;
+        let png = capture(view, shown_width, shown_height, capture_scale * zoom).await?;
         looks.push((
             (shown_width * zoom) as f32,
             (shown_height * zoom) as f32,
@@ -290,18 +335,5 @@ pub async fn draw_page(html: &str, zoom: u32, scale: f32) -> Result<Drawn, Strin
             png,
         ));
     }
-    // Let go of the agent's page until the next one.
-    let _ = view.load("about:blank").await;
-    let (light, dark) = (
-        looks.pop().ok_or("no picture")?,
-        looks.pop().ok_or("no picture")?,
-    );
-    Ok(Drawn {
-        width: dark.0.max(light.0),
-        height: dark.1.max(light.1),
-        clipped: dark.2 || light.2,
-        window_page: page,
-        dark: dark.3,
-        light: light.3,
-    })
+    Ok(looks)
 }

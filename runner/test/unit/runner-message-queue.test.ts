@@ -641,3 +641,54 @@ test('a deleted schedule\'s reminder that comes in late (a handover, a lost repl
   h.runner.sendScheduled(thread.id, sameReport(), 's1', 't9', h.clock.now(), true);
   assert.equal(s.sent.length, turns);
 });
+
+// A CLI gone mid-turn by itself (an ACP stall stop, a crash) used to drop a
+// message typed into the turn it never read; now it's saved as after Stop.
+test('a CLI that exits mid-turn saves the messages it never read for the next message', async () => {
+  const { h, thread, s } = running();
+  h.runner.send(thread.id, 'Also check the logs');
+  await tick(4);
+  const typed = s.sent.at(-1)!;
+  assert.equal(typed.text.includes('Also check the logs'), true);
+  s.sink.exited(new Error('OpenCode stopped responding (20 minutes with no update), so the session was stopped. Send a message to continue.'), [typed.id!]);
+  await tick(4);
+  const st = h.runner.mustGet(thread.id);
+  assert.equal(st.rec.interruptedMessages?.length, 1, 'the typed message is saved');
+  const notes = h.events(thread.id).filter((e) => e.type === 'system.note' && e.savedMessage);
+  assert.equal(notes.length, 1);
+  assert.ok(h.events(thread.id).some((e) => e.type === 'error' && /stopped responding/.test(e.message)));
+});
+
+test('a CLI with read receipts that exits mid-turn saves only what it never started', async () => {
+  const { h, thread, turnId, s } = running();
+  s.out({ kind: 'messageState', id: turnId, state: 'started' });
+  h.runner.send(thread.id, 'Second thought');
+  await tick(4);
+  s.sink.exited(new Error('Claude Code process exited with code 1'));
+  await tick(4);
+  const st = h.runner.mustGet(thread.id);
+  assert.equal(st.rec.interruptedMessages?.length, 1, 'the unstarted one, not the first');
+  const saved = h.events(thread.id).find((e) => e.seq === st.rec.interruptedMessages![0]);
+  assert.equal(saved?.type === 'user.message' && saved.text, 'Second thought');
+});
+
+test('a CLI that exits mid-turn naming nothing unread, without receipts, saves nothing', async () => {
+  const { h, thread, s } = running();
+  s.sink.exited(new Error('Claude Code process exited with code 1'));
+  await tick(4);
+  assert.equal(h.runner.mustGet(thread.id).rec.interruptedMessages, undefined);
+});
+
+test('a stopped turn whose CLI exits naming a message it dropped saves it', async () => {
+  const { h, thread, s } = running();
+  s.text('m1', 'Working on it.');
+  h.runner.send(thread.id, 'Also the tests');
+  await tick(4);
+  const typed = s.sent.at(-1)!;
+  h.runner.interrupt(thread.id, { byMike: true });
+  s.sink.exited(new Error("OpenCode didn't stop when asked (8 seconds with no answer), so the session was stopped."), [typed.id!]);
+  await tick(4);
+  const st = h.runner.mustGet(thread.id);
+  assert.equal(st.rec.interruptedMessages?.length, 1);
+  assert.ok(!h.events(thread.id).some((e) => e.type === 'error'), 'a Stop shows no error');
+});

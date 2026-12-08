@@ -236,6 +236,34 @@ impl UserMessage {
         }
     }
 
+    /// A message from a schedule or another thread's agent: drawn as one
+    /// line until it's clicked open, as more of them came in (email doorbell
+    /// checks, threads briefing each other) and each ran a card tall (Mike,
+    /// 3 Dec 2026). A move's note and the runner's own notes don't fold.
+    pub fn folds(&self) -> bool {
+        self.is_from_schedule() || self.agent_header().is_some_and(|h| h.moved_to.is_none())
+    }
+
+    /// The folded line's words: what a schedule's check found when it found
+    /// something (the brief is the same every run), or else the message's
+    /// first sentence, without its Markdown.
+    pub fn gist(&self) -> String {
+        let body = match (self.scheduled_header(), self.agent_header()) {
+            (Some(h), _) => h.body,
+            (None, Some(h)) => h.body,
+            (None, None) => self.text.clone(),
+        };
+        const FOUND: &str = "Its check found this:";
+        if let Some(at) = body.rfind(FOUND) {
+            let found = crate::thread_find::markdown_words(&body[at + FOUND.len()..]);
+            if let Some(line) = found.lines().map(str::trim).find(|l| !l.is_empty()) {
+                return clip(line);
+            }
+            return first_sentence(&body[..at]);
+        }
+        first_sentence(&body)
+    }
+
     /// Sent by another thread's agent, or by this thread's own agent as the
     /// `then` of a `move_thread`: drawn as a card, not Mike's bubble.
     pub fn agent_header(&self) -> Option<AgentHeader> {
@@ -317,6 +345,30 @@ impl ScheduledHeader {
                 .map(|r| text::trim_newlines(r).to_owned())
                 .unwrap_or_default(),
         })
+    }
+}
+
+/// A folded message's first sentence: its first line of words, up to the
+/// first full stop, question or exclamation mark followed by a space.
+fn first_sentence(markdown: &str) -> String {
+    let words = crate::thread_find::markdown_words(markdown);
+    let Some(line) = words.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        return String::new();
+    };
+    let end = [". ", "? ", "! "]
+        .iter()
+        .filter_map(|stop| line.find(stop))
+        .min()
+        .map_or(line.len(), |at| at + 1);
+    clip(&line[..end])
+}
+
+/// At most 300 characters: the line truncates long before that, and a
+/// whole paragraph needn't be laid out to be cut.
+fn clip(line: &str) -> String {
+    match line.char_indices().nth(300) {
+        Some((at, _)) => format!("{}…", &line[..at]),
+        None => line.to_owned(),
     }
 }
 
@@ -722,6 +774,19 @@ impl RowContent {
         matches!(self, RowContent::Note(text) if text.starts_with("This thread's earlier messages are gone"))
     }
 
+    /// The notes that an email holds the thread back until Mike writes, and
+    /// that his message lifted it (`outside`, runner/src/runner/outside.ts):
+    /// they say why its agent asks before sending, so they never fold.
+    pub fn is_outside_note(&self) -> bool {
+        const STARTS: &[&str] = &[
+            "An email started this, so",
+            "Something from outside started this, so",
+            "You've written here, so its agent is back",
+            "You switched to Full access, so ",
+        ];
+        matches!(self, RowContent::Note(text) if STARTS.iter().any(|s| text.starts_with(s)))
+    }
+
     /// A note that never folds into a turn's work: Mike came to the thread
     /// to read it.
     pub fn is_standalone_note(&self) -> bool {
@@ -730,6 +795,7 @@ impl RowContent {
             || self.is_saved_message_note()
             || self.is_place_note()
             || self.is_box_lost_note()
+            || self.is_outside_note()
     }
 
     /// The "Hibernating until \"Review: ...\"" note left while waiting on
@@ -771,13 +837,13 @@ impl RowContent {
     }
 }
 
-/// What Quiet inbox is (Settings > General > Quiet inbox, `quietInbox` in
+/// What Quiet inbox is (Settings > Notifications > Quiet inbox, `quietInbox` in
 /// runner.json), for hovering the line it leaves in a thread it archived or
 /// that came back. Broken into lines by hand: the tooltip doesn't wrap, and
 /// one line ran off the window (Gemini's review, 25 Nov 2026).
 pub const QUIET_INBOX_TIP: &str = "When one of your own threads finishes with nothing for you,\n\
 Quiet inbox asks a model whether you needed to read the reply,\n\
-and if not, archives the thread straight away (Settings > General > Quiet inbox).\n\
+and if not, archives the thread straight away (Settings > Notifications > Quiet inbox).\n\
 If it hid one you wanted, right-click the thread and pick\n\
 Should Have Shown Me.";
 

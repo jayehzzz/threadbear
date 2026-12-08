@@ -50,6 +50,11 @@ fn installed_default_mono_font_family(cx: &App) -> SharedString {
     RESOLVED
         .get_or_init(|| {
             let default = default_mono_font_family();
+            // The default loading is the usual case, and asking for it alone
+            // spares listing every installed family.
+            if loads_directly(&default, cx) {
+                return default;
+            }
             let family = first_installed(&default, MONO_FONT_ALTERNATES, installed_font_names(cx));
             if family != default {
                 tracing::warn!(
@@ -61,11 +66,28 @@ fn installed_default_mono_font_family(cx: &App) -> SharedString {
         .clone()
 }
 
+/// Whether `family` loads as itself, asked of that family alone, which is a
+/// lookup the first text in it makes anyway. gpui-fast's text system has no
+/// such question, so there the answer is no and the caller lists families.
+pub(super) fn loads_directly(family: &str, cx: &App) -> bool {
+    #[cfg(not(feature = "gpui-fast"))]
+    {
+        cx.text_system()
+            .try_font_id(&gpui::font(family.to_string()))
+            .is_some()
+    }
+    #[cfg(feature = "gpui-fast")]
+    {
+        let _ = (family, cx);
+        false
+    }
+}
+
 /// The families installed on the machine, listed once per process.
 ///
-/// Enumerating fonts costs around a hundred milliseconds on macOS, and the
-/// answer only depends on the system fonts, which do not change while the
-/// process runs.
+/// Enumerating fonts costs tens of milliseconds on macOS, so it is only done
+/// when the family asked for doesn't load, and once: the answer only depends
+/// on the system fonts, which do not change while the process runs.
 pub(super) fn installed_font_names(cx: &App) -> &'static [String] {
     static NAMES: OnceLock<Vec<String>> = OnceLock::new();
     NAMES.get_or_init(|| cx.text_system().all_font_names())

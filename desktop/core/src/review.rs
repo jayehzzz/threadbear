@@ -233,6 +233,7 @@ impl ReviewOption {
         if self.shots.is_empty() {
             vec![ReviewShot {
                 title: None,
+                note: None,
                 image: self.image.clone(),
                 media: None,
                 marks: Vec::new(),
@@ -244,6 +245,30 @@ impl ReviewOption {
 
     pub fn shot_count(&self) -> usize {
         self.shots.len().max(1)
+    }
+
+    /// Its note with each shot's own after it, named by the shot, for where
+    /// an option's words are all in one place (the comparison board). A
+    /// review beside the thread puts each under its shot instead.
+    pub fn words(&self) -> Option<String> {
+        let mut parts: Vec<String> = self
+            .note
+            .iter()
+            .filter(|n| !n.trim().is_empty())
+            .cloned()
+            .collect();
+        let count = self.shots.len();
+        for (i, shot) in self.shots.iter().enumerate() {
+            let Some(note) = shot.note.as_deref().filter(|n| !n.trim().is_empty()) else {
+                continue;
+            };
+            let name = shot
+                .title
+                .clone()
+                .unwrap_or_else(|| format!("{} of {count}", i + 1));
+            parts.push(format!("**{name}:** {note}"));
+        }
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
     }
 
     /// One of its shots, or its first when there's no such one.
@@ -2213,10 +2238,40 @@ mod tests {
     fn shot(title: Option<&str>, name: &str) -> ReviewShot {
         ReviewShot {
             title: title.map(str::to_owned),
+            note: None,
             image: image(name),
             media: None,
             marks: Vec::new(),
         }
+    }
+
+    // A shot's own note (Mike, 4 Dec 2026: notes that point at nothing, as
+    // for a sound): the pane shows it under the shot, and where an option's
+    // words are in one place it follows the option's, named by its shot.
+    #[test]
+    fn an_options_words_carry_each_shots_note() {
+        let mut a = option("A");
+        a.note = None;
+        assert_eq!(a.words(), None);
+        a.note = Some("Keeps the menu.".into());
+        assert_eq!(a.words().as_deref(), Some("Keeps the menu."));
+        a.shots = vec![
+            shot(None, "A1"),
+            shot(Some("Its sound"), "A2"),
+            shot(None, "A3"),
+        ];
+        a.shots[1].note = Some("A double knock.".into());
+        a.shots[2].note = Some("  ".into());
+        assert_eq!(
+            a.words().as_deref(),
+            Some("Keeps the menu.\n\n**Its sound:** A double knock.")
+        );
+        a.note = None;
+        a.shots[2].note = Some("Quieter.".into());
+        assert_eq!(
+            a.words().as_deref(),
+            Some("**Its sound:** A double knock.\n\n**3 of 3:** Quieter.")
+        );
     }
 
     fn design(options: Vec<ReviewOption>) -> DesignReview {
@@ -2426,18 +2481,21 @@ mod tests {
     fn a_shot_can_be_a_video_or_a_page_with_its_still() {
         let video = ReviewShot {
             title: None,
+            note: None,
             image: image("a"),
             media: Some(ImageRef::new("/a.mp4", "video/mp4")),
             marks: Vec::new(),
         };
         let page = ReviewShot {
             title: None,
+            note: None,
             image: image("p"),
             media: Some(ImageRef::new("/p/index.html", "text/html")),
             marks: Vec::new(),
         };
         let sound = ReviewShot {
             title: None,
+            note: None,
             image: image("s"),
             media: Some(ImageRef::new("/bed.m4a", "audio/mp4")),
             marks: Vec::new(),

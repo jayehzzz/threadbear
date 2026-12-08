@@ -177,6 +177,16 @@ impl ThreadPane {
                         })
                         // Dragged, it goes out as the file itself (file_drag.rs).
                         .file_drag(Some(path.clone()))
+                        // Right-clicked, the row's menu offers to copy it.
+                        .on_mouse_down(MouseButton::Right, {
+                            let path = path.clone();
+                            move |event, _, _| {
+                                gpui_kit::base::text::note_pressed_image(
+                                    path.clone().into(),
+                                    event.position,
+                                )
+                            }
+                        })
                         .child(
                             img(super::markdown::file_picture(&path))
                                 .w(px(frame.w))

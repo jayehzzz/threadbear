@@ -447,7 +447,9 @@ fn normalised(path: &str, home: &str) -> String {
 
 /// `Pools.newThreadPool`: the one Mike picked for this draft, else its
 /// folder's, else the one he last picked, else the runner's default, else the
-/// first. A pool that's gone is skipped. None only with no pools at all.
+/// first. A pool that's gone is skipped, and so is one kept for certain
+/// folders past the folder step: picked once elsewhere, it mustn't follow
+/// him into every other folder (6 Dec 2026). None only with no pools at all.
 pub fn new_thread_pool(
     pools: &[Pool],
     picked: Option<&str>,
@@ -463,13 +465,21 @@ pub fn new_thread_pool(
     if let Some(folder) = pool_for_folder(pools, cwd, home) {
         return Some(folder);
     }
-    if let Some(last) = last.filter(|p| has(p)) {
+    let open = |id: &&str| pools.iter().any(|p| p.id == *id && p.folders.is_empty());
+    if let Some(last) = last.filter(open) {
         return Some(last.to_owned());
     }
-    if let Some(default) = runner_default.filter(|p| has(p)) {
+    if let Some(default) = runner_default.filter(open) {
         return Some(default.to_owned());
     }
-    pools.first().map(|p| p.id.clone())
+    // With every pool kept for folders, the runner's word, as it has it.
+    pools
+        .iter()
+        .find(|p| p.folders.is_empty())
+        .map(|p| p.id.as_str())
+        .or(runner_default.filter(|p| has(p)))
+        .or(pools.first().map(|p| p.id.as_str()))
+        .map(str::to_owned)
 }
 
 /// `Pools.logins`: the pool's logins the runner has, in the pool's order,
@@ -899,9 +909,16 @@ impl Remembered {
             .insert(provider.to_owned(), account.to_owned());
     }
 
-    /// AppModel.rememberPool.
-    pub fn used_pool(&mut self, pool: &str, provider: Option<&str>) {
-        self.last_pool = Some(pool.to_owned());
+    /// AppModel.rememberPool. A pool kept for certain folders keeps its
+    /// provider but isn't the last pool: it's for that draft only.
+    pub fn used_pool(&mut self, pool: &str, folder_kept: bool, provider: Option<&str>) {
+        if folder_kept {
+            if self.last_pool.as_deref() == Some(pool) {
+                self.last_pool = None;
+            }
+        } else {
+            self.last_pool = Some(pool.to_owned());
+        }
         if let Some(provider) = provider {
             self.last_pool_providers
                 .insert(pool.to_owned(), provider.to_owned());
@@ -1824,6 +1841,45 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_kept_pool_isnt_carried_to_other_folders() {
+        let l = with_pools();
+        let home = "/Users/alex";
+        let elsewhere = "/Users/alex/code/misc";
+        assert_eq!(
+            new_thread_pool(&l.pools, None, elsewhere, home, Some("work"), Some("work")).as_deref(),
+            Some("claude")
+        );
+        assert_eq!(
+            new_thread_pool(&l.pools, Some("work"), elsewhere, home, None, None).as_deref(),
+            Some("work"),
+            "picking it for a draft still works"
+        );
+        assert_eq!(
+            new_thread_pool(
+                &l.pools,
+                None,
+                "/Users/alex/dev/work/x",
+                home,
+                Some("claude"),
+                None
+            )
+            .as_deref(),
+            Some("work")
+        );
+        let mut mem = Remembered::default();
+        mem.used_pool("claude", false, Some("claude"));
+        mem.used_pool("work", true, Some("codex"));
+        assert_eq!(mem.last_pool.as_deref(), Some("claude"));
+        assert_eq!(
+            mem.last_pool_providers.get("work").map(String::as_str),
+            Some("codex")
+        );
+        let picks = NewThreadPicks::default();
+        mem.last_pool = Some("work".into());
+        assert_eq!(draft(&l, &picks, &mem).pool_id().as_deref(), Some("claude"));
+    }
+
+    #[test]
     fn new_thread_pool_order() {
         let l = with_pools();
         assert_eq!(
@@ -1834,13 +1890,30 @@ mod tests {
             new_thread_pool(&l.pools, Some("gone"), "/x", "/h", Some("claude"), None).as_deref(),
             Some("claude")
         );
+        let mut pools = l.pools.clone();
+        pools.push(Pool {
+            id: "codex".into(),
+            ..Default::default()
+        });
         assert_eq!(
-            new_thread_pool(&l.pools, None, "/x", "/h", Some("gone"), Some("work")).as_deref(),
-            Some("work")
+            new_thread_pool(&pools, None, "/x", "/h", Some("gone"), Some("codex")).as_deref(),
+            Some("codex")
         );
         assert_eq!(
             new_thread_pool(&l.pools, None, "/x", "/h", None, None).as_deref(),
             Some("claude")
+        );
+        let work_first: Vec<Pool> = l.pools.iter().rev().cloned().collect();
+        assert_eq!(
+            new_thread_pool(&work_first, None, "/x", "/h", None, None).as_deref(),
+            Some("claude"),
+            "the first pool not kept for certain folders"
+        );
+        let all_kept = vec![work_first[0].clone()];
+        assert_eq!(
+            new_thread_pool(&all_kept, None, "/x", "/h", None, Some("work")).as_deref(),
+            Some("work"),
+            "with every pool kept for folders, the runner's word"
         );
         assert_eq!(new_thread_pool(&[], None, "/x", "/h", None, None), None);
     }

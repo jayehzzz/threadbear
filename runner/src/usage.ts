@@ -45,6 +45,11 @@ export const STALE_MS = 15 * 60_000;
 export const POLL_MS = 60_000;
 // The longest delay setTimeout takes (scheduleWake).
 export const MAX_TIMER_MS = 2 ** 31 - 1;
+// How long another runner's block with no window at its limit to end it
+// counts here after its reading: the 30 minutes a turn's own gets
+// (pools.ts UNKNOWN_WAIT_MS). That runner's row can say blocked for good
+// once it's away (asleep, say).
+export const SHARED_BLOCK_MS = 30 * 60_000;
 
 const WINDOW_KINDS: readonly UsageWindowKind[] = ['five_hour', 'weekly', 'weekly_model', 'model_five_hour', 'model_weekly', 'daily', 'monthly', 'allowance', 'other'];
 // Kinds an account has at most one of. The rest (per-model weeks,
@@ -208,11 +213,23 @@ export class UsageStore {
     this.clock = o.clock;
     this.log = o.log;
     const saved = readJsonSync<UsageFile>(this.usageFile);
+    let ended = false;
     if (saved?.version === 1 && saved.accounts && typeof saved.accounts === 'object') {
       for (const [id, a] of Object.entries(saved.accounts)) {
-        if (a && typeof a.at === 'number' && Array.isArray(a.windows)) this.live.set(id, a);
+        if (!a || typeof a.at !== 'number' || !Array.isArray(a.windows)) continue;
+        // A block saved with no end: a runner before 4 Dec 2026 could save
+        // one for a Claude login, which nothing then ended. It ends
+        // SHARED_BLOCK_MS from now unless a reading says otherwise first
+        // (a login a recheck reads is read again well before that), and is
+        // saved so, or each restart would start those minutes again.
+        if (a.blocked && a.blockedUntil === undefined) {
+          a.blockedUntil = this.clock.now() + SHARED_BLOCK_MS;
+          ended = true;
+        }
+        this.live.set(id, a);
       }
     }
+    if (ended) this.persist();
     this.loadBaseline();
   }
 
@@ -379,13 +396,14 @@ export class UsageStore {
       if (!have || shared!.at > have.at) merged.set(windowKey(w), { w, at: shared!.at, from: 'shared' });
     }
     // Another machine found it at its limit after this one last read it:
-    // blocked here too, until a window at the limit resets.
+    // blocked here too, until a window at the limit resets, or with none
+    // to say, for SHARED_BLOCK_MS after that reading.
     const sharedBlocked =
       !!shared?.usage.blocked &&
       shared.at > (live?.at ?? 0) &&
       (() => {
         const ends = shared.usage.windows.filter((w) => w.remainingPercent < 1 && w.resetsAt).map((w) => Date.parse(w.resetsAt!));
-        return ends.length === 0 || ends.some((t) => t > now);
+        return ends.length === 0 ? now < shared.at + SHARED_BLOCK_MS : ends.some((t) => t > now);
       })();
     const blocked = (!!live?.blocked && (live.blockedUntil === undefined || now < live.blockedUntil)) || sharedBlocked;
     if (merged.size === 0 && !blocked) return undefined;
@@ -492,6 +510,7 @@ export class UsageStore {
       times.push(...resetHintTimes(u));
     }
     if (this.baseline) times.push(this.baseline.generatedAt + STALE_MS + 1);
+    for (const s of this.shared.values()) if (s.usage.blocked) times.push(s.at + SHARED_BLOCK_MS);
     const next = Math.min(...times.filter((t) => t > now));
     if (!Number.isFinite(next)) return;
     if (this.wakeTimer && this.wakeAt === next) return;

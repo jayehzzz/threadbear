@@ -242,7 +242,7 @@ impl ReviewWindow {
                 format!("Flick to {}: click, or hold Space", baseline.title)
             };
             let (fg, bg) = if peeking {
-                (gpui_kit::white(), style::control_accent(cx))
+                (style::on_accent_text(cx), style::control_accent(cx))
             } else {
                 (style::label_text(cx), style::primary_opacity(cx, 0.08))
             };

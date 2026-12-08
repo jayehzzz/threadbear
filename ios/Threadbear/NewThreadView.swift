@@ -109,8 +109,10 @@ struct NewThreadView: View {
                     onPickModel: { row, column, provider in
                         let next = pickerContext.draftForPickingModel(settings, row: row, column: column, provider: provider)
                         settings = next
+                        let poolId = column == ModelPicker.unpooledColumn ? nil : column
                         model.rememberNewThreadPicker(
-                            poolId: column == ModelPicker.unpooledColumn ? nil : column,
+                            poolId: poolId,
+                            folderKept: poolId.flatMap { pickerContext.pool($0)?.isFolderKept } ?? false,
                             provider: provider,
                             modelId: row.id,
                             effort: next.effort
@@ -121,6 +123,7 @@ struct NewThreadView: View {
                         settings = next
                         model.rememberNewThreadPicker(
                             poolId: pickerContext.poolId,
+                            folderKept: pickerContext.pool?.isFolderKept ?? false,
                             provider: pickerContext.provider,
                             modelId: nil,
                             effort: level
@@ -132,6 +135,7 @@ struct NewThreadView: View {
                         if accountId == nil, column != ModelPicker.unpooledColumn {
                             model.rememberNewThreadPicker(
                                 poolId: column,
+                                folderKept: pickerContext.pool(column)?.isFolderKept ?? false,
                                 provider: next.provider,
                                 modelId: nil,
                                 effort: nil

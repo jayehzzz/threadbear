@@ -95,13 +95,9 @@ struct ModelPickerSheet: View {
                     }
                     let isOn = activeColumn == tab.id
                     Button {
+                        let current = activeProvider
                         selectedPool = tab.id
-                        let nextProviders = context.pickerProviders(for: tab.id)
-                        if let current = selectedProvider,
-                           current != ModelPicker.starredProvider,
-                           !nextProviders.contains(current) {
-                            selectedProvider = nextProviders.first
-                        }
+                        selectedProvider = context.providerAfterPoolSwitch(to: tab.id, from: current)
                         UISelectionFeedbackGenerator().selectionChanged()
                     } label: {
                         HStack(spacing: 6) {

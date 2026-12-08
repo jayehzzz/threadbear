@@ -82,17 +82,17 @@ VITE_CONVEX_URL="$URL" npx vite build --config web/vite.config.ts --outDir "$wor
 npx vite preview --config web/vite.config.ts --outDir "$work/web" --host 127.0.0.1 --port $WEB_PORT --strictPort > "$work/preview.log" 2>&1 &
 preview=$!
 for _ in $(seq 1 40); do curl -sf "http://127.0.0.1:$WEB_PORT/" >/dev/null && break; sleep 0.5; done
-node scripts/parity/web-shots.mjs "http://127.0.0.1:$WEB_PORT" "$OUT/seed.json" "$OUT" > "$OUT/web.json" 2> "$work/web.log" || { echo "web shots failed:"; tail -20 "$work/web.log"; echo '[]' > "$OUT/web.json"; }
+node scripts/parity/web-shots.mjs "http://127.0.0.1:$WEB_PORT" "$OUT/seed.json" "$OUT" > "$OUT/web.json" 2> "$OUT/web.log" || { echo "web shots failed:"; tail -20 "$OUT/web.log"; echo '[]' > "$OUT/web.json"; }
 
 say "the iPhone app"
-zsh scripts/parity/ios-shots.sh "$URL" "$OUT/seed.json" "$OUT" > "$work/ios.log" 2>&1 || { echo "iPhone shots failed:"; tail -20 "$work/ios.log"; }
+zsh scripts/parity/ios-shots.sh "$URL" "$OUT/seed.json" "$OUT" > "$OUT/ios.log" 2>&1 || { echo "iPhone shots failed:"; tail -20 "$OUT/ios.log"; }
 
 # After the iPhone's simulator has shut down, so the two don't share the memory.
 say "the Android app"
-bash scripts/parity/android-shots.sh "$URL" "$OUT/seed.json" "$OUT" > "$work/android.log" 2>&1 || { echo "Android shots failed:"; tail -20 "$work/android.log"; }
+bash scripts/parity/android-shots.sh "$URL" "$OUT/seed.json" "$OUT" > "$OUT/android.log" 2>&1 || { echo "Android shots failed:"; tail -20 "$OUT/android.log"; }
 
 say "the Mac app (GPUI), reading them as another runner's"
-bash scripts/parity/mac-shots.sh "$URL" "$KEY" "$OUT/seed.json" "$OUT" 2> "$work/mac.log" | sed -n '/^\[/,$p' > "$OUT/mac.json" || true
-[ -s "$OUT/mac.json" ] || { echo "Mac shots failed:"; grep -v "^dev-app: screencapture" "$work/mac.log" | tail -20; echo '[]' > "$OUT/mac.json"; }
+bash scripts/parity/mac-shots.sh "$URL" "$KEY" "$OUT/seed.json" "$OUT" 2> "$OUT/mac.log" | sed -n '/^\[/,$p' > "$OUT/mac.json" || true
+[ -s "$OUT/mac.json" ] || { echo "Mac shots failed:"; grep -v "^dev-app: screencapture" "$OUT/mac.log" | tail -20; echo '[]' > "$OUT/mac.json"; }
 
 node scripts/parity/gallery.mjs "$OUT"

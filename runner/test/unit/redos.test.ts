@@ -388,8 +388,9 @@ test('markdown images in a long run of "![" are found in linear time', () => {
   fast('markdownImages', () => markdownImages(`${'![](a'.repeat(3000)}${' '.repeat(3000)}x`, '/Users/x', (() => undefined) as never));
 });
 
-test('thread titles lose their wrappers as before', () => {
+test('thread titles lose their wrappers as before, in linear time', () => {
   assert.equal(cleanTitle('**Fix the build**'), 'Fix the build');
+  fast('cleanTitle stars', () => assert.equal(cleanTitle(`a${'*'.repeat(80_000)}b`), ''));
 });
 
 test('titleFrom and askedLine unwrap mentions and media markers in linear time', () => {

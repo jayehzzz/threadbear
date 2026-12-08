@@ -120,7 +120,33 @@
   .dot.ok { background: var(--ok); }
   .dot.planned { background: rgba(255,255,255,0.22); }
   .dot.warn { background: var(--warn); }
+  .dot.dirty { background: var(--accent); }
   .dot.bad { background: var(--bad); }
+
+  .plat-tag {
+    font-size: 10px;
+    font-family: var(--mono);
+    padding: 0 4px;
+    border-radius: 4px;
+    line-height: 1.5;
+  }
+  .plat-tag.stale { color: var(--warn); background: rgba(240,180,76,0.12); }
+  .plat-tag.dirty { color: var(--accent); background: rgba(110,168,254,0.14); }
+
+  .icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 13px;
+    transition: background 120ms, color 120ms, border-color 120ms;
+  }
+  .icon-btn:hover { background: var(--surface-2); color: var(--text); border-color: var(--border-strong); }
+  .icon-btn.spinning { opacity: 0.6; pointer-events: none; }
 
   .spacer { flex: 1; }
 
@@ -251,12 +277,13 @@
 
   .cards-single {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
     gap: 14px;
     align-items: start;
   }
-  .cards-single.has-desktop {
-    grid-template-columns: minmax(420px, 2.1fr) repeat(auto-fit, minmax(220px, 1fr));
+  @media (max-width: 1360px) {
+    .cards-single.four-up {
+      grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    }
   }
 
   .card {
@@ -278,9 +305,10 @@
   .card-title {
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 6px;
     font-weight: 500;
     font-size: 12px;
+    min-width: 0;
   }
   .card-meta {
     display: inline-flex;
@@ -289,6 +317,8 @@
     font-size: 11px;
     color: var(--muted);
     font-family: var(--mono);
+    white-space: nowrap;
+    flex-shrink: 0;
   }
   .badge {
     font-family: var(--font);
@@ -297,7 +327,12 @@
     padding: 1px 6px;
     border-radius: 4px;
     border: 1px solid transparent;
+    white-space: nowrap;
   }
+  .badge.fresh { color: var(--ok); background: rgba(70,201,139,0.11); border-color: rgba(70,201,139,0.26); }
+  .badge.stale { color: var(--warn); background: rgba(240,180,76,0.12); border-color: rgba(240,180,76,0.3); }
+  .badge.dirty { color: var(--accent); background: rgba(110,168,254,0.12); border-color: rgba(110,168,254,0.3); }
+  .badge.unknown { color: var(--muted); background: rgba(255,255,255,0.05); border-color: var(--border); }
   .badge.changed { color: var(--warn); background: rgba(240,180,76,0.12); border-color: rgba(240,180,76,0.3); }
   .badge.new { color: var(--accent); background: rgba(110,168,254,0.12); border-color: rgba(110,168,254,0.3); }
   .badge.planned { color: var(--muted); background: rgba(255,255,255,0.05); border-color: var(--border); }
@@ -507,7 +542,7 @@
   @media (max-width: 820px) {
     .shell { grid-template-columns: 1fr; grid-template-rows: 48px auto minmax(0, 1fr); }
     .sidebar { border-right: none; border-bottom: 1px solid var(--border); max-height: 180px; }
-    .cards-single.has-desktop { grid-template-columns: 1fr; }
+    .cards-single { grid-template-columns: 1fr !important; }
   }
 </style>
 </head>
@@ -569,6 +604,7 @@
 (() => {
   const state = {
     manifest: null,
+    freshness: null,
     view: 'single',
     theme: 'dark',
     diffMode: 'current',
@@ -580,6 +616,62 @@
   };
 
   const $ = (id) => document.getElementById(id);
+  const isBundled = () => Boolean(window.__STORIES_BUNDLE__);
+
+  function relativeAge(iso) {
+    if (!iso) return '';
+    const ts = Date.parse(iso);
+    if (!Number.isFinite(ts)) return '';
+    const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (sec < 60) return 'just now';
+    const min = Math.floor(sec / 60);
+    if (min < 60) return `${min}m ago`;
+    const hr = Math.floor(min / 60);
+    if (hr < 48) return `${hr}h ago`;
+    return `${Math.floor(hr / 24)}d ago`;
+  }
+
+  function platformFreshness(pid) {
+    return state.freshness?.platforms?.[pid] ?? null;
+  }
+
+  function shotFreshness(key, pid) {
+    const sf = state.freshness?.shots?.[key];
+    if (sf) return sf;
+    const pf = platformFreshness(pid);
+    if (!pf) return null;
+    return { state: pf.state, label: pf.label, commitsBehind: pf.commitsBehind, dirtyFileCount: pf.dirtyFileCount, capturedShortCommit: pf.capturedShortCommit, reason: pf.reason };
+  }
+
+  function formatFreshnessTooltip(pf, shot, sf) {
+    const lines = [];
+    if (sf?.reason) lines.push(sf.reason);
+    else if (pf?.reason) lines.push(pf.reason);
+    if (shot?.capturedAt) {
+      lines.push(`Captured: ${new Date(shot.capturedAt).toLocaleString()} (${relativeAge(shot.capturedAt)})`);
+    } else if (pf?.capturedAt) {
+      lines.push(`Captured: ${new Date(pf.capturedAt).toLocaleString()} (${relativeAge(pf.capturedAt)})`);
+    }
+    if (pf?.recentCommits?.length) {
+      lines.push('Commits since capture:');
+      for (const c of pf.recentCommits.slice(0, 5)) lines.push(`  ${c}`);
+      if (pf.commitsBehind > 5) lines.push(`  +${pf.commitsBehind - 5} more`);
+    }
+    if (pf?.changedFiles?.length) {
+      lines.push('Changed files:');
+      for (const f of pf.changedFiles.slice(0, 6)) lines.push(`  ${f}`);
+      if (pf.changedFileCount > 6) lines.push(`  +${pf.changedFileCount - 6} more`);
+    }
+    if (pf?.dirtyFiles?.length) {
+      lines.push('Uncommitted edits:');
+      for (const f of pf.dirtyFiles.slice(0, 6)) lines.push(`  ${f}`);
+      if (pf.dirtyFileCount > 6) lines.push(`  +${pf.dirtyFileCount - 6} more`);
+    }
+    if (isBundled() && state.freshness?.checkedAt) {
+      lines.push(`Checked when bundled: ${new Date(state.freshness.checkedAt).toLocaleString()}`);
+    }
+    return lines.join('\n');
+  }
 
   function shotKey(platform, theme, storyId) {
     return `${platform}:${theme}:${storyId}`;
@@ -633,24 +725,46 @@
     // Platform toggle pills
     const pills = m.platforms.map((p) => {
       const on = state.visiblePlatforms.has(p.id);
+      const pf = platformFreshness(p.id);
       let captured = 0;
       let supported = 0;
       let changed = 0;
+      let errored = 0;
       for (const s of m.stories) {
-        const { ps, shot } = cellState(s, p.id);
+        const { ps, shot, err } = cellState(s, p.id);
         if (ps.status === 'supported') supported++;
+        if (err) errored++;
         if (shot) {
           captured++;
           if (shot.baselineDiff === 'changed') changed++;
         }
       }
-      const dotClass = changed > 0 ? 'warn' : captured > 0 ? 'ok' : 'planned';
-      const title = `${p.label} (${p.engine}): ${captured} captured${supported ? ` of ${supported} supported` : ''}`;
-      return `<button class="plat-pill ${on ? 'on' : ''}" data-plat="${esc(p.id)}" title="${esc(title)}"><span class="dot ${dotClass}"></span>${esc(p.label)}</button>`;
+      let dotClass = 'planned';
+      if (errored > 0 || (pf?.errorCount ?? 0) > 0) dotClass = 'bad';
+      else if (pf?.state === 'stale' || changed > 0) dotClass = 'warn';
+      else if (pf?.state === 'dirty') dotClass = 'dirty';
+      else if (captured > 0) dotClass = 'ok';
+
+      let tag = '';
+      if (pf?.state === 'stale') {
+        const shortTag = pf.commitsBehind > 0 ? `${pf.commitsBehind}c` : 'stale';
+        tag = `<span class="plat-tag stale">${esc(shortTag)}</span>`;
+      } else if (pf?.state === 'dirty') {
+        tag = `<span class="plat-tag dirty">dirty</span>`;
+      }
+
+      const tipLines = [
+        `${p.label} (${p.engine}): ${captured} captured${supported ? ` of ${supported} supported` : ''}`,
+      ];
+      if (pf) {
+        const detail = formatFreshnessTooltip(pf, null, null);
+        if (detail) tipLines.push(detail);
+      }
+      return `<button class="plat-pill ${on ? 'on' : ''}" data-plat="${esc(p.id)}" title="${esc(tipLines.join('\n'))}"><span class="dot ${dotClass}"></span>${esc(p.label)}${tag}</button>`;
     }).join('');
     $('platform-toggles').innerHTML = pills;
 
-    // Coverage pill
+    // Coverage & freshness summary
     let totalCells = 0;
     let capturedCells = 0;
     let changedCells = 0;
@@ -665,19 +779,44 @@
         }
       }
     }
-    const runInfo = Object.entries(m.runs ?? {})
-      .map(([pid, r]) => `${pid}: ${new Date(r.capturedAt).toLocaleString()} on ${r.host}`)
+    let stalePlats = 0;
+    let dirtyPlats = 0;
+    if (state.freshness?.platforms) {
+      for (const pf of Object.values(state.freshness.platforms)) {
+        if (pf.state === 'stale') stalePlats++;
+        else if (pf.state === 'dirty') dirtyPlats++;
+      }
+    }
+    const runInfo = m.platforms
+      .map((p) => {
+        const r = m.runs?.[p.id];
+        const pf = platformFreshness(p.id);
+        if (!r && !pf) return '';
+        const statusPart = pf ? ` [${pf.label}]` : '';
+        const whenPart = r ? `${new Date(r.capturedAt).toLocaleString()} on ${r.host}` : 'not captured';
+        return `${p.label}: ${whenPart}${statusPart}`;
+      })
+      .filter(Boolean)
       .join('\n');
     const tip = [
       `Captured ${capturedCells} of ${totalCells} applicable ${state.theme} slots.`,
+      state.freshness?.repoShortCommit ? `Repo HEAD: ${state.freshness.repoShortCommit}` : '',
       m.baselineSavedAt ? `Baseline: ${new Date(m.baselineSavedAt).toLocaleString()}` : 'No baseline saved yet (--save-baseline).',
       runInfo,
+      isBundled() && state.freshness?.checkedAt ? `Freshness checked when bundled: ${new Date(state.freshness.checkedAt).toLocaleString()}` : '',
     ].filter(Boolean).join('\n');
 
+    const refreshBtn = isBundled()
+      ? ''
+      : `<button class="icon-btn" id="recheck-btn" title="Recheck freshness against git" aria-label="Recheck freshness">&#x21bb;</button>`;
+
     $('coverage').innerHTML =
+      `${stalePlats ? `<span class="badge stale" title="${esc(`${stalePlats} platform${stalePlats === 1 ? '' : 's'} out of date with repo`)}">${stalePlats} stale</span>` : ''}` +
+      `${dirtyPlats ? `<span class="badge dirty" title="${esc(`${dirtyPlats} platform${dirtyPlats === 1 ? '' : 's'} with uncommitted edits`)}">${dirtyPlats} dirty</span>` : ''}` +
       `${changedCells ? `<span class="badge changed">${changedCells} changed</span>` : ''}` +
       `<span>${capturedCells}/${totalCells}</span>` +
-      `<span class="info-tip" title="${esc(tip)}">i</span>`;
+      `<span class="info-tip" title="${esc(tip)}">i</span>` +
+      refreshBtn;
   }
 
   function renderSidebar() {
@@ -730,15 +869,36 @@
     const { ps, shot, err } = cellState(story, platform.id);
     const isMobile = platform.kind === 'mobile';
     const stageCls = `stage ${isMobile ? 'mobile' : ''} ${state.theme === 'light' ? 'light-stage' : ''}`;
+    const key = shotKey(platform.id, state.theme, story.id);
+    const pf = platformFreshness(platform.id);
+    const sf = shot ? shotFreshness(key, platform.id) : null;
 
     let badge = '';
     let meta = '';
+    let metaTitle = '';
     if (err) {
       badge = `<span class="badge error">Failed</span>`;
     } else if (shot) {
-      if (shot.width && shot.height) meta = `${shot.width}×${shot.height}`;
-      if (shot.baselineDiff === 'changed') badge = `<span class="badge changed">Changed</span>`;
-      else if (shot.baselineDiff === 'new') badge = `<span class="badge new">New</span>`;
+      const dims = shot.width && shot.height ? `${shot.width}×${shot.height}` : '';
+      const age = relativeAge(shot.capturedAt);
+      const compact = state.view === 'matrix' || isMobile;
+      meta = compact ? (age || dims) : (age && dims ? `${age} · ${dims}` : dims || age);
+      const metaTips = [];
+      if (shot.capturedAt) metaTips.push(`Captured ${new Date(shot.capturedAt).toLocaleString()}`);
+      if (dims) metaTips.push(dims);
+      metaTitle = metaTips.join(' · ');
+      if (sf) {
+        const compactLabel =
+          compact && sf.state === 'stale' && sf.commitsBehind > 0
+            ? `Stale · ${sf.commitsBehind}c`
+            : compact && sf.state === 'dirty'
+              ? 'Dirty'
+              : sf.label;
+        const freshTip = formatFreshnessTooltip(pf, shot, sf);
+        badge += `<span class="badge ${esc(sf.state)}" title="${esc(freshTip)}">${esc(compactLabel)}</span>`;
+      }
+      if (shot.baselineDiff === 'changed') badge += `<span class="badge changed">Changed</span>`;
+      else if (shot.baselineDiff === 'new') badge += `<span class="badge new">New</span>`;
     } else if (ps.status === 'unsupported') {
       badge = `<span class="badge unsupported" title="${esc(ps.reason ?? '')}">N/A</span>`;
     } else {
@@ -751,7 +911,6 @@
     } else if (shot) {
       const curSrc = assetUrl(shot.file);
       const baseSrc = shot.baselineFile ? assetUrl(shot.baselineFile) : '';
-      const key = shotKey(platform.id, state.theme, story.id);
 
       if (state.diffMode === 'split' && baseSrc) {
         body = `<div class="${stageCls}">` +
@@ -783,7 +942,7 @@
     return `<article class="card">` +
       `<div class="card-bar">` +
       `<div class="card-title"><span>${esc(platform.label)}</span>${badge}</div>` +
-      `<div class="card-meta">${meta ? `<span>${esc(meta)}</span>` : ''}</div>` +
+      `<div class="card-meta">${meta ? `<span title="${esc(metaTitle)}">${esc(meta)}</span>` : ''}</div>` +
       `</div>${body}</article>`;
   }
 
@@ -801,14 +960,17 @@
         $('main').innerHTML = '<div class="empty-state">No matching stories.</div>';
         return;
       }
-      const hasDesktop = platforms.some((p) => p.id === 'desktop' || p.id === 'web');
+      const cols = platforms
+        .map((p) => (p.kind === 'mobile' ? 'minmax(190px, 0.8fr)' : 'minmax(320px, 1.6fr)'))
+        .join(' ');
+      const fourUp = platforms.length >= 4 ? 'four-up' : '';
       $('main').innerHTML =
         `<div class="story-head">` +
         `<h1>${esc(story.title)}</h1>` +
         `<span class="story-id">${esc(story.id)}</span>` +
         `<span class="info-tip" title="${esc(story.description)}">i</span>` +
         `</div>` +
-        `<div class="cards-single ${hasDesktop ? 'has-desktop' : ''}">` +
+        `<div class="cards-single ${fourUp}" style="grid-template-columns:${cols}">` +
         platforms.map((p) => renderCard(story, p)).join('') +
         `</div>`;
     } else {
@@ -840,8 +1002,14 @@
     state.lbShot = shot;
     const story = state.manifest.stories.find((s) => s.id === shot.storyId);
     const plat = state.manifest.platforms.find((p) => p.id === shot.platform);
+    const sf = shotFreshness(key, shot.platform);
     $('lb-title').textContent = `${story?.title ?? shot.storyId} · ${plat?.label ?? shot.platform} (${shot.theme})`;
-    $('lb-sub').textContent = shot.width && shot.height ? `${shot.width}×${shot.height}` : '';
+    const subParts = [];
+    if (shot.width && shot.height) subParts.push(`${shot.width}×${shot.height}`);
+    if (shot.source?.shortCommit) subParts.push(shot.source.shortCommit);
+    if (sf?.label) subParts.push(sf.label);
+    if (shot.capturedAt) subParts.push(relativeAge(shot.capturedAt));
+    $('lb-sub').textContent = subParts.join(' · ');
     $('lb-img').src = assetUrl(shot.file);
     applyZoom();
     $('lightbox').classList.add('open');
@@ -992,17 +1160,46 @@
     }
   });
 
+  $('coverage').addEventListener('click', (e) => {
+    const btn = e.target.closest('#recheck-btn');
+    if (!btn) return;
+    btn.classList.add('spinning');
+    loadLiveData().finally(() => {
+      const nextBtn = $('recheck-btn');
+      if (nextBtn) nextBtn.classList.remove('spinning');
+    });
+  });
+
+  async function loadLiveData() {
+    const [mRes, fRes] = await Promise.all([
+      fetch('./manifest.json', { cache: 'no-store' }),
+      fetch('./freshness.json', { cache: 'no-store' }).catch(() => null),
+    ]);
+    if (!mRes.ok) throw new Error(`HTTP ${mRes.status}`);
+    state.manifest = await mRes.json();
+    if (fRes && fRes.ok) {
+      try {
+        state.freshness = await fRes.json();
+      } catch {
+        state.freshness = null;
+      }
+    }
+    if (!state.selectedId || !state.manifest.stories.some((s) => s.id === state.selectedId)) {
+      state.selectedId = state.manifest.stories[0]?.id ?? null;
+    }
+    renderAll();
+  }
+
   async function init() {
     try {
       if (window.__STORIES_BUNDLE__?.manifest) {
         state.manifest = window.__STORIES_BUNDLE__.manifest;
+        state.freshness = window.__STORIES_BUNDLE__.freshness ?? null;
+        state.selectedId = state.manifest.stories[0]?.id ?? null;
+        renderAll();
       } else {
-        const res = await fetch('./manifest.json', { cache: 'no-store' });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        state.manifest = await res.json();
+        await loadLiveData();
       }
-      state.selectedId = state.manifest.stories[0]?.id ?? null;
-      renderAll();
     } catch {
       $('main').innerHTML =
         `<div class="empty-state">` +

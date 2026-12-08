@@ -186,17 +186,25 @@ async function warmPatchReads(dirs: FolderCache, cwd: string, home: string, root
 }
 
 // Where a tool patch applies for a thread: the first folder from the
-// thread's own up to home holding a name its globs match, else the same
-// from each of its projects' folders. Undefined when there's none, and the
-// patch isn't the thread's at all.
+// thread's own up to (not including) home holding a name its globs match,
+// else the same from each of its projects' folders. Home itself is skipped:
+// tools keep user-level settings there (like ~/.storybook), which would
+// otherwise match every thread under ~ and shadow a project folder's own.
+// Undefined when there's none, and the patch isn't the thread's at all.
 function placeTool(loaded: LoadedPatch, cwd: string, home: string, roots: ProjectFolder[], dirs: FolderCache): LoadedPatch | undefined {
   const globs = loaded.appliesTo!;
+  const homeDir = path.resolve(home);
   const matching = (dir: string): string[] => {
-    return dirs.names(dir).filter((n) => !n.startsWith('.') && globs.some((g) => path.matchesGlob(n, g))).sort();
+    // A hidden name (.git, .storybook) only for a glob that starts with a
+    // dot itself, so "*" isn't every folder's .git but ".storybook" works.
+    return dirs
+      .names(dir)
+      .filter((n) => globs.some((g) => (!n.startsWith('.') || g.startsWith('.')) && path.matchesGlob(n, g)))
+      .sort();
   };
   for (const start of [{ folder: cwd } as { folder: string; projectId?: string }, ...roots]) {
     let names: string[] = [];
-    const dir = findUp(start.folder, home, (d) => (names = matching(d)).length > 0);
+    const dir = findUp(start.folder, home, (d) => d !== homeDir && (names = matching(d)).length > 0);
     if (!dir) continue;
     const tag = start.projectId ? { projectId: start.projectId } : {};
     return {
@@ -339,9 +347,10 @@ function renamePatch(loaded: LoadedPatch, id: string): LoadedPatch {
 }
 
 // Whether `dir` is `parent` or somewhere under it.
+// A child named "..foo" is inside (path-inside-property.test.ts).
 export function isInside(dir: string, parent: string): boolean {
   const rel = path.relative(parent, dir);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 // The patch folders that apply to `cwd`: the home one, then each folder
@@ -404,7 +413,7 @@ export type ChildLoad = {
   mtimeMs: number;
   // A trusted repo's patch: its `.threadbear` folder (real path) and
   // version, which its imports are held to (patch-imports.ts).
-  guarded?: { dir: string; hash: string };
+  guarded?: { dir: string; hash: string; digests?: Record<string, string> };
 };
 
 // The reply comes on a channel of its own (fd 3), one line of JSON, so
@@ -496,7 +505,7 @@ async function loadPatchFile(file: string, source: 'home' | 'project', cache: Pa
   // (or whose folder waits again) gives nothing, whatever's cached for it.
   let files: string[] | undefined;
   let blocked: Record<string, string> | undefined;
-  let guarded: { dir: string; hash: string } | undefined;
+  let guarded: { dir: string; hash: string; digests?: Record<string, string> } | undefined;
   // Home's patches load as they are, unless their folder waits for you
   // (patch-trust.ts, checkAlways).
   if (source === 'home') {
@@ -508,7 +517,7 @@ async function loadPatchFile(file: string, source: 'home' | 'project', cache: Pa
     }
     if (verdict && !verdict.trusted && verdict.reason === 'unchecked') return { info: { id, source, file, error: `Not run: ${verdict.problem}` }, panels: [], actions: [], hooks: [] };
     if (verdict && !verdict.trusted) return { info: { id, source, file, untrusted: verdict.reason, hash: verdict.hash, ...(verdict.changes ? { changes: verdict.changes } : {}) }, panels: [], actions: [], hooks: [] };
-    if (verdict?.trusted && verdict.guard) guarded = { dir: verdict.guard.dir, hash: verdict.guard.version };
+    if (verdict?.trusted && verdict.guard) guarded = { dir: verdict.guard.dir, hash: verdict.guard.version, ...(verdict.digests ? { digests: verdict.digests } : {}) };
   }
   if (source === 'project') {
     let verdict;
@@ -523,12 +532,12 @@ async function loadPatchFile(file: string, source: 'home' | 'project', cache: Pa
     if (!verdict.trusted) return { info: { id, source, file, untrusted: verdict.reason, hash: verdict.hash, ...(verdict.helpers ? { helpers: verdict.helpers } : {}), ...(verdict.changes ? { changes: verdict.changes } : {}) }, panels: [], actions: [], hooks: [] };
     files = verdict.files ? [...verdict.files] : undefined;
     blocked = verdict.blocked;
-    if (verdict.guard) guarded = { dir: verdict.guard.dir, hash: verdict.guard.version };
+    if (verdict.guard) guarded = { dir: verdict.guard.dir, hash: verdict.guard.version, ...(verdict.digests ? { digests: verdict.digests } : {}) };
     if (verdict.hash) {
       // Its imports held to its `.threadbear` folder (patch-imports.ts).
       const placed = patchFolderOf(file);
       if ('problem' in placed) return { info: { id, source, file, error: `Not run: ${placed.problem}` }, panels: [], actions: [], hooks: [] };
-      guarded = { dir: placed.dir, hash: verdict.hash };
+      guarded = { dir: placed.dir, hash: verdict.hash, ...(verdict.digests ? { digests: verdict.digests } : {}) };
     } else if (files) return { info: { id, source, file, error: "Not run: patch trust didn't say which version it checked." }, panels: [], actions: [], hooks: [] };
   }
   const key = guarded ? `t:${guarded.hash}` : `m:${mtimeMs}`;
@@ -541,7 +550,7 @@ async function loadPatchFile(file: string, source: 'home' | 'project', cache: Pa
     // is loaded once per process.
     if (isolated) loaded = await loadInChild({ id, source, file, mtimeMs, ...(guarded ? { guarded } : {}) });
     else {
-      const url = guarded ? patchUrl(file, guarded.dir, guarded.hash) : `${pathToFileURL(file).href}?mtime=${mtimeMs}`;
+      const url = guarded ? patchUrl(file, guarded.dir, guarded.hash, guarded.digests) : `${pathToFileURL(file).href}?mtime=${mtimeMs}`;
       // What automatic commands start from is the environment as it was
       // before any patch's code ran here (startup-env.ts).
       sealStartupEnv();
@@ -694,14 +703,16 @@ export function readPatchModule(id: string, source: 'home' | 'project', file: st
   // Only actions have a label and only panels a summary.
   const live: [string, LiveFunctions][] = [];
   const toggles = new Map<string, ToggleFunction>();
-  const liveOf = (kind: string, i: number, title: string, raw: { when?: unknown; badge?: unknown; label?: unknown; summary?: unknown }, itemId: string): string | undefined => {
+  const liveOf = (kind: string, i: number, title: string, raw: { when?: unknown; badge?: unknown; label?: unknown; summary?: unknown; url?: unknown }, itemId: string): string | undefined => {
     const fns: LiveFunctions = {};
     for (const key of kind === 'panels' ? (['when', 'badge', 'summary'] as const) : (['when', 'badge', 'label'] as const)) {
       if (raw[key] === undefined) continue;
       if (typeof raw[key] !== 'function') return `${kind}[${i}] ("${title}") has a ${key} that isn't a function.`;
       fns[key] = raw[key] as LiveFunction;
     }
-    if (fns.when || fns.badge || fns.label || fns.summary) live.push([itemId.slice(id.length), fns]);
+    // A panel's url worked out for each thread (a port per worktree, say).
+    if (kind === 'panels' && typeof raw.url === 'function') fns.url = raw.url as LiveFunction;
+    if (fns.when || fns.badge || fns.label || fns.summary || fns.url) live.push([itemId.slice(id.length), fns]);
     return undefined;
   };
   let worktree: WorktreeConfig | undefined;
@@ -775,9 +786,13 @@ export function readPatchModule(id: string, source: 'home' | 'project', file: st
         // What a row's switch calls (panels.toggle, "Row toggles").
         if (p.toggle !== undefined && typeof p.toggle !== 'function') return problem(`panels[${i}] ("${p.title}") has a toggle that isn't a function.`);
         if (typeof p.toggle === 'function') toggles.set(panelId.slice(id.length), p.toggle as ToggleFunction);
+      } else if (typeof p.url === 'function') {
+        // Its url comes from the function, for each thread (applyLive):
+        // none until then, and a url panel without one isn't sent.
+        panel = { id: panelId, title: p.title.trim(), kind: 'url', patch: id };
       } else {
         // A page the web view can open: a scheme with //, or a data: page.
-        if (typeof p.url !== 'string' || !/^([a-z][a-z0-9+.-]*:\/\/\S|data:)/i.test(p.url.trim())) return problem(`panels[${i}] ("${p.title}") needs a url, or an items function.`);
+        if (typeof p.url !== 'string' || !panelPage(p.url)) return problem(`panels[${i}] ("${p.title}") needs a url, or an items function.`);
         panel = { id: panelId, title: p.title.trim(), kind: 'url', url: p.url.trim(), patch: id };
       }
       // Its own icon, else the patch's: a tool's picture on its rail button.
@@ -826,10 +841,18 @@ export function readPatchModule(id: string, source: 'home' | 'project', file: st
 // A url panel's `{threadId}` filled in with the thread it's beside, so a
 // patch's page can tell which thread it's in (its "Ask in this thread",
 // say). Done as the summary is made, as the set is shared by every
-// thread in the folder.
+// thread in the folder. A url panel whose url function hasn't answered
+// yet has no page to show, so it isn't sent.
 export function withThreadId(panels: Panel[], threadId: string): Panel[] {
-  if (!panels.some((p) => p.url?.includes('{threadId}'))) return panels;
-  return panels.map((p) => (p.url?.includes('{threadId}') ? { ...p, url: p.url.replaceAll('{threadId}', encodeURIComponent(threadId)) } : p));
+  if (!panels.some((p) => p.url?.includes('{threadId}') || (p.kind === 'url' && !p.url))) return panels;
+  return panels.filter((p) => p.kind !== 'url' || p.url).map((p) => (p.url?.includes('{threadId}') ? { ...p, url: p.url.replaceAll('{threadId}', encodeURIComponent(threadId)) } : p));
+}
+
+// A url panel's page as the web view can open it: a scheme with //, or a
+// data: page. Undefined if it isn't one.
+function panelPage(v: unknown): string | undefined {
+  const s = typeof v === 'string' ? v.trim() : '';
+  return /^([a-z][a-z0-9+.-]*:\/\/\S|data:)/i.test(s) ? s : undefined;
 }
 
 // An action's url, normalised, if it's an http or https page; null if not.
@@ -1339,7 +1362,7 @@ export class NoSwitches extends Error {
 // ------------------------------------------------------------ live state
 
 type LiveFunction = (ctx: ItemsContext) => unknown;
-type LiveFunctions = { when?: LiveFunction; badge?: LiveFunction; label?: LiveFunction; summary?: LiveFunction };
+type LiveFunctions = { when?: LiveFunction; badge?: LiveFunction; label?: LiveFunction; summary?: LiveFunction; url?: LiveFunction };
 
 // The when and badge functions of loaded patch files' actions and panels,
 // keyed like listFunctions. Kept off the items, which go over the wire.
@@ -1395,7 +1418,7 @@ export async function applyLive(set: PatchSet, ctx: LiveContext): Promise<PatchS
       shIn.close();
     }
   };
-  const settle = async <T extends { id: string; patch: string; title: string; badge?: number; summary?: string }>(item: T): Promise<T | undefined> => {
+  const settle = async <T extends { id: string; patch: string; title: string; badge?: number; summary?: string; url?: string }>(item: T): Promise<T | undefined> => {
     const fns = liveFor(set, item);
     if (!fns) return item;
     // A badge, label or summary is worked out beside the `when`, not after
@@ -1412,7 +1435,18 @@ export async function applyLive(set: PatchSet, ctx: LiveContext): Promise<PatchS
             return undefined;
           })
         : undefined;
-    const [shown, badge, label, summary] = await Promise.all([
+    // A url function is as a `when`: a panel with no page isn't shown.
+    let urlFailed: string | undefined;
+    const pageNow = fns.url
+      ? call(item.patch, fns.url).then(
+          (v) => panelPage(v) ?? ((urlFailed = `its url function gave ${JSON.stringify(v)?.slice(0, 80) ?? 'nothing'}, not a page`), undefined),
+          (e: unknown) => {
+            urlFailed = firstLine(e);
+            return undefined;
+          },
+        )
+      : undefined;
+    const [shown, badge, label, summary, page] = await Promise.all([
       fns.when
         ? call(item.patch, fns.when).then(
             (v) => Boolean(v),
@@ -1425,11 +1459,13 @@ export async function applyLive(set: PatchSet, ctx: LiveContext): Promise<PatchS
       other(fns.badge, badgeCount),
       other(fns.label, labelText),
       other(fns.summary, summaryText),
+      pageNow,
     ]);
-    const problem = whenFailed ?? (shown ? otherFailed[0] : undefined);
+    const problem = whenFailed ?? (shown ? (urlFailed ?? otherFailed[0]) : undefined);
     if (problem && !errors.has(item.patch)) errors.set(item.patch, problem);
-    if (!shown) return undefined;
+    if (!shown || (fns.url && !page)) return undefined;
     const out = { ...item };
+    if (page) out.url = page;
     if (label !== undefined) out.title = label;
     delete out.badge;
     delete out.summary;

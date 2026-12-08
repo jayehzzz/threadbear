@@ -15,6 +15,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   buildCapturedShot,
+  captureSourceSnapshot,
   configuredBuildHosts,
   filterStories,
   loadBaseline,
@@ -79,12 +80,15 @@ const opts = parseArgs(process.argv.slice(2));
 const catalog = loadCatalog(repoRoot);
 const themes = parseThemes(opts.themes);
 const bundleId = resolveIosBundleId(repoRoot);
+const allSupportedIos = catalog.stories.filter((s) => s.platforms.ios.status === 'supported');
 const matching = filterStories(catalog, opts.story).filter((s) => s.platforms.ios.status === 'supported');
 
 if (matching.length === 0) {
   console.log('No supported iOS stories matched.');
   process.exit(0);
 }
+const sourceSnapshot = captureSourceSnapshot(repoRoot, 'ios');
+const isPartial = matching.length < allSupportedIos.length || themes.length < catalog.themes.length;
 
 const jobs = [];
 for (const theme of themes) {
@@ -239,7 +243,7 @@ try {
     if (res?.ok === true && fs.existsSync(staged)) {
       fs.mkdirSync(path.dirname(full), { recursive: true });
       fs.copyFileSync(staged, full);
-      const shot = buildCapturedShot(opts.out, 'ios', job.theme, job.storyId, baseline);
+      const shot = buildCapturedShot(opts.out, 'ios', job.theme, job.storyId, baseline, undefined, sourceSnapshot);
       captured.push(shot);
       console.log(`  ok   ios      ${job.theme.padEnd(5)}  ${job.storyId} (${shot.width ?? '?'}x${shot.height ?? '?'}${shot.baselineDiff !== 'no-baseline' ? `, ${shot.baselineDiff}` : ''})`);
     } else {
@@ -265,6 +269,8 @@ const merged = mergePlatformCaptures(opts.out, catalog, 'ios', {
   shots: captured,
   errors,
   attemptedStoryIds: matching.map((s) => s.id),
+  source: sourceSnapshot,
+  partial: isPartial,
 });
 syncViewerHtml(repoRoot, opts.out);
 

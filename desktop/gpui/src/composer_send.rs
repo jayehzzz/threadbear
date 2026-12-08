@@ -4,7 +4,8 @@
 // token reset (threadbear_core::send_later), each opening the schedule
 // editor on Once at that time, and Schedule… for any other, as "+" >
 // Schedule… does. Not on another Mac's thread, or a new one for another
-// Mac: their schedules are made from there.
+// Mac: their schedules are made from there. Settings > Appearance > Message
+// box can hide the arrow; the right-click menu stays.
 use crate::a11y::A11yRole as _;
 use crate::composer::Composer;
 use crate::tips::Tip as _;
@@ -64,7 +65,22 @@ impl Composer {
             return button;
         }
         let composer = cx.entity().downgrade();
-        let for_arrow = composer.clone();
+        let menu_on_button = div()
+            .id("composer-send-menu")
+            .flex_none()
+            .child(button)
+            .context_menu({
+                let composer = composer.clone();
+                move |menu, _, cx| send_menu(menu, &composer, None, cx)
+            });
+        let shows_arrow = self
+            .app
+            .upgrade()
+            .is_none_or(|a| a.read(cx).settings.shows_send_later_arrow());
+        if !shows_arrow {
+            return menu_on_button.into_any_element();
+        }
+        let for_arrow = composer;
         let tip = "Send later: tonight, tomorrow or when tokens reset";
         let arrow = crate::popup_host::dropdown_button(
             "composer-send-later",
@@ -80,13 +96,7 @@ impl Composer {
         h_flex()
             .flex_none()
             .items_center()
-            .child(
-                div()
-                    .id("composer-send-menu")
-                    .flex_none()
-                    .child(button)
-                    .context_menu(move |menu, _, cx| send_menu(menu, &composer, None, cx)),
-            )
+            .child(menu_on_button)
             .child(
                 div()
                     .id("composer-send-later")

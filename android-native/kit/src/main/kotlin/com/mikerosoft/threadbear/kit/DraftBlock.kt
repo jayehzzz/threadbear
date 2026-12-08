@@ -94,24 +94,46 @@ data class DraftBlock(val kind: Kind, val source: String) {
 
     /**
      * The same as HTML, put on the clipboard beside the plain text, so
-     * pasting into Slack or Mail keeps the bold and the links.
+     * pasting into Slack or Mail keeps the bold, links and bullet lists.
      */
     val html: String
         get() {
-            val body = lines.map { line ->
-                var afterSpace = true
-                val inner = line.spans.joinToString("") { span ->
-                    val out = html(span, afterSpace)
-                    afterSpace = span.text.lastOrNull() == ' '
-                    out
+            val body = mutableListOf<String>()
+            val bullets = mutableListOf<String>()
+            for (raw in source.split('\n')) {
+                if (kind == Kind.SLACK) {
+                    val rest = when {
+                        raw.startsWith("• ") -> raw.substring(2)
+                        raw.startsWith("- ") -> raw.substring(2)
+                        else -> null
+                    }
+                    if (rest != null && rest.isNotBlank()) {
+                        bullets += "<li>${spansHtml(slackSpans(rest))}</li>"
+                        continue
+                    }
                 }
-                if (line.quote) "<blockquote>$inner</blockquote>" else inner
+                if (bullets.isNotEmpty()) {
+                    body += "<ul>${bullets.joinToString("")}</ul>"
+                    bullets.clear()
+                }
+                val line = when {
+                    kind != Kind.SLACK -> Line(listOf(Span(raw)))
+                    raw.startsWith("> ") || raw == ">" || raw.startsWith("&gt; ") -> {
+                        val rest = if (raw.startsWith("&gt; ")) raw.substring(5) else raw.drop(2)
+                        Line(slackSpans(rest), quote = true)
+                    }
+                    else -> Line(slackSpans(raw))
+                }
+                val inner = spansHtml(line.spans)
+                body += if (line.quote) "<blockquote>$inner</blockquote>" else inner
             }
-            // Quotes are blocks of their own, so no <br> beside one.
+            if (bullets.isNotEmpty()) body += "<ul>${bullets.joinToString("")}</ul>"
+            // Quotes and lists are blocks of their own, so no <br> beside one.
+            fun isBlock(s: String) = s.startsWith("<blockquote>") || s.startsWith("<ul>")
             val out = StringBuilder()
             for ((index, part) in body.withIndex()) {
                 out.append(part)
-                if (index < body.size - 1 && !part.startsWith("<blockquote>") && !body[index + 1].startsWith("<blockquote>")) out.append("<br>")
+                if (index < body.size - 1 && !isBlock(part) && !isBlock(body[index + 1])) out.append("<br>")
             }
             return "<meta charset=\"utf-8\"><div>$out</div>"
         }
@@ -244,6 +266,15 @@ data class DraftBlock(val kind: Kind, val source: String) {
             if (!text.contains("```") && !text.contains("~~~")) return false
             val lowered = text.lowercase()
             return lowered.contains("slack") || lowered.contains("email") || lowered.contains("draft")
+        }
+
+        private fun spansHtml(spans: List<Span>): String {
+            var afterSpace = true
+            return spans.joinToString("") { span ->
+                val out = html(span, afterSpace)
+                afterSpace = span.text.lastOrNull() == ' '
+                out
+            }
         }
 
         private fun html(span: Span, afterSpace: Boolean): String {

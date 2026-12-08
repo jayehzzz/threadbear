@@ -112,6 +112,16 @@ Feature: Reading a thread
     And I choose "Copy message" from the menu of the reply starting "Uploads now pick up"
     Then the clipboard holds "Uploads now pick up where they stopped"
 
+  # Mike, 6 Dec 2026: right-clicking a chart in a reply offered only Copy
+  # message. The press on the picture is what tells the menu which one.
+  @manual @transcript.rowmenu
+  Scenario: A picture in a reply can be copied from its right-click menu
+    When I open a thread whose reply shows a picture of this Mac's
+    And I right-click the picture
+    Then the menu starts with "Copy image"
+    And choosing it puts the picture on the clipboard as an image, not its path
+    And right-clicking the reply's words beside it has no "Copy image"
+
   # A block's play icon putting its command at the prompt is in terminal.feature.
   @manual @gpui-pending @terminal.putcommand
   Scenario: Only the thread in the main panel puts its commands in the Terminal

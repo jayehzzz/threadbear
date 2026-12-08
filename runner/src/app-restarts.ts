@@ -113,7 +113,15 @@ export const realGit: RestartGit = {
 // asking from another folder (~/dev/me/misc) named a Threadbear commit
 // its own folder doesn't have, and the wait fell back to any new build,
 // telling it the app had restarted onto one without it (42071b05, 19 Nov).
-type Deps = { runner: Pick<Runner, 'get' | 'note' | 'send' | 'has'>; home: string; clock: Clock; log: Logger; away?: (threadId: string) => boolean; git?: RestartGit; appRepo?: string };
+type Deps = {
+  runner: Pick<Runner, 'get' | 'note' | 'send' | 'has'> & Partial<Pick<Runner, 'isHibernatingForOtherThanApp'>>;
+  home: string;
+  clock: Clock;
+  log: Logger;
+  away?: (threadId: string) => boolean;
+  git?: RestartGit;
+  appRepo?: string;
+};
 
 const appName = (app: AppKind) => (app === 'desktop' ? 'Threadbear GPUI app' : 'Threadbear app');
 
@@ -320,9 +328,11 @@ export class AppRestarts {
       const age = clock.now() - Date.parse(w.requestedAt);
       const why = thread.archivedAt
         ? 'this thread is archived'
-        : !(age < MAX_AGE_MS)
-          ? 'the request is more than a day old'
-          : undefined;
+        : runner.isHibernatingForOtherThanApp?.(w.threadId)
+          ? 'this thread is hibernating'
+          : !(age < MAX_AGE_MS)
+            ? 'the request is more than a day old'
+            : undefined;
       const fromShort = app === 'desktop' ? w.fromDesktopShort : w.fromShort;
       let note = `${appName(app)} restarted: ${fromShort ?? 'an earlier build'} to ${build.short}`;
       if (why) note += `\n\nNot carrying on by itself: ${why}.`;

@@ -606,10 +606,18 @@ impl Threadbear {
         // ref is written in refs/heads, or packed into the git folder.
         let git = Path::new(&checkout).join(".git");
         if git.is_dir() {
-            let mut watch =
-                crate::file_watch::FolderWatch::new(cx, |this: &mut Threadbear, _, _, cx| {
-                    this.check_for_update_soon(cx)
-                });
+            let asked = std::time::Instant::now();
+            let mut watch = crate::file_watch::FolderWatch::new(
+                cx,
+                move |this: &mut Threadbear, _, paths, cx| {
+                    // No paths: its watch starting (file_watch.rs), not a
+                    // merge. Before the first look that look covers it; a
+                    // start after it may have missed one.
+                    if !paths.is_empty() || asked.elapsed() >= FIRST_LOOK {
+                        this.check_for_update_soon(cx)
+                    }
+                },
+            );
             if let Some(w) = watch.as_mut() {
                 w.set(
                     &[git.join("refs").join("heads"), git]

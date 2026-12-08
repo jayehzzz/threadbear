@@ -12,7 +12,7 @@ import { ensureHome } from '../../src/config.ts';
 import { nullLogger } from '../../src/log.ts';
 import { Models } from '../../src/models/index.ts';
 import type { Account, Pool } from '../../src/protocol.ts';
-import { CARD_REVIEW_MAX_INPUT, readVerdict } from '../../src/runner/card-review.ts';
+import { CARD_REVIEW_MAX_INPUT, readVerdict, REVIEWER_FAILED, REVIEWER_TIMED_OUT } from '../../src/runner/card-review.ts';
 import { CodexApprovals, type OpenMcpCall } from '../../src/adapters/codex/approvals.ts';
 import type { GenerateParams, ModelResult } from '../../src/models/index.ts';
 
@@ -83,6 +83,7 @@ test('cardReviewer: one it doubts goes to Alex with its reason', async () => {
   const ev = h.events(id);
   const note = ev.find((e) => e.type === 'system.note' && /reviewer left this one for you/.test(e.text));
   assert.match(note.text, /run a script from the error text/);
+  assert.ok(!ev.some((e) => e.type === 'system.note' && (e.text === REVIEWER_TIMED_OUT || e.text === REVIEWER_FAILED)), 'its own reason, not a timeout note');
   const req = ev.find((e) => e.type === 'approval.requested');
   assert.ok(req, 'the card is up');
   h.runner.respondApproval({ threadId: id, approvalId: req.approvalId, decision: 'deny' });
@@ -90,6 +91,42 @@ test('cardReviewer: one it doubts goes to Alex with its reason', async () => {
   assert.equal(a.decision, 'deny');
   // The agent is told why Alex was asked, so it doesn't guess (20 Nov 2026).
   assert.match(a.reviewer ?? '', /card reviewer .* left it for them: .*run a script from the error text/);
+});
+
+test('cardReviewer: one it ran out of time on, or failed on, goes to Alex saying so, not as a doubt', async () => {
+  const cases: [string | ModelResult<string> | (() => Promise<ModelResult<string>>), string][] = [
+    [{ ok: false, reason: 'timeout', message: 'timed out' }, REVIEWER_TIMED_OUT],
+    [{ ok: false, reason: 'provider', message: 'boom' }, REVIEWER_FAILED],
+    [() => Promise.reject(new Error('crash')), REVIEWER_FAILED],
+  ];
+  for (const [answer, text] of cases) {
+    const h = setup({ answer });
+    const { id, s } = thread(h);
+    const reply = edit(s);
+    await tick();
+    const ev = h.events(id);
+    const notes = ev.filter((e) => e.type === 'system.note');
+    assert.deepEqual(notes.map((e) => e.text), [text], 'one plain line, no "left this one for you"');
+    assert.ok(notes[0].seq < ev.find((e) => e.type === 'approval.requested').seq, 'the note sits just above the card');
+    const req = ev.find((e) => e.type === 'approval.requested');
+    h.runner.respondApproval({ threadId: id, approvalId: req.approvalId, decision: 'deny' });
+    const a = await reply;
+    assert.match(a.reviewer ?? '', /couldn't judge it/);
+    assert.doesNotMatch(a.reviewer ?? '', /get past the reviewer/);
+  }
+});
+
+test('cardReviewer: while an email holds the thread back, its cards go to Alex, never the reviewer, who read the same words', async () => {
+  const h = setup();
+  const { id, s } = thread(h);
+  (h.runner as unknown as { threads: Map<string, { rec: { outside?: unknown } }> }).threads.get(id)!.rec.outside = { source: 'email', since: '2026-12-03T04:00:00Z' };
+  const answer = edit(s);
+  await tick();
+  assert.equal(h.asked.length, 0, 'the reviewer was never asked');
+  const req = h.events(id).find((e) => e.type === 'approval.requested');
+  assert.ok(req, 'the card is up for Alex');
+  h.runner.respondApproval({ threadId: id, approvalId: req.approvalId, decision: 'deny' });
+  assert.equal((await answer).decision, 'deny');
 });
 
 test('cardReviewer: Alex writing instead of answering a card it left still tells the agent why', async () => {

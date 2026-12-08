@@ -29,7 +29,7 @@ use threadbear_core::devices::{self as rules, DeviceList, Qr};
 /// and the view's own `pairing` and `opening`).
 #[derive(Default)]
 pub(crate) struct DevicesDraft {
-    list: DeviceList,
+    pub(super) list: DeviceList,
     /// The runner has answered `devices.list` since the window opened.
     loaded: bool,
     /// A runner from before devices (-32601).

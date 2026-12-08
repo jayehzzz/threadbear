@@ -170,6 +170,33 @@ test('nestedThreads: a starter waiting on its threads wakes once, with their rep
   assert.match(got[0], /Found the bug\./);
 });
 
+test('nestedThreads: a report or a reply from a thread an email holds back holds its starter back too', async () => {
+  const h = setup();
+  const runner = h.runner as unknown as { threads: Map<string, unknown>; markOutside(st: unknown, source: string): void };
+  const { parent, a, b } = await family(h);
+  const before = said(h, parent).length;
+  assert.equal(h.runner.send(parent, `[Sent by the agent in the thread "${h.runner.get(a).title}" (${a.slice(0, 8)})]\n\nDone.`, [], { outside: 'email' }).held, true);
+  finish(h, a);
+  finish(h, b);
+  await until(() => said(h, parent).length > before, 'the reports delivered');
+  assert.equal(h.runner.get(parent).outside?.source, 'email');
+
+  const w = setup();
+  const waiter = w.runner.create({ text: 'Port the app', accountId: 'claude-main', permissionMode: 'auto' }).thread.id;
+  const c = child(w, waiter);
+  session(w, c).init();
+  const s = session(w, waiter);
+  s.init();
+  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'w', name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'nothing', waitFor: [c] } } });
+  s.result('completed');
+  await until(() => Boolean(w.runner.get(waiter).snoozedUntil), 'hibernating');
+  runner.markOutside.call(w.runner, (w.runner as unknown as { threads: Map<string, unknown> }).threads.get(c), 'email');
+  const was = said(w, waiter).length;
+  finish(w, c);
+  await until(() => said(w, waiter).length > was, 'the wake');
+  assert.equal(w.runner.get(waiter).outside?.source, 'email');
+});
+
 test('nestedThreads: reports held across a restart go once the threads have finished', async () => {
   const h = setup();
   const { parent, a, b } = await family(h);

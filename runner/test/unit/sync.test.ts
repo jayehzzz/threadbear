@@ -756,6 +756,7 @@ test('the uploader never follows a redirect with the bytes, nor posts them in th
 
 import { BUTTONS_API_VERSION, COMMAND_ATTEMPT_API_VERSION, LOGIN_NOTES_API_VERSION, MESSAGE_CHARS, PLAN_API_VERSION, PLAN_CHARS, toMessageDoc, toolLine, inputSummary, WokeRows, WOKE_BY_API_VERSION, type Command, type MessageDoc } from '../../src/sync.ts';
 import { remoteAllowRefused, remoteCardShowsAll } from '../../src/tools.ts';
+import { applyShared, sharedFolders } from '../../src/login-share.ts';
 
 type Fake = { h: ReturnType<typeof makeHarness>; sync: ConvexSync; calls: Call[]; push: (value: unknown) => void; applied: string[]; landed: Call[] };
 
@@ -765,7 +766,7 @@ type Fake = { h: ReturnType<typeof makeHarness>; sync: ConvexSync; calls: Call[]
 // What the fake deployment's photos were fetched from, across setupFull calls in a test.
 const downloads: string[] = [];
 
-function setupFull(opts: { elsewhereThread?: (threadId: string) => ThreadSummary | undefined; heads?: { threadId: string; lastSeq: number }[]; taken?: Set<string>; failApply?: boolean | 'async'; log?: Logger; apiVersion?: number; hold?: (fn: string, args: Record<string, unknown>) => Promise<void> | undefined; holdDownload?: (url: string) => Promise<void> | undefined; answer?: (fn: string, args: Record<string, unknown>) => unknown } = {}, h = makeHarness()): Fake {
+function setupFull(opts: { elsewhereThread?: (threadId: string) => ThreadSummary | undefined; heads?: { threadId: string; lastSeq: number }[]; taken?: Set<string>; failApply?: boolean | 'async'; log?: Logger; apiVersion?: number; hold?: (fn: string, args: Record<string, unknown>) => Promise<void> | undefined; holdDownload?: (url: string) => Promise<void> | undefined; answer?: (fn: string, args: Record<string, unknown>) => unknown; loginsShare?: (logins: { email: unknown; box: unknown }[], sentAt: number) => Promise<unknown> } = {}, h = makeHarness()): Fake {
   const calls: Call[] = [];
   // In the order they finish, with hold() keeping some back.
   const landed: Call[] = [];
@@ -835,9 +836,9 @@ function setupFull(opts: { elsewhereThread?: (threadId: string) => ThreadSummary
         applied.push('sealKey');
         return 'AAAA';
       },
-      loginsShare: async (logins) => {
+      loginsShare: async (logins, sentAt) => {
         applied.push(`share ${logins.length}`);
-        return { logins: [], removed: [] };
+        return opts.loginsShare ? opts.loginsShare(logins, sentAt) : { logins: [], removed: [] };
       },
       getReview: (id, reviewId) => h.runner.getReview(id, reviewId),
       respondReview: (id, reviewId, revision, draft) => {
@@ -4855,6 +4856,56 @@ test("logins.sealKey and logins.share calls: only the main Mac's reach them, and
   await sync.stop();
 });
 
+// F5 in spec/notes/login-pools.md, replayed: share #3 is taken but its answer
+// lost, #4 lands (switched off, or one login removed with it left on), and
+// the next heartbeat asks for #3 again with the same attempt, which the
+// backend answers yes. It ran then and put the logins back, with the main
+// Mac never sending again. Through the real applyShared, made-up tokens.
+test('logins.share: a lost take that runs after a later share landed is refused, and puts no login back', async () => {
+  for (const [label, fourth, left] of [['switched off', [], []], ['one removed, left on', ['b@example.com'], ['b@example.com']]] as const) {
+    const dir = tmpDir();
+    const layout = { accountsDir: path.join(dir, 'accounts'), claudeMainDir: path.join(dir, '.claude'), claudeMainJson: path.join(dir, '.claude.json') };
+    const takenBy = new Map<string, unknown>();
+    let lose = 's3';
+    const { sync, push, calls, h } = setupFull({
+      apiVersion: BACKEND_API_VERSION,
+      answer: (fn, args) => {
+        if (fn !== 'sync:takeCommand') return undefined;
+        // As convex/sync.ts takeCommand does it.
+        const id = String(args.commandId);
+        const had = takenBy.get(id);
+        const got = had === undefined ? (takenBy.set(id, args.attempt), true) : args.attempt !== undefined && had === args.attempt;
+        if (id === lose) {
+          lose = '';
+          throw new Error('fetch failed');
+        }
+        return got;
+      },
+      loginsShare: (logins, sentAt) => applyShared(layout, logins.map((l) => ({ email: String(l.email), token: `sk-ant-oat01-made-up-${String(l.email)}`, oauthAccount: {} })), [], [], sentAt),
+    });
+    sync.start();
+    await sync.flushNow();
+    const now = h.clock.now();
+    const share = (commandId: string, emails: readonly string[], createdAt: number) => ({ commandId, kind: 'call', args: { method: 'logins.share', params: { logins: emails.map((email) => ({ email, box: 'AAAA' })) }, from: 'mac' }, createdAt });
+    push([share('s1', ['a@example.com', 'b@example.com'], now)]);
+    await tick(10);
+    assert.equal(sharedFolders(layout.accountsDir).size, 2, label);
+    push([share('s3', ['a@example.com', 'b@example.com'], now + 1000)]);
+    await tick(10);
+    push([share('s4', fourth, now + 2000)]);
+    await tick(10);
+    assert.deepEqual([...sharedFolders(layout.accountsDir).keys()], left, label);
+    push([]);
+    h.clock.advance(HEARTBEAT_MS);
+    await tick(20);
+    const done = calls.find((c) => c.fn === 'sync:finishCommand' && c.args.commandId === 's3');
+    assert.equal(done?.args.ok, false, `${label}: #3 ran once its take came back`);
+    assert.match(String(done?.args.note), /newer share/, label);
+    assert.deepEqual([...sharedFolders(layout.accountsDir).keys()], left, `${label}: nothing put back`);
+    await sync.stop();
+  }
+});
+
 test("an accounts row carries a login's sign-in and token date from backend API 90, never the token", () => {
   const a = { id: 'claude-1', provider: 'claude', title: 't', configDir: '/x', loginEndsAt: '2027-11-18T00:00:00.000Z', signedOut: true, yearToken: { madeAt: '2026-11-18T00:00:00.000Z' } } as never;
   assert.deepEqual(pickLogin(toAccountDoc(a, LOGIN_STATE_API_VERSION)), { loginEndsAt: '2027-11-18T00:00:00.000Z', signedOut: true, yearToken: { madeAt: '2026-11-18T00:00:00.000Z' } });
@@ -5025,5 +5076,101 @@ for (const apiVersion of [undefined, 119, 120]) test(`schedule authority binding
     await backend.claim(sc.id, 'request', 'now');
     assert.equal(calls.find((c) => c.fn === 'sync:claimSchedule')!.args.authorityGuard, 1);
   }
+  await sync.stop();
+});
+
+test('histories backfills via ids() and skips list() and summary lookups for filled threads', async () => {
+  let listCalls = 0;
+  let suppressNotifications = false;
+  const peekIds: string[] = [];
+  const getIds: string[] = [];
+  const appended: { threadId: string; text?: string }[] = [];
+  const h = makeHarness();
+  const t1 = h.runner.create({ text: 'Hello' }).thread;
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  const t3 = h.runner.create({ text: 'Quiet' }).thread;
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  const wrapped = {
+    onNotification: (fn: Parameters<typeof h.runner.onNotification>[0]) =>
+      h.runner.onNotification((n) => {
+        if (!suppressNotifications) fn(n);
+      }),
+    list: (include: ('inbox' | 'snoozed' | 'archived')[]) => {
+      listCalls++;
+      return h.runner.list(include);
+    },
+    ids: () => h.runner.listedIds(),
+    get: (id: string) => {
+      getIds.push(id);
+      return h.runner.get(id);
+    },
+    peek: (id: string) => {
+      peekIds.push(id);
+      return h.runner.peek(id);
+    },
+    events: h.runner.events.bind(h.runner),
+    cuts: h.runner.cuts.bind(h.runner),
+  };
+  const sync = new ConvexSync({
+    config: { enabled: true, url: 'https://x.convex.cloud', name: 'TestMac', runnerId: 'r1' },
+    key: 'k',
+    runner: wrapped,
+    version: '0.1.0+test',
+    release: 'rel1',
+    startedAt: '2026-10-01T00:00:00.000Z',
+    clock: h.clock,
+    log: nullLogger,
+    post: async (_kind, fn, args) => {
+      if (fn === 'sync:appendMessages') appended.push(...(args.messages as { threadId: string; text?: string }[]));
+      return null;
+    },
+    statePath: path.join(h.home, 'sync-state.json'),
+  });
+  sync.start();
+  await tick();
+  h.clock.advance(SYNC_COALESCE_MS);
+  await tick();
+  // First flush backfills pre-existing histories for both t1 and t3.
+  assert.ok(appended.some((m) => m.threadId === t1.id && m.text === 'Hello'));
+  assert.ok(appended.some((m) => m.threadId === t3.id && m.text === 'Quiet'));
+
+  // Create t2 while live notifications are suppressed so its 'Second' message
+  // never reaches onEvent — the only way 'Second' can upload on the next flush
+  // is through histories() backfilling t2 via ids() without calling list() or
+  // peeking untouched filled threads (t3).
+  listCalls = 0;
+  peekIds.length = 0;
+  getIds.length = 0;
+  appended.length = 0;
+  suppressNotifications = true;
+  const t2 = h.runner.create({ text: 'Second' }).thread;
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  suppressNotifications = false;
+  // Trigger a flush via an unrelated event on t1.
+  h.runner.send(t1.id, 'Nudge');
+  h.clock.advance(SYNC_COALESCE_MS);
+  await tick();
+  assert.ok(appended.some((m) => m.threadId === t2.id && m.text === 'Second'));
+  assert.ok(appended.some((m) => m.threadId === t1.id && m.text === 'Nudge'));
+  assert.equal(listCalls, 0);
+  assert.equal(peekIds.includes(t3.id), false);
+  assert.deepEqual(getIds, []);
+
+  // Flushing another update to already-filled t1 still makes zero list() calls
+  // and never peeks untouched filled threads (t2 or t3).
+  listCalls = 0;
+  peekIds.length = 0;
+  getIds.length = 0;
+  appended.length = 0;
+  h.runner.send(t1.id, 'Follow up');
+  h.clock.advance(SYNC_COALESCE_MS);
+  await tick();
+  assert.ok(appended.some((m) => m.threadId === t1.id && m.text === 'Follow up'));
+  assert.equal(listCalls, 0);
+  assert.deepEqual(peekIds, []);
+  assert.deepEqual(getIds, []);
   await sync.stop();
 });

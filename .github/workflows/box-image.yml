@@ -207,9 +207,8 @@ jobs:
             runner/package-lock.json
 
       - name: Image tools
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q imagemagick librsvg2-bin
+        timeout-minutes: 15
+        run: scripts/ci-apt-install.sh imagemagick librsvg2-bin
 
       - name: Packages
         run: |

@@ -1,5 +1,5 @@
 // Bounds apply before a remote review reaches either storage or browser layout.
-export const REVIEW_LIMITS = { bytes: 256 * 1024, reviews: 100, options: 12, shots: 48, marks: 96, text: 64 * 1024 } as const;
+export const REVIEW_LIMITS = { bytes: 256 * 1024, reviews: 100, options: 12, shots: 48, marks: 96, text: 64 * 1024, lines: 4096, fieldSyntax: 1536, syntax: 8192 } as const;
 
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const id = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 128 && !/[\u0000-\u001f\u007f]/u.test(v) && !['__proto__', 'constructor', 'prototype'].includes(v);
@@ -8,13 +8,16 @@ const count = (v: unknown, max: number) => v === undefined || (typeof v === 'num
 export function boundedReviewResult(value: unknown): boolean {
   if (!object(value)) return false;
   let text = 0;
+  let lines = 0;
   let syntax = 0;
   const string = (v: unknown, max: number, required = false): boolean => {
     if (v === undefined) return !required;
     if (typeof v !== 'string' || v.length > max) return false;
     text += v.length;
-    syntax += (v.match(/[\n\r\[\]*_`#|<>~]/g) ?? []).length;
-    return text <= REVIEW_LIMITS.text && syntax <= 1024;
+    lines += (v.match(/\r\n|\r|\n/g) ?? []).length;
+    const fieldSyntax = (v.match(/[\[\]*_`#|<>~]/g) ?? []).length;
+    syntax += fieldSyntax;
+    return text <= REVIEW_LIMITS.text && lines <= REVIEW_LIMITS.lines && fieldSyntax <= REVIEW_LIMITS.fieldSyntax && syntax <= REVIEW_LIMITS.syntax;
   };
   if (value.review === undefined) {
     if (!Array.isArray(value.reviews) || value.reviews.length > REVIEW_LIMITS.reviews) return false;
@@ -38,7 +41,7 @@ export function boundedReviewResult(value: unknown): boolean {
     shots += o.shots.length;
     if (shots > REVIEW_LIMITS.shots) return false;
     for (const s of o.shots) {
-      if (!object(s) || !string(s.src, 8192, true) || !string(s.media, 8192) || !string(s.title, 200) || !string(s.kind, 32, true)) return false;
+      if (!object(s) || !string(s.src, 8192, true) || !string(s.media, 8192) || !string(s.title, 200) || !string(s.note, 8000) || !string(s.kind, 32, true)) return false;
       if (s.marks !== undefined) {
         if (!Array.isArray(s.marks) || s.marks.length > 20) return false;
         marks += s.marks.length;

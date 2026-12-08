@@ -247,3 +247,39 @@ test("a replacement ref or grafts stop the preview, the merge and the format rep
   assert.equal(git(repo, 'rev-parse', 'HEAD^2'), release);
   assert.equal(fs.readFileSync(path.join(repo, 'b.txt'), 'utf8'), 'signed\n');
 });
+
+test('a prepared merge removes a clashing file deleted during conflict settlement', () => {
+  const root = tmpDir('tb-preview-delete-');
+  const repo = path.join(root, 'r');
+  fs.mkdirSync(repo);
+  git(repo, 'init', '-q', '-b', 'main');
+  git(repo, 'config', 'core.autocrlf', 'false');
+  fs.writeFileSync(path.join(repo, 'gone.txt'), 'base\n');
+  fs.writeFileSync(path.join(repo, 'keep.txt'), 'base\n');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-qm', 'base');
+  git(repo, 'branch', '-q', 'release');
+  // Fork modifies gone.txt; upstream release deletes it.
+  fs.writeFileSync(path.join(repo, 'gone.txt'), 'fork change\n');
+  git(repo, 'commit', '-qam', 'fork change');
+  git(repo, 'checkout', '-q', 'release');
+  git(repo, 'rm', '-q', 'gone.txt');
+  fs.writeFileSync(path.join(repo, 'keep.txt'), 'updated\n');
+  git(repo, 'commit', '-qam', 'release removes gone.txt');
+  const release = git(repo, 'rev-parse', 'HEAD');
+  git(repo, 'checkout', '-q', 'main');
+
+  const prep = path.join(root, 'prep');
+  const preview = spawnSync(SHELL[0], [shPath(SCRIPT), '--prepare', shPath(prep), release], { cwd: repo, encoding: 'utf8', env: ENV });
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.equal(fs.readFileSync(path.join(prep, 'clashes'), 'utf8'), 'gone.txt\n');
+
+  // Settle the modify/delete clash by removing the file from the prepared folder.
+  fs.rmSync(path.join(prep, 'files', 'gone.txt'));
+
+  const done = spawnSync(SHELL[0], [shPath(PREPARED), shPath(prep), '-m', 'Bring in deletion'], { cwd: repo, encoding: 'utf8', env: ENV });
+  assert.equal(done.status, 0, done.stderr + done.stdout);
+  assert.equal(fs.existsSync(path.join(repo, 'gone.txt')), false);
+  assert.equal(fs.readFileSync(path.join(repo, 'keep.txt'), 'utf8'), 'updated\n');
+  assert.equal(git(repo, 'status', '--porcelain'), '');
+});

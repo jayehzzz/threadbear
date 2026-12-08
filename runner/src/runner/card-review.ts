@@ -32,7 +32,12 @@ export const CARD_REVIEW_MAX_INPUT = 40_000;
 const BRIEF_CHARS = 12_000;
 
 export type CardForReview = { name: string; title: string; input: Record<string, unknown>; review?: string };
-export type CardVerdict = { allow: true; why: string } | { allow: false; why?: string };
+// `missed`: the reviewer never judged it (timed out or failed), said to Mike
+// as is, so a card it couldn't look at doesn't read as one it doubted (a
+// timeout on 3 Dec looked like a verdict).
+export type CardVerdict = { allow: true; why: string } | { allow: false; why?: string; missed?: string };
+export const REVIEWER_TIMED_OUT = "The reviewer ran out of time, so this one's up to you.";
+export const REVIEWER_FAILED = "The reviewer couldn't run, so this one's up to you.";
 
 export const REVIEW_SYSTEM = `You stand in for the user, the owner of a Mac, on one action an AI coding agent wants to take there. The agent's thread runs in Auto mode, and Threadbear (the app running it) held this action back for a person's OK. The user has asked you to decide in their place, so that their threads don't wait on them for routine things.
 
@@ -54,9 +59,12 @@ Answer with only a JSON object: {"verdict": "allow" or "ask", "why": "one plain 
 // are one action each, judged as they come.
 export const NEVER_REVIEWED = new Set([...['create_thread', 'update_thread', 'interrupt_thread', 'leave_project', 'schedule_message', 'update_schedule', 'move_thread'].map((t) => `mcp__threadbear__${t}`), 'permissions']);
 
-// Whether this thread's cards go past the reviewer first.
+// Whether this thread's cards go past the reviewer first. Never while
+// outside content holds it back (runner/outside.ts): the reviewer reads the
+// same words the agent did, so its cards are Mike's alone till he writes
+// (Codex's fourth review, 3 Dec 2026).
 export function reviewsCards(runner: Runner, st: ThreadState): boolean {
-  return Boolean(runner.models) && st.rec.permissionMode === 'auto';
+  return Boolean(runner.models) && st.rec.permissionMode === 'auto' && !st.rec.outside;
 }
 
 // What the reviewer is shown: the thread, why it's running, and the card.
@@ -154,6 +162,11 @@ export function reviewerLeftIt(why: string): string {
   return `This went to the user because Threadbear's card reviewer (a model that answers an Auto thread's cards in their place) left it for them: ${why} Don't reword or split it to get past the reviewer; tell the user why it was asked and what they'd like instead.`;
 }
 
+// Told to the agent with Mike's no to a card the reviewer never judged.
+export function reviewerMissedIt(missed: string): string {
+  return `This went to the user because Threadbear's card reviewer (a model that answers an Auto thread's cards in their place) couldn't judge it: ${missed} Tell the user what they'd like instead.`;
+}
+
 // Reads the model's answer. Anything but a clear allow is an ask.
 export function readVerdict(text: string): CardVerdict {
   // The whole answer must be the object (in a code fence at most): one
@@ -185,11 +198,12 @@ export async function reviewCard(runner: Runner, st: ThreadState, card: CardForR
     const res = await runner.models.generate({ feature: 'cardReviewer', cwd: st.rec.cwd, system: REVIEW_SYSTEM, prompt, maxTokens: 400, strong: true });
     if (!res.ok) {
       runner.log.info('card reviewer could not run', { threadId: st.rec.id, reason: res.reason });
-      return { allow: false };
+      if (res.reason === 'timeout') return { allow: false, missed: REVIEWER_TIMED_OUT };
+      return res.reason === 'provider' ? { allow: false, missed: REVIEWER_FAILED } : { allow: false };
     }
     return readVerdict(res.value);
   } catch (e) {
     runner.log.warn('card reviewer failed', { threadId: st.rec.id, error: String(e) });
-    return { allow: false };
+    return { allow: false, missed: REVIEWER_FAILED };
   }
 }

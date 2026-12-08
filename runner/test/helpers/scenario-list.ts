@@ -16,6 +16,22 @@ export type Scenario = { name: string; play: (p: Play) => void; shows: string[] 
 
 export const SCENARIOS: Scenario[] = [
   {
+    // Each folds to one line until tapped: the schedule's name or the
+    // sending thread, then what the check found or the first sentence.
+    name: "a schedule's check and another thread's note fold to a line",
+    shows: ['Email doorbell', 'The live runner now has the doorbell.', 'Email inbox', 'Nothing here blocks you.'],
+    play: (p) => {
+      p.say('Watching the doorbell.');
+      p.endTurn({ needs: 'nothing' });
+      p.fromSchedule('[Scheduled: "Email doorbell", Every 5 minutes]\n\nCheck the doorbell is live. Then tell the inbox thread.\n\nIts check found this:\n\n```\nThe live runner now has the doorbell.\n```', 'doorbell');
+      p.say('The doorbell is live, and the inbox thread knows.');
+      p.endTurn({ needs: 'nothing' });
+      p.send('[Sent by the agent in the thread "Email inbox" (a5be0d95)]\n\nNothing here blocks you. Two things from this side, as input:\n\n1. One field on the turn.\n2. A sandbox for outside events.');
+      p.say('Noted, nothing to change.');
+      p.endTurn({ needs: 'nothing' });
+    },
+  },
+  {
     name: 'a phone message goes before an old pile of reminders',
     shows: ['Park the work now.', 'The work is parked.', 'Latest check-in'],
     play: (p) => {
@@ -53,6 +69,19 @@ export const SCENARIOS: Scenario[] = [
       p.send('Continuing on another model.');
       p.say('I can fix the spot.');
       p.endTurn({ needs: 'nothing' });
+    },
+  },
+  {
+    // Why a turn failed stays on its runner (relay.ts), so the other apps
+    // show only that it failed, as in 'a turn that failed'.
+    name: 'a message typed into a turn the agent stopped responding in is saved',
+    shows: ['Run the build.', 'Also check the logs.', 'Your stopped message and pictures are saved for your next message.', 'The last turn failed'],
+    play: (p) => {
+      p.say('Ready.');
+      p.endTurn({ needs: 'nothing' });
+      p.send('Run the build.');
+      p.send('Also check the logs.');
+      p.stalled('OpenCode stopped responding (20 minutes with no update), so the session was stopped. Send a message to continue.');
     },
   },
   {
@@ -246,6 +275,23 @@ export const SCENARIOS: Scenario[] = [
       p.endTurn({ needs: 'nothing' });
       p.quietlyArchived('A receipt for what was asked.');
       p.shouldHaveShown();
+    },
+  },
+  {
+    // Careful mode (runner/outside.ts): the notes that an email holds the
+    // thread back and that Alex's message lifted it show everywhere, as they
+    // say why its agent asked before sending.
+    name: 'an email passed to a thread holds it back until Alex writes',
+    shows: ['An email started this', 'I drafted a reply to Peter.', "You've written here"],
+    play: (p) => {
+      p.say('Asked Peter which voting rules he wants.');
+      p.endTurn({ needs: 'nothing' });
+      p.emailPassed('---- Email ----\nFrom: Peter <pb@example.com>\nSubject: Calendar voting\n\nEveryone picks their top three.');
+      p.say('I drafted a reply to Peter.');
+      p.endTurn({ needs: 'nothing' });
+      p.send('Send it');
+      p.say('Sent.');
+      p.endTurn({ needs: 'nothing' });
     },
   },
   {

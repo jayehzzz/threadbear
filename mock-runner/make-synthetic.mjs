@@ -158,7 +158,7 @@ function smallThread({ name, title, minutesAgo, status = 'idle', needsYou = fals
     const turnId = `turn_${index + 1}`;
     const ts = minutes(minutesAgo + (turns.length - index) * 5);
     events.push({ seq: ++seq, ts, threadId: id, turnId, type: 'user.message', text: turn.user, images: [] });
-    events.push({ seq: ++seq, ts, threadId: id, turnId, type: 'turn.started', turnId });
+    events.push({ seq: ++seq, ts, threadId: id, turnId, type: 'turn.started' });
     for (const tool of turn.tools ?? []) {
       events.push({ seq: ++seq, ts, threadId: id, turnId, type: 'tool.call', itemId: `${turnId}_${tool.id}`, name: tool.name, kind: tool.kind, title: tool.title, input: tool.input ?? {} });
       events.push({ seq: ++seq, ts, threadId: id, turnId, type: 'tool.result', itemId: `${turnId}_${tool.id}`, ok: tool.ok ?? true, text: tool.output ?? '', truncated: false, images: [] });
@@ -175,7 +175,7 @@ function smallThread({ name, title, minutesAgo, status = 'idle', needsYou = fals
     events.push({ seq: ++seq, ts, threadId: id, turnId, type: 'assistant.text', itemId: `${turnId}_m`, text: turn.reply });
     // What the turn said it needs from Mike (docs/protocol/needs-you.md, "Needs you").
     const said = turn.needs ? { needs: turn.needs, ...(turn.asks ? { asks: turn.asks } : {}), ...(turn.next ? { next: turn.next } : {}), needsFrom: 'tool' } : {};
-    events.push({ seq: ++seq, ts, threadId: id, turnId, type: 'turn.completed', turnId, outcome: 'completed', durationMs: turn.ms ?? 18_000, costUsd: turn.cost ?? 0.05, ...said });
+    events.push({ seq: ++seq, ts, threadId: id, turnId, type: 'turn.completed', outcome: 'completed', durationMs: turn.ms ?? 18_000, costUsd: turn.cost ?? 0.05, ...said });
   });
   const last = [...events].reverse().find((e) => e.type === 'assistant.text');
   const lastDone = [...events].reverse().find((e) => e.type === 'turn.completed');

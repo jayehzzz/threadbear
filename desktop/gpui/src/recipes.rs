@@ -1205,7 +1205,7 @@ impl Threadbear {
                         .disabled(removing)
                         .tooltip("More recipe actions"),
                     px(176.),
-                    move |mut menu: PopupMenu, _, _, _| {
+                    move |mut menu: PopupMenu, owner_handle, _, _| {
                         if let Some(path) = folder.clone() {
                             menu = menu.item(
                                 PopupMenuItem::new("Open folder")
@@ -1223,10 +1223,18 @@ impl Threadbear {
                         menu.item(
                             PopupMenuItem::new("Remove recipe")
                                 .icon(icons::symbol("trash"))
-                                .on_click(move |_, window, cx| {
-                                    let id = remove_id.clone();
-                                    app.update(cx, |this, cx| this.remove_recipe(id, window, cx))
-                                        .ok();
+                                .on_click(move |_, _, cx| {
+                                    // The click's window is the floating menu, which
+                                    // closes now: the confirm goes on the owner window.
+                                    let (app, id) = (app.clone(), remove_id.clone());
+                                    cx.defer(move |cx| {
+                                        let _ = owner_handle.update(cx, |_, owner_w, cx| {
+                                            app.update(cx, |this, cx| {
+                                                this.remove_recipe(id, owner_w, cx)
+                                            })
+                                            .ok();
+                                        });
+                                    });
                                 }),
                         )
                     },

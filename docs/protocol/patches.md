@@ -66,7 +66,12 @@ the transcript on every press. A panel needs a
 panel: rows drawn natively, with no page to serve. `{threadId}` in a
 panel's `url` is the id of the thread it's shown beside, filled in by
 the runner in each thread's summary (`http://127.0.0.1:6427/?thread={threadId}`),
-so the page can tell which thread it's in. A link in a `url` panel's page
+so the page can tell which thread it's in. A panel's `url` can also be a
+function, called with the same context as `when` (see "Live state") each
+time the patches are read, that returns the page for that thread: a dev
+server's port for each worktree, say. Until it answers, and whenever it
+throws or gives something that isn't a page, the panel isn't sent, and
+the patch's `liveError` says why. A link in a `url` panel's page
 to another site (another scheme, host or port) opens as a link from a
 highlight does, not over the page, and the app pauses a web panel's sound
 and video while it's out of sight.
@@ -164,10 +169,13 @@ the pane that's open by default rather than only on the rail.
 ```
 
 **Tool patches.** A patch with `appliesTo` (a name glob, or a list of
-them, like `"*.tandem"`) belongs to a tool, not a place. It applies to a
-thread only where a folder from the thread's own up to home (else from
-one of its projects' folders) holds a matching name, and runs in that
-folder, whichever folder the patch file came from. Besides the usual
+them, like `"*.tandem"`; a hidden name like `.storybook` matches only a
+glob that starts with a dot) belongs to a tool, not a place. It applies to a
+thread only where a folder from the thread's own up to (not including) home
+(else from one of its projects' folders) holds a matching name, and runs in
+that folder, whichever folder the patch file came from; home itself is
+skipped so user-level tool config like `~/.storybook` doesn't match every
+thread or shadow a project's own. Besides the usual
 places, the runner looks for tool patches in the `.threadbear/patches/`
 of every project's folders, so a tool's repo can carry its patch: Tandem's
 lives in Tandem's repo, and any video folder with a `.tandem` file gets

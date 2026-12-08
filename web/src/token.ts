@@ -16,26 +16,38 @@ const listeners = new Set<() => void>();
 // A sign-in code being traded, so the page says so rather than "not signed in".
 let claiming = false;
 
-/** What a sign-in link's fragment holds: a code to trade, an old token link, or nothing. */
-export function readSignInHash(hash: string): { code?: string; oldLink: boolean } {
+/** Only an artifact page path (with optional ?owner=1) may be a post-sign-in destination. */
+export function safeSignInNext(value: string | null | undefined): string | undefined {
+  return typeof value === 'string' && /^\/a\/[a-f0-9]{32}(\?owner=1)?$/.test(value) ? value : undefined;
+}
+
+/** What a sign-in link's fragment holds: a code to trade, an optional artifact path, an old token link, or nothing. */
+export function readSignInHash(hash: string): { code?: string; next?: string; oldLink: boolean } {
   const params = new URLSearchParams(hash.replace(/^#/, ''));
   const code = params.get('code') ?? undefined;
-  return { code: code && /^tbp_[0-9a-f]{16,128}$/.test(code) ? code : undefined, oldLink: params.has('token') };
+  const validCode = code && /^tbp_[0-9a-f]{16,128}$/.test(code) ? code : undefined;
+  const next = validCode ? safeSignInNext(params.get('next')) : undefined;
+  return { code: validCode, ...(next ? { next } : {}), oldLink: params.has('token') };
 }
 
 /**
- * Reads the sign-in code (if any) from the address bar and wipes the
- * fragment, before anything renders. An old token link is wiped too, with a
- * note to say so.
+ * Reads the sign-in code (and optional safe artifact redirect) from the
+ * address bar and wipes the fragment, before anything renders. An old token
+ * link is wiped too, with a note to say so.
  */
-export function takeSignInCodeFromHash(): string | undefined {
-  if (!location.hash) return undefined;
-  const { code, oldLink } = readSignInHash(location.hash);
-  if (!code && !oldLink && !/[#&](code)=/.test(location.hash)) return undefined;
+export function takeSignInFromHash(): { code?: string; next?: string } {
+  if (!location.hash) return {};
+  const { code, next, oldLink } = readSignInHash(location.hash);
+  if (!code && !oldLink && !/[#&](code)=/.test(location.hash)) return {};
   history.replaceState(null, '', location.pathname + location.search);
   if (oldLink && !code) setNote('That sign-in link is from an older Threadbear. Update Threadbear on your Mac, then open the website signed in again.');
   else if (!code) setNote('That sign-in link isn’t one Threadbear can use.');
-  return code;
+  return { code, ...(next ? { next } : {}) };
+}
+
+/** Back-compat wrapper returning only the sign-in code from the fragment. */
+export function takeSignInCodeFromHash(): string | undefined {
+  return takeSignInFromHash().code;
 }
 
 // A sign-in link opened in a browser that's already signed in: held here,
@@ -44,19 +56,22 @@ export function takeSignInCodeFromHash(): string | undefined {
 // mustn't quietly sign this browser in as someone else's, or out of yours
 // (Daybreak finding 145, 16 Nov 2026). Nothing is claimed or kept first.
 type Claim = (code: string) => Promise<{ token: string }>;
-let pending: { code: string; claim: Claim; refused: (e: unknown) => boolean; failed?: string } | undefined;
+type SignInOptions = { next?: string; onSignedIn?: (next: string) => void };
+let pending: { code: string; claim: Claim; refused: (e: unknown) => boolean; next?: string; onSignedIn?: (next: string) => void; failed?: string } | undefined;
 
 /**
  * Starts a sign-in link's sign-in: straight away in a browser that isn't
  * signed in, and only once you say so in one that is.
  */
-export function startSignIn(claim: Claim, code: string, refused: (e: unknown) => boolean): void {
+export function startSignIn(claim: Claim, code: string, refused: (e: unknown) => boolean, opts?: SignInOptions): void {
+  const next = safeSignInNext(opts?.next);
+  const onSignedIn = opts?.onSignedIn;
   if (localStorage.getItem(KEY)) {
-    pending = { code, claim, refused };
+    pending = { code, claim, refused, ...(next ? { next } : {}), ...(onSignedIn ? { onSignedIn } : {}) };
     listeners.forEach((l) => l());
     return;
   }
-  void claimSignIn(claim, code, refused);
+  void claimSignIn(claim, code, refused, { ...(next ? { next } : {}), ...(onSignedIn ? { onSignedIn } : {}) });
 }
 
 /** The sign-in link waiting for a yes, if any, and why its claim failed. */
@@ -84,10 +99,12 @@ export async function answerPendingSignIn(swap: boolean): Promise<void> {
   }
   claiming = true;
   listeners.forEach((l) => l());
+  let redirectTo: string | undefined;
   try {
     const { token } = await p.claim(p.code);
     localStorage.setItem(KEY, token);
     pending = undefined;
+    redirectTo = p.next;
   } catch (e) {
     // A second press while the first was claiming: the first has settled it.
     if (pending !== p) return;
@@ -96,22 +113,26 @@ export async function answerPendingSignIn(swap: boolean): Promise<void> {
   }
   claiming = false;
   listeners.forEach((l) => l());
+  if (redirectTo && p.onSignedIn) p.onSignedIn(redirectTo);
 }
 
 /** Trades the code for this browser's token (tokens:claim), and keeps it. */
-export async function claimSignIn(claim: (code: string) => Promise<{ token: string }>, code: string, refused: (e: unknown) => boolean): Promise<void> {
+export async function claimSignIn(claim: (code: string) => Promise<{ token: string }>, code: string, refused: (e: unknown) => boolean, opts?: SignInOptions): Promise<void> {
   claiming = true;
   listeners.forEach((l) => l());
+  let redirectTo: string | undefined;
   try {
     const { token } = await claim(code);
     localStorage.setItem(KEY, token);
     setNote(undefined);
+    redirectTo = safeSignInNext(opts?.next);
   } catch (e) {
     // The backend saying no (used, expired) is different from not reaching it.
     setNote(refused(e) ? 'That sign-in link has expired or was already used. On the Mac, open the website signed in again.' : 'Threadbear couldn’t be reached to sign this browser in. Check the connection, then on the Mac open the website signed in again.');
   }
   claiming = false;
   listeners.forEach((l) => l());
+  if (redirectTo && opts?.onSignedIn) opts.onSignedIn(redirectTo);
 }
 
 function setNote(note: string | undefined): void {

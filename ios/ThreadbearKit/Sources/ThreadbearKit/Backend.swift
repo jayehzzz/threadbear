@@ -72,6 +72,14 @@ public extension Backend {
     func setUserPrefs(_ patch: UserPrefsPatch, onlyIfUnset: Bool = false) async throws -> UserPrefsSnapshot {
         UserPrefsSnapshot(recentSlash: patch.recentSlash, lastPicker: patch.lastPicker, accent: patch.accent, dictationWords: patch.dictationWords, revs: [:])
     }
+
+    func artifactAccessRequests() -> AsyncThrowingStream<[ArtifactAccessRequest], Error> {
+        AsyncThrowingStream { $0.finish() }
+    }
+
+    func resolveArtifactAccessRequest(id: String, makePublic: Bool, expectedUpdatedAt: Double?) async throws -> ArtifactAccessResolveOutcome {
+        ArtifactAccessResolveOutcome(ok: true, visibility: makePublic ? "public" : nil, changed: true)
+    }
 }
 
 public protocol Backend: Sendable {
@@ -198,6 +206,10 @@ public protocol Backend: Sendable {
     /// Ticks a task off or opens it again from the rev the sheet showed: the new
     /// rev, or nil when it changed meanwhile (`phone:setTaskState`).
     func setTaskState(runnerId: String, taskId: String, rev: Int, done: Bool) async throws -> Int?
+    /// Pending visitor requests to view private hosted HTML pages (API 129), live.
+    func artifactAccessRequests() -> AsyncThrowingStream<[ArtifactAccessRequest], Error>
+    /// Answers a pending access request (API 129).
+    func resolveArtifactAccessRequest(id: String, makePublic: Bool, expectedUpdatedAt: Double?) async throws -> ArtifactAccessResolveOutcome
 }
 
 /// The real backend: convex/phone.ts, called with the phone token.
@@ -680,6 +692,22 @@ public final class ConvexBackend: Backend, @unchecked Sendable {
         if onlyIfUnset { extra["onlyIfUnset"] = .bool(true) }
         let data = try await transport.mutation("phone:setUserPrefs", args(extra))
         return try Self.decode(UserPrefsSnapshot.self, data)
+    }
+
+    public func artifactAccessRequests() -> AsyncThrowingStream<[ArtifactAccessRequest], Error> {
+        live("phone:artifactAccessRequests", [:], as: [ArtifactAccessRequest].self)
+    }
+
+    public func resolveArtifactAccessRequest(id: String, makePublic: Bool, expectedUpdatedAt: Double?) async throws -> ArtifactAccessResolveOutcome {
+        var extra: [String: JSONValue] = [
+            "id": .string(id),
+            "action": .string(makePublic ? "makePublic" : "ignore"),
+        ]
+        if makePublic, let expectedUpdatedAt {
+            extra["expectedUpdatedAt"] = .number(expectedUpdatedAt)
+        }
+        let data = try await transport.mutation("phone:resolveArtifactAccessRequest", args(extra))
+        return try Self.decode(ArtifactAccessResolveOutcome.self, data)
     }
 }
 

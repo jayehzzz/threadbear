@@ -1,7 +1,7 @@
 #!/bin/bash
 # The web runtime's pinned archive (CEF's minimal Mac build), for the
 # @web-runtime behaviour specs: they install from it rather than downloading
-# 135 MB per scenario, and without it they're skipped, which cucumber counts
+# 141 MB per scenario, and without it they're skipped, which cucumber counts
 # as passing (features/support/web-runtime.ts).
 #
 #   desktop/scripts/web-runtime-archive.sh --key     the archive's name and SHA-256, for a cache key

@@ -8,15 +8,16 @@
 //   npm run media -- check               every file site/changelog/*.json names answers on the
 //                                         live site; exits 1 naming any that don't
 //
-// Upload uses wrangler with Mike's Cloudflare login, like `npm run deploy`. A file's name never
+// Upload uses the locked wrangler (scripts/wrangler.mjs; `npm ci` here first) with Mike's
+// Cloudflare login, like `npm run deploy`. A file's name never
 // changes once it's up, as the Worker tells browsers to keep them for good: a new picture for an
 // entry gets a new name.
-import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SITE_URL } from "../site.mjs";
 import { mediaPath, readReleases } from "./changelog.mjs";
+import { wrangler, wranglerBin } from "./wrangler.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const local = join(root, ".media", "changelog");
@@ -42,6 +43,7 @@ const isUp = async (release, name) => (await liveSize(release, name)) !== undefi
 
 const [command, only] = process.argv.slice(2);
 if (command === "upload") {
+  wranglerBin(); // the locked one is installed, before anything goes up
   if (!existsSync(local)) throw new Error(`Nothing to upload: no ${local}`);
   const releases = only ? [only] : readdirSync(local).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d));
   for (const release of releases) {
@@ -58,8 +60,8 @@ if (command === "upload") {
         console.log(`already up: ${release}/${name}`);
         continue;
       }
-      execFileSync("npx", ["-y", "wrangler@4", "r2", "object", "put", `${BUCKET}/changelog/${release}/${name}`,
-        "--file", file, "--content-type", TYPES[name.split(".").pop()], "--remote"], { stdio: ["ignore", "ignore", "inherit"], cwd: root });
+      wrangler(["r2", "object", "put", `${BUCKET}/changelog/${release}/${name}`,
+        "--file", file, "--content-type", TYPES[name.split(".").pop()], "--remote"], { stdio: ["ignore", "ignore", "inherit"] });
       console.log(`up: ${release}/${name} (${Math.round(statSync(file).size / 1024)} KB)`);
     }
   }

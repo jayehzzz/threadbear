@@ -7,6 +7,8 @@ export type Row = {
   kind: string;
   text: string;
   expanded?: boolean;
+  /** A schedule's or another thread's message, folded: the words its line shows. */
+  gist?: string;
   seq?: number;
   turn?: string;
   inGroup?: boolean;
@@ -121,6 +123,8 @@ export type Dump = {
   subagent?: string | null;
   /** The error bar's text, when it's up. */
   error?: string | null;
+  /** Pending visitor access requests on private hosted HTML pages (GPUI). */
+  artifactAccessRequests?: { id: string; slug: string; title: string; requesterName?: string | null; requestedAt: number; resolving?: string | null }[];
   /** The window's panels, in one line ("row[threads (no title) 29% | thread 47% | ...]"). */
   dock?: string;
   /** The Threads panel is on screen: in the layout and not folded away with ⌘/. */
@@ -137,6 +141,7 @@ export type Dump = {
   zoom?: number;
   /** The thread the Archived note names, while it's up. */
   archivedNote?: string | null;
+  archivedNoteHibernated?: boolean | null;
   /** The last archive or hibernate flight: where the page started (the
    * transcript, in window points from the top left) and aimed, and once it
    * landed, where the heading's box was. */
@@ -199,7 +204,7 @@ export type Flight = { to: 'archive' | 'hibernate'; thread?: string | null; star
 
 /** `dot` is the accent dot (something only you can do), `quietDot` the grey one. */
 /** `nextVersion` (Updates only): what its icon shows of the next version, a turning ring while it's on its way and green once it's ready. */
-export type RailButton = { title: string; badge?: number | null; dot?: boolean; quietDot?: boolean; nextVersion?: 'none' | 'coming' | 'ready'; active: boolean };
+export type RailButton = { title: string; tip?: string; badge?: number | null; dot?: boolean; quietDot?: boolean; nextVersion?: 'none' | 'coming' | 'ready'; active: boolean };
 
 /** One of the activity bar's panels: whether it's on show, and what it says. */
 /** `docked`: in the layout, in front of its tab group or behind another tab (GPUI only). */

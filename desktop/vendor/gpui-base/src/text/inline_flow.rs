@@ -67,6 +67,8 @@ pub(super) enum InlineFlowItem {
     },
     Image {
         source: ImageSource,
+        /// The picture's address as written, for a right press on it.
+        url: gpui::SharedUri,
         link: Option<LinkMark>,
         title: String,
         width: Option<DefiniteLength>,
@@ -298,17 +300,22 @@ impl InlineFlow {
     fn image_element(
         ix: usize,
         source: &ImageSource,
+        url: &gpui::SharedUri,
         link: &Option<LinkMark>,
         _title: &str,
         size: Size<Pixels>,
         link_click_handler: Option<Arc<LinkClickHandlerFn>>,
     ) -> AnyElement {
+        let pressed = url.clone();
         img(source.clone())
             .id(ix)
             .object_fit(ObjectFit::Contain)
             .max_w(relative(1.))
             .w(size.width)
             .h(size.height)
+            .on_mouse_down(gpui::MouseButton::Right, move |event, _, _| {
+                super::pressed_image::note_pressed_image(pressed.clone(), event.position)
+            })
             .when_some(link.clone(), |this, link| {
                 let aux_link = link.clone();
                 let aux_link_click_handler = link_click_handler.clone();
@@ -731,6 +738,7 @@ impl Element for InlineFlow {
                 } => {
                     let InlineFlowItem::Image {
                         source,
+                        url,
                         link,
                         title,
                         ..
@@ -744,6 +752,7 @@ impl Element for InlineFlow {
                     let mut element = Self::image_element(
                         elements.len(),
                         source,
+                        url,
                         link,
                         title.as_str(),
                         fragment_size,

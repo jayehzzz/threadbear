@@ -15,7 +15,7 @@ import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { PATIENCE_MS } from '../helpers/patience.ts';
 import { Scheduler } from '../../src/schedules.ts';
 import { FarReports, type FarRow } from '../../src/far-reports.ts';
-import { CallerGate } from '../../src/rpc-gate.ts';
+import { CallerGate, OUTSIDE_KEY_REFUSED } from '../../src/rpc-gate.ts';
 import { CrossRunner, type CrossRunnerDeps } from '../../src/cross-runner.ts';
 import { scheduledSendMethods } from '../../src/handover.ts';
 import { buildThreadbearTools } from '../../src/threadbear-mcp.ts';
@@ -262,6 +262,7 @@ function far(h: H, file = path.join(h.home, 'far-reports.json')) {
     file,
     row: async () => ({ status: st.status, lastActivityAt: st.at, title: 'Remote helper' }),
     rows: async () => st.rows,
+    rowsAfter: async (_id, after) => ({ rows: st.rows.filter((r) => r.seq > after), hasMore: false }),
     self: () => 'm5',
     runnerName: () => 'Pixel',
     has: (id) => h.runner.has(id),
@@ -510,8 +511,23 @@ test("the RPC gate puts a thread's own ceiling on its tb send, whatever it says"
   const fromFull = gate.check(full, 'threads.send', { threadId: other, text: 'hi', origin: 'runner', wakeReason: "Main's CI passed again" });
   assert.equal(fromFull.origin, undefined, 'at Full access too');
   assert.equal(fromFull.wakeReason, undefined);
+  // Never Mike's own, which would lift outside content's hold on the thread
+  // it reaches; and a thread an email holds back holds that one back too
+  // (runner/outside.ts).
+  assert.equal(fromFull.notOwner, true);
+  assert.equal(gate.check(full, 'threads.send', { threadId: other, text: 'hi', notOwner: false }).notOwner, true, 'whatever it says');
+  assert.equal(fromFull.outside, undefined);
+  assert.equal(gate.check(full, 'threads.send', { threadId: other, text: 'hi', outside: 'email' }).outside, 'email', 'it may say it carries outside content');
   assert.equal(gate.check(me, 'schedules.create', { threadId: other, text: 'x', at: '2030-01-01T00:00:00Z', ceiling: 'full' }).ceiling, 'ask');
   assert.equal(gate.check(me, 'schedules.create', { threadId: me, text: 'x', at: '2030-01-01T00:00:00Z', ceiling: 'full' }).ceiling, 'ask', 'its own too');
+  // A thread an email holds back only reads with its key, at Full too: a
+  // shell can't hold a card open (runner/outside.ts).
+  (inside(h).threads.get(full)!.rec as { outside?: unknown }).outside = { source: 'email', since: '2026-12-03T04:00:00Z' };
+  for (const [method, p] of [['threads.send', { threadId: other, text: 'hi' }], ['threads.create', { text: 'x', accountId: 'claude-main' }], ['schedules.create', { threadId: other, text: 'x', at: '2030-01-01T00:00:00Z' }], ['threads.update', { threadId: other, title: 'x' }], ['projects.update', { id: 'p', state: 'x' }]] as const)
+    assert.throws(() => gate.check(full, method, { ...p }), (e: Error) => e.message === OUTSIDE_KEY_REFUSED, method);
+  assert.deepEqual(gate.check(full, 'threads.events', { threadId: other }), { threadId: other }, 'reads go on');
+  delete (inside(h).threads.get(full)!.rec as { outside?: unknown }).outside;
+  assert.equal(gate.check(full, 'threads.send', { threadId: other, text: 'hi' }).notOwner, true, 'and once Mike writes, the rest');
 });
 
 // ------------------------------------------- from the cross-lab review
@@ -632,13 +648,15 @@ test('the old runner of a handover refuses a run its thread is raised above, so 
 test('a thread moved to the main Mac brings its queue, held reports and waits at most Ask', async () => {
   const { capMovedCeilings } = await import('../../src/runner/moves.ts');
   const rec: Record<string, unknown> = {
-    queue: [{ turnId: 'a', text: 'x', images: [] }, { turnId: 'b', text: 'y', images: [], ceiling: 'full' }],
+    queue: [{ turnId: 'a', text: 'x', images: [] }, { turnId: 'b', text: 'y', images: [], ceiling: 'full', byOwner: true }],
     heldReports: [{ from: 'c', text: 'z', at: '', ceiling: 'full' }, { from: 'd', text: 'w', at: '' }],
     waitingOn: [{ threadId: 'e', title: 't', by: { mode: 'full' }, done: { at: '', how: 'finished', reply: PAYLOAD } }, { threadId: 'f', title: 't' }],
     wakeWhen: { said: 'until CI is green', topic: 'CI', by: 'agent' },
   };
   assert.equal(capMovedCeilings(rec), true);
   assert.deepEqual((rec.queue as { ceiling?: string }[]).map((q) => q.ceiling), ['ask', 'ask']);
+  // Nor is a queued message Mike's own here, lifting an email's hold.
+  assert.deepEqual((rec.queue as { byOwner?: true }[]).map((q) => q.byOwner), [undefined, undefined]);
   // Who a report is from is that runner's word: it names no thread here.
   assert.deepEqual((rec.heldReports as { ceiling?: string; from: string }[]).map((q) => [q.ceiling, q.from]), [['ask', 'moved:c'], ['ask', 'moved:d']]);
   assert.deepEqual((rec.waitingOn as { by?: { mode: string } }[]).map((q) => q.by?.mode), ['ask', undefined]);

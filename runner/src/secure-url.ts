@@ -41,6 +41,8 @@ export function isLoopbackHost(hostname: string): boolean {
 // Website links carry one-use sign-in codes. Reject invalid settings rather
 // than letting URL parsing repair a scheme, hide userinfo or inject CSP.
 // A blank string is an unset optional setting. Never echo rejected input.
+const PLAIN_HOST = /^(?:(?:[a-z0-9_-]+\.)*[a-z0-9_-]+\.?|\[[0-9a-f:.]+\])$/;
+
 export function websiteUrl(raw: unknown): string | undefined {
   if (raw === undefined) return undefined;
   if (typeof raw !== 'string') throw new Error('Website address must be a string.');
@@ -54,6 +56,9 @@ export function websiteUrl(raw: unknown): string | undefined {
   } catch {
     throw new Error('Website address is not a valid URL.');
   }
-  if (!url.hostname || /[\s;,*]/u.test(url.origin) || credentialUrlProblem(text)) throw new Error('Website address must be https, or http on loopback, without userinfo or wildcards.');
+  // A plain host only: URL decodes "%22" in one to a quote, which the check
+  // above refuses, so the address handed back didn't read back as itself
+  // (secure-url-property.test.ts, 4 Dec).
+  if (!PLAIN_HOST.test(url.hostname) || /[\s;,*]/u.test(url.origin) || credentialUrlProblem(text)) throw new Error('Website address must be https, or http on loopback, without userinfo or wildcards.');
   return url.href.replace(/\/+$/, '');
 }

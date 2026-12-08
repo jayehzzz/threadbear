@@ -1,5 +1,4 @@
-// Agent Plugins v1.0.0 support (https://agent-plugins.org/specification), behind
-// the `agentPlugins` experiment. Loads portable plugin directories (`plugin.json`,
+// Agent Plugins v1.0.0 support (https://agent-plugins.org/specification). Loads portable plugin directories (`plugin.json`,
 // `skills/<name>/SKILL.md`, `mcp.json`), validates them strictly per spec, gates
 // MCP servers on explicit user trust (re-asking whenever mcp.json or referenced
 // plugin files change), and bridges skills + MCP servers into Claude Code, Codex
@@ -9,12 +8,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { expandHome } from './config.ts';
-import { experimentOn } from './experiments.ts';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
 import type { Logger } from './log.ts';
 import { ErrorCode, RpcError } from './protocol.ts';
 
-export const AGENT_PLUGINS_EXPERIMENT = 'agentPlugins';
 export const PLUGIN_SCHEMA_V1 = 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json';
 export const MCP_SCHEMA_V1 = 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json';
 
@@ -548,7 +545,6 @@ type ManagedLinksFile = { links: string[] };
 export type AgentPluginsDeps = {
   dataDir: string;
   log: Logger;
-  isEnabled?: () => boolean;
   publish?: (payload: PluginsListResponse) => void;
   /** Skill root directories to link managed plugin skills into (defaults to Claude, Codex, OpenCode if present). */
   skillRoots?: () => string[];
@@ -592,10 +588,6 @@ export class AgentPluginsStore {
     this.dataRoot = path.join(deps.dataDir, 'agent-plugins-data');
     this.stored = this.readStore();
     this.refreshCache();
-  }
-
-  private experimentEnabled(): boolean {
-    return this.deps.isEnabled ? this.deps.isEnabled() : experimentOn(this.deps.dataDir, AGENT_PLUGINS_EXPERIMENT);
   }
 
   private readStore(): StoredPlugin[] {
@@ -656,15 +648,13 @@ export class AgentPluginsStore {
 
   list(): PluginsListResponse {
     return {
-      enabled: this.experimentEnabled(),
+      // Always true since the experiment became standard (5 Dec 2026); kept for tolerance.
+      enabled: true,
       plugins: this.stored.map((e) => this.viewOf(e)),
     };
   }
 
   add(rawDir: string): { plugin: PluginView; list: PluginsListResponse } {
-    if (!this.experimentEnabled()) {
-      throw new RpcError(ErrorCode.badParams, 'Turn on the Agent plugins experiment in Settings > General first.');
-    }
     const expanded = path.resolve(expandHome(rawDir.trim()));
     if (!fs.existsSync(expanded) || !fs.statSync(expanded).isDirectory()) {
       throw new RpcError(ErrorCode.badParams, 'Choose an existing plugin folder.');
@@ -779,24 +769,22 @@ export class AgentPluginsStore {
     const prev = readJsonSync<ManagedLinksFile>(this.linksPath)?.links ?? [];
     const desired = new Map<string, string>(); // linkPath -> targetSkillDir
 
-    if (this.experimentEnabled()) {
-      const roots = this.deps.skillRoots
-        ? this.deps.skillRoots()
-        : defaultSkillRoots(this.deps.claudeMainDir, this.deps.codexMainDir, this.deps.homeDir);
+    const roots = this.deps.skillRoots
+      ? this.deps.skillRoots()
+      : defaultSkillRoots(this.deps.claudeMainDir, this.deps.codexMainDir, this.deps.homeDir);
 
-      for (const entry of this.stored) {
-        if (!entry.enabled) continue;
-        const loaded = this.cache.get(entry.id);
-        if (!loaded || !loaded.valid) continue;
-        // If MCP changed on disk after trust, keep the plugin halted until re-trusted.
-        const trust = this.trustStateOf(entry, loaded);
-        if (trust === 'untrusted' || trust === 'changed') continue;
+    for (const entry of this.stored) {
+      if (!entry.enabled) continue;
+      const loaded = this.cache.get(entry.id);
+      if (!loaded || !loaded.valid) continue;
+      // If MCP changed on disk after trust, keep the plugin halted until re-trusted.
+      const trust = this.trustStateOf(entry, loaded);
+      if (trust === 'untrusted' || trust === 'changed') continue;
 
-        for (const skill of loaded.skills) {
-          for (const root of roots) {
-            const linkPath = path.join(root, skill.name);
-            if (!desired.has(linkPath)) desired.set(linkPath, skill.dir);
-          }
+      for (const skill of loaded.skills) {
+        for (const root of roots) {
+          const linkPath = path.join(root, skill.name);
+          if (!desired.has(linkPath)) desired.set(linkPath, skill.dir);
         }
       }
     }
@@ -862,7 +850,6 @@ export class AgentPluginsStore {
    * before any subprocess starts (fail closed).
    */
   mcpServers(): Record<string, RunnerMcpServer> {
-    if (!this.experimentEnabled()) return {};
     const out: Record<string, RunnerMcpServer> = {};
     for (const entry of this.stored) {
       if (!entry.enabled) continue;

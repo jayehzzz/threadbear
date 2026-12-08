@@ -128,16 +128,21 @@ impl TranscriptList {
         self.list.is_following_tail() || self.list.is_scrolled_to_end() == Some(true)
     }
 
+    /// Where the row sits in the window, once measured.
+    pub fn item_bounds(&self, index: usize) -> Option<Bounds<Pixels>> {
+        self.list.bounds_for_item(index)
+    }
+
     /// The row's height once it's been measured, for `dump`.
     #[cfg(feature = "automation")]
     pub fn row_height(&self, index: usize) -> Option<Pixels> {
-        self.list.bounds_for_item(index).map(|b| b.size.height)
+        self.item_bounds(index).map(|b| b.size.height)
     }
 
     /// Where the row sits in the window, once measured, for `dump`.
     #[cfg(feature = "automation")]
     pub fn row_bounds(&self, index: usize) -> Option<Bounds<Pixels>> {
-        self.list.bounds_for_item(index)
+        self.item_bounds(index)
     }
 
     /// Whether the row is in the viewport right now, for `dump`.

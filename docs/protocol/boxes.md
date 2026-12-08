@@ -138,7 +138,7 @@ A box key may call:
 `replyImages`, `addReplyImage`, `shareImages`, `addShareImage`,
 `dropShareImages`, `addHeldPicture`, `iconUploadUrl`, `setThreadIndex`,
 `pendingCommands`, `takeCommand`, `finishCommand`, `fileRequest`,
-`runnerRequest`, `closeRequest`, `moves`, `moveInfo`, `moveReady`,
+`runnerRequest`, `closeRequest`, `moves`, `move`, `moveInfo`, `moveReady`,
 `moveFrozen`, `moveChunkUrl`, `movePacked`, `moveChunks`, `moveClaim`,
 `moveDone`, `moveFailed`, `boxSaved`, `tokenRefused`, `boxCloudToken`
 <!-- /box-calls -->

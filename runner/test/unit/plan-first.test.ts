@@ -5,6 +5,11 @@ import { makeHarness, tick } from '../helpers/fakes.ts';
 import { RpcError } from '../../src/protocol.ts';
 import { PLAN_GO_AHEAD } from '../../src/runner/approvals.ts';
 import { WROTE_INSTEAD } from '../../src/runner.ts';
+import { gateThreadbearTool } from '../../src/adapters/tool-gate.ts';
+import type { ToolApprovalAnswer, ToolApprovalRequest } from '../../src/adapters/types.ts';
+import { buildThreadbearTools } from '../../src/threadbear-mcp.ts';
+import { CallerGate } from '../../src/rpc-gate.ts';
+import { PLAN_EXIT_REFUSED } from '../../src/access.ts';
 
 function planThread(h: ReturnType<typeof makeHarness>, from: 'full' | 'ask' = 'full') {
   const { thread } = h.runner.create({ text: 'Add CSV export', accountId: 'claude-3', permissionMode: from });
@@ -121,4 +126,78 @@ test('a plan approval refused by a held message keeps its card up', async () => 
   session.unstarted = () => [];
   h.runner.respondApproval({ threadId: id, approvalId: req.approvalId, decision: 'allow' });
   assert.equal((await answer).mode, 'full');
+});
+
+// Daybreak 232 (5 Dec 2026): Plan first ranked with Ask, and an Always allow
+// saved for update_thread (or any tool that changes something) under Ask or
+// Auto still counted once the thread was in Plan first, so its agent could
+// switch itself to Ask with no plan approved. In Plan first those rules
+// don't count, and only Mike takes a thread out of it.
+test('Plan first: saved Always allow rules for update_thread and another changing tool still ask', async () => {
+  let mode: 'plan' | 'ask' = 'plan';
+  const asked: ToolApprovalRequest[] = [];
+  const added: string[][] = [];
+  const deps = {
+    requestApproval: async (req: ToolApprovalRequest): Promise<ToolApprovalAnswer> => (asked.push(req), { decision: 'allowAlways' }),
+    cwd: () => '/tmp',
+    mode: () => mode,
+    rules: () => ['mcp__threadbear__update_thread', 'mcp__threadbear__update_project'],
+    addRules: (r: string[]) => void added.push(r),
+  };
+  const call = (fullName: string, args: Record<string, unknown> = {}) => gateThreadbearTool(deps, { fullName, args, signal: new AbortController().signal });
+  for (const name of ['mcp__threadbear__update_thread', 'mcp__threadbear__update_project']) assert.deepEqual(await call(name, { permissionMode: 'ask' }), { allowed: true });
+  assert.deepEqual(asked.map((a) => [a.name, a.canAlwaysAllow]), [['mcp__threadbear__update_thread', false], ['mcp__threadbear__update_project', false]], 'each asked Mike, with no Always allow');
+  assert.deepEqual(added, [], 'and an Always answer saves nothing in Plan first');
+  // A read is never asked about.
+  assert.deepEqual(await call('mcp__threadbear__list_threads'), { allowed: true });
+  assert.equal(asked.length, 2);
+  // In Ask the same rules let both through unasked, so the check above means something.
+  mode = 'ask';
+  for (const name of ['mcp__threadbear__update_thread', 'mcp__threadbear__update_project']) assert.deepEqual(await call(name), { allowed: true });
+  assert.equal(asked.length, 2);
+});
+
+test('Plan first: a card shown in Ask and answered Always after the switch keeps no rule', async () => {
+  let mode: 'plan' | 'ask' = 'ask';
+  const added: string[][] = [];
+  const gate = gateThreadbearTool({
+    requestApproval: async (): Promise<ToolApprovalAnswer> => {
+      mode = 'plan';
+      return { decision: 'allowAlways' };
+    },
+    cwd: () => '/tmp',
+    mode: () => mode,
+    rules: () => [],
+    addRules: (r: string[]) => void added.push(r),
+  }, { fullName: 'mcp__threadbear__update_project', args: {}, signal: new AbortController().signal });
+  assert.deepEqual(await gate, { allowed: true });
+  assert.deepEqual(added, []);
+});
+
+test('Plan first: no agent takes a thread out of it, through update_thread, a thread key or the runner; Mike still does', async () => {
+  const h = makeHarness();
+  const { id } = planThread(h, 'ask');
+  const other = h.runner.create({ text: 'Busy elsewhere', accountId: 'claude-3', permissionMode: 'full' }).thread.id;
+  const run = async (self: string, args: Record<string, unknown>) => {
+    const t = buildThreadbearTools(h.runner, self, () => h.clock.now(), undefined, undefined, undefined, { sleep: async () => {}, otherThreadsNote: false }).find((x) => x.name === 'update_thread')!;
+    const r = (await t.handler(args as never, {})) as { content: { text: string }[]; isError?: boolean };
+    return { error: Boolean(r.isError), text: r.content.map((c) => c.text).join('\n') };
+  };
+  for (const to of ['ask', 'auto', 'full']) {
+    const self = await run(id, { permissionMode: to });
+    assert.equal(self.error, true, to);
+    assert.match(self.text, /Plan first/);
+    const fromFull = await run(other, { threadId: id, permissionMode: to });
+    assert.equal(fromFull.error, true, `${to} from a Full thread`);
+    assert.equal(h.runner.get(id).permissionMode, 'plan');
+  }
+  assert.equal(h.events(id).filter((e) => e.type === 'approval.requested').length, 0, 'no card stands in for the plan');
+  const gate = new CallerGate({ runner: h.runner });
+  for (const caller of [id, other]) assert.throws(() => gate.check(caller, 'threads.update', { threadId: id, permissionMode: 'ask' }), (e: unknown) => e instanceof RpcError && e.message === PLAN_EXIT_REFUSED, caller);
+  assert.throws(() => h.runner.update({ threadId: id, permissionMode: 'ask', byAgent: true }), (e: unknown) => e instanceof RpcError && e.message === PLAN_EXIT_REFUSED);
+  assert.equal(h.runner.get(id).permissionMode, 'plan');
+  // A key may still rename it, and Mike picking the mode in the app moves it.
+  assert.doesNotThrow(() => gate.check(id, 'threads.update', { threadId: id, title: 'CSV export' }));
+  h.runner.update({ threadId: id, permissionMode: 'ask' });
+  assert.equal(h.runner.get(id).permissionMode, 'ask');
 });

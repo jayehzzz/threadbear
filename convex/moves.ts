@@ -228,7 +228,52 @@ export const moves = query({
       .order('desc')
       .take(LISTED);
     for (const m of [...fromHere, ...toHere]) if (ownThreadOnly(caller, m.threadId)) out.set(m.moveId, m);
+    // `claimed` is the only active state with no <24h expiry timer, so include
+    // any claimed moves for this runner even past MOVE_LISTED_MS (Moves F4)
+    // without invalidating subscriptions on every asking/ready/packing step.
+    const claimed = await ctx.db
+      .query('threadMoves')
+      .withIndex('by_state', (q) => q.eq('state', 'claimed'))
+      .take(LISTED);
+    for (const m of claimed) {
+      if ((m.from === runnerId || m.to === runnerId) && ownThreadOnly(caller, m.threadId)) out.set(m.moveId, m);
+    }
     return [...out.values()].sort((a, b) => a.createdAt - b.createdAt).map(listed);
+  },
+});
+
+/**
+ * Looks up a single move by id, even after it aged out of `moves`'s 24-hour
+ * window (Moves F4/F5). When the move row itself was pruned (> 7 days),
+ * reports the thread's owner only when the caller still owns it (or is owner),
+ * without leaking whether an unrelated thread exists.
+ */
+export const move = query({
+  args: { key: v.string(), moveId: v.string(), threadId: v.optional(v.string()) },
+  returns: v.object({ move: v.union(listedMove, v.null()), owner: v.optional(v.string()) }),
+  handler: async (ctx, { key, moveId, threadId }) => {
+    const caller = await runnerAuth(ctx, key, 'move');
+    const m = await ctx.db
+      .query('threadMoves')
+      .withIndex('by_moveId', (q) => q.eq('moveId', moveId))
+      .unique();
+    if (m) {
+      await mustBe(ctx, caller, m, 'either');
+      const row = await ctx.db
+        .query('threads')
+        .withIndex('by_threadId', (q) => q.eq('threadId', m.threadId))
+        .unique();
+      const owner = row && (caller.owner || row.runnerId === caller.runnerId) ? row.runnerId : undefined;
+      return { move: listed(m), ...(owner ? { owner } : {}) };
+    }
+    if (threadId && ownThreadOnly(caller, threadId)) {
+      const row = await ctx.db
+        .query('threads')
+        .withIndex('by_threadId', (q) => q.eq('threadId', threadId))
+        .unique();
+      if (row && (caller.owner || row.runnerId === caller.runnerId)) return { move: null, owner: row.runnerId };
+    }
+    return { move: null };
   },
 });
 

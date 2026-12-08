@@ -231,9 +231,10 @@ fn selection_ended(
     if message.is_none() {
         return;
     }
-    let Some((words, html)) = selection_now(&entity, window, cx) else {
+    let Some(copied) = selection_now(&entity, window, cx) else {
         return;
     };
+    let (words, html) = (copied.words, copied.html);
     // The selection runs from whichever end is first in reading order.
     let same_line =
         (press.at.y - release.y).abs() < gpui_kit::px(style::zoomed(size::BODY_LINE) / 2.);
@@ -262,15 +263,24 @@ fn selection_ended(
     entity.update(cx, |_, cx| cx.notify());
 }
 
-/// What's selected now, as its plain words and as HTML with its links,
-/// bold and code. None when nothing is.
+/// What's selected now: the raw rendered text (for matching against menu
+/// selections), the plain text for the clipboard (keeping bullets and blank
+/// lines from the Markdown source), and the HTML with its links, bold, code
+/// and lists. None when nothing is.
+pub(crate) struct SelectionCopy {
+    #[cfg(target_os = "macos")]
+    pub(crate) raw: String,
+    pub(crate) words: String,
+    pub(crate) html: String,
+}
+
 pub(crate) fn selection_now(
     pane: &Entity<ThreadPane>,
     window: &mut Window,
     cx: &mut App,
-) -> Option<(String, String)> {
-    let words = TextSelection::selected_text(window, cx).trim().to_owned();
-    if words.is_empty() {
+) -> Option<SelectionCopy> {
+    let raw = TextSelection::selected_text(window, cx).trim().to_owned();
+    if raw.is_empty() {
         return None;
     }
     // The kit gives a selection as the Markdown it came from when asked
@@ -289,7 +299,26 @@ pub(crate) fn selection_now(
             d.set_selection_format(SelectionFormat::Plain, cx)
         });
     }
-    Some((words, selection_copy::selection_html(source.trim())))
+    let source = source.trim();
+    let words = plain_for_copy(&raw, source);
+    Some(SelectionCopy {
+        #[cfg(target_os = "macos")]
+        raw,
+        words,
+        html: selection_copy::selection_html(source),
+    })
+}
+
+fn plain_for_copy(raw: &str, source: &str) -> String {
+    if source == raw {
+        return raw.to_owned();
+    }
+    let plain = selection_copy::selection_plain(source);
+    if plain.is_empty() {
+        raw.to_owned()
+    } else {
+        plain
+    }
 }
 
 /// ⌘C (Control-C elsewhere) with words selected in this thread: the words,
@@ -299,10 +328,10 @@ pub(crate) fn copy(pane: &Entity<ThreadPane>, window: &mut Window, cx: &mut App)
     if !TextSelection::has_selection(window, cx) {
         return false;
     }
-    let Some((words, html)) = selection_now(pane, window, cx) else {
+    let Some(copied) = selection_now(pane, window, cx) else {
         return false;
     };
-    put_on_clipboard(&words, &html, cx);
+    put_on_clipboard(&copied.words, &copied.html, cx);
     true
 }
 
@@ -591,7 +620,8 @@ pub(crate) fn select_command(
                 selected.trim()
             ));
         }
-        let (words, html) = selection_now(&pane, window, cx).ok_or("nothing got selected")?;
+        let copied = selection_now(&pane, window, cx).ok_or("nothing got selected")?;
+        let (words, html) = (copied.words, copied.html);
         BAR.with(|b| {
             *b.borrow_mut() = Some(Bar {
                 thread: pane.read(cx).summary.id.clone(),
@@ -637,7 +667,8 @@ pub(crate) fn select_command(
             selected.trim()
         ));
     }
-    let (words, html) = selection_now(&pane, window, cx).ok_or("nothing got selected")?;
+    let copied = selection_now(&pane, window, cx).ok_or("nothing got selected")?;
+    let (words, html) = (copied.words, copied.html);
     // Where the bar goes: over the reply's first line, as after a drag
     // across it.
     let mine = ElementId::NamedInteger("reply-links".into(), ix as u64);

@@ -484,3 +484,86 @@ test('drain.tasks reads its arguments as the tools would, and the maker is alway
   assert.throws(() => store.create({ projectId: 'p1', title: 'x', by: undefined as never }), /by must be one of/);
   assert.throws(() => store.create({ projectId: 'p1', title: 'x', by: 'agent', owner: { kind: 'person' } as never }), /needs a name/);
 });
+
+// Daybreak 231 (the fix's reviews): Convex answering `full` keeps the task
+// here and sends it again later, rather than losing it to the next update.
+test("a task Convex has no room for stays here and goes up once there's room", async () => {
+  const cx = fakeConvex();
+  let full = true;
+  const post = cx.source.post;
+  cx.source.post = async (kind, fn, args) => {
+    const a = args as unknown as Put;
+    if (full && !a.adopt) return a.tasks.map(({ task }) => ({ id: task.id, full: true }));
+    return post(kind, fn, args);
+  };
+  const { store } = make({ source: () => cx.source });
+  store.start();
+  await settle();
+  const t = store.create({ projectId: 'p1', title: 'No room yet', by: 'agent' });
+  await settle();
+  const calls = cx.calls.length;
+  cx.notify();
+  await settle();
+  assert.equal(store.get(t.id)?.title, 'No room yet', 'kept through an update from Convex');
+  assert.equal(cx.calls.length, calls, 'not sent again straight away');
+  full = false;
+  await store.flush();
+  await settle();
+  assert.equal(cx.rows.get(t.id)?.title, 'No room yet');
+  store.stop();
+});
+
+test("parents that go round in a loop (written elsewhere) are refused, not walked for ever", async () => {
+  const cx = fakeConvex();
+  const { store } = make({ source: () => cx.source });
+  store.start();
+  await settle();
+  const a = store.create({ projectId: 'p1', title: 'A', by: 'agent' });
+  const b = store.create({ projectId: 'p1', title: 'B', by: 'agent' });
+  await settle();
+  cx.rows.set(a.id, { ...cx.rows.get(a.id)!, parentId: b.id, rev: 9 });
+  cx.rows.set(b.id, { ...cx.rows.get(b.id)!, parentId: a.id, rev: 9 });
+  cx.notify();
+  await settle();
+  assert.throws(() => store.create({ projectId: 'p1', title: 'C', by: 'agent', parentId: a.id }), /loop/);
+  assert.doesNotThrow(() => store.update(a.id, { state: 'dropped' }));
+  store.stop();
+});
+
+test("a write past what Convex keeps of a runner's tasks is refused here, so the agent hears", async () => {
+  const { store } = make();
+  const big = 'x'.repeat(1_900);
+  assert.throws(() => {
+    for (let i = 0; i < 4_000; i++) store.create({ projectId: 'p1', title: `T${i}`, details: big, by: 'agent' });
+  }, /MB in all/);
+});
+
+test("over the byte cap (rows from elsewhere), a write that shrinks still goes and one that grows doesn't", async () => {
+  const cx = fakeConvex();
+  const { store } = make({ source: () => cx.source });
+  store.start();
+  await settle();
+  const first = store.create({ projectId: 'p1', title: 'Seed', by: 'agent' });
+  await settle();
+  const seed = cx.rows.get(first.id)!;
+  for (let i = 0; i < 400; i++) cx.rows.set(`t_big${String(i).padStart(5, '0')}`, { ...seed, id: `t_big${String(i).padStart(5, '0')}`, number: i + 2, details: 'd'.repeat(1990), options: Array.from({ length: 8 }, () => ({ label: 'l'.repeat(240), does: 'x'.repeat(1000) })) });
+  cx.notify();
+  await settle();
+  assert.throws(() => store.update('t_big00000', { details: 'd'.repeat(2000) }), /MB in all/);
+  assert.doesNotThrow(() => store.update('t_big00001', { details: null }));
+  assert.throws(() => store.create({ projectId: 'p1', title: 'One more', by: 'agent', details: 'x' }), /MB in all/);
+  store.stop();
+});
+
+test("dropping a task whose subtask would go over a task's size once closed is refused, not left to stall the queue", () => {
+  const { store } = make();
+  const parent = store.create({ projectId: 'p1', title: 'Parent', by: 'agent' });
+  const opts = Array.from({ length: 8 }, () => ({ label: '漢'.repeat(240), does: '漢'.repeat(640) }));
+  const child = store.create({ projectId: 'p1', title: 'Child', by: 'agent', parentId: parent.id, options: opts });
+  const size = () => Buffer.byteLength(JSON.stringify(store.get(child.id)));
+  // Filled to just under a task's 24 KB (the edit's own rev and updatedAt included).
+  store.update(child.id, { details: '漢'.repeat(Math.floor((24 * 1024 - 20 - size()) / 3)) });
+  assert.ok(size() > 24 * 1024 - 30 && size() <= 24 * 1024, `child is ${size()} bytes`);
+  assert.throws(() => store.update(parent.id, { state: 'dropped' }), /bytes in all/);
+  assert.equal(store.get(parent.id)!.state, 'todo', 'nothing changed');
+});

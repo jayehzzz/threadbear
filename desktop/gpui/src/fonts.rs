@@ -7,6 +7,10 @@
 //! italics in replies. Not the variable font: GPUI can't set its roundness
 //! axis, and the static files are a fifth of its size.
 //!
+//! OpenDyslexic 3 (https://opendyslexic.org, OFL 1.1, licence in
+//! fonts/opendyslexic): weighted-bottom letters designed for readers with
+//! dyslexia. Regular and bold only; version 3 has no italics.
+//!
 //! Caveat (https://github.com/googlefonts/caveat, OFL 1.1, licence in
 //! fonts/caveat), bold: the agent's handwritten notes on a review's pictures
 //! (the review canvas), after the Convex Explained doodle kit.
@@ -29,6 +33,8 @@ pub fn register(cx: &App) {
         font!("Allo-SemiBold.otf"),
         font!("Allo-Bold.otf"),
         font!("Allo-BoldOblique.otf"),
+        Cow::Borrowed(include_bytes!("../fonts/opendyslexic/OpenDyslexic3-Regular.ttf").as_slice()),
+        Cow::Borrowed(include_bytes!("../fonts/opendyslexic/OpenDyslexic3-Bold.ttf").as_slice()),
         Cow::Borrowed(include_bytes!("../fonts/caveat/Caveat-Bold.ttf").as_slice()),
     ];
     // A font that won't load leaves the choice falling back to the system's.

@@ -770,6 +770,20 @@ export class MemoryVault {
     return text;
   }
 
+  /** Whether any entry exists at `relPath` on disk (even if unsigned, oversized, or a symlink). */
+  hasFile(relPath: string): boolean {
+    const rel = normalizeVaultPath(relPath);
+    if (!rel) return false;
+    const target = safeTarget(this.dir, rel);
+    if (!target) return true;
+    try {
+      fs.lstatSync(target);
+      return true;
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code !== 'ENOENT';
+    }
+  }
+
   /**
    * Writes a memory file through the 2-tier trust boundary:
    * - Tier 1 (RULES.md, CREW.md, COORDINATOR.md): never overwritten by agents;
@@ -2686,12 +2700,15 @@ function startedFromOutside(by: StartedByLink): boolean {
  * started from outside, else `remote` when any was started by a thread this
  * runner doesn't have (another runner asked the main Mac for it, or its
  * starter is gone), else undefined. A loop, or more threads than are worth
- * following, counts as outside. What a tainted thread saves waits in
+ * following, counts as outside, as does any of them that outside content
+ * reached with nobody watching (`outsideAt`, runner/outside.ts: an email
+ * that woke it or was passed to it). What a tainted thread saves waits in
  * memory-offers/ for review, and the Dreamer leaves its threads alone. It
  * cuts down accidental laundering; a thread on Full access with a shell
  * can still edit files and run tb as it likes (memoryVault.md, "Limits").
  */
-export async function threadTaint(startedBy: StartedByLink | undefined, starter: (threadId: string) => unknown): Promise<ThreadTaint | undefined> {
+export async function threadTaint(startedBy: StartedByLink | undefined, starter: (threadId: string) => unknown, self?: { outsideAt?: unknown }): Promise<ThreadTaint | undefined> {
+  if (self?.outsideAt !== undefined) return 'outside';
   const done = new Set<string>();
   const onPath = new Set<string>();
   let followed = 0;
@@ -2704,14 +2721,14 @@ export async function threadTaint(startedBy: StartedByLink | undefined, starter:
       if (!id || done.has(id)) continue;
       if (onPath.has(id) || ++followed > MAX_TAINT_THREADS) return true;
       onPath.add(id);
-      let parent: { startedBy?: StartedByLink } | undefined;
+      let parent: { startedBy?: StartedByLink; outsideAt?: unknown } | undefined;
       try {
-        parent = (await starter(id)) as { startedBy?: StartedByLink } | undefined;
+        parent = (await starter(id)) as { startedBy?: StartedByLink; outsideAt?: unknown } | undefined;
       } catch {
         parent = undefined;
       }
       if (!parent) worst = 'remote';
-      else if (await visit(parent.startedBy)) return true;
+      else if (parent.outsideAt !== undefined || (await visit(parent.startedBy))) return true;
       onPath.delete(id);
       done.add(id);
     }
@@ -2855,7 +2872,11 @@ export function memoryToolControl(deps: {
       // Held for review: the index isn't touched, so no live line points at it.
       if (topic.outcome !== 'written') return held(topic, opts);
       const indexRel = `${dir}/MEMORY.md`;
-      const index = vault.write(indexRel, upsertIndexLine(vault.read(indexRel) ?? '', slug, `- [${slug}](topics/${slug}.md) — ${hook}`), opts);
+      const existingIndex = vault.read(indexRel);
+      if (existingIndex === undefined && vault.hasFile(indexRel)) {
+        return `Saved topics/${slug}.md to ${label}, but ${indexRel} exists on disk without a valid signature, so it was left untouched to avoid losing existing entries.`;
+      }
+      const index = vault.write(indexRel, upsertIndexLine(existingIndex ?? '', slug, `- [${slug}](topics/${slug}.md) — ${hook}`), opts);
       if (index.outcome !== 'written') return `Saved topics/${slug}.md to ${label}, but its line in MEMORY.md was not: ${index.reason}`;
       return `Saved to ${label} as topics/${slug}.md, with a line in its MEMORY.md index. Threads that start from now on are briefed with it; saving the same topic again replaces it.`;
     },

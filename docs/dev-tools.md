@@ -410,6 +410,12 @@ Keep the unit suite fast and cache-friendly (`scripts/check-cache.mjs`):
   `runner/test/helpers/tmp.ts` (not `fakes.ts`) and pure-git helpers from
   `runner/test/helpers/worktrees-git.ts` (not `worktrees-harness.ts`) whenever a test
   doesn't need `Runner`, so unrelated `runner.ts` edits keep hitting the pass cache.
+- **Property tests for bug families:** `runner/test/helpers/prop.ts` is a small
+  seeded kit (generators that shrink, `check()` printing `PROP_REPLAY=seed:size`),
+  used by the `*-property.test.ts` files in `runner/test/unit/` and `web/src/`. Not
+  fast-check: worktrees share the main checkout's `node_modules`. Defaults stay
+  under a few seconds; `PROP_RUNS=5000` (and another `PROP_SEED`) for a deep pass.
+  A counterexample it finds gets a fixed regression test in the area's own file.
 - **Keep `git` reads scoped when checking specific paths:** pass explicit literal
   pathspecs after `--` (and `-e <pattern>` for dynamic `git grep` patterns) so
   `check-cache.mjs` hashes only those paths instead of the entire checkout.
@@ -720,9 +726,13 @@ rollback covers a release that doesn't come up.
 
 ## Cross-platform UI stories
 
-`shared/stories/catalog.json` lists core Threadbear UI states across platforms
-(Mac GPUI, iPhone SwiftUI, and planned slots for Android and Web). Run
-`node scripts/stories/capture.mjs` to capture real dark and light screenshots
-into git-ignored `.stories/`, and `node scripts/stories/serve.mjs` to browse
-them side by side with zoom and baseline diffs. Everything is opt-in and stays
-out of `./check.sh` and CI (`shared/stories/README.md`).
+`shared/stories/catalog.json` lists core Threadbear UI states across all four
+platforms (Mac GPUI, iPhone SwiftUI, Android Compose, and Web React). Run
+`node scripts/stories/capture.mjs --status` (works from worktrees too, falling
+back to the main checkout's cache) to see which platforms are fresh or stale,
+`node scripts/stories/capture.mjs --stale-only --bundle` to refresh only out-of-date
+platforms into git-ignored `.stories/`, and `node scripts/stories/serve.mjs` to
+browse them side by side with freshness badges, zoom, and baseline diffs.
+`scripts/stories/nightly.sh --check` provides an optional silent schedule check
+for nightly stale-only refreshes. Everything is opt-in and stays out of
+`./check.sh` and CI (`shared/stories/README.md`).

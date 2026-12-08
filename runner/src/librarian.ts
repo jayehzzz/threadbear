@@ -32,6 +32,25 @@ import { DREAM_INDEX_SHOWN, DREAM_SYSTEM, dreamPrompt } from './dream-prompt.ts'
 import { trimEndOf, trimStartOf } from './linear-text.ts';
 import { instructionLikeMemory, isTier1VaultPath, isTier2TopicPath, isTier2VaultPath, mergeIndexLines, normalizeVaultPath, threadTaint, withDreamerSource, type VaultDreamerStatus } from './memory-vault.ts';
 import { TASK_TITLE_MAX, type ProjectTask, type ProjectTaskStore } from './project-tasks-store.ts';
+import { heldMode } from './runner/outside.ts';
+import {
+  buildCrossThreadGatePrompt,
+  buildCrossThreadShortlistPrompt,
+  canRelayPair,
+  CROSS_THREAD_GATE_SYSTEM,
+  CROSS_THREAD_SHORTLIST_SYSTEM,
+  isEligibleSiblingRecord,
+  parseGateVerdict,
+  parseRelayProposals,
+  pruneRelayedRecords,
+  rankSiblingThreads,
+  relayPairKey,
+  type RelayAction,
+  type RelayDeliveryOutcome,
+  type RelayRecord,
+  type SiblingCandidate,
+  type SiblingStatus,
+} from './cross-thread.ts';
 
 export type LibrarianVault = {
   on(): boolean;
@@ -74,9 +93,24 @@ export type LibrarianHost = {
   // `shown`: the wait the look judged; one changed since isn't woken.
   wakeForTopic?(threadId: string, inThreadId: string, shown?: { topic: string; happened: boolean }): boolean;
   // Threads hibernating until this one has done something in particular
-  // (end_turn's waitFor until), and saying one has.
-  waitedOnFor?(threadId: string): { threadId: string; title: string; until: string }[];
-  waitMet?(waiterId: string, targetId: string, why: string, until: string): boolean;
+  // (end_turn's waitFor until), and saying one has. `seq`: where this thread
+  // was when the wait began; only its messages after that count.
+  waitedOnFor?(threadId: string): { threadId: string; title: string; until: string; seq?: number }[];
+  // What this thread has said since `seq` that such a wait goes by, the
+  // last `n` of it (6), oldest first: Mike's messages and its agent's words.
+  saidAfter?(threadId: string, seq: number, opts?: { n?: number; chars?: number }): { who: 'user' | 'assistant'; text: string; images?: number; seq: number }[];
+  // `shown`: where the wait the look judged began, one set again since
+  // isn't met, and the messages it read, none of which may have been cut
+  // out since.
+  waitMet?(waiterId: string, targetId: string, why: string, until: string, shown?: { seq?: number; said?: number[] }): boolean;
+  // A look at each thread waited on so that has said something since its
+  // wait began (Runner.askAboutWaits), as the librarian starts listening.
+  askAboutWaits?(): void;
+  // Cross-thread sharing (cross-thread.ts, crossThreadSharing experiment):
+  // live thread status, permission-ceiling check, and status-gated delivery.
+  threadStatus?(threadId: string): SiblingStatus | undefined;
+  mayShareThreads?(senderId: string, receiverId: string): PermissionMode | undefined;
+  deliverCrossThreadRelay?(req: { senderId: string; receiverId: string; action: RelayAction; summary: string; why: string }): RelayDeliveryOutcome;
 };
 
 // How long after a turn ends before a look, so a quick follow-up turn
@@ -171,6 +205,7 @@ type Saved = {
   looks?: Record<string, Look>;
   day?: Day;
   dream?: DreamState;
+  relayed?: Record<string, RelayRecord>;
 };
 
 // The day's looks, skips and what they used. notionalUsd is what they'd
@@ -223,7 +258,8 @@ export class Librarian {
   private host: LibrarianHost;
   private projects: Projects;
   // The conditions each look was shown (prompt), for its met (apply).
-  private shownWaiters = new Map<string, { threadId: string; title: string; until: string }[]>();
+  // `said`: the thread's messages since each wait began, listed under it.
+  private shownWaiters = new Map<string, { threadId: string; title: string; until: string; seq?: number; said: { who: 'user' | 'assistant'; text: string; images?: number; seq: number }[] }[]>();
   // The open questions a look was shown, by thread: only those can be solved.
   private shownQuestions = new Map<string, ProjectTask[]>();
   private taskStore?: LibrarianTasks;
@@ -286,14 +322,17 @@ export class Librarian {
   private keywordTimer?: TimerHandle;
   private keywordRun?: Promise<void>;
   private vault?: LibrarianVault;
+  private crossThread?: { on(): boolean };
+  private relayed: Record<string, RelayRecord> = {};
   private dream: DreamState = {};
   private dreamTimer?: TimerHandle;
   private dreamRun?: Promise<void>;
 
-  constructor(deps: { host: LibrarianHost; projects: Projects; models?: Pick<Models, 'generate'> & { unavailable?(opts?: { poolOnly?: boolean }): string | undefined; isPrivateFolder?(cwd: string): boolean }; clock: Clock; log: Logger; home: string; userHome?: string; vault?: LibrarianVault; tasks?: LibrarianTasks }) {
+  constructor(deps: { host: LibrarianHost; projects: Projects; models?: Pick<Models, 'generate'> & { unavailable?(opts?: { poolOnly?: boolean }): string | undefined; isPrivateFolder?(cwd: string): boolean }; clock: Clock; log: Logger; home: string; userHome?: string; vault?: LibrarianVault; tasks?: LibrarianTasks; crossThread?: { on(): boolean } }) {
     this.host = deps.host;
     this.taskStore = deps.tasks;
     this.vault = deps.vault;
+    this.crossThread = deps.crossThread;
     this.projects = deps.projects;
     this.models = deps.models;
     this.clock = deps.clock;
@@ -311,8 +350,15 @@ export class Librarian {
     this.looks = saved?.looks ?? {};
     if (saved?.day) this.day = saved.day;
     if (saved?.dream) this.dream = saved.dream;
+    if (saved?.relayed) this.relayed = pruneRelayedRecords(saved.relayed, this.clock.now());
     if (!this.models) this.off = 'Model calls are off in this runner.';
     this.unsubs.push(this.host.onThreadActivity((a) => this.onActivity(a)));
+    // Waits on threads that have said something since they began: what the
+    // runner told of them before this was listening went nowhere (a waiter
+    // that came across from a draining runner as this one started), and the
+    // sweep passes over a thread it has looked at (Codex's and Gemini's
+    // reviews, 3 Dec 2026).
+    this.host.askAboutWaits?.();
     this.unsubs.push(
       this.host.onNotification((n) => {
         if (n.method === 'projects.updated') {
@@ -323,6 +369,9 @@ export class Librarian {
         const id = n.params.threadId;
         delete this.looks[id];
         if (this.dream.seen) delete this.dream.seen[id];
+        for (const key of Object.keys(this.relayed)) {
+          if (key.startsWith(`${id}->`) || key.endsWith(`->${id}`)) delete this.relayed[key];
+        }
         this.edited.delete(id);
         this.workedIn.delete(id);
         if (this.queue.delete(id)) this.changed();
@@ -581,11 +630,22 @@ export class Librarian {
       this.log.info('librarian skipped a quiet catch-up', { threadId: rec.id });
       return;
     }
+    // One an email holds back (runner/outside.ts) is left until the user
+    // writes there: what it would copy into a project's state, links and
+    // questions came from someone else's words, and other threads read
+    // those (Gemini's fifth review, 3 Dec 2026). Its seq stays, so these
+    // turns count towards the next look.
+    if (rec.outside) {
+      this.log.info('librarian left a thread an email holds back', { threadId: rec.id });
+      return;
+    }
     // Its access as the prompt is read, or the least it was raised from:
     // what comes back is from words it wrote then (projects.ts, Brief
     // ceilings). The projects in the prompt are as a thread with that access
     // is told them, so nothing in it is from a thread with less.
-    let readAt: PermissionMode = lowerMode(rec.permissionMode ?? 'ask', rec.lowestMode ?? rec.permissionMode ?? 'ask');
+    // One an email holds back reads at what its agent has now (runner/outside.ts).
+    const now = rec.permissionMode ? heldMode(rec) : 'ask';
+    let readAt: PermissionMode = lowerMode(now, rec.lowestMode ?? now);
     let prompt = this.prompt(rec, job, readAt);
     // Other threads' words in it (titles and conditions of threads waiting on
     // this one or on a topic): no higher than the least of them. Asked again
@@ -608,6 +668,12 @@ export class Librarian {
     // flight), and a deleted thread needs nothing (THREADBEAR-4).
     if (this.stopped || !this.host.threadRecords().some((t) => t.id === rec.id)) {
       this.log.info('librarian dropped a look at a thread that has gone', { threadId: rec.id, stopped: this.stopped });
+      return;
+    }
+    // An email held it back meanwhile (rec is the live record): left, as
+    // above, its seq unmoved (Codex's sixth review).
+    if (rec.outside) {
+      this.log.info('librarian left a thread an email holds back', { threadId: rec.id });
       return;
     }
     if (!res.ok) {
@@ -636,13 +702,176 @@ export class Librarian {
     }
     const picked = await this.checkPicks(job, rec, answer);
     const wakes = await this.checkWakes(rec, picked.answer, seenThread);
-    // As after the first call: the thread or this librarian may have gone.
+    const mets = await this.checkMets(rec, wakes);
+    // As after the first call: the thread or this librarian may have gone,
+    // or an email held it back.
     if (this.stopped || !this.host.threadRecords().some((t) => t.id === rec.id)) {
       this.log.info('librarian dropped a look at a thread that has gone', { threadId: rec.id, stopped: this.stopped });
       return;
     }
-    this.apply(job, rec, wakes, prompt, title, readAt);
+    if (rec.outside) {
+      this.log.info('librarian left a thread an email holds back', { threadId: rec.id });
+      return;
+    }
+    this.apply(job, rec, mets, prompt, title, readAt);
     this.markLooked(rec, job, picked.refused);
+    await this.lookCrossThread(job, rec);
+  }
+
+  // Cross-thread sharing pass (cross-thread.ts, crossThreadSharing experiment):
+  // Haiku shortlist over status-stratified siblings -> Opus strict second opinion
+  // -> status-gated delivery (steer running, settle idle duplicate, or queue a
+  // quiet note for the next turn; never push into snoozed or archived threads).
+  private async lookCrossThread(job: LibrarianJob, rec: ThreadRecord): Promise<void> {
+    if (!this.crossThread?.on() || !this.models || !this.host.deliverCrossThreadRelay || this.stopped || this.paused) return;
+    if (job.reason === 'notes') return;
+    const isPrivate = (cwd: string) => Boolean(this.models?.isPrivateFolder?.(cwd));
+    if (!isEligibleSiblingRecord(rec, isPrivate)) return;
+    const nowMs = this.clock.now();
+    this.relayed = pruneRelayedRecords(this.relayed, nowMs);
+    const records = this.host.threadRecords();
+    const byId = new Map(records.map((t) => [t.id, t]));
+    const liveSource = byId.get(rec.id);
+    if (!liveSource || !isEligibleSiblingRecord(liveSource, isPrivate)) return;
+    const statusOf = (t: ThreadRecord): SiblingStatus =>
+      this.host.threadStatus?.(t.id) ?? (t.archivedAt ? 'archived' : t.snoozedUntil && Date.parse(t.snoozedUntil) > nowMs ? 'snoozed' : 'inbox');
+    const toCandidate = (t: ThreadRecord): SiblingCandidate => ({
+      id: t.id,
+      shortId: t.id.slice(0, 8),
+      title: t.title,
+      cwd: t.cwd,
+      projects: (t.projects ?? []).map((p) => p.id),
+      keywords: t.keywords ?? '',
+      brief: t.brief?.text ?? '',
+      preview: t.preview ?? '',
+      status: statusOf(t),
+      lastActivityMs: Date.parse(t.lastActivityAt) || nowMs,
+      startedBy: t.startedBy?.threadId,
+    });
+    const sourceCand = toCandidate(liveSource);
+    const candidates: SiblingCandidate[] = [];
+    for (const t of records) {
+      if (t.id === liveSource.id || !isEligibleSiblingRecord(t, isPrivate)) continue;
+      if (this.host.mayShareThreads && !this.host.mayShareThreads(liveSource.id, t.id) && !this.host.mayShareThreads(t.id, liveSource.id)) continue;
+      candidates.push(toCandidate(t));
+    }
+    const sourceGist = this.host.threadGist(liveSource.id, { recent: 4, chars: 750 });
+    const ranked = rankSiblingThreads(sourceCand, candidates, nowMs, { sourceExtraText: sourceGist.first ?? '' });
+    if (!ranked.length) return;
+    const prompt = buildCrossThreadShortlistPrompt(
+      sourceCand,
+      sourceGist,
+      ranked,
+      (id) => this.host.threadGist(id, { recent: 3, chars: 450 }),
+      (p) => this.tilde(p),
+    );
+    const shortRes = await this.models.generate({
+      feature: 'cross-thread',
+      cwd: liveSource.cwd,
+      system: CROSS_THREAD_SHORTLIST_SYSTEM,
+      prompt,
+      maxTokens: 600,
+    });
+    if (this.stopped || !shortRes.ok) return;
+    this.rollDay();
+    this.used(shortRes);
+    const proposals = parseRelayProposals(shortRes.value, ranked.map((r) => r.candidate.id));
+    if (!proposals.length) return;
+    const candMap = new Map(ranked.map((r) => [r.candidate.id, r.candidate]));
+    for (const proposal of proposals) {
+      if (this.stopped || this.paused) return;
+      const otherCand = candMap.get(proposal.otherId);
+      if (!otherCand) continue;
+      const senderCand = proposal.direction === 'source_to_target' ? sourceCand : otherCand;
+      const receiverCand = proposal.direction === 'source_to_target' ? otherCand : sourceCand;
+      // Hard status gate: never push into snoozed or archived threads.
+      if (receiverCand.status !== 'running' && receiverCand.status !== 'inbox') continue;
+      const liveNow = new Map(this.host.threadRecords().map((t) => [t.id, t]));
+      const senderRec = liveNow.get(senderCand.id);
+      const receiverRec = liveNow.get(receiverCand.id);
+      if (!senderRec || !receiverRec || !isEligibleSiblingRecord(senderRec, isPrivate) || !isEligibleSiblingRecord(receiverRec, isPrivate)) continue;
+      if (this.host.mayShareThreads && !this.host.mayShareThreads(senderRec.id, receiverRec.id)) continue;
+      if (!canRelayPair(this.relayed, senderRec.id, receiverRec.id, senderRec.lastSeq, senderRec.lastMikeSeq ?? 0, this.clock.now())) continue;
+      const senderSeqBefore = senderRec.lastSeq;
+      const receiverSeqBefore = receiverRec.lastSeq;
+      const gatePrompt = buildCrossThreadGatePrompt(
+        { ...senderCand, status: statusOf(senderRec) },
+        this.host.threadGist(senderRec.id, { recent: 4, chars: 700 }),
+        { ...receiverCand, status: statusOf(receiverRec) },
+        this.host.threadGist(receiverRec.id, { recent: 4, chars: 700 }),
+        proposal,
+        (p) => this.tilde(p),
+      );
+      const gateRes = await this.models.generate({
+        feature: 'cross-thread',
+        cwd: receiverRec.cwd,
+        system: CROSS_THREAD_GATE_SYSTEM,
+        prompt: gatePrompt,
+        maxTokens: 350,
+        strong: true,
+      });
+      if (this.stopped || !gateRes.ok) continue;
+      this.rollDay();
+      this.used(gateRes);
+      const verdict = parseGateVerdict(gateRes.value);
+      // Require Opus to write both the action and summary itself: never fall
+      // back to Haiku's shortlist text or action, which Opus may not agree with.
+      if (!verdict?.send || !verdict.summary || !verdict.action) {
+        this.log.info('librarian cross-thread gate rejected proposal', {
+          senderId: senderRec.id,
+          receiverId: receiverRec.id,
+          action: proposal.action,
+          why: verdict?.why ?? proposal.why,
+        });
+        continue;
+      }
+      // Re-check live state after the async Opus gate call. If the sender's
+      // transcript changed or rewound while Opus ran (or the receiver moved on
+      // before a settled_elsewhere verdict), drop the stale verdict.
+      const after = new Map(this.host.threadRecords().map((t) => [t.id, t]));
+      const senderAfter = after.get(senderRec.id);
+      const receiverAfter = after.get(receiverRec.id);
+      if (!senderAfter || !receiverAfter || senderAfter.lastSeq !== senderSeqBefore) continue;
+      if (verdict.action === 'settled_elsewhere' && receiverAfter.lastSeq !== receiverSeqBefore) continue;
+      if (!isEligibleSiblingRecord(senderAfter, isPrivate) || !isEligibleSiblingRecord(receiverAfter, isPrivate)) continue;
+      if (!canRelayPair(this.relayed, senderAfter.id, receiverAfter.id, senderSeqBefore, senderAfter.lastMikeSeq ?? 0, this.clock.now())) continue;
+      const action = verdict.action;
+      const summary = verdict.summary;
+      const why = verdict.why || proposal.why;
+      const outcome = this.host.deliverCrossThreadRelay({
+        senderId: senderAfter.id,
+        receiverId: receiverAfter.id,
+        action,
+        summary,
+        why,
+      });
+      if (outcome === 'skipped') continue;
+      const at = new Date(this.clock.now()).toISOString();
+      this.relayed[relayPairKey(senderAfter.id, receiverAfter.id)] = {
+        at,
+        srcSeq: senderSeqBefore,
+        tgtSeq: receiverAfter.lastSeq,
+      };
+      this.relayed = pruneRelayedRecords(this.relayed, this.clock.now());
+      const verb = outcome === 'steered' ? 'Steered' : outcome === 'settled' ? 'Notified' : 'Left a note for';
+      this.entry({
+        threadId: receiverAfter.id,
+        threadTitle: receiverAfter.title,
+        reason: job.reason,
+        outcome: 'updated',
+        text: `${verb} "${receiverAfter.title}" from "${senderAfter.title}": ${why || summary.slice(0, 120)}`,
+      });
+      // Persist dedupe state straight away so a crash during a later gate call
+      // cannot resend this relay on restart.
+      this.changed(false);
+      this.log.info('librarian cross-thread relay delivered', {
+        senderId: senderAfter.id,
+        receiverId: receiverAfter.id,
+        action,
+        outcome,
+        why,
+      });
+    }
   }
 
   // Picks of a project the thread shows no folder evidence for go to a
@@ -732,6 +961,57 @@ export class Librarian {
       }
     }
     return { ...a, wake: keep };
+  }
+
+  // Each met verdict goes to a second opinion on the strong model, as a
+  // wake does (WAIT_MET_SYSTEM), shown what's waited for, this thread's
+  // title and its messages since the wait began, nothing older: the look
+  // sees older messages too, for its other answers, and a small model can
+  // judge a wait from them however it's told (Gemini's review, 3 Dec 2026,
+  // after a look that day judged one met from a reply written before the
+  // wait, and gave a commit it made up as its why). One the check refuses
+  // isn't met; one it confirms goes with the check's why, from those
+  // messages alone (Codex's review). One with no answer keeps the look's
+  // verdict, as before there were checks: with no look to come if the
+  // thread says nothing more, it would otherwise sleep to its time. A
+  // waiter named twice is checked once.
+  private async checkMets(rec: ThreadRecord, a: Answer): Promise<Answer> {
+    if (!a.met || typeof a.met !== 'object' || Array.isArray(a.met)) return a;
+    const shown = this.shownWaiters.get(rec.id) ?? [];
+    const met: Record<string, unknown> = { ...(a.met as Record<string, unknown>) };
+    const checked = new Map<string, { shows: boolean; why: string } | undefined>();
+    for (const [id, verdict] of Object.entries(met)) {
+      const v = verdict && typeof verdict === 'object' && !Array.isArray(verdict) ? (verdict as { met?: unknown; why?: unknown }) : undefined;
+      const w = v?.met === true && typeof v.why === 'string' && v.why.trim() ? shownWaiter(shown, id) : undefined;
+      if (!w) continue;
+      if (!checked.has(w.threadId)) {
+        if (this.stopped || !this.host.threadRecords().some((t) => t.id === rec.id)) break;
+        checked.set(w.threadId, await this.confirmMet(rec, w));
+      }
+      const check = checked.get(w.threadId);
+      if (!check) continue;
+      if (check.shows) {
+        if (check.why) met[id] = { met: true, why: check.why };
+        continue;
+      }
+      met[id] = { met: false, why: check.why || v?.why };
+      this.log.info('librarian dropped a met verdict the check refused', { threadId: rec.id, waiting: w.threadId, until: w.until });
+    }
+    return { ...a, met };
+  }
+
+  // Whether this thread's messages since a wait on it began show it has
+  // done what's waited for, and why, or undefined when that couldn't be
+  // found out.
+  private async confirmMet(rec: ThreadRecord, w: { until: string; said: { who: 'user' | 'assistant'; text: string; images?: number }[] }): Promise<{ shows: boolean; why: string } | undefined> {
+    const lines = [`Waiting until: ${w.until}`, `Thread: "${rec.title}"`, '', 'Its messages since the wait began:', ...w.said.map(saidLine)];
+    const res = await this.models!.generate({ feature: 'projects', cwd: rec.cwd, system: WAIT_MET_SYSTEM, prompt: lines.join('\n'), maxTokens: 300, strong: true });
+    if (!res.ok) return undefined;
+    this.rollDay();
+    this.used(res);
+    const answer = parseAnswer(res.value);
+    if (typeof answer?.shows !== 'boolean') return undefined;
+    return { shows: answer.shows, why: typeof answer.why === 'string' ? answer.why.trim().slice(0, 200) : '' };
   }
 
   // Whether the thread (`thread`, as its look saw it) really shows what a
@@ -885,7 +1165,8 @@ export class Librarian {
     let floor = at;
     for (const id of ids) {
       const t = this.host.threadRecords().find((r) => r.id === id);
-      floor = lowerMode(floor, lowerMode(t?.permissionMode ?? 'ask', t?.lowestMode ?? t?.permissionMode ?? 'ask'));
+      const its = t?.permissionMode ? heldMode(t) : 'ask';
+      floor = lowerMode(floor, lowerMode(its, t?.lowestMode ?? its));
     }
     return floor;
   }
@@ -925,14 +1206,26 @@ export class Librarian {
     // Not a waiter in a private folder: its title and condition aren't
     // sent, so its wait only ends at its time. Kept for apply, so an
     // answer counts only for the conditions it was shown.
-    const waiters = (this.host.waitedOnFor?.(rec.id) ?? []).filter((w) => {
+    // Nor one this thread has said nothing to since its wait began: only
+    // what comes after counts, listed under it (Runner.saidAfter: Mike's
+    // messages and its agent's words, not another thread's message to it,
+    // which asks for the work rather than shows it). On 3 Dec 2026 a look
+    // judged a wait met from a reply written before it, while the thread was
+    // still mid-turn on the work, and made up a commit as the reason.
+    const gist = this.host.threadGist(rec.id);
+    const waiters = (this.host.waitedOnFor?.(rec.id) ?? []).flatMap((w) => {
       const cwd = this.host.threadRecords().find((t) => t.id === w.threadId)?.cwd;
-      return cwd !== undefined && !this.models?.isPrivateFolder?.(cwd);
+      if (cwd === undefined || this.models?.isPrivateFolder?.(cwd)) return [];
+      const said = this.host.saidAfter?.(rec.id, w.seq ?? 0) ?? [];
+      return said.length ? [{ ...w, said }] : [];
     });
     this.shownWaiters.set(rec.id, waiters);
     if (waiters.length) {
-      lines.push('', 'Hibernating threads waiting until this thread has done something:');
-      for (const w of waiters) lines.push(`- ${w.threadId.slice(0, 8)} "${w.title}": until ${w.until}`);
+      lines.push('', 'Hibernating threads waiting until this thread has done something, each with the messages since it began waiting:');
+      for (const w of waiters) {
+        lines.push(`- ${w.threadId.slice(0, 8)} "${w.title}": until ${w.until}`);
+        for (const m of w.said) lines.push(`  ${saidLine(m)}`);
+      }
     }
     const asked = this.taskStore?.on() && job.reason !== 'first-message' ? this.taskStore.list().filter((t) => t.type === 'question' && t.state !== 'done' && t.state !== 'dropped' && (rec.projects ?? []).some((m) => m.id === t.projectId)).slice(0, QUESTIONS_SHOWN) : [];
     this.shownQuestions.set(rec.id, asked);
@@ -940,7 +1233,6 @@ export class Librarian {
       lines.push('', "Open questions in this thread's projects:");
       for (const q of asked) lines.push(`- ${q.id} (${q.projectId}): ${q.title}`);
     }
-    const gist = this.host.threadGist(rec.id);
     if (waiting.length) {
       const where = [...new Set([...(this.edited.get(rec.id) ?? []), ...(this.workedIn.get(rec.id) ?? [])])].map((r) => this.tilde(r));
       this.shownThread.set(rec.id, [
@@ -1223,10 +1515,8 @@ export class Librarian {
       for (const [id, verdict] of Object.entries(a.met as Record<string, unknown>)) {
         const v = verdict && typeof verdict === 'object' && !Array.isArray(verdict) ? (verdict as { met?: unknown; why?: unknown }) : undefined;
         const reason = v?.met === true && typeof v.why === 'string' ? v.why : '';
-        if (!reason.trim() || id.length < 8) continue;
-        const hits = shown.filter((x) => x.threadId.startsWith(id));
-        const w = hits.length === 1 ? hits[0] : undefined;
-        if (w && !woke.some((x) => x.id === w.threadId) && this.host.waitMet?.(w.threadId, rec.id, reason.trim(), w.until)) woke.push({ id: w.threadId, title: w.title });
+        const w = reason.trim() ? shownWaiter(shown, id) : undefined;
+        if (w && !woke.some((x) => x.id === w.threadId) && this.host.waitMet?.(w.threadId, rec.id, reason.trim(), w.until, { seq: w.seq, said: w.said.map((m) => m.seq) })) woke.push({ id: w.threadId, title: w.title });
       }
       if (woke.length) {
         said.push(`Woke ${woke.map((x) => x.title).join(' and ')}`);
@@ -1516,7 +1806,7 @@ export class Librarian {
       const passed: ThreadRecord[] = [];
       for (const t of candidates) {
         if (due.length >= DREAM_BATCH) break;
-        if (await threadTaint(t.startedBy, (id) => byId.get(id))) passed.push(t);
+        if (await threadTaint(t.startedBy, (id) => byId.get(id), t)) passed.push(t);
         else due.push(t);
       }
       if (this.stopped) return;
@@ -1795,7 +2085,7 @@ export class Librarian {
       }
       atomicWriteFileSync(
         this.file,
-        JSON.stringify({ paused: this.paused, queue, recent: this.recent, looks: this.looks, day: this.day, dream: this.dream } satisfies Saved),
+        JSON.stringify({ paused: this.paused, queue, recent: this.recent, looks: this.looks, day: this.day, dream: this.dream, ...(Object.keys(this.relayed).length ? { relayed: this.relayed } : {}) } satisfies Saved),
       );
     } catch (e) {
       this.log.warn('could not save librarian.json', { error: String(e) });
@@ -2040,7 +2330,7 @@ Keep projects' names too, unless one the thread is in has gone out of date: the 
 
 Some hibernating threads are waiting for the user to talk about something again ("woodworking"). Put one in wake when the user's own messages in this thread are about that: they're working on it, planning it or asking about it. A passing mention, or only the agent bringing it up, isn't enough. Others are waiting until something has happened ("the GPUI app has replaced the Swift app"): put one of those in wake only when this thread's messages, the agent's or the user's, show it has: done, shipped or decided, not only planned, under way or talked about. Most looks wake none.
 
-Some hibernating threads are waiting until this thread has done something ("until it reports the I/O saving"). Give each of them a verdict in met: true only when this thread's messages, the agent's or the user's, show it has: done, measured, reported or decided; false when it's only planned, started or still going. Most looks meet none, so most verdicts are false.
+Some hibernating threads are waiting until this thread has done something ("until it reports the I/O saving"). Each is listed with this thread's messages since it began waiting: judge it from those alone. Everything else here (older messages, the state, the thread line) is what it already knew when it chose to wait, never evidence, however close it sounds. Give each a verdict in met: true only when those messages, the agent's or the user's, show it has: done, measured, reported or decided; false when it's only planned, started or still going. The why says which message shows it; never a commit, number or name those messages don't have. Most looks meet none, so most verdicts are false.
 
 The thread bullets are for the user glancing at the thread later: concrete, in their plain words, each under ten words, no full stops. The last one says who's waiting on whom ("Waiting on you to pick a design", "Fixing the last failing test").`;
 
@@ -2087,6 +2377,14 @@ Say no when no message says it has happened: the thread is about something else 
 
 Reply with JSON only, no prose and no code fence: {"shows": true or false, "why": "under 12 words"}`;
 
+export const WAIT_MET_SYSTEM = `You check one wake-up decision in Threadbear, an app where the user runs AI agents in threads. ${userLine()}A hibernating thread is waiting until the thread below has done something. A first look suggested it has; you decide whether it really has. You're shown only that thread's messages since the wait began, on purpose: what it said before is what the waiting thread already knew when it chose to wait.
+
+Say yes when those messages, the agent's or the user's, show it has happened: done, measured, reported, committed or decided, even in other words than the wait's (a result that answers it counts).
+
+Say no when they show it's only planned, started or still going, when what was done is something else, or when they don't say it has happened.
+
+Reply with JSON only, no prose and no code fence: {"shows": true or false, "why": "what shows it, under 12 words, from those messages only"}`;
+
 export const WAKE_TALK_SYSTEM = `You check one wake-up decision in Threadbear, an app where the user runs AI agents in threads. ${userLine()}A hibernating thread is waiting for the user to talk about something again. Another look suggested the user is talking about it in this thread; you decide whether they really are.
 
 Say yes only when the user's own messages in this thread are about that: working on it, planning it or asking about it.
@@ -2113,6 +2411,18 @@ export function tidiedNotes(text: string): string {
 
 function attached(images?: number): string {
   return images ? ` (with ${images === 1 ? 'an image' : `${images} images`} you can't see)` : '';
+}
+
+// A message as a look reads it: who said it, then what.
+function saidLine(m: { who: 'user' | 'assistant'; text: string; images?: number }): string {
+  return `${m.who === 'user' ? 'User' : 'Agent'}${attached(m.images)}: ${m.text}`;
+}
+
+// The waiter a look's met answer names, by its id or a prefix of at least 8
+// characters, when just one it was shown has it.
+function shownWaiter<T extends { threadId: string }>(shown: T[], id: string): T | undefined {
+  const hits = id.length >= 8 ? shown.filter((x) => x.threadId.startsWith(id)) : [];
+  return hits.length === 1 ? hits[0] : undefined;
 }
 
 const SYMBOL_SYSTEM = `You pick an icon for a project in Threadbear, an app for running AI coding agents. Given the project and a list of SF Symbol names, reply with the one name from the list that best shows what the project is about, and nothing else.`;

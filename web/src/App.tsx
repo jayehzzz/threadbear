@@ -3,7 +3,7 @@
 // "Worked for 4m 12s" and its reply, and the agent's card of asks joined to
 // the composer. A shared thread (/s/<slug>) is share.tsx.
 import { Component, Fragment, lazy, Suspense, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { useMutation } from 'convex/react';
+import { useMutation, useQuery } from 'convex/react';
 import { useLiveQuery } from './live';
 import { InboxProvider, useInbox } from './inbox';
 import { useTranscript } from './transcript';
@@ -35,6 +35,8 @@ import { OpenReview } from './review-open';
 import { NewThread, ProjectPage, ProjectsList, RunnerPage, RunnersList, ScheduledList, SchedulePage, UsageList, UsagePage } from './pages';
 import { duration, fold, gapLabel, isNote, splitTurns, type Item } from './turns';
 import { folderName, scheduleCard, sender } from './format';
+import { foldedMessage } from './folded-message';
+import { FoldedLine } from './folded-line';
 import * as Icon from './icons';
 import { ReviewRow } from './review-row';
 import { reviewSeq, type LabReviewLedger } from './lab-review';
@@ -87,9 +89,13 @@ function SignIn({ expired }: { expired?: boolean }) {
       <h1>Threadbear</h1>
       {note ? <p>{note}</p> : null}
       <p>{expired ? 'This browser’s sign-in has expired or been revoked.' : 'This browser isn’t signed in yet.'}</p>
-      <p>On the Mac, open Threadbear, then Settings › Phone &amp; browser › Open signed in.</p>
+      <p className="signin-actions">
+        <a className="btn primary" href="threadbear://sign-in">
+          Sign in with Threadbear
+        </a>
+      </p>
       <p className="muted small">
-        It opens this site in your browser, signed in. From a terminal instead, in the repo: <code>npm run web:sign-in</code> (add <code>-- --qr</code> for a code to scan on another device).
+        Or open Threadbear on your Mac › Settings › Phone &amp; browser › Open signed in. From a terminal: <code>npm run web:sign-in</code>.
       </p>
     </main>
   );
@@ -138,39 +144,120 @@ function Shell({ token, route }: { token: string; route: ReturnType<typeof useRo
   // On a phone there's one column: a list, or what's open from it.
   const open = !!selected || !!id || route.page === 'new';
   return (
-    <div ref={shell} className={`shell ${open ? 'has-thread' : ''}`} style={{ '--sidebar-width': `${width}px` } as CSSProperties}>
-      <Rail token={token} route={route} />
-      <aside className="sidebar">
-        {route.page === 'scheduled' ? (
-          <ScheduledList token={token} selected={id} />
-        ) : route.page === 'projects' ? (
-          <ProjectsList token={token} selected={route.page === 'projects' && id && route.runnerId ? { runnerId: route.runnerId, id } : undefined} />
-        ) : route.page === 'runners' ? (
-          <RunnersList token={token} selected={id} />
-        ) : route.page === 'usage' ? (
-          <UsageList token={token} selected={id} />
-        ) : (
-          <Lists token={token} selected={selected} isNew={route.page === 'new'} />
-        )}
-        <ResizeHandle shell={shell} width={width} setWidth={setWidth} />
-      </aside>
-      <main className="main">
-        {selected ? (
-          <ThreadView key={selected} token={token} threadId={selected} />
-        ) : route.page === 'new' ? (
-          <NewThread token={token} />
-        ) : route.page === 'scheduled' && id ? (
-          <SchedulePage key={id} token={token} id={id} />
-        ) : route.page === 'projects' && id ? (
-          <ProjectPage key={`${route.runnerId ?? ''}/${id}`} token={token} runnerId={route.runnerId} id={id} />
-        ) : route.page === 'runners' && id ? (
-          <RunnerPage key={id} token={token} id={id} />
-        ) : route.page === 'usage' && id ? (
-          <UsagePage key={id} token={token} id={id} />
-        ) : (
-          <Empty text={route.page === 'scheduled' ? 'Pick a schedule.' : route.page === 'projects' ? 'Pick a project.' : route.page === 'runners' ? 'Pick a runner.' : route.page === 'usage' ? 'Pick a login.' : 'Pick a thread.'} />
-        )}
-      </main>
+    <div className="app-frame">
+      <AccessRequestBanners token={token} />
+      <div ref={shell} className={`shell ${open ? 'has-thread' : ''}`} style={{ '--sidebar-width': `${width}px` } as CSSProperties}>
+        <Rail token={token} route={route} />
+        <aside className="sidebar">
+          {route.page === 'scheduled' ? (
+            <ScheduledList token={token} selected={id} />
+          ) : route.page === 'projects' ? (
+            <ProjectsList token={token} selected={route.page === 'projects' && id && route.runnerId ? { runnerId: route.runnerId, id } : undefined} />
+          ) : route.page === 'runners' ? (
+            <RunnersList token={token} selected={id} />
+          ) : route.page === 'usage' ? (
+            <UsageList token={token} selected={id} />
+          ) : (
+            <Lists token={token} selected={selected} isNew={route.page === 'new'} />
+          )}
+          <ResizeHandle shell={shell} width={width} setWidth={setWidth} />
+        </aside>
+        <main className="main">
+          {selected ? (
+            <ThreadView key={selected} token={token} threadId={selected} />
+          ) : route.page === 'new' ? (
+            <NewThread token={token} />
+          ) : route.page === 'scheduled' && id ? (
+            <SchedulePage key={id} token={token} id={id} />
+          ) : route.page === 'projects' && id ? (
+            <ProjectPage key={`${route.runnerId ?? ''}/${id}`} token={token} runnerId={route.runnerId} id={id} />
+          ) : route.page === 'runners' && id ? (
+            <RunnerPage key={id} token={token} id={id} />
+          ) : route.page === 'usage' && id ? (
+            <UsagePage key={id} token={token} id={id} />
+          ) : (
+            <Empty text={route.page === 'scheduled' ? 'Pick a schedule.' : route.page === 'projects' ? 'Pick a project.' : route.page === 'runners' ? 'Pick a runner.' : route.page === 'usage' ? 'Pick a login.' : 'Pick a thread.'} />
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}
+
+const ACCESS_REQUESTS_API = 129;
+
+function AccessRequestBanners({ token }: { token: string }) {
+  const me = useQuery(api.phone.me, { token });
+  const supported = me?.apiVersion !== undefined && me.apiVersion >= ACCESS_REQUESTS_API;
+  const requests = useLiveQuery(api.phone.artifactAccessRequests, supported ? { token } : 'skip');
+  const resolve = useMutation(api.phone.resolveArtifactAccessRequest);
+  const [busy, setBusy] = useState<Record<string, 'makePublic' | 'ignore'>>({});
+  const [error, setError] = useState<string>();
+
+  if (!requests?.length) return null;
+
+  const answer = async (id: string, action: 'makePublic' | 'ignore', expectedUpdatedAt?: number) => {
+    if (busy[id]) return;
+    setError(undefined);
+    setBusy((prev) => ({ ...prev, [id]: action }));
+    try {
+      const res = await resolve({
+        token,
+        id,
+        action,
+        ...(action === 'makePublic' && expectedUpdatedAt !== undefined ? { expectedUpdatedAt } : {}),
+      });
+      if (!res.ok) setError(res.error ?? 'Could not update page access.');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not update page access.');
+    } finally {
+      setBusy((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    }
+  };
+
+  return (
+    <div className="access-banners">
+      {requests.slice(0, 4).map((req) => {
+        const state = busy[req.id];
+        const more = Math.max(0, (req.count ?? 1) - 1);
+        const headline = req.requesterName
+          ? more === 0
+            ? `“${req.requesterName}” asked to view “${req.title}”`
+            : more === 1
+              ? `“${req.requesterName}” and 1 other asked to view “${req.title}”`
+              : `“${req.requesterName}” and ${more} others asked to view “${req.title}”`
+          : more === 0
+            ? `Someone asked to view “${req.title}”`
+            : `${req.count} people asked to view “${req.title}”`;
+        return (
+          <div key={req.id} className="access-banner">
+            <span className="access-banner-text" title={headline}>{headline}</span>
+            <div className="access-banner-actions">
+              <button
+                type="button"
+                className="btn primary"
+                disabled={Boolean(state)}
+                onClick={() => void answer(req.id, 'makePublic', req.artifactUpdatedAt)}
+              >
+                {state === 'makePublic' ? 'Making public…' : 'Make public'}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={Boolean(state)}
+                onClick={() => void answer(req.id, 'ignore')}
+              >
+                {state === 'ignore' ? 'Ignoring…' : 'Ignore'}
+              </button>
+            </div>
+          </div>
+        );
+      })}
+      {error ? <div className="access-banner-error">{error}</div> : null}
     </div>
   );
 }
@@ -202,6 +289,14 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
   // The design review board over the page: a review's id, '' for the pending list.
   const [reviewShown, setReviewShown] = useState<string>();
   const [sharedPreviews, setSharedPreviews] = useState(false);
+  // The schedule's and other threads' messages opened from their folded line.
+  const [opened, setOpened] = useState<ReadonlySet<number>>(new Set());
+  const toggleOpen = (seq: number) =>
+    setOpened((was) => {
+      const next = new Set(was);
+      if (!next.delete(seq)) next.add(seq);
+      return next;
+    });
   const lastSeq = shown?.messages.at(-1)?.seq;
   useEffect(() => {
     bottom.current?.scrollIntoView({ block: 'end' });
@@ -253,6 +348,9 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
   const act = (c: Parameters<typeof update>[0]['change']) => void change.run(() => update({ token, threadId, change: c }), undefined);
   // Another lab's review goes over its turn's reply, as on the Mac (backend API 76).
   const reviewAt = review ? reviewSeq(messages, t.cardTurn, items) : undefined;
+  // The message the thread opened with sets it up, so it stays open where
+  // later schedules' and threads' messages fold (Model::opening_message).
+  const openingSeq = shown.hasMore ? undefined : messages.find((m) => m.role === 'user')?.seq;
 
   // The meta line under the last reply: how long its turn took and what the
   // thread has cost, as on the Mac.
@@ -301,6 +399,17 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
         </div>
       );
     }
+    const folded = m.seq === openingSeq ? undefined : foldedMessage(m);
+    if (folded && !opened.has(m.seq)) {
+      return (
+        <Fragment key={m.seq}>
+        {m.seq === reviewAt && review ? <ReviewRow review={review} threadPath={linkTo} /> : null}
+        <FoldedLine folded={folded} onOpen={() => toggleOpen(m.seq)} fullId={(id) => inbox?.find((r) => r.threadId.startsWith(id))?.threadId} />
+        </Fragment>
+      );
+    }
+    // Opened from its folded line, the card's top line folds it again.
+    const foldBack = folded ? () => toggleOpen(m.seq) : undefined;
     // A schedule's message is a card with a clock, on the left, as the Mac and the phones draw it.
     const card = scheduleCard(m);
     if (card) {
@@ -308,7 +417,15 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
         <Fragment key={m.seq}>
         {m.seq === reviewAt && review ? <ReviewRow review={review} threadPath={linkTo} /> : null}
         <div className="msg schedule-card">
-          <div className="schedule-card-head"><Icon.Clock />{card.label}</div>
+          {foldBack ? (
+            <button type="button" className="schedule-card-head fold-back" onClick={foldBack} title="Fold to one line">
+              <Icon.Clock />
+              {card.label}
+              <Icon.ChevronDown />
+            </button>
+          ) : (
+            <div className="schedule-card-head"><Icon.Clock />{card.label}</div>
+          )}
           {card.body ? <MessageText text={card.body} pictures={inText} seq={m.seq} rows={messages} threadPath={linkTo} /> : null}
           <Pictures items={after.get(m.seq) ?? []} />
         </div>
@@ -323,7 +440,12 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
       <Fragment key={m.seq}>
       {m.seq === reviewAt && review ? <ReviewRow review={review} threadPath={linkTo} /> : null}
       <div className={`msg ${m.role}`}>
-        {from ? <div className="origin">{from.who}</div> : m.role === 'user' && m.origin && m.origin !== 'user' && m.origin !== 'phone' ? <div className="origin">{originLabel(m.origin)}</div> : null}
+        {from && foldBack ? (
+          <button type="button" className="origin fold-back" onClick={foldBack} title="Fold to one line">
+            {from.who}
+            <Icon.ChevronDown />
+          </button>
+        ) : from ? <div className="origin">{from.who}</div> : m.role === 'user' && m.origin && m.origin !== 'user' && m.origin !== 'phone' ? <div className="origin">{originLabel(m.origin)}</div> : null}
         {m.plan && m.role === 'assistant' ? <PlanCard m={m} pictures={inText} rows={messages} threadPath={linkTo} button={buttonFor(m)} /> : from ? <MessageText text={from.body} pictures={inText} seq={m.seq} rows={messages} threadPath={linkTo} /> : edited && !shownText.trim() ? null : <MessageText text={shownText} pictures={inText} seq={m.seq} rows={messages} threadPath={linkTo} pictureChips={m.role === 'user'} pasted={m.role === 'user' ? pastedOf(pictures, m.seq, shownText).byNumber : undefined} button={m.role === 'assistant' ? buttonFor(m) : undefined} />}
         {edited ? <EditedDrafts drafts={edited.drafts} /> : null}
         <Pictures items={[...(after.get(m.seq) ?? []), ...(m.role === 'user' ? pastedOf(pictures, m.seq, shownText).unplaced : [])]} />

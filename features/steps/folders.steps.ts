@@ -83,6 +83,11 @@ When('I right-click the folder row {string}', async function (this: ThreadbearWo
   this.menuTitles = answer.replace(/^(\w+ )?ok /, '').split(' | ');
 });
 
+When('I right-click the folder\'s empty space', async function (this: ThreadbearWorld) {
+  const answer = await this.app.do({ cmd: 'folder', menu: '' });
+  this.menuTitles = answer.replace(/^(\w+ )?ok /, '').split(' | ');
+});
+
 Then('the folder menu offers {string}', function (this: ThreadbearWorld, list: string) {
   const items = this.menuTitles ?? [];
   for (const item of list.split(' | ')) {

@@ -24,6 +24,17 @@ Feature: Threads named in a reply
     When I press the thread chip "Tidy the imports in the uploader"
     Then the open thread is "Tidy the imports in the uploader"
 
+  # As schedules and threads message each other more, each message ran a card
+  # tall: it folds to one line, the sender and its first sentence, until it's
+  # clicked (Mike, 3 Dec 2026).
+  @transcript.agentmessage
+  Scenario: A message from another thread's agent folds to its first sentence until opened
+    When I open the thread "Morning brief"
+    And the agent in "Tidy the imports in the uploader" sends this thread "Imports are tidy. Two files were left alone."
+    Then the message from "Tidy the imports in the uploader" is one line saying "Imports are tidy."
+    When I open the message from "Tidy the imports in the uploader"
+    Then the message from "Tidy the imports in the uploader" is open and taller
+
   # The GPUI app's dump says whether a row is in view; the Swift one's doesn't.
   @rich.threadchips @sidebar.keys
   Scenario: A thread chip brings that thread's row into view

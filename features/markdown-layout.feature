@@ -27,3 +27,5 @@ Feature: Tables and lists fit their words
     When I narrow the window around the wide table
     And a reply with prose, a wide table and a short table streams in
     Then the wide table keeps its headers on one line and overflows sideways instead of crushing them
+    When I swipe sideways over the wide table to reveal its trailing columns
+    Then the wide table scrolls sideways to show its trailing column without starting a page swipe

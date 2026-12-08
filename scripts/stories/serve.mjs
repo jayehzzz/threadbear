@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Local static server for Threadbear's Cross-Platform State Matrix (.stories/).
-// Binds to 127.0.0.1 only, zero external dependencies.
+// Binds to 127.0.0.1 only, zero external dependencies. Exposes live /freshness.json
+// computed against the current git checkout.
 //
 // Usage:
 //   node scripts/stories/serve.mjs [--dir .stories] [--port 4173]
@@ -8,18 +9,18 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { decodeRequestPath } from './lib.ts';
+import { computeFreshness, decodeRequestPath, loadManifest, resolveStoriesDir } from './lib.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = fs.realpathSync(path.resolve(here, '../..'));
 const viewerSource = path.join(here, 'viewer.html');
 
-let outDir = path.join(repoRoot, '.stories');
+let explicitDir = '';
 let port = 4173;
 
 const argv = process.argv.slice(2);
 for (let i = 0; i < argv.length; i++) {
-  if (argv[i] === '--dir') outDir = path.resolve(argv[++i] ?? outDir);
+  if (argv[i] === '--dir') explicitDir = argv[++i] ?? '';
   else if (argv[i] === '--port') port = Number(argv[++i] ?? port);
   else if (argv[i] === '-h' || argv[i] === '--help') {
     console.log('Usage: node scripts/stories/serve.mjs [--dir .stories] [--port 4173]');
@@ -39,7 +40,8 @@ const MIME = {
   '.js': 'text/javascript; charset=utf-8',
 };
 
-const resolvedRoot = path.resolve(outDir);
+const resolved = resolveStoriesDir(repoRoot, explicitDir || undefined);
+const resolvedRoot = path.resolve(resolved.dir);
 
 const server = http.createServer((req, res) => {
   const pathname = decodeRequestPath(req.url);
@@ -58,6 +60,14 @@ const server = http.createServer((req, res) => {
     }
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
     fs.createReadStream(htmlFile).pipe(res);
+    return;
+  }
+
+  if (pathname === '/freshness.json') {
+    const manifest = loadManifest(resolvedRoot);
+    const report = computeFreshness(repoRoot, manifest);
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+    res.end(JSON.stringify(report));
     return;
   }
 
@@ -85,5 +95,6 @@ const server = http.createServer((req, res) => {
 server.listen(port, '127.0.0.1', () => {
   const addr = server.address();
   const actualPort = typeof addr === 'object' && addr ? addr.port : port;
-  console.log(`Stories viewer: http://127.0.0.1:${actualPort}/ (serving ${resolvedRoot})`);
+  const note = resolved.fromMainWorktree ? ' (main checkout)' : '';
+  console.log(`Stories viewer: http://127.0.0.1:${actualPort}/ (serving ${resolvedRoot}${note})`);
 });

@@ -1,5 +1,5 @@
 // What a local page previewed in the app may do (file.htmlpreview,
-// file.runthem, review.media), with nothing of Chromium's in it so it's tested
+// review.media), with nothing of Chromium's in it so it's tested
 // on any system. mac/preview.rs acts on them. The Swift app's
 // LocalPreviewSchemeHandler and PreviewSandbox, moved onto Chromium:
 //
@@ -13,12 +13,20 @@
 // - Its main frame shows that page and nothing else: no link, form, refresh or
 //   script takes it anywhere. A frame inside it may be its own origin (which
 //   serves only the page and its assets) or the page's own about:blank or
-//   srcdoc; data: and blob: frames only while scripts are off.
+//   srcdoc; a data: html frame only while scripts are off.
+// - No picture reaches Chromium as a file or a page holds it (Daybreak 238):
+//   its pictures come only from its own origin, where a picture is answered
+//   with what the app made of it within its budget (pictures.rs), and from
+//   the app's picture address for the data: pictures written into its page
+//   and stylesheets, taken onto the view's shelf. No data: or blob: picture,
+//   and a script can't decode a Blob of its own making
+//   (`createImageBitmap`, `ImageDecoder`) where the guard runs.
 // - Every answer carries `policy` as its Content-Security-Policy, which a
 //   page can't loosen.
-// - Scripts are off unless Mike chose Run them for those exact bytes; then the
-//   page is served only while its bytes match (`Site::page_digest`), and
+// - Scripts run automatically once Chromium is sandboxed; the page is served
+//   only while its scanned bytes match (`Site::page_digest`), and
 //   `CLIPBOARD_GUARD` and `COPY_GUARD` run before its own.
+use crate::pictures::{token, Shelf};
 use std::sync::Arc;
 use threadbear_core::local_preview::Site;
 
@@ -39,6 +47,8 @@ pub struct PreviewSite {
     pub workers: bool,
     /// The view's own origin, `https://<token>.preview.threadbear.invalid`.
     pub origin: String,
+    /// Its pictures, made fit for the browser and held while it's open.
+    pub shelf: Arc<Shelf>,
 }
 
 impl PreviewSite {
@@ -49,6 +59,7 @@ impl PreviewSite {
             scripts,
             workers: false,
             origin: format!("https://{}.{PREVIEW_DOMAIN}", token()),
+            shelf: Shelf::new(),
         }
     }
 
@@ -88,22 +99,6 @@ impl PartialEq for PreviewSite {
 
 impl Eq for PreviewSite {}
 
-/// 128 random bits as hex: the std hasher's keys are fresh random ones each
-/// time it's made, and a counter keeps two made at once apart. Lowercase, as
-/// a host is.
-fn token() -> String {
-    use std::hash::{BuildHasher as _, Hasher as _};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNT: AtomicU64 = AtomicU64::new(0);
-    let n = COUNT.fetch_add(1, Ordering::Relaxed);
-    let half = || {
-        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-        h.write_u64(n);
-        h.finish()
-    };
-    format!("{:016x}{:016x}", half(), half())
-}
-
 /// A file name for an address's path: each byte that isn't plainly safe
 /// escaped, `/` kept.
 pub fn encode_path(path: &str) -> String {
@@ -135,8 +130,10 @@ pub fn policy(scripts: bool, workers: bool) -> String {
     } else {
         "worker-src 'none'"
     };
+    let pictures = format!("img-src 'self' {}", threadbear_core::data_pictures::ORIGIN);
     [
         "default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:",
+        &pictures,
         "connect-src 'self'",
         "form-action 'none'",
         frames,
@@ -167,7 +164,9 @@ pub fn may_browse(url: &str, site: &PreviewSite, main: bool) -> bool {
     if lower == "about:srcdoc" || own_path(url, &site.origin).is_some() {
         return true;
     }
-    !site.scripts && (lower.starts_with("data:") || lower.starts_with("blob:"))
+    // Not a data: picture as a frame of its own, which Chromium would decode
+    // (Daybreak 238); a blob: one needs a script to make.
+    !site.scripts && lower.starts_with("data:text/html")
 }
 
 /// Whether a request from the view may start at all: its own origin, or
@@ -175,6 +174,7 @@ pub fn may_browse(url: &str, site: &PreviewSite, main: bool) -> bool {
 pub fn may_request(url: &str, site: &PreviewSite) -> bool {
     let lower = url.trim_start().to_ascii_lowercase();
     own_path(url, &site.origin).is_some()
+        || crate::pictures::find(url).is_some_and(|(shelf, _)| Arc::ptr_eq(&shelf, &site.shelf))
         || lower.starts_with("data:")
         || lower.starts_with("blob:")
         || lower == "about:blank"
@@ -192,6 +192,32 @@ pub fn own_path(url: &str, origin: &str) -> Option<String> {
     }
     let path = rest.split(['?', '#']).next().unwrap_or(rest);
     threadbear_core::local_preview::percent_decode(path)
+}
+
+/// What the view is answered with for `asked` (its address, query and all)
+/// at `path` on its site, or None for a 404. A picture (`picture`: asked for
+/// as one, or a picture file however asked for) only as the app made it fit
+/// (pictures.rs), never the file's bytes; a page or stylesheet with its
+/// data: pictures taken onto the view's shelf; anything else as served.
+/// Blocks for a picture: never on Chromium's IO thread.
+pub fn answer_for(
+    preview: &PreviewSite,
+    asked: &str,
+    path: &str,
+    picture: bool,
+) -> Option<(String, Arc<[u8]>)> {
+    let served = preview.site.serve_asked(asked, path)?;
+    if picture || served.mime.starts_with("image/") {
+        let made = preview.shelf.bound(asked, &served.data).ok()?;
+        return Some(("image/png".into(), made.png.clone()));
+    }
+    if served.mime.starts_with("text/html") || served.mime.starts_with("text/css") {
+        if let Ok(text) = std::str::from_utf8(&served.data) {
+            let taken = preview.shelf.take_from(text);
+            return Some((served.mime, Arc::from(taken.into_bytes())));
+        }
+    }
+    Some((served.mime, served.data))
 }
 
 /// What `url` asks for on `origin` as the browser spelled it, query and all
@@ -219,6 +245,75 @@ pub const CLIPBOARD_GUARD: &str = r#"(() => {
     try { delete globalThis[name]; } catch (_) {}
     try { Object.defineProperty(globalThis, name, { value: undefined, writable: false, configurable: false }); } catch (_) {}
   }
+  // No decoding a Blob a script made (Daybreak 238): pictures reach
+  // Chromium only as the app made them. The brand check is Blob's own
+  // getter, so another frame's Blob or a lying toStringTag doesn't pass.
+  // A worker the page starts (a live page's, which three.js uses) runs this
+  // same guard before its own code, and so does any worker it starts in
+  // turn: its script is loaded by a first one that guards it, then imports
+  // it (the scanner's verify of Daybreak 238).
+  (function pictureGuard() {
+    const g = globalThis, define = Object.defineProperty, reflect = Reflect.apply, construct = Reflect.construct;
+    try { delete g.ImageDecoder; } catch (_) {}
+    try { define(g, 'ImageDecoder', { value: undefined, writable: false, configurable: false }); } catch (_) {}
+    const bitmap = g.createImageBitmap, sizeOf = Object.getOwnPropertyDescriptor(Blob.prototype, 'size').get;
+    const isBlob = (x) => { try { reflect(sizeOf, x, []); return true; } catch (_) { return false; } };
+    if (bitmap) {
+      try { define(g, 'createImageBitmap', { value: function (source) {
+        if (isBlob(source)) return Promise.reject(new TypeError('Not available to this page.'));
+        return reflect(bitmap, this, arguments);
+      }, writable: false, configurable: false }); } catch (_) {}
+    }
+    const source = '(' + reflect(Function.prototype.toString, pictureGuard, []) + ')();';
+    const MadeBlob = g.Blob, Address = g.URL, objectAddress = Address && Address.createObjectURL;
+    const where = g.location && g.location.href, quote = JSON.stringify, text = String, iterator = Symbol.iterator;
+    // The first script as one part, by an iterator of its own: the page's
+    // can't swap what Blob reads in.
+    const onePart = (boot) => {
+      const parts = [boot];
+      define(parts, iterator, { value: () => {
+        let given = false;
+        return { next: () => given ? { value: undefined, done: true } : (given = true, { value: boot, done: false }) };
+      } });
+      return parts;
+    };
+    // The worker's own script is read once the guard has run, later than
+    // Chromium would have: a page that lets go of its address straight
+    // after starting the worker (as Vite's inline workers do) has it let go
+    // a minute later instead.
+    const forget = Address && Address.revokeObjectURL, later = g.setTimeout, started = new Set();
+    const add = Set.prototype.add, has = Set.prototype.has, drop = Set.prototype.delete;
+    if (forget) {
+      try { define(Address, 'revokeObjectURL', { value: function (url) {
+        const href = text(url);
+        if (!reflect(has, started, [href])) return reflect(forget, Address, [href]);
+        reflect(drop, started, [href]);
+        reflect(later, g, [() => reflect(forget, Address, [href]), 60000]);
+      }, writable: false, configurable: false }); } catch (_) {}
+    }
+    for (const name of ['Worker', 'SharedWorker']) {
+      const Real = g[name];
+      if (typeof Real !== 'function') continue;
+      const Guarded = function (url, options) {
+        if (!new.target) throw new TypeError("Failed to construct '" + name + "': Please use the 'new' operator.");
+        const href = new Address(text(url), where).href;
+        const module = options !== null && typeof options === 'object' && options.type === 'module';
+        // A module's own imports would run before this guard: it's imported
+        // once the guard has run, as a classic script is.
+        // Awaited, so the worker's first messages wait for its own script's
+        // listener, as they would have.
+        const boot = source + (module ? 'await import(' + quote(href) + ');' : 'importScripts(' + quote(href) + ');');
+        const first = reflect(objectAddress, Address, [new MadeBlob(onePart(boot), { type: 'text/javascript' })]);
+        reflect(add, started, [href]);
+        if (forget) reflect(later, g, [() => reflect(forget, Address, [first]), 60000]);
+        return construct(Real, [first, options], new.target === Guarded ? Real : new.target);
+      };
+      Guarded.prototype = Real.prototype;
+      // Nor the real one from a worker's own constructor.
+      try { define(Real.prototype, 'constructor', { value: Guarded, writable: false, configurable: false }); } catch (_) {}
+      try { define(g, name, { value: Guarded, writable: false, configurable: false }); } catch (_) {}
+    }
+  })();
   // No print dialog over the app (the second review of live pages, 19 Nov).
   try { Object.defineProperty(globalThis, 'print', { value: () => {}, writable: false, configurable: false }); } catch (_) {}
   const exec = Document.prototype.execCommand;
@@ -361,6 +456,131 @@ mod tests {
             "chrome://settings",
         ] {
             assert!(!may_request(away, &p), "{away}");
+        }
+    }
+
+    // Daybreak 238: a local page's pictures come only from its own origin,
+    // where the app answers with what it made of each within its budget, and
+    // from its own shelf on the app's picture address; a data: or blob:
+    // picture is refused by its policy, in a frame as well, and a script
+    // can't decode a Blob it made.
+    #[cfg(unix)]
+    #[test]
+    fn data_and_blob_pictures_cant_go_round_the_budget() {
+        let (p, other) = (preview(true), preview(true));
+        for scripts in [true, false] {
+            for workers in [true, false] {
+                let policy = policy(scripts, workers);
+                let img = policy
+                    .split(';')
+                    .map(str::trim)
+                    .find(|d| d.starts_with("img-src"))
+                    .expect("an img-src of its own, not default-src's data: and blob:");
+                assert_eq!(
+                    img,
+                    format!("img-src 'self' {}", threadbear_core::data_pictures::ORIGIN)
+                );
+            }
+        }
+        let on_shelf = p.shelf.address(0);
+        assert!(may_request(&on_shelf, &p));
+        assert!(!may_request(&on_shelf, &other), "another view's shelf");
+        let off = preview(false);
+        assert!(!may_browse("data:image/png;base64,AAAA", &off, false));
+        assert!(!may_browse("DATA:image/svg+xml,<svg/>", &off, false));
+        assert!(!may_browse("blob:https://x/1", &off, false));
+        assert!(may_browse("data:text/html,<p>x", &off, false));
+        for decodes in [
+            "ImageDecoder",
+            "createImageBitmap",
+            "isBlob(source)",
+            "'Worker', 'SharedWorker'",
+        ] {
+            assert!(CLIPBOARD_GUARD.contains(decodes), "{decodes}");
+        }
+        // A picture file is one the app makes fit before Chromium has it.
+        for name in [
+            "a.png", "b.JPG", "c.avif", "d.ico", "e.heic", "f.webp", "g.gif", "h.bmp",
+        ] {
+            assert!(
+                threadbear_core::local_preview::is_picture_name(name),
+                "{name}"
+            );
+        }
+        assert!(!threadbear_core::local_preview::is_picture_name("x.css"));
+    }
+
+    // Daybreak 238: what a local page's view is handed of its pictures,
+    // with a stand-in for the app's bounder (the real one's refusals, over
+    // 64 million pixels or a kind it doesn't read, are fit_picture's tests).
+    #[cfg(unix)]
+    #[test]
+    fn a_local_pages_pictures_reach_chromium_only_as_the_app_made_them() {
+        use base64::Engine as _;
+        const PNG: &[u8] = b"\x89PNG\r\n\x1a\nraw";
+        crate::pictures::tests::stand_in_bounder();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(PNG);
+        let dir = std::env::temp_dir().join(format!(
+            "preview-pictures-{}-{}",
+            std::process::id(),
+            token()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("page.html"),
+            format!(
+                "<link rel=stylesheet href=s.css><img src=a.png><img src=b.avif>\
+                 <img src=f.woff><img src=\"data:image/png;base64,{b64}\">"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("s.css"),
+            format!("body {{ background: url(data:image/png;base64,{b64}) }}"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("a.png"), PNG).unwrap();
+        std::fs::write(dir.join("b.avif"), b"not one the app reads").unwrap();
+        std::fs::write(dir.join("f.woff"), b"wOFFfont").unwrap();
+        let site = Site::new(&dir.join("page.html"), None).expect("a site");
+        let p = PreviewSite::new(Arc::new(site), false);
+        let answer = |path: &str, picture: bool| answer_for(&p, path, path, picture);
+        // The page and its stylesheet, their data: pictures on the shelf.
+        let (mime, page) = answer("/page.html", false).unwrap();
+        let page = String::from_utf8(page.to_vec()).unwrap();
+        assert!(mime.starts_with("text/html"));
+        assert!(!page.contains("data:image"), "{page}");
+        assert!(page.contains(&p.shelf.address(0)), "{page}");
+        let (_, css) = answer("/s.css", false).unwrap();
+        let css = String::from_utf8(css.to_vec()).unwrap();
+        assert!(
+            !css.contains("data:") && css.contains(&p.shelf.address(0)),
+            "{css}"
+        );
+        assert_eq!(
+            &*p.shelf.made(0).unwrap().png,
+            [b"made:".as_slice(), PNG].concat()
+        );
+        // A picture file, asked for any way: what the app made, never its bytes.
+        for picture in [true, false] {
+            let (mime, png) = answer("/a.png", picture).unwrap();
+            assert_eq!(mime, "image/png");
+            assert_eq!(&*png, [b"made:".as_slice(), PNG].concat());
+        }
+        // One the app won't make fit is a 404, not left to Chromium.
+        assert!(answer("/b.avif", false).is_none());
+        // Nor is a file a picture is asked for as handed over unmade.
+        assert!(answer("/f.woff", true).is_none());
+        assert_eq!(&*answer("/f.woff", false).unwrap().1, b"wOFFfont");
+    }
+
+    #[test]
+    fn a_pictures_number_has_one_spelling() {
+        use crate::pictures::index;
+        assert_eq!(index("0"), Some(0));
+        assert_eq!(index("12"), Some(12));
+        for other in ["", "+0", "-1", "00", "01", " 1", "1 ", "1e2", "\u{0661}"] {
+            assert_eq!(index(other), None, "{other:?}");
         }
     }
 

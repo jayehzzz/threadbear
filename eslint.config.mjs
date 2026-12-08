@@ -20,6 +20,10 @@ export default [
       "docs/**",
       "scripts/**",
       "runner/box/spike/**",
+      // Gone since 2 Dec 2026, but a checkout that once built them keeps an
+      // ignored app/.build or dock/.build that lint would otherwise read.
+      "app/**",
+      "dock/**",
     ],
     untyped: ["runner/scripts/**"],
     notReact: ["runner/**", "relay/**", "features/**"],
@@ -30,6 +34,17 @@ export default [
     files: TS,
     rules: {
       "@typescript-eslint/no-explicit-any": "error",
+    },
+  },
+  {
+    // Fields named like a lifecycle that aren't one this server moves:
+    // projects.state is free text a project's threads write about where it
+    // stands; threadIndex.status and threadIndex.waitState mirror what the
+    // runner reports for a thread (its own lifecycle, in runner/), so another
+    // Mac can sort it the same way.
+    files: ["convex/**"],
+    rules: {
+      "mikecann-lint/status-on-state-machine": ["error", { ignore: ["projects.state", "threadIndex.status", "threadIndex.waitState"] }],
     },
   },
   {

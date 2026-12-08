@@ -11,6 +11,7 @@
 // spec presses what a person would press.
 use crate::app::Threadbear;
 use crate::{call, RT};
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::*;
 use serde_json::{json, Value};
@@ -923,6 +924,40 @@ fn step(
         | "open-archived" | "error" | "mouse-button" | "copy-thread-id" | "menus" | "menu-item"
         | "app-menu" | "data-dir" | "share" | "signin" | "edit-message" | "message-words"
         | "refusal" | "appearance" | "resize" => shell_step(app, cmd, window, cx),
+        // Appearance's Custom accent and Custom background from scripts.
+        "accent-hex" => {
+            if let Some(colour) = threadbear_core::accent::parse_hex(text(cmd, "hex")) {
+                app.update(cx, |t, cx| t.set_custom_accent(colour, window, cx));
+            }
+            Ok(json!("ok"))
+        }
+        "background-hex" => {
+            let dark = cmd["dark"]
+                .as_bool()
+                .unwrap_or_else(|| cx.theme().is_dark());
+            let raw = text(cmd, "hex").trim();
+            if raw.eq_ignore_ascii_case("system") {
+                app.update(cx, |t, cx| {
+                    t.set_background(dark, None, false, window, cx);
+                });
+            } else if let Some(colour) = threadbear_core::accent::parse_hex(raw) {
+                let settings_view = app
+                    .read(cx)
+                    .settings_window
+                    .as_ref()
+                    .map(|(_, v)| v.clone());
+                if let Some(view) = settings_view {
+                    view.update(cx, |this, cx| {
+                        this.apply_custom_background(dark, colour, window, cx);
+                    });
+                } else {
+                    app.update(cx, |t, cx| {
+                        t.set_background(dark, Some(colour), true, window, cx);
+                    });
+                }
+            }
+            Ok(json!("ok"))
+        }
         "search" => {
             let words = text(cmd, "text").to_string();
             let search = app.read(cx).search.clone();
@@ -1343,6 +1378,12 @@ fn step(
             Ok(json!("ok"))
         }
         "hangs" => crate::hang_watch::automation(),
+        // Each folder watch from now on takes `seconds` to start, as when
+        // the Mac's file events service is busy (file_watch.rs).
+        "slow-folder-watch" => {
+            crate::file_watch::slow_starts(cmd["seconds"].as_f64().unwrap_or(6.).clamp(0., 60.));
+            Ok(json!("ok"))
+        }
         // A panic on a thread of its own, so the app carries on, for what the
         // panic hook keeps (crash_reporting.rs); `crashes` says what it kept.
         "panic" => {
@@ -1379,27 +1420,7 @@ fn step(
             cx,
         )),
         "menu-key" => {
-            let mut key = String::new();
-            for m in cmd["modifiers"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-            {
-                key.push_str(match m {
-                    // ⌘ on the Mac, Control elsewhere.
-                    "cmd" => "secondary-",
-                    "ctrl" => "ctrl-",
-                    "opt" => "alt-",
-                    "shift" => "shift-",
-                    _ => "",
-                });
-            }
-            // GPUI calls Return "enter"; the free models write "return".
-            key.push_str(match text(cmd, "key") {
-                "return" => "enter",
-                k => k,
-            });
+            let key = menu_key_chord(cmd)?;
             window.press(&key, cx);
             Ok(json!("ok"))
         }
@@ -1482,13 +1503,17 @@ fn step(
         }
         "link" => {
             let (row, url) = (text(cmd, "row").to_string(), text(cmd, "url").to_string());
+            // `command`: ⌘ held (Control elsewhere).
+            let command = cmd["command"].as_bool().unwrap_or(false);
             // The pane alone, not through the app's update: a file link asks
             // whether the side pane is its thread's, which reads the app,
             // and GPUI aborts on that read while the app's being updated (a
             // `~/` file link killed the dev app, 17 Nov). A real click
             // reaches the pane the same way.
             let pane = app.read(cx).pane.clone().ok_or("no thread open")?;
-            pane.update(cx, |p, cx| p.follow_link_command(&row, &url, window, cx))?;
+            pane.update(cx, |p, cx| {
+                p.follow_link_command(&row, &url, command, window, cx)
+            })?;
             Ok(json!("ok"))
         }
         "archive" => {
@@ -2214,6 +2239,66 @@ fn click_at(
             cx,
         );
         window.render_frame(cx);
+    }
+}
+
+/// `menu-key`'s chord in GPUI's words. The free models write the other
+/// names for a modifier too: on 3 Dec one sent "alt", which this dropped
+/// without a word, so ⌥⌘↓ went in as ⌘↓. An unknown one is now refused.
+fn menu_key_chord(cmd: &Value) -> Result<String, String> {
+    let mut key = String::new();
+    for m in cmd["modifiers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        key.push_str(match m {
+            // ⌘ on the Mac, Control elsewhere.
+            "cmd" | "command" => "secondary-",
+            "ctrl" | "control" => "ctrl-",
+            "opt" | "option" | "alt" => "alt-",
+            "shift" => "shift-",
+            _ => {
+                return Err(format!(
+                    "unknown modifier {m:?}: use cmd, opt, ctrl or shift"
+                ))
+            }
+        });
+    }
+    // GPUI calls Return "enter"; the free models write "return".
+    key.push_str(match text(cmd, "key") {
+        "return" => "enter",
+        k => k,
+    });
+    Ok(key)
+}
+
+#[cfg(test)]
+mod menu_key_tests {
+    use super::menu_key_chord;
+    use serde_json::json;
+
+    #[test]
+    fn takes_every_name_for_a_modifier() {
+        let chord = |mods: &[&str], key: &str| {
+            menu_key_chord(&json!({ "cmd": "menu-key", "key": key, "modifiers": mods }))
+        };
+        assert_eq!(
+            chord(&["alt", "cmd"], "down").unwrap(),
+            "alt-secondary-down"
+        );
+        assert_eq!(
+            chord(&["opt", "cmd"], "down").unwrap(),
+            "alt-secondary-down"
+        );
+        assert_eq!(
+            chord(&["option", "command"], "up").unwrap(),
+            "alt-secondary-up"
+        );
+        assert_eq!(chord(&["control", "shift"], "a").unwrap(), "ctrl-shift-a");
+        assert_eq!(chord(&[], "return").unwrap(), "enter");
+        assert!(chord(&["hyper"], "a").unwrap_err().contains("hyper"));
     }
 }
 

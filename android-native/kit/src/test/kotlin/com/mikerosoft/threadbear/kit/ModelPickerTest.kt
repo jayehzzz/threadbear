@@ -313,5 +313,62 @@ class ModelPickerTest {
         val onSonnet = ctx.copy(model = "sonnet")
         assertEquals("claude", onSonnet.resolvePickerProvider("main", null, starred))
         assertEquals(ModelPicker.STARRED_PROVIDER, onSonnet.resolvePickerProvider("main", ModelPicker.STARRED_PROVIDER, emptyList()))
+
+        val initial = ctx.resolvePickerProvider("main", null, starred)
+        assertEquals(ModelPicker.STARRED_PROVIDER, initial)
+        val carriedStar = ctx.providerAfterPoolSwitch("work", initial)
+        assertEquals(ModelPicker.STARRED_PROVIDER, carriedStar)
+        assertEquals(ModelPicker.STARRED_PROVIDER, ctx.resolvePickerProvider("work", carriedStar, starred))
+
+        assertEquals("claude", ctx.providerAfterPoolSwitch("work", "claude"))
+        val missing = ctx.providerAfterPoolSwitch("work", "codex")
+        assertNull(missing)
+        assertEquals("claude", ctx.resolvePickerProvider("work", missing, starred))
+    }
+
+    @Test
+    fun newThreadPickerSkipsFolderKeptPoolsOnFallbackButAllowsExplicitPick() {
+        val now = utc(2026, 12, 7, 9)
+        val pools = listOf(
+            PhoneUsagePool("convex", "Convex", listOf("opencode-main"), folderKept = true),
+            PhoneUsagePool("main", "Main", listOf("claude-1")),
+        )
+        val accounts = listOf(
+            PhoneAccount(id = "claude-1", runnerId = "mac", provider = "claude", title = "1", defaultModel = "opus", models = listOf(PhoneModelChoice("opus", "Opus"))),
+            PhoneAccount(id = "opencode-main", runnerId = "mac", provider = "opencode", title = "OpenCode", models = listOf(PhoneModelChoice("google/gemini-4-neon", "Gemini 4 Neon"))),
+        )
+        val runner = PhoneRunner(
+            runnerId = "mac",
+            name = "Mac",
+            lastSeenAt = now,
+            usagePools = pools,
+            defaults = PhoneRunnerDefaults(poolId = "convex", accountId = "claude-1", models = mapOf("claude" to "opus")),
+        )
+        val remembered = LastPickerPrefs(
+            poolId = "convex",
+            poolProviders = mapOf("convex" to "opencode"),
+            models = mapOf("opencode" to "google/gemini-4-neon"),
+        )
+        val fallback = ModelPickerContext.forNewThread(NewThreadSettings(), runner, accounts, remembered, now)
+        assertEquals("main", fallback.poolId)
+        assertEquals("claude", fallback.provider)
+
+        val explicit = ModelPickerContext.forNewThread(NewThreadSettings(poolId = "convex"), runner, accounts, remembered, now)
+        assertEquals("convex", explicit.poolId)
+        assertEquals("opencode", explicit.provider)
+
+        // When every pool is folder-kept, skip remembered and prefer runner default (matching Mac).
+        val allKeptRunner = PhoneRunner(
+            runnerId = "mac",
+            name = "Mac",
+            lastSeenAt = now,
+            usagePools = listOf(
+                PhoneUsagePool("convex", "Convex", listOf("opencode-main"), folderKept = true),
+                PhoneUsagePool("work", "Work", listOf("claude-1"), folderKept = true),
+            ),
+            defaults = PhoneRunnerDefaults(poolId = "work", accountId = "claude-1", models = mapOf("claude" to "opus")),
+        )
+        val allKept = ModelPickerContext.forNewThread(NewThreadSettings(), allKeptRunner, accounts, remembered, now)
+        assertEquals("work", allKept.poolId)
     }
 }

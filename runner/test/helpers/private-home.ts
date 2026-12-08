@@ -87,9 +87,26 @@ function canonicalPath(named: string): string {
     ancestor = parent;
   }
 }
+// A PATH folder holding a symlink into a real account folder (for example,
+// Codex's standalone ~/.local/bin/codex -> ~/.codex/packages/...) can trip the
+// guard during case-insensitive PATH lookups. Read only link targets, never
+// what they point to.
+function linksIntoAccounts(dir: string): boolean {
+  let entries: fs.Dirent[];
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return false; }
+  return entries.some((entry) => {
+    if (!entry.isSymbolicLink()) return false;
+    try { return forbidden(path.resolve(dir, fs.readlinkSync(path.join(dir, entry.name)))); } catch { return false; }
+  });
+}
 // A thread inherits the installed release's bin directory. Probing every
 // PATH entry must not probe that release or accidentally invoke its tb.
-process.env.PATH = (process.env.PATH ?? '').split(path.delimiter).filter((p) => !p || (!forbidden(path.resolve(p)) && !forbidden(canonicalPath(path.resolve(p))))).join(path.delimiter);
+process.env.PATH = (process.env.PATH ?? '').split(path.delimiter).filter((p) => {
+  if (!p) return true;
+  const resolved = path.resolve(p);
+  const dir = canonicalPath(resolved);
+  return !forbidden(resolved) && !forbidden(dir) && !linksIntoAccounts(dir);
+}).join(path.delimiter);
 
 // readlink and lstat read a link itself, not where it points, so only its
 // folder is resolved. A process lookup readlinks /proc/<pid>/fd/*, and the

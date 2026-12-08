@@ -1843,3 +1843,54 @@ fn testApprovalRemoteOnlyNote() {
         .unwrap()
         .contains('\u{2028}'));
 }
+
+#[test]
+fn testSchedulesAndOtherThreadsFoldToTheirGist() {
+    let scheduled = |text: &str| UserMessage {
+        origin: Some("schedule".into()),
+        ..UserMessage::new(text)
+    };
+    let check = scheduled(
+        "[Scheduled: \"Email doorbell\", Every 5 minutes]\nThe live runner now runs it. Delete this schedule first.\n\nIts check found this:\n\n```\n\nThe live runner (5ce84b969) now has the doorbell.\nMore output\n```",
+    );
+    assert!(check.folds());
+    assert_eq!(
+        check.gist(),
+        "The live runner (5ce84b969) now has the doorbell."
+    );
+    let inline =
+        scheduled("[Scheduled: \"T\", Every hour]\nBrief.\n\nIts check found this: the news");
+    assert_eq!(inline.gist(), "the news", "a check's words on its own line");
+    let plain =
+        scheduled("[Scheduled: \"T\", Every hour]\n**Check** the `doorbell` is live. Then report.");
+    assert_eq!(plain.gist(), "Check the doorbell is live.");
+
+    let agent = UserMessage::new(
+        "[Sent by the agent in the thread \"Email inbox\" (a5be0d95)]\n\nFrom thread a5be0d95, replying to your note. Thanks!\n\n1. One\n2. Two",
+    );
+    assert!(agent.folds());
+    assert_eq!(agent.gist(), "From thread a5be0d95, replying to your note.");
+    let one_line =
+        UserMessage::new("[Sent by the agent in the thread \"T\" (12345678)]\n\nNo full stop here");
+    assert_eq!(one_line.gist(), "No full stop here");
+    let long = UserMessage::new(&format!(
+        "[Sent by the agent in the thread \"T\" (12345678)]\n\n{}",
+        "word ".repeat(100)
+    ));
+    assert_eq!(
+        long.gist().chars().count(),
+        301,
+        "cut at 300 with an ellipsis"
+    );
+
+    assert!(
+        !UserMessage::new("[Sent by the agent before moving to /tmp]\n\nGo.").folds(),
+        "a move's note stays a card"
+    );
+    let runner = UserMessage {
+        origin: Some("runner".into()),
+        ..UserMessage::new("Woke for mail")
+    };
+    assert!(!runner.folds());
+    assert!(!UserMessage::new("Mike's own words").folds());
+}

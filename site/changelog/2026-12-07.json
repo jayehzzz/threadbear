@@ -1,0 +1,96 @@
+{
+  "release": "2026-12-07",
+  "highlights": [
+    {
+      "kind": "added",
+      "title": "Your own background and accent colours",
+      "text": "Settings > Appearance lets you pick the window's background, separately for light and dark, and any accent colour you like. Colours too hard to read against are refused or warned about.",
+      "credit": "Cristian Sotomayor",
+      "media": {
+        "type": "clip",
+        "src": "custom-colours.mp4",
+        "poster": "custom-colours.webp",
+        "width": 1600,
+        "height": 1058,
+        "alt": "The app's background turns deep navy, then the accent on the Allow button turns green; then the background turns plum and the accent orange."
+      }
+    },
+    {
+      "kind": "added",
+      "title": "Undo a hibernate",
+      "text": "Hibernating a thread shows the same Undo note archiving does. Undo or ⌘Z wakes it straight back into your inbox.",
+      "media": {
+        "type": "clip",
+        "src": "hibernate-undo.mp4",
+        "poster": "hibernate-undo.webp",
+        "width": 1600,
+        "height": 1058,
+        "alt": "A thread is hibernated and a note slides in at the top saying Hibernated, with the thread's name and an Undo button showing ⌘Z. Undo brings the thread straight back."
+      }
+    },
+    {
+      "kind": "changed",
+      "title": "Hold ⌘ to see more shortcuts",
+      "text": "Holding ⌘ now shows the keys on Back and Forward, search, Archive, Highlights, the message box and more, and menus list each item's key beside it.",
+      "media": {
+        "type": "clip",
+        "src": "hold-cmd-keys.mp4",
+        "poster": "hold-cmd-keys.webp",
+        "width": 1600,
+        "height": 1058,
+        "alt": "Holding ⌘ lights up amber key labels all over the window: ⌘1 to ⌘5 on the side bar, ⌘N, ⌘K, ⌘[ and ⌘], ⌘E on Archive, ⌘L on the message box and more."
+      }
+    },
+    {
+      "kind": "changed",
+      "title": "Decision cards scroll with the thread",
+      "text": "A question card now sits at the end of the thread rather than over the message box, so a big one doesn't squash the thread. Scroll away and a slim bar takes you back to it.",
+      "media": {
+        "type": "clip",
+        "src": "decision-card-scroll.mp4",
+        "poster": "decision-card-scroll.webp",
+        "width": 1080,
+        "height": 1640,
+        "alt": "A Decision needed card with Ship it picked sits at the end of a long reply. Scrolling to the top shows a slim bar over the message box with the question, the Ship it pick and a Jump button, which scrolls back to the card."
+      }
+    },
+    {
+      "kind": "added",
+      "title": "Copy a picture from a thread",
+      "text": "Right-click a picture in a reply, or one you sent, and choose Copy image. It pastes as the picture, not its path.",
+      "media": {
+        "type": "clip",
+        "src": "copy-image.mp4",
+        "poster": "copy-image.webp",
+        "width": 1080,
+        "height": 940,
+        "alt": "Right-clicking a picture of a phone screen in a reply opens a menu with Copy image at the top, above Copy message."
+      }
+    },
+    {
+      "kind": "added",
+      "title": "Let people ask for a private page",
+      "text": "Someone you send a private page link to can click Request access. You get a note on your Mac, phone and the web with Make public or Ignore, and their page opens once you make it public.",
+      "media": {
+        "type": "image",
+        "src": "access-request.webp",
+        "width": 1080,
+        "height": 560,
+        "alt": "A bar across the top of a thread says Sam asked to view Walk route plan, with Make public and Ignore buttons."
+      }
+    }
+  ],
+  "added": [],
+  "changed": [
+    "Add Reviewer in Settings opens the usual model picker, rather than a menu of providers.",
+    "HTML previews in the side pane run their scripts straight away, with no Run them bar. They're still sealed off from the network."
+  ],
+  "fixed": [
+    "OpenCode, Cursor and Gemini threads no longer fail when your Mac sleeps or goes offline for a while. They carry on by themselves once it wakes or reconnects.",
+    "After going Back to the new thread page, keyboard shortcuts work again without clicking first.",
+    "After your Mac changes time zone or daylight saving starts or ends, threads keep working without a restart.",
+    "Picking a pool kept for some folders, like a work pool, no longer makes it the default for new threads in other folders.",
+    "Text on Honey and Fur accent buttons is dark now, so it's easy to read.",
+    "Security: a thread below Full access could get out of its sandbox through git, a file with hidden characters in its name could show a different name in an approval question, and one phone could cancel another device's messages or turn off its notifications."
+  ]
+}

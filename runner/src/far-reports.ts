@@ -14,8 +14,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { atomicWriteFileSync } from './fsutil.ts';
-import { AGENT_MESSAGE_PREFIX, type PermissionMode } from './protocol.ts';
+import { AGENT_MESSAGE_PREFIX, sentByAgent, type PermissionMode } from './protocol.ts';
 import { ceilingMode } from './runner/ceiling.ts';
+import { holdOfNote, isModeLiftNote } from './runner/outside.ts';
 
 type Rec = {
   threadId: string;
@@ -29,6 +30,16 @@ type Rec = {
   // instead (runner/ceiling.ts; Daybreak finding 163). A watch saved before
   // this (22 Nov 2026) counts as the least, Ask.
   by?: PermissionMode;
+  // The starter was held back by outside content as it started the thread
+  // there: its replies hold the starter back too (runner/outside.ts).
+  outside?: string;
+  // When an email held it back there, from its runner's notes (holds):
+  // each mark and lift with its row's seq, oldest first (`held` unset for a
+  // lift), the newest row they were read up to, and whether older ones
+  // were let go.
+  holds?: { seq: number; held?: string; gap?: true; byMode?: true; turn?: string }[];
+  holdsCut?: true;
+  notesSeq?: number;
   at: number;
   // When its row was last there, and when its starter was last here, by
   // this Mac's clock.
@@ -52,7 +63,7 @@ type Rec = {
 };
 
 // A message row as the backend keeps it (relay.ts RelayRow).
-export type FarRow = { seq: number; role: string; text: string; turn?: string; toolKind?: string; summary?: boolean; plan?: boolean };
+export type FarRow = { seq: number; role: string; text: string; origin?: string; turn?: string; toolKind?: string; summary?: boolean; plan?: boolean };
 
 export type FarReportsDeps = {
   file: string;
@@ -60,13 +71,16 @@ export type FarReportsDeps = {
   row: (threadId: string) => Promise<{ status: string; runnerId?: string; lastActivityAt?: string; title?: string } | null>;
   // Its newest message rows, oldest first.
   rows: (threadId: string) => Promise<FarRow[]>;
+  // A page of its rows after `afterSeq`, the runner's notes among them,
+  // oldest first, and whether there are more.
+  rowsAfter: (threadId: string, afterSeq: number) => Promise<{ rows: FarRow[]; hasMore: boolean }>;
   // This runner's id, and another's name.
   self: () => string;
   runnerName: (runnerId: string) => string | undefined;
   // Whether the starter is one of this runner's threads.
   has: (starter: string) => boolean;
   // `ceiling`: Rec.by, as a mode (runner/ceiling.ts).
-  deliver: (starter: string, text: string, ceiling: PermissionMode) => void;
+  deliver: (starter: string, text: string, ceiling: PermissionMode, outside?: string) => void;
   // False while sync is off, and on a draining runner, whose replacement
   // does this.
   active: () => boolean;
@@ -77,6 +91,10 @@ export type FarReportsDeps = {
 export const TICK_MS = 15_000;
 // How many of a thread's newest rows are read.
 export const ROWS = 100;
+// Pages of rows (the backend's most, 200 each) one look reads for notes.
+const NOTE_PAGES = 10;
+// Marks and lifts kept per thread.
+const HOLDS_KEPT = 200;
 // A thread quiet this long is looked at every five minutes, not every tick.
 const HOT_MS = 30 * 60_000;
 const COLD_MS = 5 * 60_000;
@@ -98,6 +116,9 @@ const hash = (s: string) => crypto.createHash('sha256').update(s).digest('hex').
 // end the quotes or the brackets, on one line.
 const plain = (s: string, max: number) => s.replace(/[\s"[\]()]+/g, ' ').trim().slice(0, max).trim();
 
+// How one of these reads, for telling it from another thread's message
+// (Runner.noteFromThread).
+export const FAR_REPORT = /^[^\n]*\n\nFrom [^\n]*?, where this thread started it\. /;
 export function farReportText(p: { title: string; threadId: string; runnerName: string; reply: string; again?: boolean }): string {
   const title = plain(p.title, 80) || 'Untitled';
   const runner = plain(p.runnerName, 40) || 'another runner';
@@ -168,11 +189,12 @@ export class FarReports {
     }
   }
 
-  add(p: { threadId: string; runnerId?: string; runnerName: string; starter: string; by: PermissionMode }): void {
+  add(p: { threadId: string; runnerId?: string; runnerName: string; starter: string; by: PermissionMode; outside?: string }): void {
     // A thread already watched keeps its starter: another runner naming one
     // of its threads as new again can't send its replies elsewhere.
     if (this.read().has(p.threadId)) return;
-    this.write({ ...p, at: this.deps.now() });
+    // Its notes are read from its first row (readHolds).
+    this.write({ ...p, notesSeq: 0, at: this.deps.now() });
   }
 
   watching(): string[] {
@@ -206,6 +228,72 @@ export class FarReports {
     } finally {
       this.ticking = false;
     }
+  }
+
+  // Its runner's marks and lifts (runner/outside.ts), as the backend
+  // mirrors their notes, read on from where the last look got to, so one
+  // long off the newest page still counts. True once all are read; more
+  // than a look can read waits for later looks. Each look starts at the
+  // last row read before (the thread's first, seq 1, for a watch made as
+  // it started there): one the backend has let go since (it drops a
+  // runner's oldest rows past its allowance, convex/sync.ts) may have
+  // taken a mark with it, so everything after the last row read counts as
+  // held until a lift, or a message of Mike's there, which would have
+  // lifted one (an unmarked thread says nothing as he writes) (Codex's
+  // sixth and seventh reviews). A watch from before this has no anchor.
+  private async readHolds(rec: Rec): Promise<boolean> {
+    const read = typeof rec.notesSeq === 'number' ? rec.notesSeq : undefined;
+    // 0: nothing read yet, from its first row.
+    const anchor = read === 0 ? 1 : read;
+    let after = anchor === undefined ? -1 : anchor - 1;
+    const holds = Array.isArray(rec.holds) ? rec.holds : [];
+    for (let i = 0; i < NOTE_PAGES; i++) {
+      const { rows, hasMore } = await this.deps.rowsAfter(rec.threadId, after);
+      const last = holds.at(-1);
+      if (i === 0 && anchor !== undefined && rows[0]?.seq !== anchor && (rows.length || read !== 0) && !(last?.gap && last.seq === (read ?? 0) + 1)) {
+        holds.push({ seq: (read ?? 0) + 1, held: 'outside', gap: true });
+        this.deps.log.warn("another runner's thread lost rows the hold is read from, so its replies are held back", { threadId: rec.threadId });
+      }
+      for (const r of rows) {
+        if (read !== undefined && r.seq <= read) continue;
+        const said = r.role === 'note' ? holdOfNote(r.text) : undefined;
+        if (said !== undefined) holds.push({ seq: r.seq, ...(said ? { held: said } : {}), ...(said === null && isModeLiftNote(r.text) ? { byMode: true, ...(r.turn ? { turn: r.turn } : {}) } : {}) });
+        else if (holds.at(-1)?.gap && r.role === 'user' && (r.origin === undefined || r.origin === 'phone') && !sentByAgent(r.text)) holds.push({ seq: r.seq });
+      }
+      if (rows.length) {
+        after = rows[rows.length - 1]!.seq;
+        rec.notesSeq = Math.max(after, read ?? -1);
+      }
+      if (holds.length > HOLDS_KEPT) {
+        holds.splice(0, holds.length - HOLDS_KEPT);
+        rec.holdsCut = true;
+      }
+      rec.holds = holds;
+      if (!hasMore || !rows.length) return true;
+    }
+    return false;
+  }
+
+  // Whether an email held the thread back in a turn (its rows `first` to
+  // `last`): marked in it, or held as it began and not lifted in it (Mike's
+  // message starting it). A lift after it doesn't count, as what it said
+  // came while held (Gemini's fifth review). Not yet read, or let go, it's
+  // held.
+  private heldFor(rec: Rec, turn: string, first: number, last: number, allRead: boolean): string | undefined {
+    if (!allRead && last > (rec.notesSeq ?? -1)) return 'outside';
+    const holds = rec.holds ?? [];
+    if (rec.holdsCut && (!holds.length || first < holds[0]!.seq)) return 'outside';
+    let held: string | undefined;
+    for (const h of holds) {
+      if (h.seq > last) break;
+      // A mid-turn Full-access pick lifts the hold without a new user turn,
+      // so text written earlier in this same turn stays held (even when a long
+      // turn's newest page starts after the lift note); later turns start clear.
+      if (h.byMode && ((h.turn && h.turn === turn) || (!h.turn && h.seq >= first))) continue;
+      if (h.seq >= first && h.held) return h.held;
+      held = h.held;
+    }
+    return held;
   }
 
   // False once it's to be forgotten.
@@ -250,6 +338,7 @@ export class FarReports {
       rec.pending = undefined;
       return true;
     }
+    let allRead: boolean | undefined;
     for (const turn of todo) {
       const reply = replyOf(rows, turn);
       // The newest turn, ended only by its row's status, goes once a second
@@ -269,7 +358,12 @@ export class FarReports {
       rec.sends = (rec.sends ?? []).filter((t) => now - t < 24 * 3600_000);
       if (rec.sends.length >= MAX_PER_DAY) this.deps.log.warn('not passing on another reply from that thread today', { threadId: rec.threadId, starter: rec.starter });
       else {
-        this.deps.deliver(rec.starter, farReportText({ title: row.title ?? 'a thread', threadId: rec.threadId, runnerName: rec.runnerName, reply, again: hashes[turn] !== undefined }), ceilingMode(rec.by));
+        // Held back by its starter, or by an email that reached it there
+        // since (Codex's fourth and fifth reviews).
+        allRead ??= await this.readHolds(rec);
+        const seqs = rows.filter((r) => r.turn === turn).map((r) => r.seq);
+        const outside = (typeof rec.outside === 'string' && rec.outside ? rec.outside : undefined) ?? this.heldFor(rec, turn, Math.min(...seqs), Math.max(...seqs), allRead);
+        this.deps.deliver(rec.starter, farReportText({ title: row.title ?? 'a thread', threadId: rec.threadId, runnerName: rec.runnerName, reply, again: hashes[turn] !== undefined }), ceilingMode(rec.by), outside);
         rec.sends.push(now);
       }
       if (turns.indexOf(turn) > turns.indexOf(rec.sentTurn ?? '')) rec.sentTurn = turn;

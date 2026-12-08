@@ -297,6 +297,10 @@ export class AcpProcess {
   private t: AcpTimings;
   private child?: ChildProcess;
   private pid?: number;
+  // The agent's pid, once spawned (the stall watchdog looks at what it runs).
+  get processId(): number | undefined {
+    return this.pid;
+  }
   private abort?: AbortController;
   private bgAbort?: AbortController;
   private nextId = 1;

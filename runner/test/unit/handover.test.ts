@@ -9,7 +9,7 @@ import { openCardEvents, phoneCommands, primaryRemote, runnerAlive, ThreadRouter
 import { handoverResumes, Restarter, restartPath, type RestartFile } from '../../src/restart.ts';
 import type { PersistedEvent } from '../../src/protocol.ts';
 import { FakeAccounts, FakeAdapter, makeHarness, testConfig, tick, type Harness } from '../helpers/fakes.ts';
-import { Runner, SAVE_RETRY_MS, type Notification } from '../../src/runner.ts';
+import { Runner, SAVE_RETRY_MS, type Notification, type ThreadActivity } from '../../src/runner.ts';
 import { ThreadStore } from '../../src/store.ts';
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
@@ -121,6 +121,75 @@ test('a message queued during the turn moves across with the thread and starts o
   b.runner.adopt(t.id);
   assert.deepEqual(b.adapter.last.sent, [{ id: queued.turnId, text: 'next thing', images: [] }]);
   assert.equal(b.runner.get(t.id).status, 'starting');
+});
+
+// A thread waiting on another for something in particular (end_turn's waitFor
+// `until`) that ends its turn on the draining runner, while the one it waits
+// on is already on the new runner and says it has before the waiter comes
+// across: that thread's look came without the wait, so coming across asks
+// for one (Gemini's review, 3 Dec 2026). Without it, it slept to its time.
+test('a waiter that comes across after the thread it waits on said it has asks for a look at that thread', async () => {
+  const h = makeHarness();
+  const target = create(h, 'Measure the Convex I/O saving').thread;
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  const waiter = create(h, 'Write the plan once the I/O numbers are in').thread;
+  const s = h.adapter.last;
+  s.init();
+  const handed: string[] = [];
+  await h.runner.beginDrain([waiter.id], { onHandedOver: (id) => handed.push(id), backgroundMs: 30 * MIN });
+  const b = primary(h, [waiter.id]);
+  const looks: ThreadActivity[] = [];
+  b.runner.onThreadActivity((a) => {
+    if (a.kind === 'waited-on') looks.push(a);
+  });
+  const until = 'it reports the I/O saving';
+  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e1', name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input: { needs: 'nothing', waitFor: [{ thread: target.id, until }] } } });
+  s.text('m1', 'Waiting on it.');
+  s.result('completed');
+  await tick();
+  assert.deepEqual(handed, [waiter.id]);
+  // Over on the new runner, the thread it waits on reports.
+  b.runner.send(target.id, 'measure it');
+  b.adapter.last.text('t1', 'Saved 4.1 MB.');
+  b.adapter.last.result('completed');
+  looks.length = 0;
+  b.runner.adopt(waiter.id);
+  assert.equal(b.runner.get(waiter.id).waitingOn?.[0]?.until, until, 'still waiting as it comes across');
+  assert.deepEqual(looks, [{ kind: 'waited-on', threadId: target.id }]);
+  assert.equal(b.runner.waitMet(waiter.id, target.id, 'It posted the saving', until), true);
+});
+
+// And the other way round: the thread waited on reports on the draining
+// runner, whose librarian has stopped, and comes across to the waiter.
+test('a thread that comes across after saying what one here waits for asks for a look at itself', async () => {
+  const h = makeHarness();
+  const target = create(h, 'Measure the Convex I/O saving').thread;
+  const t = h.adapter.last;
+  t.init();
+  const handed: string[] = [];
+  await h.runner.beginDrain([target.id], { onHandedOver: (id) => handed.push(id), backgroundMs: 30 * MIN });
+  const b = primary(h, [target.id]);
+  const looks: ThreadActivity[] = [];
+  b.runner.onThreadActivity((a) => {
+    if (a.kind === 'waited-on') looks.push(a);
+  });
+  const waiter = b.runner.create({ text: 'Write the plan once the I/O numbers are in', accountId: 'claude-3' }).thread;
+  const w = b.adapter.last;
+  w.init();
+  const until = 'it reports the I/O saving';
+  w.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e1', name: 'mcp__threadbear__end_turn', kind: 'mcp', title: 'end_turn', input: { needs: 'nothing', waitFor: [{ thread: target.id, until }] } } });
+  w.text('m1', 'Waiting on it.');
+  w.result('completed');
+  await tick();
+  assert.equal(b.runner.get(waiter.id).waitingOn?.[0]?.until, until, 'waiting on it over there');
+  t.text('t1', 'Saved 4.1 MB.');
+  t.result('completed');
+  await tick();
+  assert.deepEqual(handed, [target.id]);
+  looks.length = 0;
+  b.runner.adopt(target.id);
+  assert.deepEqual(looks, [{ kind: 'waited-on', threadId: target.id }]);
 });
 
 // Resumes for threads a draining runner still has (restart.ts, "deferred").

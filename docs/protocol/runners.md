@@ -347,7 +347,8 @@ Since backend API 101, sidebar rows carry `poolId` when the owning runner
 uses a pool for the thread. The desktop Usage pot follows that pool on the
 owning runner; absent on older rows, it follows `accountId`. Runners leave
 this field out when writing to a backend older than 101.
-The API 101 heartbeat also carries `usagePools?: { id, title, accountIds }[]`,
+The API 101 heartbeat also carries `usagePools?: { id, title, accountIds, backup?, folderKept? }[]`
+(`backup` since API 111; `folderKept` since API 130 for pools kept for specific folders),
 from the owning runner's effective pools, including its local defaults.
 `relay:remotePools` reads only that runner's snapshot for the owner key;
 absent before its first API 101 heartbeat. It does not infer membership from

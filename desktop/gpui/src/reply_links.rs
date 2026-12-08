@@ -483,6 +483,11 @@ impl ThreadPane {
             {
                 self.open_pr_link(&web, cx)
             }
+            // A page on the site of one of the thread's web panels (a
+            // Storybook story) opens in that panel; ⌘-click still takes it
+            // to the browser.
+            Some(LinkTarget::Web(web))
+                if !command && self.owns_pane(cx) && self.open_in_its_panel(&web, cx) => {}
             Some(LinkTarget::Web(web)) => {
                 self.open_web_link(&web, WebLinkAction::for_click(command, web_click()), cx)
             }
@@ -539,7 +544,7 @@ impl ThreadPane {
             FileLinkAction::Finder => open_gate::reveal(&path, Origin::ThisMac, cx),
             // The pane belongs to the selected thread: a sub-agent's or a
             // project page's link goes to its app.
-            _ => open_gate::open_file(&path, Origin::ThisMac, cx),
+            _ => open_gate::open_link_file(&path, Origin::ThisMac, cx),
         }
     }
 
@@ -553,13 +558,35 @@ impl ThreadPane {
         app.update(cx, |app, cx| app.open_pr_panel(url, cwd, cx));
     }
 
+    /// `url` in the thread's web panel on its site, shown in the pane, if
+    /// it has one: false if not.
+    fn open_in_its_panel(&mut self, url: &str, cx: &mut Context<Self>) -> bool {
+        let Some(panel) = crate::web_panels::panel_for_link(&self.summary, url).map(|p| p.id)
+        else {
+            return false;
+        };
+        let Some(app) = self.composer.read(cx).app.upgrade() else {
+            return false;
+        };
+        let thread = self.summary.clone();
+        crate::web_panels::visit(&thread, &panel, url, cx);
+        let side = app.read(cx).side.clone();
+        side.update(cx, |side, cx| side.choose_section(&thread.id, &panel, cx));
+        show_pane(&app, &panel, cx);
+        true
+    }
+
     /// A web page where `action` says: the browser, or the pane (only the
     /// selected thread's has one; elsewhere the browser). A PR in the pane
-    /// is its own tab, not GitHub's page.
+    /// is its own tab, not GitHub's page, and a page on a web panel's site
+    /// opens in that panel.
     fn open_web_link(&mut self, url: &str, action: WebLinkAction, cx: &mut Context<Self>) {
         if action == WebLinkAction::Panel && self.owns_pane(cx) {
             if crate::pr_view::pr_url(url).is_some() {
                 return self.open_pr_link(url, cx);
+            }
+            if self.open_in_its_panel(url, cx) {
+                return;
             }
             let thread = self.summary.clone();
             if let Some(app) = self.composer.read(cx).app.upgrade() {
@@ -614,8 +641,13 @@ fn show_pane(app: &Entity<crate::app::Threadbear>, section: &str, cx: &mut App) 
 /// A project file with an app here to open it: a `.tandem` goes to Tandem
 /// whatever Default says. The file itself counts, not the name a symlink
 /// gives it (`FileLinkAction.opensInItsApp`); the gate looks again before
-/// anything opens.
+/// anything opens. An app opens as itself whatever Default says too: with
+/// Default on Panel, an ask's "Open Bearmail" browsed the bundle (7 Dec
+/// 2026).
 fn opens_in_its_app(path: &str) -> bool {
+    if rules::is_app_bundle(path) {
+        return true;
+    }
     if !hl::is_app_project(path) {
         return false;
     }
@@ -1200,6 +1232,7 @@ enum Card {
     Page {
         title: String,
         detail: String,
+        footer: String,
     },
     File {
         words: rules::PeekWords,
@@ -1307,17 +1340,36 @@ fn first_lines_of(path: &Path) -> Option<Vec<String>> {
 }
 
 impl ThreadPane {
+    /// A web page's card: what a click does says so when it opens in one of
+    /// the thread's web panels (`open_in_its_panel`).
+    fn page_card(&self, web: &str, words: &str) -> Card {
+        let words = rules::page_peek(web, words);
+        let footer = match crate::web_panels::panel_for_link(&self.summary, web) {
+            Some(panel) => format!(
+                "Click to open in {}. {} for your browser.",
+                panel.title,
+                if cfg!(target_os = "macos") {
+                    "⌘-click"
+                } else {
+                    "Ctrl-click"
+                }
+            ),
+            None => words.footer,
+        };
+        Card::Page {
+            title: words.title,
+            detail: words.detail,
+            footer,
+        }
+    }
+
     /// The card for the link `url` in `row`, or None for one with no card:
     /// another Mac's file, which isn't here to look at.
     fn peek_card(&self, url: &str, row: &str) -> Option<Card> {
         match self.link_target(url)? {
             LinkTarget::Web(web) => {
                 let words = self.link_words(row, url).unwrap_or_default();
-                let words = rules::page_peek(&web, &words);
-                Some(Card::Page {
-                    title: words.title,
-                    detail: words.detail,
-                })
+                Some(self.page_card(&web, &words))
             }
             LinkTarget::File(_) if self.summary.is_remote() => None,
             LinkTarget::File(None) => None,
@@ -1363,7 +1415,11 @@ impl ThreadPane {
             return None;
         }
         Some(match self.peek_card_named(url, title)? {
-            Card::Page { title, detail } => crate::chips::words_card(&title, &detail, cx),
+            Card::Page {
+                title,
+                detail,
+                footer,
+            } => crate::chips::words_card_saying(&title, &detail, &footer, cx),
             Card::File { words, picture } => file_card(&words, &picture, cx),
         })
     }
@@ -1373,20 +1429,14 @@ impl ThreadPane {
     pub(crate) fn ask_link_words(&self, title: &str, url: &str) -> Option<(String, String)> {
         has_card(url).then_some(())?;
         Some(match self.peek_card_named(url, title)? {
-            Card::Page { title, detail } => (title, detail),
+            Card::Page { title, detail, .. } => (title, detail),
             Card::File { words, .. } => (words.title, words.detail),
         })
     }
 
     fn peek_card_named(&self, url: &str, words: &str) -> Option<Card> {
         match self.link_target(url)? {
-            LinkTarget::Web(web) => {
-                let words = rules::page_peek(&web, words);
-                Some(Card::Page {
-                    title: words.title,
-                    detail: words.detail,
-                })
-            }
+            LinkTarget::Web(web) => Some(self.page_card(&web, words)),
             LinkTarget::File(_) if self.summary.is_remote() => None,
             LinkTarget::File(None) => None,
             LinkTarget::File(Some(file)) => {
@@ -1463,7 +1513,11 @@ pub(crate) fn peek_overlay(pane: &ThreadPane, cx: &App) -> Option<AnyElement> {
             .and_then(|h| h.card.clone().map(|c| (c, h.spot)))
     })?;
     let card = match card {
-        Card::Page { title, detail } => crate::chips::words_card(&title, &detail, cx),
+        Card::Page {
+            title,
+            detail,
+            footer,
+        } => crate::chips::words_card_saying(&title, &detail, &footer, cx),
         Card::File { words, picture } => file_card(&words, &picture, cx),
     };
     // 4 under the link's line, lined up with it, or 4 over the line when

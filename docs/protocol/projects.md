@@ -108,14 +108,52 @@ daily budget, never for private folders). It looks at a thread when:
   what they said still counts towards the next one;
 - someone asks (`librarian.run`, `asked`);
 - another thread is hibernating until it has done something (end_turn's
-  `waitFor` with `until`): after any completed turn, its CLI's own too,
-  10 seconds later (`waited-on`, never skipped as quiet). The look lists
-  those threads and their `until`, and its answer's `met` gives each a verdict
-  (`{ "<id>": { "met": true|false, "why": "what shows it" } }`); only
-  `met: true` with a `why` marks the wait done (`waitMet`), with this
-  thread's latest reply; the waiter wakes once all its waits are done. A
-  private folder's thread gets no looks, so a wait on one only ends at
-  its time.
+  `waitFor` with `until`): after each of its turns, its CLI's own too, 10
+  seconds later (`waited-on`, never skipped as quiet), a stopped or failed
+  one as well as a completed one (a look that read it while the turn ran
+  has marked it looked at past what it said next); and, if it has said
+  something since that wait began, as the wait begins, as either thread
+  comes across from a draining runner (whose librarian has stopped), as
+  the waiting thread comes back out of the archive (looks pass over an
+  archived one; its waits are checked again too), as Mike goes back to an
+  earlier message in it (an edit, whether or not its turn completes), and
+  as the librarian starts (what the runner told it before then went
+  nowhere, and the sweep below passes over a thread it has looked at:
+  `askAboutWaits`). Only what it says after the wait was asked for counts:
+  the wait's `seq` is where this thread was when the runner saw the
+  `end_turn` call whose arguments stand (a refused repeat doesn't move it;
+  read from its record when it's on another runner of this Mac; when the
+  wait begins, for a call the runner didn't see), and what counts is
+  Mike's messages and its agent's words, not another thread's message to
+  it, which asks for the work rather than shows it (`saidAfter`, which
+  leaves those out before it counts). So something it said before that
+  call never meets the wait, and the tool says so: an agent checks first.
+  The look lists the waiting threads and their `until`, each with the last
+  six of this thread's messages since its wait began, and is told to judge
+  from those alone: what came before is what the waiter knew when it chose
+  to wait. One with no message since isn't listed. Its answer's `met`
+  gives each listed one a verdict
+  (`{ "<id>": { "met": true|false, "why": "what shows it" } }`). A
+  `met: true` with a `why` goes to a second opinion on the strong model,
+  as a topic wake does (`confirmMet`, `WAIT_MET_SYSTEM`), shown the
+  `until`, this thread's title and those messages alone, as the look sees
+  older ones for its other answers: one it refuses isn't met, one it
+  confirms goes with its `why` rather than the look's, and one with no
+  answer keeps the look's verdict. Then `waitMet` marks the wait done,
+  unless nothing has been said since it began, it was set again since the
+  look began, or Mike is going back to an earlier message in this thread
+  or has since cut out any of the messages the look read under it. The
+  waiter wakes once all its waits are done, told the thread "has done what
+  you waited for", with `until`, the `why` and its latest reply since the
+  wait began; that it's still working if its turn hasn't ended, rather
+  than that it finished; and that this is the librarian's reading, to
+  check before relying on it, and to wait again with the same `waitFor` if
+  it hasn't. A wait saved before `seq` was kept counts all the thread's
+  messages. On 3 Dec 2026 a look judged a wait met from the thread's reply
+  of 20 minutes before, while it was mid-turn on the work, gave a commit
+  it made up as the reason, and the waiter woke to be told the thread had
+  finished. A private folder's thread gets no looks, so a wait on one only
+  ends at its time.
 
 Those come from the runner's events, and a turn that ends in an older
 runner draining after a handover is only heard there. So on start and
@@ -291,6 +329,11 @@ type ProjectTask = {
   createdAt: string; updatedAt: string; closedAt?: string
 }
 ```
+
+A runner keeps at most 4,000 tasks (closed ones count) and, under a runner
+key, 4 MB of them, 24 KB a task: past that Convex answers a new one `full`
+and it isn't kept (docs/protocol/keys.md, "Caps"); the runner refuses a new
+one past 4,000 itself, so the agent hears why.
 
 Nesting goes as deep as it likes, never in a loop, and only inside one
 project. Taking a task out drops its children too (state `dropped`); done

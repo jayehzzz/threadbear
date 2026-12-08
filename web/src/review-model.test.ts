@@ -81,6 +81,22 @@ test('remote reviews are bounded before expanding layout and SVG work', () => {
   const badMark = parsed({ options: [{ ...r.options[0], shots: [{ src: 'x', kind: 'image', marks: [{ kind: 'circle', box: [0, 0, 1e200, 1] }] }] }] });
   assert.equal(badMark, undefined);
   assert.ok(parsed({ note: 'Ordinary review', options: r.options }));
+
+  // Six options with ordinary Markdown bullet lists and snake_case identifiers
+  // easily pass 1,024 newlines/punctuation characters across a review and must open.
+  const bulletBlock = Array.from({ length: 12 }, (_, i) => `- **point_${i}**: uses \`some_helper_${i}\` and [ref_${i}]`).join('\n');
+  const richOptions = Array.from({ length: 6 }, (_, i) => ({
+    id: `opt_${i}`,
+    title: `Option ${i}`,
+    note: `${bulletBlock}\n\n${bulletBlock}`,
+    shots: [{ src: `review:r1:${String(i).repeat(64)}`, kind: 'image' }],
+  }));
+  assert.ok(parsed({ note: bulletBlock, options: richOptions }));
+
+  // Pathological walls of newlines, Markdown punctuation, or unbounded shot notes are still rejected.
+  assert.equal(parsed({ options: Array.from({ length: 6 }, (_, i) => ({ id: `l${i}`, title: 'x', note: '\n'.repeat(800), shots: [] })) }), undefined);
+  assert.equal(parsed({ options: Array.from({ length: 6 }, (_, i) => ({ id: `s${i}`, title: 'x', note: '*'.repeat(3000), shots: [] })) }), undefined);
+  assert.equal(parsed({ options: [{ ...r.options[0], shots: [{ src: 'x', kind: 'image', note: '*a* '.repeat(2000) }] }] }), undefined);
 });
 
 test('marks number on from the Mac’s and share the cap of 20', () => {

@@ -74,7 +74,8 @@ that has no file yet (`git tag -l 'release/*'` against `ls site/changelog`).
 3. Pictures for the highlights (below), then their `media` fields.
 4. `cd site && npm run build`, look at `/changelog` with `npm run serve`, then
    `npm run media -- upload <this>`, land the commit, `npm run deploy` from the main checkout
-   and `npm run media -- check`.
+   and `npm run media -- check`. Upload and deploy run the Wrangler `site/package-lock.json`
+   pins, never `npx`: run `npm ci` in `site/` first if they say it isn't installed.
 
 ## Making the pictures
 

@@ -70,9 +70,9 @@ test("a box hears and takes its own thread's commands, never another thread's or
   // A create for no thread, as one queued before boxes:startThread named its thread. The
   // main Mac can't ask a box for a new thread any more (relay.ts), but a call it can.
   assert.equal(await outcome(call(s.ctx, relay.queueCommand, { key: OWNER, runnerId: BOX_RUNNER, kind: 'create', args: { text: 'go', cwd: '/w' } })), 'badArgs');
-  const create = await machinesModule.queued(s.ctx, { runnerId: BOX_RUNNER, kind: 'create', args: { text: 'go', cwd: '/w' }, createdAt: Date.now() });
+  const create = await machinesModule.queued(s.ctx, { runnerId: BOX_RUNNER, kind: 'create', args: { text: 'go', cwd: '/w', from: 'mac' }, createdAt: Date.now() });
   // Only the owner or the phone queue for a box's runner; one naming another thread is hidden and refused.
-  const other = await machinesModule.queued(s.ctx, { runnerId: BOX_RUNNER, threadId: 'B', kind: 'send', args: { text: 'x' }, createdAt: Date.now() });
+  const other = await machinesModule.queued(s.ctx, { runnerId: BOX_RUNNER, threadId: 'B', kind: 'send', args: { text: 'x', from: 'mac' }, createdAt: Date.now() });
   const minis = await call(s.ctx, relay.queueCommand, { key: OWNER, runnerId: MINI, threadId: 'B', kind: 'send', args: { text: 'y' } });
   const pending = await call(s.ctx, sync.pendingCommands, { key: s.boxKey, runnerId: BOX_RUNNER });
   assert.deepEqual(pending.map((c: { commandId: string }) => c.commandId).sort(), [mine, create].sort());
@@ -174,7 +174,7 @@ test("a box neither sees nor touches another thread's rows under its own runner 
   const uRow = s.rows('threadIndex').find((r) => r.threadId === U && r.runnerId === BOX_RUNNER)!;
   assert.equal(uRow.deleted, undefined, "U's sidebar row stands");
   // A create it finishes can't name U as the thread it made.
-  const create = await machinesModule.queued(s.ctx, { runnerId: BOX_RUNNER, kind: 'create', args: { text: 'go', cwd: '/w' }, createdAt: Date.now() });
+  const create = await machinesModule.queued(s.ctx, { runnerId: BOX_RUNNER, kind: 'create', args: { text: 'go', cwd: '/w', from: 'mac' }, createdAt: Date.now() });
   await call(s.ctx, sync.takeCommand, { key: s.boxKey, commandId: create });
   await call(s.ctx, sync.finishCommand, { key: s.boxKey, commandId: create, ok: true, resultThreadId: U });
   assert.equal(s.rows('commands').find((c) => c._id === create)!.resultThreadId, undefined);
@@ -267,4 +267,24 @@ test('a box\'s heartbeat drops any updateFailed it sends', async () => {
   assert.equal(s.rows('runners').find((r) => r.runnerId === BOX_RUNNER)!.updateFailed, undefined);
   await call(s.ctx, sync.heartbeat, { key: MINI_KEY, runner: { runnerId: MINI, name: 'mini', version: 'v', startedAt: AT, draining: false, threadCount: 1, updateFailed } });
   assert.equal((s.rows('runners').find((r) => r.runnerId === MINI)!.updateFailed as { commit: string }).commit, updateFailed.commit);
+});
+
+// Daybreak 230 (Gemini's review of the fix): a box's lists read its own
+// thread's row by id, never every thread its virtual runner holds, so
+// however many that runner has its save still works and reads little.
+test("a box's lists read only its own row, whatever its runner id holds", async () => {
+  const s = await setup();
+  await s.write(THREAD);
+  for (let i = 0; i < 2_500; i++) await s.ctx.db.insert('threads', { ...THREAD_BASICS, threadId: `other-${i}`, runnerId: BOX_RUNNER, title: 'o', view: 'den', needsYou: false, preview: 'p'.repeat(4_000) });
+  for (const cursor of [undefined, null]) {
+    s.resetReads();
+    const listed = await call(s.ctx, sync.threadsOf, { key: s.boxKey, runnerId: BOX_RUNNER, ...(cursor === undefined ? {} : { cursor }) });
+    const rows = cursor === undefined ? listed : listed.page;
+    assert.deepEqual(rows.map((t: { threadId: string }) => t.threadId), [THREAD]);
+    assert.ok(s.bytesRead() < 64 * 1024, `read ${s.bytesRead()}`);
+  }
+  s.resetReads();
+  await call(s.ctx, sync.messageHeads, { key: s.boxKey, runnerId: BOX_RUNNER });
+  assert.deepEqual(await call(s.ctx, sync.sharedThreads, { key: s.boxKey, runnerId: BOX_RUNNER }), []);
+  assert.ok(s.bytesRead() < 64 * 1024, `read ${s.bytesRead()}`);
 });

@@ -19,6 +19,8 @@ const DEV_APP = path.join(import.meta.dirname, '..', '..', '..', 'desktop', 'scr
 // with only runner/node_modules installed, so the mock can't start there.
 const MOCK = path.join(import.meta.dirname, '..', '..', '..', 'mock-runner');
 const NO_MOCK = !fs.existsSync(path.join(MOCK, 'node_modules', 'ws')) && 'mock runner has no node_modules';
+// dev-app identifies its processes via ps start time; skip where a sandbox blocks ps.
+const NO_PS = spawnSync('ps', ['-p', String(process.pid), '-o', 'lstart='], { encoding: 'utf8' }).status !== 0 && 'ps cannot run here (sandboxed)';
 
 test('start refuses the real data folder, however it is named, unless told', () => {
   const tmp = tmpDir('gpui-dev-app-home-');
@@ -32,7 +34,7 @@ test('start refuses the real data folder, however it is named, unless told', () 
   assert.equal(refuseHome(real, real, true), null);
 });
 
-test('a pid counts as ours only while it is the process we started', () => {
+test('a pid counts as ours only while it is the process we started', { skip: NO_PS }, () => {
   assert.ok(alive(process.pid, since(process.pid)));
   // The same pid, started at another time: macOS gave it to someone else.
   assert.ok(!alive(process.pid, 'Thu Jan  1 00:00:00 1970'));
@@ -186,7 +188,7 @@ process.exit(21);
   }
 });
 
-test('start, do, dump, stop, and the idle quit, with a stand-in app on the mock', { skip: NO_MOCK }, async () => {
+test('start, do, dump, stop, and the idle quit, with a stand-in app on the mock', { skip: NO_MOCK || NO_PS }, async () => {
   const tmp = tmpDir('gpui-dev-app-');
   const app = path.join(tmp, 'fake-app');
   fs.writeFileSync(app, FAKE_APP, { mode: 0o755 });

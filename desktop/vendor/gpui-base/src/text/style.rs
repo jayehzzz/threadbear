@@ -23,6 +23,8 @@ pub struct TextViewStyle {
     table_natural_width: bool,
     reading_width: Option<Pixels>,
     table_column_min_width: Option<Pixels>,
+    table_scrollbar_mode: Option<crate::ScrollbarMode>,
+    table_overflow_fade: bool,
     heading: Arc<dyn Fn(u8) -> StyleRefinement + Send + Sync + 'static>,
     code_block: StyleRefinement,
     table: StyleRefinement,
@@ -53,6 +55,8 @@ impl PartialEq for TextViewStyle {
             && self.table_natural_width == other.table_natural_width
             && self.reading_width == other.reading_width
             && self.table_column_min_width == other.table_column_min_width
+            && self.table_scrollbar_mode == other.table_scrollbar_mode
+            && self.table_overflow_fade == other.table_overflow_fade
             && self.foreground == other.foreground
             && self.muted_foreground == other.muted_foreground
             && self.link == other.link
@@ -108,6 +112,8 @@ impl TextViewStyle {
             table_natural_width: false,
             reading_width: None,
             table_column_min_width: None,
+            table_scrollbar_mode: None,
+            table_overflow_fade: false,
             heading: Arc::new(|_| StyleRefinement::default()),
             code_block: StyleRefinement::default(),
             table: StyleRefinement::default(),
@@ -145,6 +151,26 @@ impl TextViewStyle {
     /// overflows and scrolls instead of shrinking columns further.
     pub fn with_table_column_min_width(mut self, width: Pixels) -> Self { self.table_column_min_width = Some(width); self }
     pub fn table_column_min_width(&self) -> Option<Pixels> { self.table_column_min_width }
+
+    /// Scrollbar visibility mode for horizontally overflowing tables; `None`
+    /// inherits the active theme's scrollbar mode.
+    pub fn with_table_scrollbar_mode(mut self, mode: crate::ScrollbarMode) -> Self {
+        self.table_scrollbar_mode = Some(mode);
+        self
+    }
+    pub fn table_scrollbar_mode(&self) -> Option<crate::ScrollbarMode> {
+        self.table_scrollbar_mode
+    }
+
+    /// Paint a subtle fade over whichever horizontal edge of a scrolling table
+    /// still has clipped columns off-screen.
+    pub fn with_table_overflow_fade(mut self, fade: bool) -> Self {
+        self.table_overflow_fade = fade;
+        self
+    }
+    pub fn table_overflow_fade(&self) -> bool {
+        self.table_overflow_fade
+    }
 
     /// Sets the default body-text color.
     pub fn with_foreground(mut self, color: Hsla) -> Self {

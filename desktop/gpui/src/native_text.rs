@@ -883,14 +883,19 @@ pub(crate) fn context_items(
         let Some(words) = crate::text_services::reply_menu_selection(window, cx) else {
             return menu;
         };
-        let html = pane
+        let (copied_words, html) = pane
             .upgrade()
             .and_then(|pane| crate::selection_bar::selection_now(&pane, window, cx))
-            .filter(|(selected, _)| selected == &words)
-            .map(|(_, html)| html)
-            .unwrap_or_else(|| threadbear_core::selection_copy::selection_html(&words));
+            .filter(|copied| copied.raw == words)
+            .map(|copied| (copied.words, copied.html))
+            .unwrap_or_else(|| {
+                (
+                    words.clone(),
+                    threadbear_core::selection_copy::selection_html(&words),
+                )
+            });
+        let copied: std::sync::Arc<str> = copied_words.into();
         let words: std::sync::Arc<str> = words.into();
-        let copied = words.clone();
         let searched = words.clone();
         let looked = words.clone();
         let shared = words.clone();

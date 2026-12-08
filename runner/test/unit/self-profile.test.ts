@@ -79,18 +79,41 @@ test('watchStalls logs a timer that fires a second late, and not one on time', (
   const lines: { msg: string; extra?: Record<string, unknown> }[] = [];
   const log: Logger = { ...nullLogger, info: (msg, extra) => lines.push({ msg, extra }) };
   let clock = 0;
-  const stop = watchStalls({ log, everyMs: 250, now: () => clock });
+  const stop = watchStalls({ log, everyMs: 2000, now: () => clock, activeMs: () => 0 });
   try {
     // On time, and a little late: nothing.
     for (const late of [0, 0, 400]) {
-      clock += 250 + late;
-      t.mock.timers.tick(250);
+      clock += 2000 + late;
+      t.mock.timers.tick(2000);
     }
     assert.equal(lines.length, 0);
     // The loop held for 1.5 s past when the timer was due.
-    clock += 250 + 1500;
-    t.mock.timers.tick(250);
-    assert.deepEqual(lines, [{ msg: 'event loop stalled', extra: { ms: 1500 } }]);
+    clock += 2000 + 1500;
+    t.mock.timers.tick(2000);
+    assert.deepEqual(lines, [{ msg: 'event loop stalled', extra: { ms: 1500, ranMs: 0 } }]);
+  } finally {
+    stop();
+  }
+});
+
+test('watchStalls logs a stall that ended before the next tick was due', (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const lines: { msg: string; extra?: Record<string, unknown> }[] = [];
+  const log: Logger = { ...nullLogger, info: (msg, extra) => lines.push({ msg, extra }) };
+  let clock = 0;
+  let active = 0;
+  const stop = watchStalls({ log, everyMs: 2000, now: () => clock, activeMs: () => active });
+  try {
+    // A little work between ticks: nothing.
+    clock += 2000;
+    active += 300;
+    t.mock.timers.tick(2000);
+    assert.equal(lines.length, 0);
+    // A 1.2 s stall that was over before the tick: the tick is on time, but the loop ran for it.
+    clock += 2000;
+    active += 1200;
+    t.mock.timers.tick(2000);
+    assert.deepEqual(lines, [{ msg: 'event loop busy', extra: { ms: 1200, ofMs: 2000 } }]);
   } finally {
     stop();
   }

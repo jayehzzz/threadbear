@@ -159,7 +159,7 @@ impl RichWindow {
             self.failed = Some("the window has no view to show it in".into());
             return;
         };
-        match threadbear_web::Page::sealed(parent, &threadbear_web::data_url(&html)) {
+        match threadbear_web::Page::sealed(parent, &html) {
             Ok(page) => self.page = Some(Rc::new(page)),
             Err(why) => self.failed = Some(why),
         }

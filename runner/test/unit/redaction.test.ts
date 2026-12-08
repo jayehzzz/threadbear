@@ -571,6 +571,56 @@ test("a block with many unclosed labels in front of it still goes", () => {
   assert.equal(out.includes(line), false);
 });
 
+test("ordinary text near a URL or a comparison isn't taken for a secret", async () => {
+  // Cross-lab review, 4 Dec, of the two fixes above: the password ran past
+  // "?", "," and "]" to a later "@", a digit glued to a name started one
+  // ("1Password"), and "===" read as an assignment.
+  const backend = (await import("../../../convex/redaction.ts")) as { scrubText: typeof scrubText };
+  const same = [
+    "https://example.org:443?u=a@x.co&cc=b@y.co",
+    "https://host:8080?email=foo@bar.com",
+    "https://host:8080#frag@x.co@y.co",
+    "1Password: https://1password.com/downloads",
+    "if (packet?.token===expectedToken) run()",
+    "if (token===expectedToken) run()",
+    'title="a normal sentence here"',
+    // Third round: "?" ends a URL's user before the colon too; the
+    // end-of-text rule isn't run on a quoted value.
+    "https://example.org?next=foo:ordinarytext@example.net",
+    'note="uses npm_package1" and more',
+    'msg="header: Bearer placeholder" in docs',
+  ];
+  for (const text of same) for (const scrub of [scrubText, backend.scrubText]) assert.equal(scrub(text), text);
+  const cases: [string, string][] = [
+    ["postgres://alice:SecretPass12@db.example.com?owner=bob@example.com", "postgres://alice:[REDACTED]@db.example.com?owner=bob@example.com"],
+    // Over-masked, never under (see below).
+    ["[postgres://alice:SecretPass12@db.example.com](mailto:bob@example.com)", "[postgres://alice:[REDACTED]@example.com)"],
+    // A quoted value under a harmless name is still read for one of its own.
+    ['_options="user=alice password=AbCd0123!xyZ"', '_options="user=alice password=[REDACTED]"'],
+    ['options="user=alice password=AbCd0123!xyZ"', 'options="user=alice password=[REDACTED]"'],
+    ["opts='password=AbCd0123!xyZ'", "opts='password=[REDACTED]'"],
+    ['cfg=\\"password=AbCd0123!xyZ\\"', 'cfg=\\"password=[REDACTED]\\"'],
+    ['k="a=\'password=AbCd0123!xyZ\'"', 'k="a=\'password=[REDACTED]\'"'],
+    // A comma is a password's (RFC 3986), and ":=" an assignment. So a URL
+    // a list of @names follows is read as one with a password, as a URL
+    // parser reads it: the price of not sending half of one.
+    ["http://localhost:3000,@alice,@bob", "http://localhost:[REDACTED]@bob"],
+    ["[http://localhost:3000](mailto:x@y)", "[http://localhost:[REDACTED]@y)"],
+    // Brackets in a password or a user (round 4).
+    ["https://alice:generated[pass]word9@example.com/", "https://alice:[REDACTED]@example.com/"],
+    ["https://alice[prod]:s3cur3Value9@example.com/", "https://alice[prod]:[REDACTED]@example.com/"],
+    ["postgres://alice:Password@W0rd,2@db", "postgres://alice:[REDACTED]@db"],
+    ["${DB_PASSWORD:=SuperSecret12345}", "${DB_PASSWORD:=[REDACTED]}"],
+    ["client_secret:=SuperSecret12345", "client_secret:=[REDACTED]"],
+  ];
+  for (const [text, want] of cases) for (const scrub of [scrubText, backend.scrubText]) assert.equal(scrub(text), want, text);
+  for (const unit of ['a="', "a='b=\"", "x://a:b@c", "a====", 'k="b=\'']) {
+    const started = performance.now();
+    scrubText(unit.repeat(200_000));
+    assert.ok(performance.now() - started < 30_000, unit);
+  }
+});
+
 test("no rule is slow on a long run of what it's looking for", () => {
   for (const unit of ["prod:a:", "eyJabcdefgh-", "-----BEGIN PRIVATE KEY-----\n", "security add-generic-password ", "eyJabcdefgh.eyJ"]) {
     // Seconds at worst on a loaded Mac, against many minutes when quadratic.
@@ -599,4 +649,54 @@ test("a long cut-short key with no digit in it", () => {
   const text = `${"x".repeat(13)} secret_${"aB".repeat(20)}`.slice(0, 60);
   assert.ok(scrubText(text).endsWith("[REDACTED]"));
   assert.equal(scrubText("see secret_santaparty"), "see secret_santaparty");
+});
+
+test("a connection URL with digits, dots, pluses or dashes right before its scheme", async () => {
+  // Found by cut-safety-property.test.ts (4 Dec): the rule started only at a
+  // letter with none of [a-z0-9+.-] before it, so "1.postgres://" or a "..."
+  // cut mark before "s://" left nowhere to start and the password stayed.
+  const backend = (await import("../../../convex/redaction.ts")) as { scrubText: typeof scrubText };
+  for (const lead of ["1.", "...", "-", "+", "9", "x ", "(", "2.3-"]) {
+    const text = `${lead}postgres://alice:Sup3rSecretPw@db/app`;
+    for (const scrub of [scrubText, backend.scrubText]) assert.equal(scrub(text), `${lead}postgres://alice:[REDACTED]@db/app`, lead);
+  }
+  for (const unit of ["1.", "-a", "9-", "a1+"]) {
+    const started = performance.now();
+    scrubText(unit.repeat(200_000));
+    assert.ok(performance.now() - started < 30_000, unit);
+  }
+});
+
+test("a connection URL's password goes whole: an @ in it, or no user before it", async () => {
+  // Cross-lab review of the fix above (4 Dec): the password stopped at its
+  // first "@", so the rest went up, and "redis://:pw@host" wasn't matched.
+  const backend = (await import("../../../convex/redaction.ts")) as { scrubText: typeof scrubText };
+  const cases: [string, string][] = [
+    ["postgres://alice:Sup3rSecret@Pw@db/app", "postgres://alice:[REDACTED]@db/app"],
+    ["postgres://alice:p@ssword123@db/app", "postgres://alice:[REDACTED]@db/app"],
+    ["redis://:Sup3rSecretPw@localhost:6379", "redis://:[REDACTED]@localhost:6379"],
+  ];
+  for (const [text, want] of cases) for (const scrub of [scrubText, backend.scrubText]) assert.equal(scrub(text), want);
+  assert.ok(!scrubText("DATABASE_DSN=...postgres://alice:Password@W0rd2@db/app").includes("W0rd2"));
+  assert.equal(scrubText("see me@example.com and https://example.com/a@b"), "see me@example.com and https://example.com/a@b");
+});
+
+test("a credential's name after a dot, a bracket or an underscore still marks it", async () => {
+  // Cross-lab review, 4 Dec: the name had to start a run, so a field of an
+  // expression (obj?.accessToken) or a name after "..." kept its value.
+  const backend = (await import("../../../convex/redaction.ts")) as { scrubText: typeof scrubText };
+  for (const [lead, sep] of [["...", "="], ["items[0].", " = "], ["getConfig().", " = "], ["obj?.", " = "], [".", " = "], ["_", " = "], ["1.", "="], ["2_", ": "]]) {
+    for (const name of ["password", "apiKey", "accessToken"]) {
+      const text = `${lead}${name}${sep}"Sup3rSecretValue1"`;
+      for (const scrub of [scrubText, backend.scrubText]) assert.equal(scrub(text), `${lead}${name}${sep}"[REDACTED]"`, text);
+    }
+  }
+  assert.equal(scrubText('..."password":"Sup3rSecretValue1"'), '..."password":"[REDACTED]"');
+  // Still a name with "public" in it, and still not part way into a name.
+  assert.equal(scrubText("PUBLIC_API.secret=Sup3rSecretValue1"), "PUBLIC_API.secret=Sup3rSecretValue1");
+  for (const unit of ["._", "a._", '"a', "_a=", "1"]) {
+    const started = performance.now();
+    scrubText(unit.repeat(300_000));
+    assert.ok(performance.now() - started < 30_000, unit);
+  }
 });

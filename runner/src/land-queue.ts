@@ -14,6 +14,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import {
+  CARRIED_MAX_FAILS,
+  CARRY_MS,
+  STALE_ENTRY_LOCK_MS,
+  classifyLandEntry,
+  type QueueEntry,
+  type QueueResult,
+} from './land-machine.ts';
+
+export { CARRIED_MAX_FAILS, CARRY_MS, type QueueEntry, type QueueResult };
 
 // Where each check leaves its line (worktrees.ts, logCheckTimes), beside the
 // landing lock in the repo's common git directory. The runner's updater
@@ -21,84 +31,11 @@ import crypto from 'node:crypto';
 // landChecked).
 export const LAND_TIMES_FILE = 'threadbear-land-times.log';
 
-export type QueueResult = {
-  // The entry's own commits as they landed on main (its rebased tip), and
-  // their `git log --oneline`, for the owner to print.
-  landed: string;
-  commits: string;
-  // The other branches in the same check.
-  together: string[];
-};
-
-export type QueueEntry = {
-  id: string;
-  pid: number;
-  at: number; // when it joined: the line's order
-  branch: string;
-  path: string; // its worktree
-  base: string; // the main it was rebased on
-  commit: string; // what it asked to land
-  // The check its patch asks for (null for none): only landings asking for
-  // the same one are checked together.
-  check?: string | null;
-  checkFrom?: string; // where its check was looked up, from its root
-  // The check hosts its tb land asked for (its THREADBEAR_CHECK_HOST), if
-  // any. A group's check runs in the holder's tb, so these go to it as
-  // THREADBEAR_CHECK_PREFER: tried first, the holder's hosts still behind
-  // them (checkPreference in worktrees.ts).
-  checkHost?: string;
-  // tb land --despite-red: the repair for a red main. Goes first in a
-  // group check, outside the limit.
-  fix?: boolean;
-  // The main on which this fix is checked like any other landing, inside
-  // the limit (ridesFree): a group check with it failed, and main by itself
-  // passes what failed, so the failure is in the landings and a fix has no
-  // claim to ride in every group. On 18 Nov most of a line of fourteen had
-  // landed with --despite-red (GitHub's desktop workflow was red all day),
-  // so two of them that failed only together were in every group, and the
-  // halving couldn't split them. Lapses once main moves, like `limit`.
-  ordinaryAt?: string;
-  // tb land pushes main to GitHub once this lands (worktrees.ts, pushMain).
-  push?: boolean;
-  // The most landings it may be checked with. Each failed check of a group
-  // halves it for everyone in that group, so a failure is narrowed down in a
-  // few checks rather than one by one.
-  limit?: number;
-  limitAt?: string; // the main that limit was set on; it lapses once main moves
-  result?: QueueResult;
-  // Left out of its group by the lock's holder: after the group's check
-  // failed, what failed was run on this landing by itself (on the main it
-  // would have landed on, `at`) and failed there too. `text` is what its tb
-  // prints as it stops. Out of the line from then on, like one with a result.
-  refused?: { text: string; at: string };
-  // Checked by itself from now on, never in another's group: a group's
-  // check failed with it, and the holder's next one passed without it
-  // (worktrees.ts, landLocked). It may only fail with the holder, so it
-  // isn't refused; its own tb checks it alone when its turn comes. On 17
-  // Nov one broken landing at the front of the line went into every
-  // holder's group, each halving down to it and landing only the holder,
-  // for over four hours. `why` is what its tb says when it gets there.
-  alone?: { why: string; at: number };
-  // When a holder first put it in a group check. From then on it stays in
-  // the line after its tb has gone (waiting(), isCarried), and each holder
-  // after stacks it, until a check with it passes and it lands, it's
-  // refused or set aside, or its branch no longer has what it asked to land
-  // (worktrees.ts, stillAsked). On 23 Nov two landings whose agents' time
-  // limits killed their tbs during a group check were dropped: the passing
-  // check didn't land (another's branch had moved; GitHub went red), and the
-  // next holder never saw them, as their entries went with their tbs.
-  inCheckAt?: number;
-};
-
-// How long a landing whose tb has gone is carried after its first check:
-// long enough for a day's line, not forever for one nobody comes back to.
-export const CARRY_MS = 12 * 3600_000;
-
 // A landing whose tb has gone that the holders still land: it was in a
-// check, and hasn't landed, been refused or been set aside to be checked
-// alone (only its own tb does that).
+// check, hasn't landed, been refused or set aside, hasn't hit the failed-group
+// cap, and hasn't outlived CARRY_MS.
 export const isCarried = (e: QueueEntry, now = Date.now()): boolean =>
-  e.inCheckAt !== undefined && !e.result && !e.refused && !e.alone && now - e.inCheckAt < CARRY_MS;
+  classifyLandEntry(e, { ownerAlive: false, inRunning: false, now }).kind === 'carried';
 
 // A fix that goes first in every group check and outside the limit, on
 // this main: one not yet shown to be just another landing (ordinaryAt).
@@ -121,10 +58,15 @@ function readJson<T>(file: string): T | undefined {
   }
 }
 
-export function joinQueue(common: string, e: Omit<QueueEntry, 'id' | 'pid' | 'at'>): QueueEntry {
+export function newQueueEntryId(): string {
+  return `${Date.now()}-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
+}
+
+export function joinQueue(common: string, e: Omit<QueueEntry, 'id' | 'pid' | 'at'> & { id?: string }): QueueEntry {
   const dir = queueDir(common);
   fs.mkdirSync(dir, { recursive: true });
-  const entry: QueueEntry = { id: `${Date.now()}-${process.pid}-${crypto.randomBytes(3).toString('hex')}`, pid: process.pid, at: Date.now(), ...e };
+  const { id, ...rest } = e;
+  const entry: QueueEntry = { id: id ?? newQueueEntryId(), pid: process.pid, at: Date.now(), ...rest };
   writeWhole(path.join(dir, `${entry.id}.json`), entry);
   return entry;
 }
@@ -142,7 +84,7 @@ export function leaveQueue(common: string, id: string): void {
   fs.rmSync(path.join(queueDir(common), `${id}.json`), { force: true });
 }
 
-function alive(pid: number): boolean {
+export function isPidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
@@ -151,28 +93,70 @@ function alive(pid: number): boolean {
   }
 }
 
-// Everyone waiting, first come first, without results yet. An entry whose
-// tb has gone (killed by an agent's time limit, say) before any check of it
-// started is removed: nobody's asking for it any more. One already in a
-// check stays (carried), for the holders to land.
-export function waiting(common: string): QueueEntry[] {
+// Removes old orphaned `.lock` files left behind by crashed or killed tbs
+// whose `.json` entry is already gone.
+function pruneStaleEntryLocks(dir: string, activeIds: Set<string>, now: number): void {
   let names: string[];
   try {
-    names = fs.readdirSync(queueDir(common)).filter((n) => n.endsWith('.json'));
+    names = fs.readdirSync(dir).filter((n) => n.endsWith('.lock'));
+  } catch {
+    return;
+  }
+  for (const n of names) {
+    const id = n.slice(0, -'.lock'.length);
+    if (activeIds.has(id)) continue;
+    const file = path.join(dir, n);
+    try {
+      if (now - fs.statSync(file).mtimeMs >= STALE_ENTRY_LOCK_MS) fs.rmSync(file, { force: true });
+    } catch {
+      // Gone or unreadable.
+    }
+  }
+}
+
+// Everyone waiting, first come first, without results yet. Each entry is
+// classified through `classifyLandEntry` (land-machine.ts): dead entries
+// that were never in a check, expired past CARRY_MS, hit CARRIED_MAX_FAILS,
+// were set aside, or were superseded by a live entry on the same branch
+// (while not actively in `running.json`) are removed.
+export function waiting(common: string, now = Date.now(), opts?: { dropSuperseded?: boolean }): QueueEntry[] {
+  const dir = queueDir(common);
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir).filter((n) => n.endsWith('.json'));
   } catch {
     return [];
   }
-  const found: QueueEntry[] = [];
+  const parsed: { entry: QueueEntry; ownerAlive: boolean }[] = [];
+  const activeIds = new Set<string>();
+  const liveBranches = new Set<string>();
   for (const n of names) {
-    const e = readJson<QueueEntry>(path.join(queueDir(common), n));
+    const e = readJson<QueueEntry>(path.join(dir, n));
     if (!e || typeof e.pid !== 'number') continue;
-    if (!alive(e.pid)) {
-      if (isCarried(e)) found.push(e);
-      else leaveQueue(common, e.id);
+    activeIds.add(e.id);
+    const ownerAlive = isPidAlive(e.pid);
+    parsed.push({ entry: e, ownerAlive });
+    if (ownerAlive && !e.result && !e.refused) liveBranches.add(e.branch);
+  }
+  const runningEntries = new Set(readRunning(common)?.entries ?? []);
+  const dropSuperseded = opts?.dropSuperseded !== false;
+  const found: QueueEntry[] = [];
+  for (const { entry, ownerAlive } of parsed) {
+    const state = classifyLandEntry(entry, {
+      ownerAlive,
+      inRunning: runningEntries.has(entry.id),
+      liveBranchExists: dropSuperseded && !ownerAlive && liveBranches.has(entry.branch),
+      now,
+    });
+    if (state.kind === 'dropped') {
+      leaveQueue(common, entry.id);
+      activeIds.delete(entry.id);
       continue;
     }
-    if (!e.result && !e.refused) found.push(e);
+    if (state.kind === 'landed' || state.kind === 'refused') continue;
+    found.push(entry);
   }
+  pruneStaleEntryLocks(dir, activeIds, now);
   return found.sort((a, b) => a.at - b.at || a.id.localeCompare(b.id));
 }
 
@@ -183,6 +167,8 @@ export type Running = {
   // Optional so a tb waiting on an older holder can still read its status.
   pid?: number;
   entries?: string[];
+  // Set while the holder is waiting for check hosts to come back online.
+  waitingHosts?: { attempt: number; retryAt: number };
 };
 
 export function setRunning(common: string, r: Running | undefined): void {
@@ -196,7 +182,7 @@ export function setRunning(common: string, r: Running | undefined): void {
 
 export function readRunning(common: string): Running | undefined {
   const running = readJson<Running>(runningFile(common));
-  return running?.pid !== undefined && !alive(running.pid) ? undefined : running;
+  return running?.pid !== undefined && !isPidAlive(running.pid) ? undefined : running;
 }
 
 // How long a passing check usually takes here: the median of the last 20
@@ -243,6 +229,12 @@ export function waitingLine(common: string, timesFile: string, me: QueueEntry | 
   const parts: string[] = [];
   if (me && readEntry(common, me.id)?.alone) parts.push('set aside to be checked by itself, as a group check failed with it');
   if (running) {
+    if (running.waitingHosts) {
+      const waitSecs = Math.max(0, Math.round((running.waitingHosts.retryAt - now) / 1000));
+      parts.push(`waiting for check hosts to come back online (retry #${running.waitingHosts.attempt}${waitSecs > 0 ? `, next try in ${waitSecs}s` : ''})`);
+      if (ahead) parts.push(`${ahead} more waiting ahead of this one`);
+      return `: ${parts.join('; ')}.`;
+    }
     const ago = Math.max(0, Math.round((now - running.startedAt) / 1000));
     if (me && checking(me)) {
       const peers = running.branches.length - 1;

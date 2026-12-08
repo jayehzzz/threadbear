@@ -211,6 +211,8 @@ type ThreadSummary = {
   snoozedUntil?: string
   snoozedUntilRestart?: true // hibernating until the runner next starts;
                         // snoozedUntil is then 9999-12-31T00:00:00.000Z
+  wakeOnEmptyInbox?: true // with snoozedUntil: or until the Inbox empties,
+                        // if that comes first (hibernation.md, "Or if inbox empties")
   snoozedUntilRelease?: true // with snoozedUntilRestart: only a start on
                         // another release than the one it went to sleep on
   wakeWhen?: { said: string, topic?: string, pending?: true, agent?: true }
@@ -237,6 +239,12 @@ type ThreadSummary = {
                         // ready or building app has the commit.
   startedBy?: { kind, label, icon?, threadId?, threadTitle?, why? } // who
                         // started it when Mike didn't (Who started a thread)
+  outside?: { source: string, since: string } // outside content (an email)
+                        // started its agent's work without Mike since he last
+                        // wrote: until he does, it runs on no more than Auto
+                        // and asks before sending (outside.md, Outside content)
+  outsideAt?: string    // the last time outside content reached its agent
+                        // without Mike; what it saves to memory is an offer
   detached?: true       // a thread another thread started that doesn't
                         // nest under it in the sidebar (Nested threads)
   asked?: string        // Mike's last message to it, one line, <= 140 chars

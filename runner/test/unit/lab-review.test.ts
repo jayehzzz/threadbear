@@ -8,10 +8,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { CODEX_FLAGS, FakeAccounts, FakeAdapter, makeHarness, testConfig, tick, tmpDir, withCodex, ACCOUNTS } from '../helpers/fakes.ts';
 import { Runner, type Notification } from '../../src/runner.ts';
-import { ThreadStore } from '../../src/store.ts';
+import { ThreadStore, type LabLedger } from '../../src/store.ts';
 import { FakeClock } from '../../src/clock.ts';
 import { nullLogger } from '../../src/log.ts';
-import { FINDINGS_REFUSED, LAB_REVIEW_ROUNDS, findingsProblem, parseAnswers, parseVerdict } from '../../src/runner/lab-review.ts';
+import { FINDINGS_REFUSED, LAB_REVIEW_ROUNDS, applyAnswers, findingsProblem, parseAnswers, parseVerdict } from '../../src/runner/lab-review.ts';
 import { buildThreadbearTools } from '../../src/threadbear-mcp.ts';
 import { loadConfig } from '../../src/config.ts';
 import { SettingsService, settingsMethods } from '../../src/settings.ts';
@@ -142,6 +142,17 @@ test('labReview: with no other lab, a fresh session of the same provider reviews
   const reviewId = h.runner.get(id).waitingOn![0].threadId;
   assert.equal(h.runner.get(reviewId).provider, 'claude');
   assert.ok(h.events(id).some((e) => e.type === 'system.note' && /isn't another lab/.test(e.text)));
+});
+
+test('labReview: a change by a thread an email holds back is reviewed by Claude, held back too, never on a CLI that would not start held back', () => {
+  const h = setup();
+  const id = start(h);
+  (h.runner.threads.get(id)!.rec as { outside?: unknown }).outside = { source: 'email', since: '2026-12-03T04:00:00Z' };
+  turn(h, id, { diffs: [codeDiff()] });
+  const reviewId = h.runner.get(id).waitingOn![0].threadId;
+  assert.equal(h.runner.get(reviewId).provider, 'claude');
+  assert.equal(h.runner.get(reviewId).outside?.source, 'email', 'held back too');
+  assert.ok(h.events(id).some((e) => e.type === 'system.note' && /only Claude reviews it/.test(e.text)));
 });
 
 test("labReview: a folder kept for a pool is reviewed only on that pool's logins", () => {
@@ -983,6 +994,126 @@ test('labReview: a review whose CLI dies, or whose pinned login is refused, stil
   }
 });
 
+// 4 Dec 2026: grok-main's balance ran out (a 402 while its reading still
+// showed room), and every review given to Grok failed in 3 seconds for
+// hours, as its login never counted as out.
+test('labReview: a reviewer out of usage hands the round to the next lab at once, and its login is passed over after', () => {
+  const h = withOpenCode(setup({ accounts: [...withCodex(), OPENCODE], cfg: { labReviewers: [{ provider: 'opencode' }, { provider: 'codex' }] } }));
+  const id = start(h);
+  turn(h, id, { diffs: [codeDiff()], reply: 'Fixed the login bug.' });
+  const first = reviewSession(h, id);
+  assert.equal(h.runner.get(first.reviewId).accountId, 'opencode-main');
+  first.rs.result('failed', undefined, 'opencode-main is out of OpenCode usage (402 Payment Required)', { errorKind: 'usageLimit' });
+
+  // Still waiting, now on Codex, with the same change and ask in its brief.
+  const parent = h.runner.get(id);
+  assert.ok(parent.snoozedUntil, 'it still waits on a review');
+  const waits = reviewsOf(h, id);
+  assert.equal(waits.length, 1);
+  const nextId = waits[0].threadId;
+  assert.notEqual(nextId, first.reviewId);
+  assert.equal(h.runner.threads.get(id)!.rec.pendingReview?.[0].threadId, nextId);
+  const next = h.runner.get(nextId);
+  assert.equal(next.accountId, 'codex-main');
+  assert.equal(h.runner.threads.get(nextId)!.rec.reviewOf, id);
+  const brief = h.events(nextId).find((e) => e.type === 'user.message').text as string;
+  assert.match(brief, /Fix the login bug/);
+  assert.match(brief, /Fixed the login bug\./);
+  assert.match(brief, /\+new 0/);
+  const ledger = h.runner.threads.get(id)!.rec.labReview!;
+  assert.equal(ledger.threadId, nextId);
+  assert.match(ledger.reviewer, /^Codex/);
+  assert.equal(ledger.rounds, 1, 'the same round, not a new one');
+  assert.ok(h.events(id).some((e) => e.type === 'system.note' && /is out of usage, so Codex .* is reviewing this change instead/.test(e.text)));
+  assert.equal(h.events(id).filter((e) => e.type === 'user.message').length, 1, 'the agent is not woken with the failure');
+  const gone = h.runner.get(first.reviewId);
+  assert.ok(gone.archivedAt);
+  assert.equal(gone.archivedBy, 'threadbear');
+
+  // The login counts as out until it has room again: the next review
+  // starts on Codex.
+  assert.equal(h.runner.reviewLogin(h.runner.threads.get(id)!.rec)?.account.id, 'codex-main');
+
+  // Codex's review comes back as any review does.
+  const rs = h.codex.sessions.find((s) => s.opts.threadId === nextId)!;
+  rs.init();
+  turn(h, nextId, { session: rs, reply: 'src/app.ts:3 drops the session on refresh.' });
+  assert.equal(h.runner.get(id).snoozedUntil, undefined);
+  const msg = h.events(id).filter((e) => e.type === 'user.message').at(-1).text as string;
+  assert.match(msg, /Codex reviewed the change/);
+  assert.match(msg, /drops the session on refresh/);
+});
+
+test('labReview: a review handed on runs out again and goes on down the order, never back to a login tried', () => {
+  const h = withOpenCode(setup({ accounts: [...withCodex(), OPENCODE], cfg: { labReviewers: [{ provider: 'opencode' }, { provider: 'codex' }, { provider: 'claude' }] } }));
+  const id = start(h, 'Fix the login bug');
+  turn(h, id, { diffs: [codeDiff()], reply: 'Fixed the login bug.' });
+  const first = reviewSession(h, id);
+  first.rs.result('failed', undefined, 'out of usage (402)', { errorKind: 'usageLimit' });
+  const second = reviewSession(h, id);
+  assert.equal(h.runner.get(second.reviewId).accountId, 'codex-main');
+  second.rs.result('failed', undefined, 'codex-main hit its usage limit', { errorKind: 'usageLimit' });
+  const third = reviewsOf(h, id)[0].threadId;
+  const t = h.runner.get(third);
+  assert.equal(t.provider, 'claude', 'a fresh session of its own lab, the last in the order');
+  assert.ok(h.events(id).some((e) => e.type === 'system.note' && /a fresh Claude .* session \(not another lab\) is reviewing this change instead/.test(e.text)));
+  assert.match(h.events(third).find((e) => e.type === 'user.message').text as string, /Fix the login bug/);
+  assert.deepEqual(h.runner.threads.get(id)!.rec.labReviewSource?.tried?.sort(), ['codex-main', 'opencode-main']);
+  assert.ok(h.runner.get(id).snoozedUntil);
+});
+
+test('labReview: a reviewer out of usage that edited files goes back as it is, so the agent hears what it changed', () => {
+  const h = withOpenCode(setup({ accounts: [...withCodex(), OPENCODE], cfg: { labReviewers: [{ provider: 'opencode' }, { provider: 'codex' }] } }));
+  const id = start(h);
+  turn(h, id, { diffs: [codeDiff()] });
+  const { reviewId, rs } = reviewSession(h, id);
+  rs.out({ kind: 'event', event: codeDiff('src/auth.ts', 2) as never });
+  rs.result('failed', undefined, 'out of usage (402)', { errorKind: 'usageLimit' });
+  assert.equal(h.runner.get(id).snoozedUntil, undefined);
+  const msg = h.events(id).filter((e) => e.type === 'user.message').at(-1).text as string;
+  assert.match(msg, /stopped with an error before it gave a verdict/);
+  assert.match(msg, /auth\.ts/);
+  assert.ok(h.runner.get(reviewId).archivedAt);
+});
+
+test('labReview: a reviewer out of usage with nobody else to take it still releases the thread it reviews', () => {
+  const h = setup({ cfg: { labReviewers: [{ provider: 'codex' }] } });
+  const id = start(h);
+  turn(h, id, { diffs: [codeDiff()] });
+  const { reviewId, rs } = reviewSession(h, id);
+  // Claude, the thread's own lab, is out too.
+  for (const a of ['claude-main', 'claude-3']) h.runner.noteRanDry(a);
+  rs.result('failed', undefined, 'codex-main hit its usage limit', { errorKind: 'usageLimit' });
+  assert.equal(h.runner.get(id).snoozedUntil, undefined);
+  const msg = h.events(id).filter((e) => e.type === 'user.message').at(-1).text as string;
+  assert.match(msg, /stopped with an error before it gave a verdict/);
+  assert.ok(h.runner.get(reviewId).archivedAt);
+});
+
+test('labReview panel: a member out of usage hands its part to a lab not already on the panel', () => {
+  const h = withOpenCode(setup({ accounts: [...withCodex(), OPENCODE], cfg: { labReviewers: [{ provider: 'codex' }, { provider: 'opencode' }, { provider: 'claude' }], labPanel: [{ provider: 'codex' }, { provider: 'opencode' }] } }));
+  const id = start(h);
+  turn(h, id, { diffs: [codeDiff('src/app.ts', 200)] });
+  const waits = reviewsOf(h, id);
+  assert.equal(waits.length, 2);
+  const oc = waits.find((w) => h.runner.get(w.threadId).accountId === 'opencode-main')!.threadId;
+  const cx = waits.find((w) => h.runner.get(w.threadId).accountId === 'codex-main')!.threadId;
+  const ocs = h.codex.sessions.find((s) => s.opts.threadId === oc)!;
+  ocs.init();
+  ocs.result('failed', undefined, 'out of usage (402 Payment Required)', { errorKind: 'usageLimit' });
+  const now = reviewsOf(h, id);
+  assert.equal(now.length, 2);
+  assert.ok(now.some((w) => w.threadId === cx), 'the other member keeps its part');
+  const repl = now.find((w) => w.threadId !== cx)!.threadId;
+  // Not Codex again: Claude, the thread's own provider, as a fresh session.
+  assert.equal(h.runner.get(repl).provider, 'claude');
+  const ledger = h.runner.threads.get(id)!.rec.labReview!;
+  assert.deepEqual(ledger.panel?.map((p) => p.threadId).sort(), [cx, repl].sort());
+  assert.match(ledger.reviewer, /Claude/);
+  assert.doesNotMatch(ledger.reviewer, /OpenCode/);
+  assert.ok(h.runner.get(oc).archivedAt);
+});
+
 test('labReview: a review Mike stops is left for him', () => {
   const h = setup();
   const id = start(h);
@@ -1023,6 +1154,73 @@ const PANEL = {
   labReviewers: [{ provider: 'codex', model: 'gpt-6.1-sol' }, { provider: 'codex', model: 'gpt-6-luna' }, { provider: 'claude' }],
   labPanel: [{ provider: 'codex', model: 'gpt-6.1-sol' }, { provider: 'codex', model: 'gpt-6-luna' }],
 } as const;
+
+// Park and limit (5 Dec 2026): of 83 changes with fix rounds, 16 more than
+// tripled, the worst a 9-line change that grew by 1,656 lines fixing
+// findings about code it never touched.
+test('labReview: a finding about code the change did not touch is parked, not fixed, and starts no round', () => {
+  const h = setup();
+  const id = start(h);
+  turn(h, id, { diffs: [codeDiff()] });
+  const brief = h.events(h.runner.get(id).waitingOn![0].threadId).find((e) => e.type === 'user.message').text as string;
+  assert.match(brief, /"cause": "change" \| "before"/);
+  finishReview(h, id, { needs: 'nothing', findings: [{ ...FINDINGS[0], cause: 'before' }] });
+  const msg = h.events(id).filter((e) => e.type === 'user.message').at(-1).text as string;
+  assert.match(msg, /#1 \[high\] src\/app\.ts:3: Drops the session on refresh\. Case: Reload after login\. Already there before this change\./);
+  assert.match(msg, /\n\nCheck each finding against the code:/, 'the desktop reads the wake message by this line');
+  assert.match(msg, /"parked"/);
+  turn(h, id, { input: { needs: 'nothing', findings: [{ id: 1, outcome: 'parked', note: 'The site lost sessions on refresh before this change.' }] } });
+  const card = lastCard(h, id).review;
+  assert.deepEqual([card.findings[0].outcome, card.findings[0].note], ['parked', 'The site lost sessions on refresh before this change.']);
+  assert.ok(!h.runner.threads.get(id)!.rec.waitingOn?.some((w) => !w.done), 'nothing was fixed, so no round');
+});
+
+test('labReview: parked needs a note, and is refused for a finding the reviewer says the change caused', () => {
+  const open = [
+    { id: 1, round: 1, severity: 'high' as const, claim: 'a', cause: 'change' as const },
+    { id: 2, round: 1, severity: 'low' as const, claim: 'b', cause: 'before' as const },
+    { id: 3, round: 1, severity: 'low' as const, claim: 'c' },
+  ];
+  const answer = (one: object, two: object) => ({ findings: [{ id: 1, ...one }, { id: 2, ...two }, { id: 3, outcome: 'parked', note: 'Old.' }] });
+  assert.match(findingsProblem({ open }, answer({ outcome: 'fixed' }, { outcome: 'parked' }), 'nothing')!, /#2 are parked with no note/);
+  assert.match(findingsProblem({ open }, answer({ outcome: 'parked', note: 'Old.' }, { outcome: 'fixed' }), 'nothing')!, /#1 .*this change caused.*dispute/);
+  assert.equal(findingsProblem({ open }, answer({ outcome: 'fixed' }, { outcome: 'parked', note: 'Old.' }), 'nothing'), undefined);
+  assert.equal(parseVerdict({ findings: [{ claim: 'x', cause: 'before' }, { claim: 'y', cause: 'nonsense' }] })!.findings.map((f) => f.cause).join(), 'before,');
+  // Taken anyway after the refusals: the refused park isn't an answer.
+  const ledger: LabLedger = { reviewer: 'Codex', independent: true, rounds: 1, threadId: 't', passed: false, delivered: 1, findings: open.map((f) => ({ ...f })) };
+  applyAnswers(ledger, answer({ outcome: 'parked', note: 'Old.' }, { outcome: 'parked', note: 'Old.' }));
+  assert.deepEqual(ledger.findings.map((f) => f.outcome), [undefined, 'parked', 'parked']);
+});
+
+test('labReview: the next round is told what was parked, to check it really was there before', () => {
+  const h = setup();
+  const id = start(h);
+  turn(h, id, { diffs: [codeDiff()] });
+  finishReview(h, id, { needs: 'nothing', findings: FINDINGS });
+  turn(h, id, { diffs: [codeDiff('src/app.ts', 2)], input: { needs: 'nothing', findings: [{ id: 1, outcome: 'fixed' }, { id: 2, outcome: 'parked', note: 'Logged before too.' }] } });
+  const brief = h.events(h.runner.get(id).waitingOn![0].threadId).find((e) => e.type === 'user.message').text as string;
+  assert.match(brief, /#2 \[low\].*\n   Agent: parked: Logged before too\./);
+  assert.match(brief, /parked/);
+});
+
+test('labReview: fixes bigger than the change are neither capped nor refused, and still get another round', () => {
+  const h = setup();
+  const id = start(h);
+  turn(h, id, { diffs: [codeDiff()] });
+  finishReview(h, id, { needs: 'nothing', findings: FINDINGS.slice(0, 1) });
+  const msg = h.events(id).filter((e) => e.type === 'user.message').at(-1).text as string;
+  assert.doesNotMatch(msg, /more than about/);
+  const s = h.adapter.sessions.filter((x) => x.opts.threadId === id).at(-1)!;
+  s.out({ kind: 'event', event: codeDiff('src/store.ts', 600) as never });
+  const owes = h.runner.reviewOwes(id)!;
+  assert.deepEqual(Object.keys(owes), ['open']);
+  assert.equal(findingsProblem(owes, { needs: 'nothing', findings: [{ id: 1, outcome: 'fixed' }] }, 'nothing'), undefined);
+  s.out({ kind: 'event', event: { type: 'tool.call', itemId: 'e-big', name: END_TURN, kind: 'mcp', title: 'end_turn', input: { needs: 'nothing', findings: [{ id: 1, outcome: 'fixed' }] } } });
+  s.text('m-big', 'Fixed it.');
+  s.result();
+  assert.notEqual(lastCard(h, id).review.unchecked, true);
+  assert.ok(h.runner.threads.get(id)!.rec.waitingOn?.some((w) => !w.done), 'the big fix is reviewed again');
+});
 
 function reviewsOf(h: ReturnType<typeof setup>, id: string) {
   return (h.runner.threads.get(id)!.rec.waitingOn ?? []).filter((w) => w.review);
@@ -1554,4 +1752,15 @@ test("labReview: a reviewer held back for Alex by an authority mismatch is not a
   h.runner.send(reviewId, '[Message from thread c9c0eb84]: FYI extra context.', [], { origin: 'agent' as never });
   turn(h, reviewId, { session: rs, reply: 'Noted.', input: { needs: 'nothing' } });
   assert.equal(h.runner.get(reviewId).archivedAt, undefined, 'orphan safety net does not archive a reviewer held for Alex');
+});
+
+test('labReview panel: a fix round stays with one reviewer when the change began with one', () => {
+  const h = setup({ cfg: { ...PANEL, labPanelLines: 40 } });
+  const id = start(h);
+  turn(h, id, { diffs: [codeDiff('src/app.ts', 30)] });
+  assert.equal(reviewsOf(h, id).length, 1);
+  finishReview(h, id, { needs: 'nothing', findings: FINDINGS.slice(0, 1) });
+  turn(h, id, { diffs: [codeDiff('src/app.ts', 44)], input: { needs: 'nothing', findings: [{ id: 1, outcome: 'fixed' }] } });
+  assert.equal(reviewsOf(h, id).filter((w) => !w.done).length, 1, 'a 44-line fix is over labPanelLines, and still one reviewer');
+  assert.equal(h.runner.threads.get(id)!.rec.labReview?.panel, undefined);
 });

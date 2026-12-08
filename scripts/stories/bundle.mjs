@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Builds a single self-contained HTML bundle from .stories/ (for sharing or viewing inline in Threadbear).
-// Deduplicates identical assets (such as unchanged baselines) via SHA-256 aliases and optionally
-// re-encodes via macOS `sips` so the bundle stays well under 10 MB.
+// Deduplicates identical assets (such as unchanged baselines) via SHA-256 aliases, embeds current
+// freshness status, and optionally re-encodes via macOS `sips` so the bundle stays well under 10 MB.
 //
 // Usage:
 //   node scripts/stories/bundle.mjs [--dir .stories] [--out .stories/gallery.html] [--max-px 1400] [--raw]
@@ -10,23 +10,24 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildBundlePayload, injectBundleIntoViewer, loadManifest } from './lib.ts';
+import { buildBundlePayload, computeFreshness, injectBundleIntoViewer, loadManifest, resolveStoriesDir } from './lib.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = fs.realpathSync(path.resolve(here, '../..'));
 
-let dir = path.join(repoRoot, '.stories');
+let explicitDir = '';
 let outFile = '';
 let maxPx = 1400;
 let rawPng = false;
 
 const argv = process.argv.slice(2);
 for (let i = 0; i < argv.length; i++) {
-  if (argv[i] === '--dir') dir = path.resolve(argv[++i] ?? dir);
+  if (argv[i] === '--dir') explicitDir = argv[++i] ?? '';
   else if (argv[i] === '--out') outFile = path.resolve(argv[++i] ?? '');
   else if (argv[i] === '--max-px') maxPx = Number(argv[++i] ?? maxPx);
   else if (argv[i] === '--raw') rawPng = true;
 }
+const dir = resolveStoriesDir(repoRoot, explicitDir || undefined).dir;
 if (!outFile) outFile = path.join(dir, 'gallery.html');
 
 const manifest = loadManifest(dir);
@@ -35,6 +36,7 @@ if (!manifest) {
   process.exit(1);
 }
 
+const freshness = computeFreshness(repoRoot, manifest);
 const viewerHtml = fs.readFileSync(path.join(here, 'viewer.html'), 'utf8');
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-stories-bundle-'));
 const hasSips = process.platform === 'darwin' && !rawPng && spawnSync('which', ['sips']).status === 0;
@@ -58,7 +60,7 @@ function encodeImage(relPath, data) {
 
 let bundle;
 try {
-  bundle = buildBundlePayload(dir, manifest, encodeImage);
+  bundle = buildBundlePayload(dir, manifest, encodeImage, freshness);
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

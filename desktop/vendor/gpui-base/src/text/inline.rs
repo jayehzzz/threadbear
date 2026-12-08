@@ -20,7 +20,7 @@ use gpui::{
     ForegroundExecutor, Global, GlobalElementId, Half, HighlightStyle, Hitbox, HitboxBehavior,
     Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseClickEvent, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, StyleRefinement, StyledText, Task,
-    TextAlign, TextLayout, TextRun, TextStyle, Window, point, px, quad, size,
+    TextAlign, TextLayout, TextRun, TextStyle, Window, WindowId, point, px, quad, size,
 };
 
 use crate::{
@@ -379,18 +379,115 @@ impl PartialEq for InlineState {
 /// travels through the background parse, so the layouts live in a
 /// thread-local table keyed by the state's address, with a `Weak` to tell a
 /// live state from a reused address.
+///
+/// Only what was drawn lately is kept (`retire_undrawn`): every layout a
+/// window drew in its last [`UNDRAWN_FRAMES_KEPT`] frames, and of the rest the
+/// ones drawn last, up to [`UNDRAWN_TEXT_KEPT`] bytes of text. Threads are kept
+/// loaded while not shown (Threadbear's pane cache), so keeping a layout for
+/// as long as its state lived held the shaped text of every reply drawn in
+/// any of them: opening the twenty long threads of memory-perf.ts took the app
+/// to 365 MB, and to 317 MB with this (4 Dec 2026), with switching and
+/// scrolling as fast as before.
 struct RetainedLayout {
     state: Weak<Mutex<InlineState>>,
     styled_text: StyledText,
     text: SharedString,
     runs: Vec<TextRun>,
     text_style: TextStyle,
+    /// The window it was handed over in, and that window's frame then
+    /// ([`Window::draws`]); `None` only in tests that hand one over by hand.
+    drawn: Option<(WindowId, u64)>,
+    /// When it was handed over, counted in hand-overs ([`HANDOVERS`]), to
+    /// tell which of the layouts not drawn lately was drawn last.
+    used: u64,
 }
+
+/// Frames a window may draw without an element and the element still be
+/// sure of its layout. More than none: a list lays its items out in its own
+/// prepaint, after other elements of the frame have handed theirs over.
+const UNDRAWN_FRAMES_KEPT: u64 = 2;
 
 thread_local! {
     static RETAINED_LAYOUTS: RefCell<HashMap<usize, RetainedLayout>> = RefCell::new(HashMap::new());
     /// [`DROPPED_STATES`] when this thread's table was last swept.
     static SWEPT_AT_DROPS: Cell<usize> = const { Cell::new(0) };
+    /// Each window's frame when its layouts were last looked at.
+    static RETIRED_AT: RefCell<HashMap<WindowId, u64>> = RefCell::new(HashMap::new());
+    /// Layouts handed over so far.
+    static HANDOVERS: Cell<u64> = const { Cell::new(0) };
+    /// Bytes of text whose layouts are kept besides those drawn lately, the
+    /// ones drawn last first: room for a long reply on screen in a view that
+    /// isn't drawn again while it doesn't change (a cached view), and for the
+    /// rows just scrolled past, but not for every thread kept loaded. A `Cell`
+    /// so tests can change it.
+    static UNDRAWN_TEXT_KEPT: Cell<usize> = const { Cell::new(64 * 1024) };
+}
+
+/// Whether `retained` was drawn in one of the last [`UNDRAWN_FRAMES_KEPT`]
+/// frames of its window, of those `retired` knows of.
+fn drawn_lately(retained: &RetainedLayout, retired: &HashMap<WindowId, u64>) -> bool {
+    retained.drawn.is_none_or(|(window, drawn)| {
+        retired
+            .get(&window)
+            .is_none_or(|&frame| drawn + UNDRAWN_FRAMES_KEPT >= frame)
+    })
+}
+
+/// Once a frame of `window`'s, when it hands its first layout over: lets go
+/// of the layouts not drawn lately past [`UNDRAWN_TEXT_KEPT`] bytes of text,
+/// those drawn longest ago first.
+fn retire_undrawn(window: WindowId, frame: u64) {
+    RETIRED_AT.with(|retired| {
+        let mut retired = retired.borrow_mut();
+        if retired.insert(window, frame) == Some(frame) {
+            return;
+        }
+        let budget = UNDRAWN_TEXT_KEPT.get();
+        RETAINED_LAYOUTS.with(|layouts| {
+            let mut layouts = layouts.borrow_mut();
+            let undrawn: usize = layouts
+                .values()
+                .filter(|retained| !drawn_lately(retained, &retired))
+                .map(text_cost)
+                .sum();
+            if undrawn <= budget {
+                return;
+            }
+            let mut undrawn: Vec<(u64, usize, usize)> = layouts
+                .iter()
+                .filter(|(_, retained)| !drawn_lately(retained, &retired))
+                .map(|(&key, retained)| (retained.used, text_cost(retained), key))
+                .collect();
+            undrawn.sort_unstable_by_key(|&(used, ..)| std::cmp::Reverse(used));
+            let mut kept = 0;
+            for (_, cost, key) in undrawn {
+                if kept + cost <= budget {
+                    kept += cost;
+                } else {
+                    layouts.remove(&key);
+                }
+            }
+        });
+    });
+}
+
+/// What a layout counts for against [`UNDRAWN_TEXT_KEPT`]: its text, and a
+/// little for the layout itself, so that many empty ones (empty code blocks)
+/// still add up.
+fn text_cost(retained: &RetainedLayout) -> usize {
+    retained.text.len() + 64
+}
+
+/// Lets go of a closed window's layouts.
+fn forget_window(window: WindowId) {
+    RETIRED_AT.with(|retired| retired.borrow_mut().remove(&window));
+    RETAINED_LAYOUTS.with(|layouts| {
+        layouts.borrow_mut().retain(|_, retained| {
+            retained
+                .drawn
+                .is_none_or(|(drawn_in, _)| drawn_in != window)
+        });
+    });
 }
 
 /// Dead entries (states that were dropped without a final paint, e.g. a
@@ -431,6 +528,7 @@ pub(super) fn init(cx: &mut App) {
         return;
     }
     sweep_retained_layouts();
+    cx.on_window_closed(|_, window| forget_window(window)).detach();
 
     // One pending notification is enough to sweep every dead entry. In
     // particular, closing a document must not require another Inline to draw.
@@ -486,9 +584,16 @@ fn sweep_retained_layouts() {
 
 fn retain_layout(
     state: &Arc<Mutex<InlineState>>,
-    retained: RetainedLayout,
+    mut retained: RetainedLayout,
     cleanup: Option<&Sender<()>>,
 ) {
+    if let Some((window, frame)) = retained.drawn {
+        retire_undrawn(window, frame);
+    }
+    retained.used = HANDOVERS.with(|handovers| {
+        handovers.set(handovers.get() + 1);
+        handovers.get()
+    });
     if let Some(cleanup) = cleanup
         && let Ok(mut state) = state.lock()
     {
@@ -652,7 +757,7 @@ impl Inline {
     /// frame (the same document shown twice), this one keeps its own: the
     /// table holds one layout per state, and an element must never be left
     /// to paint without its shaped text.
-    fn retain_styled_text(&mut self, cx: &App) {
+    fn retain_styled_text(&mut self, window: &Window, cx: &App) {
         if self.handed_over || self.retained_key.is_none() || has_retained_layout(&self.state) {
             return;
         }
@@ -667,6 +772,8 @@ impl Inline {
                 text: self.text.clone(),
                 runs,
                 text_style,
+                drawn: Some((window.window_handle().window_id(), window.draws())),
+                used: 0,
             },
             cx.try_global::<RetainedLayoutCleanup>()
                 .map(|cleanup| &cleanup.sender),
@@ -1288,7 +1395,7 @@ impl Element for Inline {
         self.request_reveal(window);
 
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-        self.retain_styled_text(cx);
+        self.retain_styled_text(window, cx);
         hitbox
     }
 
@@ -1658,7 +1765,7 @@ impl Element for Inline {
         }
 
         drop(state);
-        self.retain_styled_text(cx);
+        self.retain_styled_text(window, cx);
     }
 }
 
@@ -3048,7 +3155,7 @@ mod retained_layout_tests {
 
     use std::sync::{Arc, Mutex};
 
-    use super::RETAINED_LAYOUTS;
+    use super::{RETAINED_LAYOUTS, UNDRAWN_FRAMES_KEPT, UNDRAWN_TEXT_KEPT};
     use crate::text::{TextView, TextViewState};
 
     /// The same document shown twice in one window, as a preview beside the
@@ -3091,6 +3198,76 @@ mod retained_layout_tests {
         assert_eq!(retained, 2, "one layout per paragraph state");
     }
 
+    /// A document that may be taken off the window, as a thread kept loaded
+    /// but not shown is.
+    struct Maybe {
+        other: Entity<TextViewState>,
+        state: Entity<TextViewState>,
+        shown: bool,
+    }
+
+    impl Render for Maybe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let view = div().w(px(300.)).child(TextView::new(&self.other));
+            if self.shown {
+                view.child(TextView::new(&self.state))
+            } else {
+                view
+            }
+        }
+    }
+
+    /// Its layouts stay while it's drawn and for a frame or two after; then
+    /// only the text drawn last stays, up to [`UNDRAWN_TEXT_KEPT`], though its
+    /// document lives on. A reply in a thread not shown held its shaped text
+    /// for good (ADEMark's A10, 4 Dec 2026).
+    #[gpui::test]
+    fn layouts_a_window_stops_drawing_go_past_a_budget(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let (view, cx) = cx.add_window_view(|_, cx| Maybe {
+            other: cx.new(|cx| TextViewState::markdown("Drawn all along.", cx)),
+            state: cx.new(|cx| TextViewState::markdown("First paragraph.\n\nSecond **paragraph**.", cx)),
+            shown: true,
+        });
+        cx.run_until_parked();
+        let kept = || RETAINED_LAYOUTS.with(|layouts| layouts.borrow().len());
+        let draw = |cx: &mut gpui::VisualTestContext| cx.update(|window, cx| window.draw(cx).clear(cx));
+        // Room for the second paragraph alone, drawn after the first.
+        UNDRAWN_TEXT_KEPT.set("Second paragraph.".len() + 64);
+        for _ in 0..3 {
+            draw(cx);
+        }
+        assert_eq!(kept(), 3, "drawn: one layout per paragraph");
+
+        let last_shown = cx.update(|window, _| window.draws());
+        // Notifying may draw a frame by itself, so count frames, not draws.
+        view.update(cx, |view, cx| {
+            view.shown = false;
+            cx.notify();
+        });
+        while cx.update(|window, _| window.draws()) < last_shown + UNDRAWN_FRAMES_KEPT {
+            draw(cx);
+        }
+        assert_eq!(kept(), 3, "kept for the frames just after");
+        draw(cx);
+        // Something has to hand a layout over for the window's frame to be
+        // looked at: the other document does.
+        assert_eq!(kept(), 2, "the paragraph drawn last fits, the other goes");
+
+        UNDRAWN_TEXT_KEPT.set(0);
+        draw(cx);
+        assert_eq!(kept(), 1, "only the text still drawn keeps one");
+
+        view.update(cx, |view, cx| {
+            view.shown = true;
+            cx.notify();
+        });
+        for _ in 0..2 {
+            draw(cx);
+        }
+        assert_eq!(kept(), 3, "shaped again once it's drawn again");
+    }
+
     fn hand_over(
         text: &'static str,
         cleanup: Option<&crate::async_util::Sender<()>>,
@@ -3104,6 +3281,8 @@ mod retained_layout_tests {
                 text: text.into(),
                 runs: Vec::new(),
                 text_style: gpui::TextStyle::default(),
+                drawn: None,
+                used: 0,
             },
             cleanup,
         );

@@ -10,17 +10,22 @@
     "web:dev": "vite --config web/vite.config.ts",
     "web:build": "vite build --config web/vite.config.ts",
     "canvas:build": "vite build --config web/vite.canvas.config.ts",
+    "pane:build": "vite build --config web/vite.pane.config.ts",
     "web:typecheck": "tsc --noEmit -p web",
     "web:test": "node --test web/src/*.test.ts",
     "web:deploy": "static-hosting deploy --dist web/dist --build-command 'npm run web:build'",
     "web:sign-in": "swift web/scripts/sign-in.swift",
-    "lint": "eslint . --max-warnings 0",
-    "lint:files": "eslint --max-warnings 0 --no-warn-ignored --pass-on-unpruned-suppressions"
+    "lint": "eslint . --max-warnings 0 --pass-on-unpruned-suppressions",
+    "lint:files": "eslint --max-warnings 0 --no-warn-ignored --pass-on-unpruned-suppressions",
+    "lint:mock-runner": "eslint --no-config-lookup --rule no-duplicate-case:error --rule no-dupe-keys:error mock-runner/*.mjs"
   },
   "dependencies": {
     "@convex-dev/state-machines": "file:vendor/convex-dev-state-machines-0.1.3-paged-36339f7.tgz",
     "@convex-dev/static-hosting": "0.2.1",
     "convex": "1.49.0",
+    "mdast-util-from-markdown": "2.1.0",
+    "mdast-util-gfm": "3.1.0",
+    "micromark-extension-gfm": "3.0.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "react-markdown": "10.1.0",
@@ -32,7 +37,7 @@
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "6.1.2",
     "eslint": "10.15.0",
-    "mikecann-lint": "0.3.0",
+    "mikecann-lint": "0.7.0",
     "typescript": "7.0.2",
     "vite": "8.3.5"
   }

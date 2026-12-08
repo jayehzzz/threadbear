@@ -218,27 +218,81 @@ case "$cmd" in
     # The host's build-and-measurement lock first (film/hold.pl), so the app's
     # window and the stage never land in another thread's --desk run.
     desk "(perl desktop/scripts/film/hold.pl $base $base/stage $stage_size >$base/stage.log 2>&1 </dev/null &)"
-    # Only the perl itself: the shell Desk Runner started it from has
-    # "hold.pl <base>" in its command line too, and stays if perl never runs.
-    holding="pgrep -f '^perl desktop/scripts/film/hold.pl $base ' >/dev/null"
-    # Whether anyone holds the lock right now (a moment's try for it, let go
-    # at once): if nobody does, hold.pl should have had it already.
-    lock_free="perl -MFcntl=:flock -e 'open(my \$l, q(>>), \"\$ENV{HOME}/.cache/threadbear-perf.lock\") or exit 1; exit(flock(\$l, LOCK_EX|LOCK_NB) ? 0 : 1)'"
-    said="" free=0
-    until there "[ -f $base/locked ]"; do
-      there "$holding" || { there "cat $base/stage.log" >&2; die "the lock holder stopped (above says why)"; }
-      # Free for 30 seconds while hold.pl hasn't said it has it: it's stuck
-      # on something else (opening $base, say), not waiting its turn.
-      if there "$lock_free"; then free=$((free + 1)); else free=0; fi
-      if [ "$free" -ge 6 ]; then
-        there "pkill -f '^perl desktop/scripts/film/hold.pl $base ' || true; cat $base/stage.log 2>/dev/null || true" >&2
-        die "hold.pl on $host hasn't taken the build-and-measurement lock in 30 seconds though nobody holds it, so it's stuck, not waiting (stopped it). Check Desk Runner can open $base: desk \"ls $base\" there should answer at once"
-      fi
-      # No holder file when nobody holds the lock: sed's failure would end
-      # the script silently under set -e.
-      note="$("${SSH[@]}" "$host" "sed -n 3p ~/.cache/threadbear-perf.lock.holder 2>/dev/null || true")"
-      [ "$note" = "$said" ] || { echo "Waiting for $host's build-and-measurement lock, held by: ${note:-someone}" >&2; said="$note"; }
-      sleep 5
+    # Wait for hold.pl in one SSH session instead of polling over fresh
+    # connections (4 per 5s tripped macOS sshd's connection limit, exit 255,
+    # and falsely reported that hold.pl had stopped). Retry transient SSH
+    # drops instead of abandoning hold.pl on the host.
+    wait_tries=0
+    while :; do
+      rc=0
+      "${SSH[@]}" "$host" "sh -s -- $(q "$base" "$host")" <<'EOF' || rc=$?
+set -eu
+base="$1"
+host="$2"
+# Only the perl itself: the shell Desk Runner started it from has
+# "hold.pl <base>" in its command line too, and stays if perl never runs.
+pat="^perl desktop/scripts/film/hold.pl $base "
+said=""
+announced=0
+free=0
+until [ -f "$base/locked" ]; do
+  if ! pgrep -f "$pat" >/dev/null; then
+    # Brief grace in case the backgrounded subshell is still exec'ing perl,
+    # or hold.pl wrote locked right as we checked.
+    sleep 1
+    [ -f "$base/locked" ] && exit 0
+    if ! pgrep -f "$pat" >/dev/null; then
+      [ ! -f "$base/stage.log" ] || cat "$base/stage.log" >&2 || true
+      exit 10
+    fi
+  fi
+  # Whether anyone holds the lock right now (a moment's try for it, let go
+  # at once): if nobody does, hold.pl should have had it already.
+  # Free for 30 seconds while hold.pl hasn't said it has it: it's stuck
+  # on something else (opening $base, say), not waiting its turn.
+  if perl -MFcntl=:flock -e 'open(my $l, q(>>), "$ENV{HOME}/.cache/threadbear-perf.lock") or exit 1; exit(flock($l, LOCK_EX|LOCK_NB) ? 0 : 1)'; then
+    free=$((free + 1))
+  else
+    free=0
+  fi
+  [ -f "$base/locked" ] && exit 0
+  if [ "$free" -ge 6 ]; then
+    pkill -f "$pat" || true
+    [ ! -f "$base/stage.log" ] || cat "$base/stage.log" >&2 || true
+    exit 11
+  fi
+  if [ "$free" -eq 0 ]; then
+    # No holder file when nobody holds the lock (or during a shared build,
+    # whose note lives in .holder.build-*): sed's failure would end the
+    # script silently under set -e.
+    note=""
+    for f in "$HOME/.cache/threadbear-perf.lock.holder" "$HOME"/.cache/threadbear-perf.lock.holder.build-*; do
+      [ -f "$f" ] || continue
+      line="$(sed -n 3p "$f" 2>/dev/null || true)"
+      [ -n "$line" ] || continue
+      note="${note:+$note; }$line"
+    done
+    if [ "$announced" -eq 0 ] || [ "$note" != "$said" ]; then
+      printf "Waiting for %s's build-and-measurement lock, held by: %s\n" "$host" "${note:-someone}" >&2
+      said="$note"
+      announced=1
+    fi
+  fi
+  sleep 5
+done
+EOF
+      case "$rc" in
+        0) break ;;
+        10) die "the lock holder stopped (above says why)" ;;
+        11) die "hold.pl on $host hasn't taken the build-and-measurement lock in 30 seconds though nobody holds it, so it's stuck, not waiting (stopped it). Check Desk Runner can open $base: desk \"ls $base\" there should answer at once" ;;
+        255)
+          wait_tries=$((wait_tries + 1))
+          [ "$wait_tries" -le 3 ] || die "lost ssh to $host while waiting for its build-and-measurement lock (hold.pl may still be running there; run film.sh stop to clean it up)"
+          echo "film: ssh to $host dropped while waiting for the lock; reconnecting ($wait_tries/3)..." >&2
+          sleep 5
+          ;;
+        *) die "waiting for $host's build-and-measurement lock failed (exit $rc)" ;;
+      esac
     done
     if ! desk "desktop/scripts/dev-app.sh start --film --mock --id film --no-build --appearance $(q "$appearance") --size $(q "$size") ${fixtures[*]+${fixtures[*]}}"; then
       there "touch $base/stage.stop"
@@ -299,8 +353,10 @@ The whole log: $host:$base/stage.log"
     ;;
   cut) there "touch $base/rec/take.mov.stop" ;;
   stop)
-    # The stage goes when the app does, and the lock with it.
-    there "desktop/scripts/dev-app.sh stop --id film; touch $base/stage.stop; rm -rf $base/rec/*" || true
+    # The stage goes when the app does, and the lock with it. Also clean up
+    # an orphaned hold.pl still waiting on the lock (which never sees
+    # stage.stop while blocked in flock).
+    there "desktop/scripts/dev-app.sh stop --id film; [ ! -d $base ] || touch $base/stage.stop; for i in \$(seq 1 20); do pgrep -f '[t]hreadbear-film/$key/stage ' >/dev/null || break; sleep 0.5; done; if [ -f $base/locked ]; then for i in \$(seq 1 10); do pgrep -f '^perl desktop/scripts/film/hold.pl $base ' >/dev/null || break; sleep 0.2; done; fi; pkill -f '^perl desktop/scripts/film/hold.pl $base ' || true; rm -f $base/stage.stop $base/stage.json $base/locked $base/go; rm -rf $base/rec/*" || true
     ;;
   help|--help|-h) sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed -E 's/^# ?//' ;;
   *) die "unknown command $cmd (--help lists them)" ;;

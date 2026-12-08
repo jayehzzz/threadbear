@@ -19,13 +19,17 @@ import { ErrorCode, RpcError } from './protocol.ts';
 export type ReviewShotKind = 'image' | 'video' | 'audio' | 'page';
 // marks: the agent's marks on the picture; an
 // option's own belong to its path shot.
-export type ReviewShotInput = { path: string; title?: string; kind?: ReviewShotKind; marks?: AgentMark[] };
+export type ReviewShotInput = { path: string; title?: string; note?: string; kind?: ReviewShotKind; marks?: AgentMark[] };
 export type ReviewInput = { title: string; note?: string; recommended?: string; options: { id: string; title: string; path?: string; shots?: ReviewShotInput[]; url?: string; note?: string; reference?: boolean; marks?: AgentMark[] }[] };
 // What createReview copies: every source file, first shot first.
 export type ReviewOptionSource = { id: string; title: string; note?: string; reference?: boolean; url?: string; shots: ReviewShotInput[] };
 export const maxReviewShots = 8;
+/** A shot's own note: a few lines under it, shorter than an option's. */
+export const maxShotNote = 1000;
 export const maxReviewImages = 40;
 const maxImageBytes = 25 * 1024 * 1024;
+/** As the desktop's DecodeLimits::DEFAULT.source_pixels. */
+export const maxImagePixels = 64 * 1024 * 1024;
 const maxVideoBytes = 200 * 1024 * 1024;
 const maxAudioBytes = 100 * 1024 * 1024;
 const maxPageBytes = 10 * 1024 * 1024;
@@ -59,7 +63,12 @@ function shotFile(raw: unknown, cwd: string): { path: string; kind: ReviewShotKi
   }
   if (size <= maxImageBytes) {
     const info = readImageInfo(file);
-    if (info?.width && info.height) return { path: file, kind: 'image', size };
+    if (info?.width && info.height) {
+      // The desktop decodes at most this many (image_budget.rs's
+      // source_pixels): a few KB of PNG can declare far more (Daybreak 236).
+      if (info.width * info.height > maxImagePixels) bad(`An image must be at most ${maxImagePixels / (1024 * 1024)} million pixels: ${file}`);
+      return { path: file, kind: 'image', size };
+    }
   }
   // Before videos: an M4A is an MP4 with no picture.
   if (readAudioInfo(file)) {
@@ -151,19 +160,19 @@ export function reviewInput(raw: unknown, cwd: string): { title: string; note?: 
     if (url && !/^https?:\/\/\S+$/i.test(url)) bad(`url must be an http or https address: ${url}`);
     if (o.shots !== undefined && !Array.isArray(o.shots)) bad(`shots on ${id} must be a list.`);
     const shots: ReviewShotInput[] = [];
-    const add = (raw: unknown, title: string | undefined, rawMarks: unknown) => {
+    const add = (raw: unknown, title: string | undefined, rawMarks: unknown, shotNote?: string) => {
       const file = shotFile(raw, cwd);
       if (file.kind !== 'image') mediaBytes += file.size;
       const own = agentMarks(rawMarks, `${id}, picture ${shots.length + 1}`);
       marks += own.length;
-      shots.push({ path: file.path, kind: file.kind, ...(title ? { title } : {}), ...(own.length ? { marks: own } : {}) });
+      shots.push({ path: file.path, kind: file.kind, ...(title ? { title } : {}), ...(shotNote ? { note: shotNote } : {}), ...(own.length ? { marks: own } : {}) });
     };
     if ((Array.isArray(o.marks) ? o.marks.length > 0 : o.marks !== undefined) && o.path === undefined) bad(`marks on ${id} belong to its path picture, and it has none: put them on its shots.`);
     if (o.path !== undefined) add(o.path, undefined, o.marks);
     for (const [j, s] of ((o.shots as unknown[] | undefined) ?? []).entries()) {
       if (!s || typeof s !== 'object' || Array.isArray(s)) bad(`shots[${j}] on ${id} must be an object with a path.`);
       const shot = s as Record<string, unknown>;
-      add(shot.path, text(shot.title, 'shot title', 200), shot.marks);
+      add(shot.path, text(shot.title, 'shot title', 200), shot.marks, text(shot.note, 'shot note', maxShotNote));
     }
     if (!shots.length) bad(`Option ${id} needs an image, video, sound or page: a path or shots.`);
     if (shots.length > maxReviewShots) bad(`Option ${id} has ${shots.length} images; at most ${maxReviewShots}.`);
@@ -251,6 +260,10 @@ function movedRef(ref: unknown, reviewId: string, media: MovedMedia, still: bool
   else if (/\.(mp3|m4a|aac|wav)$/i.test(file.now)) info = size <= maxAudioBytes ? readAudioInfo(file.now) : null;
   else info = /\.(mp4|m4v|mov)$/i.test(file.now) && size <= maxVideoBytes ? readVideoInfo(file.now) : null;
   if (!info) return undefined;
+  // A moved review's picture held to the same pixels as one shown here, and
+  // one whose size can't be read refused, as shotFile does (Daybreak 236;
+  // Gemini's third review).
+  if (still && (!info.width || !info.height || info.width * info.height > maxImagePixels)) return undefined;
   const { width: _w, height: _h, ...rest } = ref as ImageRef;
   return { ...rest, path: file.here, mediaType: info.mediaType, ...('width' in info && info.width ? { width: info.width } : {}), ...('height' in info && info.height ? { height: info.height } : {}) };
 }
@@ -332,6 +345,10 @@ export function fitReview(raw: unknown, media: MovedMedia, recovering = false): 
           if (m) shot.media = m;
           else delete shot.media;
         }
+        // What the agent says about this one shot, under it.
+        set(shot, 'note', maxShotNote);
+        if (typeof shot.note === 'string' && !recovering) shot.note = webLinksOnly(shot.note);
+        if (shot.note === '') delete shot.note;
         if (shot.marks !== undefined) {
           const marks = fitAgentMarks(shot.marks).slice(0, Math.max(0, maxReviewMarks - agentMarkCount));
           agentMarkCount += marks.length;
@@ -395,6 +412,19 @@ export function fitReview(raw: unknown, media: MovedMedia, recovering = false): 
 }
 
 // At most `max` UTF-16 units, never ending on half a surrogate pair.
+/** An option's note with each shot's own after it, named by the shot, for a
+ *  client with one place for an option's words (the phone's board; the
+ *  desktop's is `ReviewOption::words`, desktop/core/src/review.rs). No longer
+ *  than an option's note may be, so what a phone is sent stays the size it was. */
+export function optionWords(option: DesignReview['options'][number]): string | undefined {
+  const parts = option.note?.trim() ? [option.note] : [];
+  const shots = option.shots ?? [];
+  shots.forEach((shot, i) => {
+    if (shot.note?.trim()) parts.push(`**${shot.title ?? `${i + 1} of ${shots.length}`}:** ${shot.note}`);
+  });
+  return parts.length ? cutText(parts.join('\n\n'), 4000) : undefined;
+}
+
 function cutText(text: string, max: number): string {
   if (text.length <= max) return text;
   const end = /[\uD800-\uDBFF]/.test(text[max - 1] ?? '') ? max - 1 : max;

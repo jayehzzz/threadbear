@@ -115,14 +115,9 @@ fun ModelPickerSheet(
                     tabs = context.poolTabs,
                     activeColumn = activeColumn,
                     onSelect = { tabId ->
+                        val current = activeProvider
                         selectedPool = tabId
-                        val nextProviders = context.pickerProviders(tabId)
-                        if (selectedProvider != null &&
-                            selectedProvider != ModelPicker.STARRED_PROVIDER &&
-                            selectedProvider !in nextProviders
-                        ) {
-                            selectedProvider = nextProviders.firstOrNull()
-                        }
+                        selectedProvider = context.providerAfterPoolSwitch(tabId, current)
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     },
                 )

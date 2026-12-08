@@ -136,19 +136,25 @@ export async function revokeToken(ctx: MutationCtx, id: string): Promise<boolean
   if (!row) return false;
   if (!row.revokedAt) await ctx.db.patch(rowId, { revokedAt: Date.now() });
   // Even when it was revoked already, so a phone revoked before this
-  // cleanup existed loses its pushes the next time it's revoked.
-  await dropDevicesOf(ctx, [row]);
+  // cleanup existed loses its pushes, and what it left waiting, the next
+  // time it's revoked.
+  await afterRevoke(ctx, [row]);
   return true;
 }
 
 // Deletes the phones registered for push with these (now revoked) tokens,
 // and old rows that only name them (pushTargets.ts): otherwise a revoked
-// phone's row stays. Later, a batch at a time (dropDevices), never in the
-// mutation that revokes: one token can have registered many rows, and a
-// revoke that read them all could go past Convex's limits and roll back,
-// leaving the token good. Its pushes stop at once all the same, as
-// devices:targets skips a revoked token's phones.
-async function dropDevicesOf(ctx: MutationCtx, revoked: { _id: Id<'tokens'>; name: string }[]): Promise<void> {
+// phone's row stays. And fails the commands they left waiting for a runner
+// (sync:dropSenderCommands, Daybreak 242). Later, a batch at a time
+// (dropDevices), never in the mutation that revokes: one token can have
+// registered many rows, and a revoke that read them all could go past
+// Convex's limits and roll back, leaving the token good. Its pushes stop at
+// once all the same, as devices:targets skips a revoked token's phones, and
+// no runner takes its commands (commandSender.ts senderGone).
+// One job a token, as before the commands' sweep: dropDevices starts that
+// once it's done (a revoke by name can name many tokens, and a mutation
+// may schedule only so many).
+async function afterRevoke(ctx: MutationCtx, revoked: { _id: Id<'tokens'>; name: string }[]): Promise<void> {
   for (const r of revoked) await ctx.scheduler.runAfter(0, internal.tokens.dropDevices, { tokenId: r._id, name: r.name });
 }
 
@@ -173,6 +179,7 @@ export const dropDevices = internalMutation({
       }
     }
     if (n >= DROP_BATCH) await ctx.scheduler.runAfter(0, internal.tokens.dropDevices, { tokenId, name });
+    else await ctx.scheduler.runAfter(0, internal.sync.dropSenderCommands, { tokenId });
     return null;
   },
 });
@@ -214,7 +221,7 @@ export const revoke = internalMutation({
         n++;
       }
     }
-    await dropDevicesOf(ctx, named);
+    await afterRevoke(ctx, named);
     return n;
   },
 });

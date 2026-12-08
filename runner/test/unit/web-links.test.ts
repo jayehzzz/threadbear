@@ -10,7 +10,10 @@ test('escapes the destinations agents write, so they parse as links', () => {
   );
   assert.equal(escapeDestinations('[a](thread:a1b2c3d4)'), '[a](thread:a1b2c3d4)');
   assert.equal(escapeDestinations('[done](work:npm%20test)'), '[done](work:npm%20test)');
-  assert.equal(escapeDestinations('[a](work:npm test (unit)) next'), '[a](work:npm%20test%20(unit)) next');
+  assert.equal(escapeDestinations('[a](work:npm test (unit)) next'), '[a](work:npm%20test%20%28unit%29) next');
+  // An escaped paren stays escaped: written back bare, it ended the link early.
+  assert.equal(escapeDestinations('[a](work:a%29b) next'), '[a](work:a%29b) next');
+  assert.deepEqual(readLink('work:npm%20test%20%28unit%29'), { kind: 'step', quote: 'npm test (unit)' });
   assert.equal(escapeDestinations('[odd](work:100% done)'), '[odd](work:100%25%20done)');
 });
 
@@ -212,4 +215,14 @@ test('thousands of links to one long destination cost little more than the links
     };
   }, 250);
   assert.ok(ms < 250, `took ${ms.toFixed(0)} ms for 126,400 links`);
+});
+
+test('an escaped paren counts as one toward the link limit', () => {
+  // Review panel, 4 Dec: 995 letters and "(x)" fit before parens were
+  // escaped, and read as plain text after.
+  const words = `${'a'.repeat(995)}(x)`;
+  const out = escapeDestinations(`[s](work:${words})`);
+  const dest = /\]\((work:[^)]*)\)/.exec(out)![1]!;
+  assert.deepEqual(readLink(dest), { kind: 'step', quote: words });
+  assert.deepEqual(readLink(`work:${'a'.repeat(1_001)}`), { kind: 'plain' });
 });

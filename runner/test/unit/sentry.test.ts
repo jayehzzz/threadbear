@@ -187,6 +187,8 @@ test("a URL's whole userinfo goes, an @ or a quote in the password too", () => {
     const out = scrubForSentry(`fatal: ${url} failed`);
     for (const bad of ['ssword123', 'pass1', 'secret', 'carol', 'bob']) assert.ok(!out.includes(bad), `${bad} in ${out}`);
   }
+  // A scheme with a digit, dot or dash right before it ("1.https://") too.
+  for (const lead of ['1.', '...', '-', '9']) assert.ok(!scrubForSentry(`${lead}https://carol:pw@host/x`).includes('carol'), lead);
 });
 
 test("lines in an error's message that look like stack frames never become frames", async () => {

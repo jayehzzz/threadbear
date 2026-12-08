@@ -332,8 +332,8 @@ fn lay_option(
         });
     }
     y += GAP - SHOT_GAP;
-    let words = option
-        .note
+    let said = option.words();
+    let words = said
         .as_deref()
         .filter(|n| !n.trim().is_empty())
         .map(|note| {
@@ -1035,6 +1035,7 @@ mod tests {
     fn shot(title: Option<&str>, marks: Vec<AgentMark>) -> ReviewShot {
         ReviewShot {
             title: title.map(str::to_owned),
+            note: None,
             image: image(2200, 1520),
             media: None,
             marks,

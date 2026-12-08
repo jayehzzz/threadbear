@@ -74,6 +74,13 @@ pub(crate) fn init(cx: &mut App) {
         (Some(_), Some(_)) if cfg!(target_os = "macos") => State::Missing,
         _ => State::Unavailable,
     };
+    // The installed app after an update that moved the CEF pin, on a Mac
+    // that had the runtime: fetch the new build now rather than ask again.
+    // Not a dev or spec copy, whose finished install would remove the
+    // installed app's build.
+    let follow_pin = state == State::Missing
+        && crate::installed::launch().installed
+        && layout.as_ref().is_some_and(core::had_other_build);
     let entity = cx.new(|_| WebRuntime {
         layout,
         state,
@@ -84,6 +91,9 @@ pub(crate) fn init(cx: &mut App) {
         waited: false,
         restarting: false,
     });
+    if follow_pin {
+        entity.update(cx, |runtime, cx| runtime.install(cx));
+    }
     cx.set_global(Shared(entity));
 }
 
@@ -579,7 +589,7 @@ pub(crate) fn dump(cx: &App) -> Value {
 
 /// The download's size, as the question says it.
 fn megabytes() -> u64 {
-    core::this_archive().map_or(135, |a| a.megabytes())
+    core::this_archive().map_or(141, |a| a.megabytes())
 }
 
 /// What a place that needs the runtime shows above its source (or in place

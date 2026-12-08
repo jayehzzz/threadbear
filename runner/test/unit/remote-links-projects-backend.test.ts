@@ -248,3 +248,62 @@ test('the website adds a task to a project: numbered after the rest, as Mike\'s,
   await assert.rejects(call(s.ctx, phone.createTask, { token: s.token, runnerId: LAPTOP, projectId: 'nope', title: 'x' }), /project is gone/);
   await assert.rejects(call(s.ctx, phone.createTask, { token: s.token, runnerId: LAPTOP, projectId: 'p1', title: 'x', parentId: 't_missing01' }), /parent task is gone/);
 });
+
+test('phone:projectTasks returns open and recently closed tasks even after 500+ older closed tasks', async () => {
+  const s = await setup();
+  const old = new Date(Date.now() - 40 * 24 * 3600_000).toISOString();
+  const recent = new Date(Date.now() - 2 * 24 * 3600_000).toISOString();
+  const mk = (id: string, number: number, extra: Record<string, unknown> = {}) => ({
+    runnerId: LAPTOP,
+    id,
+    number,
+    projectId: 'p1',
+    type: 'task',
+    title: `Task ${number}`,
+    state: 'todo',
+    threadIds: [],
+    order: number,
+    by: 'agent',
+    rev: 1,
+    createdAt: '2026-10-01T00:00:00.000Z',
+    updatedAt: '2026-10-01T00:00:00.000Z',
+    ...extra,
+  });
+  for (let i = 1; i <= 510; i++) {
+    await s.ctx.db.insert('projectTasks', mk(`t_old${String(i).padStart(4, '0')}`, i, { state: 'done', closedAt: old }));
+  }
+  for (let i = 1; i <= 500; i++) {
+    await s.ctx.db.insert('projectTasks', mk(`t_bad${String(i).padStart(4, '0')}`, 1000 + i, { state: 'done', closedAt: 'zzzz' }));
+  }
+  await s.ctx.db.insert('projectTasks', mk('t_open01', 511, { state: 'todo' }));
+  await s.ctx.db.insert('projectTasks', mk('t_open02', 512, { state: 'doing' }));
+  await s.ctx.db.insert('projectTasks', mk('t_recent01', 513, { state: 'done', closedAt: recent }));
+
+  const list = (await call(s.ctx, phone.projectTasks, { token: s.token, runnerId: LAPTOP, projectId: 'p1' })) as { id: string }[];
+  assert.deepEqual(list.map((t) => t.id), ['t_open01', 't_open02', 't_recent01']);
+});
+
+test('heartbeat and phone:runners preserve folderKept on usagePools (API 130)', async () => {
+  const s = await setup();
+  await call(s.ctx, sync.heartbeat, {
+    key: OWNER,
+    runner: {
+      runnerId: LAPTOP,
+      name: 'Mac',
+      version: '1',
+      startedAt: 'now',
+      draining: false,
+      threadCount: 1,
+      usagePools: [
+        { id: 'main', title: 'Main', accountIds: ['claude-1'] },
+        { id: 'convex', title: 'Convex', accountIds: ['claude-2'], folderKept: true },
+      ],
+    },
+  });
+  const runners = (await call(s.ctx, phone.runners, { token: s.token })) as { runnerId: string; usagePools?: { id: string; folderKept?: boolean }[] }[];
+  const mac = runners.find((r) => r.runnerId === LAPTOP)!;
+  assert.deepEqual(mac.usagePools?.map((p) => ({ id: p.id, folderKept: p.folderKept })), [
+    { id: 'main', folderKept: undefined },
+    { id: 'convex', folderKept: true },
+  ]);
+});

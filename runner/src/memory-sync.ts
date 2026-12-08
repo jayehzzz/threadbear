@@ -96,6 +96,20 @@ export type MemorySyncDeps = {
   setTimer?: (run: () => void, ms: number) => { unref?: () => void };
 };
 
+// The main Mac's mark for a path put up with no answer yet. Never a hash (64
+// hex), so it never matches a file and is never sent as one; a runner that
+// turns into a receiver drops it like any entry its cache doesn't hold.
+const SENT = 'sent';
+
+// Turned down by the backend (convex/memorySync.ts badMemoryFile, a runner
+// key's caps): the mutation threw, so nothing of it was written, unlike an
+// outage or a lost answer (sync.ts refusedForGood).
+function turnedDown(e: unknown): boolean {
+  const kind = (e as { data?: { kind?: unknown } } | null)?.data?.kind;
+  if (kind === 'badArgs' || kind === 'tooMany' || kind === 'forbidden') return true;
+  return /"kind"\s*:\s*"(badArgs|tooMany|forbidden)"/.test(String((e as Error | null)?.message ?? ''));
+}
+
 // What this runner last synced, so it can tell its own writes from edits.
 type Manifest = {
   // Receivers: the newest seq taken into memory-cache/.
@@ -103,8 +117,9 @@ type Manifest = {
   // Receivers: set once a follower has pulled from seq 0 with vaultSync enabled,
   // so upgrading an existing sharedMemory follower backfills earlier vault rows.
   vaultPulled?: boolean;
-  // Main Mac: each path's hash as last put up. Others: as the main Mac has it
-  // now, which is what memory-cache/ holds.
+  // Main Mac: each path's hash as last put up, or SENT while a put of it is
+  // unanswered. Others: as the main Mac has it now, which is what
+  // memory-cache/ holds.
   files: Record<string, string>;
   // Receivers: HMAC over `(path, hash)` for entries pulled from Convex, so a
   // local edit to memory-sync.json + memory-cache/ cannot forge vault rules.
@@ -469,7 +484,29 @@ export class MemorySync {
       if (!local.has(p)) changes.push({ path: p, hash: sha256(''), gone: true });
     }
     for (const batch of batches(changes)) {
-      await this.backend!.put(batch);
+      // Saved before it goes: a put can commit with its answer lost, timed
+      // out or dropped by stop(). Left SENT, the path goes again next pass
+      // (this one, or the next runner's), even if the file has gone back to
+      // the hash last recorded meanwhile, so the backend never keeps a
+      // version the main Mac no longer has (spec/memory-sync.qnt put_fixed).
+      const before = new Map(batch.map((f) => [f.path, this.manifest.files[f.path]]));
+      for (const f of batch) this.manifest.files[f.path] = SENT;
+      this.save();
+      try {
+        await this.backend!.put(batch);
+      } catch (e) {
+        // Turned down, so none of it was written: back as it was. Left
+        // SENT, a path the deployed backend won't take yet would go as
+        // gone once deleted, and be turned down the same way for good.
+        if (turnedDown(e)) {
+          for (const [p, was] of before) {
+            if (was === undefined) delete this.manifest.files[p];
+            else this.manifest.files[p] = was;
+          }
+          this.save();
+        }
+        throw e;
+      }
       this.live();
       for (const f of batch) {
         if (f.gone) delete this.manifest.files[f.path];
@@ -690,13 +727,19 @@ export class MemorySync {
         delete this.manifest.adopted[at];
         continue;
       }
+      // One changed here (offered, each version) or adopted keeps its record:
+      // should the main Mac make the path again, the file is still sync's,
+      // changed since it wrote it, not one that was there first and so left
+      // alone for good (spec/memory-sync.qnt, inv_SyncWrittenNeverKept). One
+      // gone from here too has nothing left to protect.
       const seen = look(at);
-      if (seen.state === 'text' && seen.hash !== mine.hash) offer(at, mine.path, seen.text);
-      if (seen.state === 'text' && seen.hash === mine.hash && !this.manifest.adopted[at]) deletes.push({ file: at, path: mine.path, expect: seen.hash });
-      else {
+      if (seen.state === 'missing') {
         delete this.manifest.wrote[at];
         delete this.manifest.adopted[at];
+        continue;
       }
+      if (seen.state === 'text' && seen.hash !== mine.hash) offer(at, mine.path, seen.text);
+      if (seen.state === 'text' && seen.hash === mine.hash && !this.manifest.adopted[at]) deletes.push({ file: at, path: mine.path, expect: seen.hash });
     }
 
     // Anything else here: new memories, new local vault files, and a global file the main Mac doesn't have.
@@ -759,7 +802,11 @@ export class MemorySync {
     }
     for (const d of deletes) {
       const now = look(d.file);
-      if (now.state === 'text' && now.hash === d.expect && real(d.file) === d.file && inside(d.file, roots)) {
+      // Changed here since this pass looked, or unreadable now (mid-write,
+      // or grown past MAX_MEMORY_FILE): not deleted, and still sync's, so it
+      // keeps its record and is offered next pass like any other.
+      if (now.state === 'odd' || (now.state === 'text' && now.hash !== d.expect)) continue;
+      if (now.state === 'text' && real(d.file) === d.file && inside(d.file, roots)) {
         if (d.path.startsWith('vault/') && vaultSync) vaultSync.apply(d.path, undefined);
         else fs.rmSync(d.file, { force: true });
       }

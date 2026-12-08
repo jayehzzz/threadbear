@@ -15,9 +15,10 @@ import type { Account, ModelChoice, Pool, Provider } from '../../src/protocol.ts
 import { RpcError } from '../../src/protocol.ts';
 import { MODEL_LIST_TIMEOUT_MS } from '../../src/adapters/types.ts';
 import { CallerGate } from '../../src/rpc-gate.ts';
-import type { UsageReading } from '../../src/usage.ts';
+import { UsageStore, type UsageReading } from '../../src/usage.ts';
 import { Scheduler } from '../../src/schedules.ts';
 import { nullLogger } from '../../src/log.ts';
+import { discoverAccounts } from '../../src/accounts.ts';
 import { CARRY_ON_BACK, CARRY_ON_MOVED, CARRY_ON_SIGNED_OUT, type SignInSink, type UsageSink } from '../../src/runner.ts';
 
 const MIN = 60_000;
@@ -928,6 +929,48 @@ test('a cold OpenCode list defers ambiguous names and retries a failed probe wit
   assert.equal(open.sessions.length, 4);
 });
 
+test("a model another login lists by alias still starts when an ACP model list won't load", async () => {
+  const cursor = new FakeAdapter('cursor');
+  let probes = 0;
+  cursor.models = async () => {
+    probes++;
+    throw new Error('The agent exited (code 1)');
+  };
+  const claude = new FakeAdapter();
+  const h = makeHarness(undefined, {}, {
+    adapters: { claude, cursor },
+    accounts: new FakeAccounts([
+      listedLogin('claude', 'claude', [modelChoice('opus', 'claude-opus-5-5')]),
+      listedLogin('cursor', 'cursor'),
+    ]),
+  });
+  await tick();
+  const { thread } = await h.runner.createAfterModelProbe({ text: 'Start', model: 'claude-opus-5-5', origin: 'schedule' });
+  assert.ok(probes >= 1);
+  assert.equal(thread.accountId, 'claude');
+  assert.equal(cursor.sessions.length, 0);
+});
+
+test("a signed-out alias match does not bypass a failed ACP model probe", async () => {
+  const cursor = new FakeAdapter('cursor');
+  cursor.models = async () => { throw new Error('The agent exited (code 1)'); };
+  const claude = new FakeAdapter();
+  const h = makeHarness(undefined, {}, {
+    adapters: { claude, cursor },
+    accounts: new FakeAccounts([
+      { ...listedLogin('claude', 'claude', [modelChoice('opus', 'claude-opus-5-5')]), signedOut: true },
+      listedLogin('cursor', 'cursor'),
+    ]),
+  });
+  await tick();
+  await assert.rejects(
+    h.runner.createAfterModelProbe({ text: 'Start', model: 'claude-opus-5-5', origin: 'schedule' }),
+    (e: RpcError) => e.code === -32020 && /model lists/.test(e.message),
+  );
+  assert.equal(claude.sessions.length, 0);
+  assert.equal(cursor.sessions.length, 0);
+});
+
 test('a create waits for the OpenCode deadline before returning busy without a thread', async () => {
   const open = new FakeAdapter('opencode');
   open.models = async () => new Promise(() => {});
@@ -1030,6 +1073,34 @@ test("a folder named in a pool's folders starts its threads there; a named pool 
   assert.equal(readRunnerJson(h.home).defaults?.poolId, 'codex');
   assert.equal(h.runner.hello().defaults.poolId, 'codex');
   assert.equal(h.runner.create({ text: 'z' }).thread.poolId, 'codex');
+});
+
+test("a pool kept for certain folders is named for that thread only, never the default elsewhere", () => {
+  const convex = tmpDir();
+  const pools: Pool[] = [
+    { id: 'claude', title: 'Claude', accountIds: ['claude-main'] },
+    { id: 'work', title: 'Work', accountIds: ['claude-3'], folders: [convex] },
+  ];
+  const h = poolHarness({ pools });
+  const elsewhere = tmpDir();
+  const named = h.runner.create({ text: 'x', cwd: elsewhere, poolId: 'work' }).thread;
+  assert.equal(named.poolId, 'work', 'naming it still works for this thread');
+  assert.equal(readRunnerJson(h.home).defaults?.poolId, undefined, "it isn't saved as the default");
+  assert.equal(h.runner.create({ text: 'y', cwd: elsewhere }).thread.poolId, 'claude');
+  h.runner.create({ text: 'z', cwd: elsewhere, accountId: 'claude-3' });
+  assert.equal(readRunnerJson(h.home).defaults?.accountId, undefined, "a login only it holds isn't the default login");
+  // Saved before this fix: ignored outside its folders, kept in them.
+  writeRunnerJson(h.home, { defaults: { poolId: 'work', accountId: 'claude-3' } });
+  assert.equal(h.runner.hello().defaults.poolId, 'claude');
+  assert.equal(h.runner.create({ text: 'w', cwd: elsewhere }).thread.poolId, 'claude');
+  assert.equal(h.runner.create({ text: 'v', cwd: convex }).thread.poolId, 'work');
+  assert.equal(h.runner.hello().defaults.accountId, 'claude-main', "its login isn't the default login either");
+  // Naming a model doesn't spill over into it when the usual pool is out of room.
+  h.setUsage('claude-main', room(0, 60, true));
+  h.setUsage('claude-3', room(90));
+  const modelled = h.runner.create({ text: 'u', cwd: elsewhere, model: 'claude-opus-5-5' }).thread;
+  assert.equal(modelled.poolId, 'claude');
+  assert.equal(modelled.accountId, 'claude-main');
 });
 
 // ------------------------------------------------------- before a turn
@@ -1330,6 +1401,124 @@ test('a turn that hits the limit marks the login, moves and carries on; the carr
   h.clock.advance(122 * MIN);
   await tick();
   assert.equal(h.runner.get(thread.id).waitingForRoom, undefined);
+  assert.equal(h.adapter.last.sent.at(-1)?.text, CARRY_ON_BACK);
+  assert.equal(h.adapter.last.opts.account.id, 'claude-3');
+});
+
+// The runner with a real UsageStore on its clock, the logins' usage read
+// from it, for what the store makes of the runner's readings.
+function storeHarness() {
+  const dataDir = tmpDir();
+  let store: UsageStore | undefined;
+  const fake = new FakeAccounts();
+  const listed = fake.list.bind(fake);
+  fake.list = () =>
+    listed().map((a) => {
+      const usage = store?.usageFor(a);
+      return usage ? { ...a, usage } : a;
+    });
+  const usage: UsageSink = { record: (id, r) => store!.record(id, r), blockedUntil: (id) => store!.blockedUntil(id) };
+  const h = makeHarness(tmpDir(), {}, { accounts: fake, usage });
+  store = new UsageStore({ limitsFile: path.join(dataDir, 'limits.json'), dataDir, clock: h.clock, log: nullLogger });
+  return { h, store, fake, blocked: (id: string) => store.usageFor(fake.get(id)!)?.blocked };
+}
+
+// F1 in spec/notes/login-pools.md: a rejection with no window stored a block
+// with no end, markRanDry skipped a login already blocked, and a reading
+// while it was dry wiped the end it had. A Claude login is never rechecked,
+// so it stayed out for good.
+test('a Claude block no window explains still ends: at the reset its CLI named, else 30 minutes on', async () => {
+  const { h, store, fake, blocked } = storeHarness();
+  const { thread } = h.runner.create({ text: 'Fix the tests' });
+  const first = thread.accountId;
+  const other = first === 'claude-main' ? 'claude-3' : 'claude-main';
+  const s = h.adapter.last;
+  s.init();
+  // Rejected, no window it could read, but a reset named: it ends then.
+  s.out({ kind: 'limits', windows: [], blocked: true, blockedUntil: START + 60 * MIN });
+  limit(s);
+  await tick();
+  assert.equal(store.blockedUntil(first), START + 60 * MIN);
+  // The turn running dry doesn't cut that to its own 30 minutes, here or
+  // through a later reading while it's held out.
+  assert.equal(h.runner.dryUntil(first), START + 60 * MIN);
+  s.out({ kind: 'limits', windows: [], blocked: true });
+  assert.equal(store.blockedUntil(first), START + 60 * MIN);
+  // Moved, and the carry-on finds the other login out with no reset named:
+  // the documented 30 minutes.
+  const s2 = h.adapter.last;
+  assert.equal(s2.opts.account.id, other);
+  s2.init();
+  s2.out({ kind: 'limits', windows: [], blocked: true });
+  limit(s2);
+  await tick();
+  assert.equal(store.blockedUntil(other), START + 30 * MIN);
+  // Another reading with no end while it's held out keeps that end.
+  s2.out({ kind: 'limits', windows: [], blocked: true });
+  assert.equal(store.blockedUntil(other), START + 30 * MIN);
+  assert.equal(blocked(first), true);
+  assert.equal(blocked(other), true);
+  h.clock.advance(61 * MIN);
+  await tick();
+  assert.equal(blocked(first), undefined, 'back at the reset its CLI named');
+  assert.equal(blocked(other), undefined, 'back 30 minutes on');
+  // A block with no end from anywhere else: markRanDry gives it its own.
+  store.record(first, { windows: [], blocked: true });
+  assert.equal(store.blockedUntil(first), undefined);
+  h.runner.markRanDry(fake.get(first)!);
+  assert.equal(store.blockedUntil(first), h.clock.now() + 30 * MIN);
+});
+
+// The end markRanDry takes can be a reset days off, and Claude's login is
+// never rechecked: its own CLI saying it's allowed again brings it back.
+test('a Claude login held out until a named reset days off is back once its CLI says it is allowed', async () => {
+  const { h, store, fake, blocked } = storeHarness();
+  const first = 'claude-3';
+  h.runner.create({ text: 'Fix the tests', accountId: first });
+  const s = h.adapter.last;
+  s.init();
+  const days = START + 6 * 24 * 60 * MIN;
+  s.out({ kind: 'limits', windows: [], blocked: true, blockedUntil: days });
+  h.runner.markRanDry(fake.get(first)!);
+  await tick();
+  assert.equal(h.runner.dryUntil(first), days);
+  s.out({ kind: 'limits', windows: [], blocked: false });
+  assert.equal(h.runner.dryUntil(first), undefined);
+  assert.equal(store.blockedUntil(first), undefined);
+  assert.equal(blocked(first), undefined);
+});
+
+// A pinned thread's login isn't marked dry, so each reading sets its end: a
+// later rejection naming no reset cut an end days off to 30 minutes.
+test('a later rejection that names no reset keeps the end an earlier one named', () => {
+  const { h, store } = storeHarness();
+  h.runner.create({ text: 'x', accountId: 'claude-3' });
+  const s = h.adapter.last;
+  s.init();
+  const days = START + 6 * 24 * 60 * MIN;
+  s.out({ kind: 'limits', windows: [], blocked: true, blockedUntil: days });
+  s.out({ kind: 'limits', windows: [], blocked: true });
+  assert.equal(store.blockedUntil('claude-3'), days);
+});
+
+// A pinned thread never marks its login (markRanDry is the pool's), so a
+// refusal that named no reset left it blocked with no end: each wait found
+// it still out and waited again, for good.
+test('a pinned thread whose login was refused with no reset named carries on there 30 minutes later', async () => {
+  const { h, store, blocked } = storeHarness();
+  const { thread } = h.runner.create({ text: 'x', accountId: 'claude-3' });
+  assert.equal(thread.poolId, undefined);
+  const s = h.adapter.last;
+  s.init();
+  s.out({ kind: 'limits', windows: [], blocked: true });
+  limit(s);
+  await tick();
+  assert.equal(h.runner.get(thread.id).waitingForRoom?.accountId, 'claude-3');
+  assert.equal(store.blockedUntil('claude-3'), START + 30 * MIN);
+  h.clock.advance(32 * MIN);
+  await tick();
+  assert.equal(blocked('claude-3'), undefined);
+  assert.equal(h.runner.get(thread.id).waitingForRoom, undefined, 'not waiting again');
   assert.equal(h.adapter.last.sent.at(-1)?.text, CARRY_ON_BACK);
   assert.equal(h.adapter.last.opts.account.id, 'claude-3');
 });
@@ -2058,4 +2247,138 @@ test('unhinted new threads prefer a main provider while explicit backup provider
   assert.equal(h.runner.pickForNew({ poolId: 'main', cwd: '/x', provider: 'claude' })?.accountId, 'claude-main');
   h.setUsage('codex-main', room(0, 30, true));
   assert.equal(h.runner.pickForNew({ poolId: 'main', cwd: '/x' })?.accountId, 'claude-main');
+});
+
+test('a removed login releases its live CLI session and cannot run further turns', async () => {
+  const h = poolHarness();
+  const { thread } = h.runner.create({ text: 'first', accountId: 'claude-3' });
+  const s = h.adapter.last;
+  s.init();
+  s.result();
+  assert.equal(s.ended, false);
+  // Shared login taken back and rescanned: idle session is released right away.
+  h.fake.base = h.fake.base.filter((a) => a.id !== 'claude-3');
+  h.runner.rescanAccounts();
+  await tick();
+  assert.equal(s.ended, true, 'idle CLI session released on rescan');
+  // Next message fails cleanly instead of reusing the revoked session.
+  h.runner.send(thread.id, 'second');
+  await tick();
+  assert.equal(s.sent.length, 1, 'old CLI never received the second turn');
+  assert.equal(h.runner.get(thread.id).status, 'error');
+});
+
+test('deliver drops a live session whose login disappeared even before a rescan', async () => {
+  const h = poolHarness();
+  const { thread } = h.runner.create({ text: 'first', accountId: 'claude-3' });
+  const s = h.adapter.last;
+  s.init();
+  s.result();
+  // Account removed without calling rescanAccounts yet.
+  h.fake.base = h.fake.base.filter((a) => a.id !== 'claude-3');
+  h.runner.send(thread.id, 'second');
+  await tick();
+  assert.equal(s.ended, true, 'live CLI session released by deliver');
+  assert.equal(s.sent.length, 1, 'revoked CLI never got the turn');
+  assert.equal(h.runner.get(thread.id).status, 'error');
+});
+
+test('an incomplete account scan does not drop live sessions, and a revoked login keeps running background shells until they finish', async () => {
+  const h = poolHarness();
+  const { thread } = h.runner.create({ text: 'first', accountId: 'claude-3' });
+  const s = h.adapter.last;
+  s.init();
+  s.result();
+  // Transient I/O error during account scan: session stays alive.
+  (h.fake as { lastScanIncomplete?: boolean }).lastScanIncomplete = true;
+  h.fake.base = h.fake.base.filter((a) => a.id !== 'claude-3');
+  h.runner.rescanAccounts();
+  await tick();
+  assert.equal(s.ended, false, 'incomplete scan must not drop live session');
+
+  // Clear incomplete flag, attach a running background shell: rescan marks leave without killing the shell.
+  (h.fake as { lastScanIncomplete?: boolean }).lastScanIncomplete = false;
+  s.out({ kind: 'tasks', tasks: [{ id: 'sh-1', type: 'local_bash', kind: 'shell', description: 'long build' }] });
+  h.runner.rescanAccounts();
+  await tick();
+  assert.equal(s.ended, false, 'background shell is not killed immediately on rescan');
+  // A follow-up message fails cleanly without killing the still-running background shell.
+  h.runner.send(thread.id, 'follow-up');
+  await tick();
+  assert.equal(s.ended, false, 'follow-up on revoked login must not kill running background shell');
+  assert.equal(s.sent.length, 1, 'revoked CLI never received the follow-up');
+  assert.equal(h.runner.get(thread.id).status, 'error');
+  // Once the background shell finishes and its wake grace passes, idle release closes the session.
+  s.out({ kind: 'tasks', tasks: [] });
+  h.clock.advance(10_000);
+  await tick();
+  assert.equal(s.ended, true, 'session released once background shell ends');
+});
+
+test('a login that reappears before its background shell finishes clears removal-only leave (#17)', async () => {
+  const h = poolHarness();
+  const original = h.fake.base.find((a) => a.id === 'claude-3')!;
+  const { thread } = h.runner.create({ text: 'first', accountId: 'claude-3' });
+  const s = h.adapter.last;
+  s.init();
+  s.result();
+  s.out({ kind: 'tasks', tasks: [{ id: 'sh-1', type: 'local_bash', kind: 'shell', description: 'build' }] });
+  // Temporarily missing on a complete scan, then reappears before the shell ends.
+  h.fake.base = h.fake.base.filter((a) => a.id !== 'claude-3');
+  h.runner.rescanAccounts();
+  await tick();
+  assert.equal(s.ended, false);
+  h.fake.base = [...h.fake.base, original];
+  h.runner.rescanAccounts();
+  await tick();
+  // Follow-up message runs on the same CLI without killing the background shell.
+  h.runner.send(thread.id, 'continue');
+  await tick();
+  assert.equal(s.ended, false, 'reappeared login does not kill background shell on follow-up');
+  assert.equal(s.sent.length, 2, 'follow-up delivered to existing CLI');
+});
+
+test('discoverAccounts flags non-ENOENT I/O errors on individual logins, Codex config.toml, and configured claudeLogins (#9/#16)', () => {
+  const root = tmpDir();
+  const claudeDir = path.join(root, 'claude-3');
+  const codexDir = path.join(root, 'codex-1');
+  const extraDir = path.join(tmpDir(), 'custom-claude');
+  fs.mkdirSync(claudeDir);
+  fs.mkdirSync(codexDir);
+  fs.mkdirSync(extraDir);
+  const codexToml = path.join(codexDir, 'config.toml');
+  fs.writeFileSync(codexToml, 'cli_auth_credentials_store = "keyring"\n');
+
+  const realStat = fs.statSync;
+  const realRead = fs.readFileSync;
+  const runWithFault = (faultPath: string, kind: 'stat' | 'read', extra?: { id: string; dir: string }[]) => {
+    let flagged = false;
+    if (kind === 'stat') {
+      (fs as { statSync: typeof fs.statSync }).statSync = ((p: fs.PathLike, opts?: fs.StatSyncOptions) => {
+        if (String(p) === faultPath) throw Object.assign(new Error('EIO'), { code: 'EIO' });
+        return realStat(p, opts as never);
+      }) as typeof fs.statSync;
+    } else {
+      (fs as { readFileSync: typeof fs.readFileSync }).readFileSync = ((p: fs.PathOrFileDescriptor, opts?: unknown) => {
+        if (String(p) === faultPath) throw Object.assign(new Error('EIO'), { code: 'EIO' });
+        return realRead(p, opts as never);
+      }) as typeof fs.readFileSync;
+    }
+    try {
+      discoverAccounts(
+        { claudeMainDir: path.join(root, 'missing-main'), claudeMainJson: path.join(root, 'missing.json'), tokenStatsAccountsDir: root, userHome: root, pathEnv: '', ...(extra ? { claudeLogins: extra } : {}) },
+        () => {
+          flagged = true;
+        },
+      );
+      return flagged;
+    } finally {
+      (fs as { statSync: typeof fs.statSync }).statSync = realStat;
+      (fs as { readFileSync: typeof fs.readFileSync }).readFileSync = realRead;
+    }
+  };
+
+  assert.equal(runWithFault(claudeDir, 'stat'), true, 'EIO on claude-3 stat flags incomplete');
+  assert.equal(runWithFault(codexToml, 'read'), true, 'EIO on Keychain Codex config.toml flags incomplete');
+  assert.equal(runWithFault(extraDir, 'stat', [{ id: 'custom', dir: extraDir }]), true, 'EIO on runner.json claudeLogins stat flags incomplete');
 });

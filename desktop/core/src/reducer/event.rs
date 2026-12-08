@@ -485,6 +485,9 @@ impl ReviewDraft {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReviewShot {
     pub title: Option<String>,
+    /// What the agent says about this one shot, markdown, where the option's
+    /// note is about the option.
+    pub note: Option<String>,
     pub image: ImageRef,
     pub media: Option<ImageRef>,
     /// The agent's notes and arrows on the picture (docs/protocol/events.md "Marks: the canvas").
@@ -647,6 +650,12 @@ impl ReviewShot {
         let title = string_strict(c, "title")
             .ok()?
             .map(|t| review_text(t, REVIEW_TITLE_MAX));
+        // Lenient, as a field older apps never read: a wrong one is left out.
+        let note = c
+            .get("note")
+            .and_then(Value::as_str)
+            .filter(|n| !n.trim().is_empty())
+            .map(|n| review_text(n.to_owned(), REVIEW_SHOT_NOTE_MAX));
         let image = ImageRef::decode(c.get("image")?)?;
         let media = match c.get("media") {
             None | Some(Value::Null) => None,
@@ -654,6 +663,7 @@ impl ReviewShot {
         };
         Some(ReviewShot {
             title,
+            note,
             image,
             media,
             marks: c
@@ -689,6 +699,7 @@ pub struct ReviewOption {
 /// units, which are never fewer than characters, so nothing it took is cut.
 pub const REVIEW_TITLE_MAX: usize = 200;
 pub const REVIEW_NOTE_MAX: usize = 4000;
+pub const REVIEW_SHOT_NOTE_MAX: usize = 1000;
 pub const REVIEW_OPTIONS_MAX: usize = 12;
 /// An option's shots (maxReviewShots) and a draft's reply (reviewDraft).
 pub const REVIEW_SHOTS_MAX: usize = 8;

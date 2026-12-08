@@ -8,7 +8,8 @@
 //   these pages share no cookies or storage with the panels' sign-ins.
 // - No network: every request in that context that isn't a data: or about:
 //   address is cancelled before it starts, in one place (the context's
-//   handler), and the context's proxy is a port on this Mac nothing listens
+//   handler); a page's own handler answers the app's picture address itself
+//   (pictures.rs: only pictures the app made fit, Daybreak 237), and the context's proxy is a port on this Mac nothing listens
 //   on, so a connection Chromium makes before asking (a preconnect, a DNS
 //   lookup for a link) goes nowhere rather than out. Network prediction is
 //   off as well, which covers `<link rel=dns-prefetch>`, as a page's own
@@ -183,6 +184,36 @@ wrap_resource_request_handler! {
     }
 }
 
+// A sealed page's own requests: what `may_load` allows, and the app's
+// picture address, answered here with pictures the app made fit, never from
+// the network. Everything else is cancelled.
+wrap_resource_request_handler! {
+    pub(crate) struct SealedResources;
+
+    impl ResourceRequestHandler {
+        fn on_before_resource_load(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, request: Option<&mut Request>, _callback: Option<&mut Callback>) -> ReturnValue {
+            let url = request.map(|r| CefString::from(&r.url()).to_string()).unwrap_or_default();
+            if may_load(&url) || crate::pictures::find(&url).is_some() {
+                ReturnValue::CONTINUE
+            } else {
+                ReturnValue::CANCEL
+            }
+        }
+
+        fn resource_handler(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, request: Option<&mut Request>) -> Option<ResourceHandler> {
+            let url = request.map(|r| CefString::from(&r.url()).to_string())?;
+            if !crate::pictures::is_picture_address(&url) {
+                return None;
+            }
+            Some(super::answer::answering(
+                Box::new(move || super::answer::Answer::picture(&url, None)),
+                true,
+                Arc::new(super::answer::plain_headers),
+            ))
+        }
+    }
+}
+
 /// What a sealed page's handlers share with whoever made it.
 #[derive(Clone)]
 pub(crate) struct Guard {
@@ -222,7 +253,7 @@ wrap_request_handler! {
             _request_initiator: Option<&CefString>,
             _disable_default_handling: Option<&mut c_int>,
         ) -> Option<ResourceRequestHandler> {
-            Some(Blocker::new())
+            Some(SealedResources::new())
         }
 
         fn on_render_process_terminated(&self, _browser: Option<&mut Browser>, _status: TerminationStatus, _error_code: c_int, _error_string: Option<&CefString>) {

@@ -106,9 +106,9 @@ export type ReinstallDeps = {
   checkout?: string;
   clock: Clock;
   log: Logger;
-  // Why the LaunchAgent is behind main, and a key for what main has
-  // (updater.status()), or undefined when it isn't.
-  behind: () => { reason: string; key: string } | undefined;
+  // Why the LaunchAgent is behind main, a key for what main has, and the
+  // verified commit SHA to stage (updater.status()), or undefined when it isn't.
+  behind: () => { reason: string; key: string; commit?: string } | undefined;
   onChange?: () => void;
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
@@ -464,11 +464,11 @@ export class Reinstaller {
     const triedThis = s.key === behind.key && s.finished !== undefined;
     const due = s.requested || !triedThis;
     if (!due) return;
-    this.begin(behind.key);
+    this.begin(behind.key, behind.commit);
     this.timer = this.deps.clock.setTimeout(() => this.consider(), POLL_MS);
   }
 
-  private begin(key: string): void {
+  private begin(key: string, commit?: string): void {
     const { home, checkout, log } = this.deps;
     if (!checkout) return;
     const env = this.deps.env ?? process.env;
@@ -478,11 +478,19 @@ export class Reinstaller {
     const logFile = reinstallLogPath(home);
     fs.appendFileSync(logFile, `\n--- ${new Date(this.deps.clock.now()).toISOString()} staging the LaunchAgent\n`);
     // Start with code from this running release, never an import from the
-    // original checkout. The helper verifies and materializes main before
-    // the installer or any of its working-tree dependencies can execute.
+    // original checkout. The helper verifies and materializes the pinned
+    // commit before the installer or any of its dependencies can execute.
     const helper = fileURLToPath(new URL('./reinstall-source.ts', import.meta.url));
     const args = [helper, checkout, path.join(this.dir, 'source'), ...installArgs(checkout, home, env, platform).slice(1)];
-    const job: JobSpec = { label: `${jobLabel(env, platform)}.reinstall`, program: 'node', args, env: jobEnv(env, this.resultFile), logFile, resultFile: this.resultFile, dir: this.dir };
+    const job: JobSpec = {
+      label: `${jobLabel(env, platform)}.reinstall`,
+      program: 'node',
+      args,
+      env: { ...jobEnv(env, this.resultFile), ...(commit && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commit) ? { THREADBEAR_REINSTALL_REF: commit } : {}) },
+      logFile,
+      resultFile: this.resultFile,
+      dir: this.dir,
+    };
     this.saved = { key, requested: this.saved.requested, startedAt: new Date(this.deps.clock.now()).toISOString(), label: job.label };
     this.aliveCache = undefined;
     const err = (this.deps.spawnJob ?? spawnJob)(job, platform);

@@ -1,8 +1,9 @@
-// The picks under a folded card (AnswerChips.swift): with the card of asks
-// folded to its heading, the answers picked on it would go with the next
-// message with no sign of them, so each shows as a chip over the box: its
-// ask's number on a card of several, a pencil for an answer in Mike's own
-// words, the answer, and × to take it back. A chip's tip is its ask.
+// The picks when the open card of asks is scrolled out of view: while the card
+// sits below the viewport behind the sticky jump bar, the answers picked on it
+// would go with the next message with no sign of them, so each shows as a chip
+// over the box: its ask's number on a card of several, a pencil for an answer
+// in Mike's own words, the answer, and × to take it back. A chip's tip is its
+// ask.
 use crate::composer::Composer;
 use crate::style::{self, size};
 use gpui_kit::base::TestSupportExt as _;
@@ -19,14 +20,14 @@ const TAKE_BACK: &str = "Take this answer back";
 
 impl Composer {
     /// Each pick's ask, its answer as the chip reads, and the pick; None
-    /// when the card is open above (its buttons show the picks), or a
-    /// message is being edited.
+    /// when the card is visible in the transcript (its buttons show the picks),
+    /// or a message is being edited.
     fn answer_chips(&self, cx: &App) -> Option<(usize, Vec<(usize, String, i64, String)>)> {
         if self.editing.is_some() || self.card.picks.is_empty() {
             return None;
         }
         let card = self.open_card(cx).filter(|c| !c.is_done())?;
-        if !self.card.collapsed {
+        if !self.card.offscreen {
             return None;
         }
         let chips: Vec<(usize, String, i64, String)> = self

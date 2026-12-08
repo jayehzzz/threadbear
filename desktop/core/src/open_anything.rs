@@ -34,6 +34,7 @@ pub enum Page {
     Scheduled,
     Projects,
     Librarian,
+    Recipes,
     /// Settings, on one of its sections (its name, "keyboard") or as it was.
     Settings(Option<String>),
     Usage,
@@ -49,6 +50,7 @@ impl Page {
             Page::Scheduled => "scheduled".into(),
             Page::Projects => "projects".into(),
             Page::Librarian => "librarian".into(),
+            Page::Recipes => "recipes".into(),
             Page::Settings(None) => "settings".into(),
             Page::Settings(Some(tab)) => format!("settings.{tab}"),
             Page::Usage => "usage".into(),
@@ -64,6 +66,7 @@ impl Page {
             Page::Scheduled => "clock",
             Page::Projects => "square.stack.3d.up",
             Page::Librarian => "books.vertical",
+            Page::Recipes => "book",
             Page::Settings(_) => "gearshape",
             Page::Usage => "gauge.with.dots.needle.33percent",
             Page::Updates => "arrow.down.circle",

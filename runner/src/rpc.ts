@@ -133,6 +133,7 @@ export const THREAD_METHODS = new Set([
   'panels.convexDeployments',
   'panels.convexLogin',
   'actions.run',
+  'threads.land',
   'patches.trust',
   'patches.untrust',
   'threads.subagent',
@@ -586,9 +587,9 @@ export class RpcServer {
       if (!c.authed || c.identifying || c.dropped || c.ws.readyState !== WebSocket.OPEN) continue;
       if (n.method === 'thread.event' && !c.subs.has(n.params.threadId)) continue;
       if (n.method === 'drain.projectWait' && (!c.projectWaitReports || !c.subs.has(n.params.threadId))) continue;
-      // Which page's Data view is open, and when its rows change: the app's
-      // and tb's business, not an agent's.
-      if (n.method === 'artifacts.dataChanged' && c.owner !== true) continue;
+      // Which page's Data view is open, its rows, and visitor access requests:
+      // the app's and tb's business, not an agent's.
+      if ((n.method === 'artifacts.dataChanged' || n.method === 'artifacts.accessRequests' || n.method === 'artifacts.visibilityChanged') && c.owner !== true) continue;
       this.write(c, c.projectWaitReports && withPending ? withPending : msg, transient);
     }
   }
@@ -816,6 +817,13 @@ export class RpcServer {
     // -32030 for one it let go, which the primary acts on.
     if (tid !== undefined && SHOWN_ON_METHODS.has(method) && !this.opts.onlyOwn) this.mustReachShown(tid, p.runnerId);
     if (tid !== undefined && THREAD_METHODS.has(method) && !r.has(tid)) {
+      // A send passed on from here (to a draining runner or another Mac) is
+      // checked against its sender first: neither of those knows this
+      // runner's threads or its draining peers' (finding 226).
+      if (method === 'threads.send') {
+        const { sender } = optSender(p);
+        if (sender) r.checkSender(sender);
+      }
       if (this.opts.remote?.owns(tid)) return this.forward(conn, method, p, tid);
       if (this.opts.onlyOwn) throw new RpcError(ErrorCode.moved, 'This runner has handed that thread over to the new one.');
       if (this.opts.relay?.owns(tid)) {
@@ -935,6 +943,9 @@ export class RpcServer {
           ...optProjectIds(p),
           // A CLI this connection had started ahead of it (threads.warm).
           ...(typeof p.warmId === 'string' ? { warmId: p.warmId } : {}),
+          // Started by a thread outside content holds back, on a draining
+          // runner: it starts held back too (runner/outside.ts). Only ever lowers.
+          ...(typeof p.outside === 'string' && p.outside ? { outside: p.outside.slice(0, 40) } : {}),
         });
       }
       // A CLI started ahead of the new thread the app is writing
@@ -975,8 +986,10 @@ export class RpcServer {
       case 'buttons.press':
         return r.pressButton(reqString(p, 'threadId'), reqString(p, 'buttonId'));
       case 'threads.send':
-        // `ceiling`: set by the RPC gate for a thread's own key (runner/ceiling.ts).
-        return r.send(reqString(p, 'threadId'), optString(p, 'text') ?? '', optImages(p) ?? [], { ...optAnswers(p), ...optAskViews(p), ...optSendOrigin(p), ...(isPermissionMode(p.ceiling) ? { ceiling: p.ceiling } : {}) });
+        // `ceiling`: set by the RPC gate for a thread's own key (runner/ceiling.ts),
+        // as are `notOwner` (it's not Mike's) and `outside` (the sender is
+        // held back by outside content, so the receiver is too: runner/outside.ts).
+        return r.send(reqString(p, 'threadId'), optString(p, 'text') ?? '', optImages(p) ?? [], { ...optAnswers(p), ...optAskViews(p), ...optSendOrigin(p), ...(isPermissionMode(p.ceiling) ? { ceiling: p.ceiling } : {}), ...(p.notOwner === true ? { notOwner: true as const } : {}), ...(typeof p.outside === 'string' && p.outside ? { outside: p.outside.slice(0, 40) } : {}), ...optSender(p) });
       case 'threads.edit':
         return r.editMessage(reqString(p, 'threadId'), reqNumber(p, 'seq'), optString(p, 'text') ?? '', optImages(p) ?? [], { stopBackground: p.stopBackground === true });
       case 'threads.interrupt':
@@ -993,6 +1006,7 @@ export class RpcServer {
         if (p.cwd !== undefined) upd.cwd = reqString(p, 'cwd');
         if (p.accountId !== undefined) upd.accountId = reqString(p, 'accountId');
         if (p.poolId !== undefined) upd.poolId = p.poolId === null ? null : reqString(p, 'poolId');
+        if (p.wakeOnEmptyInbox === true) upd.wakeOnEmptyInbox = true;
         // Passed on from a thread's key (rpc-gate) or a draining runner. An
         // older one says an agent's move as `unconfine: false` (the sandbox
         // experiment's, taken out 16 Nov 2026), which still counts.
@@ -1004,6 +1018,7 @@ export class RpcServer {
         if (p.model !== undefined) upd.model = p.model === null ? null : reqString(p, 'model');
         if (p.effort !== undefined) upd.effort = p.effort === null ? null : optEffort(p);
         if (p.permissionMode !== undefined) upd.permissionMode = optMode(p);
+        if (typeof p.liftOutsideSince === 'string' && p.liftOutsideSince) upd.liftOutsideSince = p.liftOutsideSince;
         if (p.snoozedUntil !== undefined) upd.snoozedUntil = p.snoozedUntil === null ? null : reqString(p, 'snoozedUntil');
         if (p.archived !== undefined) {
           if (typeof p.archived !== 'boolean') throw bad('archived must be a boolean');
@@ -1203,6 +1218,19 @@ export class RpcServer {
         return r.untrustPatches(reqString(p, 'threadId'), reqString(p, 'file'));
       case 'actions.run':
         return r.runAction(reqString(p, 'threadId'), reqString(p, 'actionId'));
+      case 'threads.land': {
+        if (this.opts.onlyOwn) {
+          throw new RpcError(ErrorCode.other, 'This runner is handing over to a new release; run tb land again once handover finishes, or click Land.');
+        }
+        const threadId = reqString(p, 'threadId');
+        const commit = reqString(p, 'commit');
+        const allowFormat = optString(p, 'allowFormat');
+        const ac = new AbortController();
+        const onClose = () => ac.abort();
+        conn.ws.once('close', onClose);
+        return r.requestLand(threadId, { commit, full: p.full === true, ...(allowFormat ? { allowFormat } : {}) }, ac.signal)
+          .finally(() => conn.ws.off('close', onClose));
+      }
       // Mike's click on the limit box, a Usage row or a login list; never a
       // thread's (rpc-gate refuses it). With another runner's runnerId, the
       // same subscription here if this runner has it, else through Convex.
@@ -1451,6 +1479,13 @@ function optSendOrigin(p: Record<string, unknown>): { origin?: 'phone' | 'runner
   if (p.origin !== 'runner') throw bad('origin can only be "phone" or "runner"');
   const why = optString(p, 'wakeReason')?.trim();
   return { origin: 'runner', ...(why ? { wakeReason: why } : {}) };
+}
+
+// threads.send's `sender` (runner.ts SendOptions): a sender's mode only
+// ever makes a send more likely to be refused, so any caller may pass one.
+function optSender(p: Record<string, unknown>): { sender?: { threadId: string; mode: PermissionMode } } {
+  const v = p.sender as { threadId?: unknown; mode?: unknown } | undefined;
+  return v && typeof v.threadId === 'string' && v.threadId && isPermissionMode(v.mode) ? { sender: { threadId: v.threadId, mode: v.mode } } : {};
 }
 
 // threads.send's answers (Needs you, Answering): short, and only for the

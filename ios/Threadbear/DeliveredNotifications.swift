@@ -19,9 +19,14 @@ enum DeliveredNotifications {
         await remove { $0 == threadId }
     }
 
-    /// Every shown notification but those for threads that still need you.
-    static func keepOnly(needingYou: Set<String>) async {
-        await remove { !needingYou.contains($0) }
+    /// Every shown notification but those for threads that still need you (and
+    /// any prefix still waiting for its initial subscription on launch).
+    static func keepOnly(needingYou: Set<String>, keepPrefix: String? = nil) async {
+        await remove { id in
+            if needingYou.contains(id) { return false }
+            if let keepPrefix, id.hasPrefix(keepPrefix) { return false }
+            return true
+        }
     }
 
     private static func remove(where gone: (String) -> Bool) async {

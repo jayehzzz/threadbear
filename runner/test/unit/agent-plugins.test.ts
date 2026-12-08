@@ -4,7 +4,6 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  AGENT_PLUGINS_EXPERIMENT,
   AgentPluginsStore,
   MCP_SCHEMA_V1,
   PLUGIN_SCHEMA_V1,
@@ -170,12 +169,10 @@ test('AgentPluginsStore: trust gate, digest invalidation on edit, skills symlink
   // Pre-existing user skill must never be overwritten or deleted
   writeFile(path.join(skillRootA, 'auth', 'SKILL.md'), 'user-owned auth skill');
 
-  let expOn = true;
   const events: number[] = [];
   const store = new AgentPluginsStore({
     dataDir: home,
     log: quietLog(),
-    isEnabled: () => expOn,
     skillRoots: () => [skillRootA, skillRootB],
     publish: () => events.push(Date.now()),
   });
@@ -213,17 +210,15 @@ test('AgentPluginsStore: trust gate, digest invalidation on edit, skills symlink
   assert.equal(fs.existsSync(path.join(skillRootA, 'billing')), false, 'untrusted/changed plugin unlinks skills');
   assert.equal(fs.readFileSync(path.join(skillRootA, 'auth', 'SKILL.md'), 'utf8'), 'user-owned auth skill');
 
-  // Re-trust restores MCP & skills; turning experiment off unlinks everything
+  // Re-trust restores MCP & skills; removing the plugin unlinks everything it linked
   store.trust('convex', true);
   assert.equal(fs.lstatSync(path.join(skillRootA, 'billing')).isSymbolicLink(), true);
-  expOn = false;
-  store.reload();
+  store.remove('convex');
   assert.deepEqual(store.mcpServers(), {});
   assert.equal(fs.existsSync(path.join(skillRootA, 'billing')), false);
   assert.equal(fs.existsSync(path.join(skillRootB, 'auth')), false);
   assert.equal(fs.readFileSync(path.join(skillRootA, 'auth', 'SKILL.md'), 'utf8'), 'user-owned auth skill');
   assert.ok(events.length >= 4);
-  assert.equal(AGENT_PLUGINS_EXPERIMENT, 'agentPlugins');
 });
 
 test('wrapStdioWithCwd runs command inside plugin cwd and forwards env + args', () => {
@@ -267,7 +262,7 @@ test('CallerGate: allows plugins.list from threads, refuses all mutating plugins
   for (const method of ['plugins.add', 'plugins.remove', 'plugins.setEnabled', 'plugins.trust', 'plugins.reload']) {
     assert.throws(() => gate.check('t1', method, {}), `${method} must be refused to thread callers`);
   }
-  const store = new AgentPluginsStore({ dataDir: tmpDir(), log: quietLog(), isEnabled: () => true });
+  const store = new AgentPluginsStore({ dataDir: tmpDir(), log: quietLog() });
   assert.deepEqual(Object.keys(agentPluginMethods(store)).sort(), [
     'plugins.add',
     'plugins.list',

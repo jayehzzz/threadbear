@@ -149,7 +149,14 @@ Everything a patch can load is in it (below).
   any window since, so a change there while a lower access agent ran
   always asks again, as does any window at all for a folder too big to
   read whole. The wait holds until you
-  trust the repo again.
+  trust the repo again, or until Threadbear makes a worktree there afresh
+  from a main it landed or fetched itself (a new slot, or a spare reset to
+  main) and its `.threadbear` holds exactly that commit's files, each
+  hashed afresh against its blob, and the commit and trees on the way
+  against their ids, nothing more (no link, no submodule):
+  the look then starts from that moment, less two seconds for a coarse
+  disk (THREADBEAR-3P). Not on Windows, where it goes by what the
+  folder holds. A held folder's record is never dropped to make room.
 - A worktree moved in from another Mac (below, "Moving a thread") waits
   with "This worktree came from another Mac with changes to what
   Threadbear trusts" until you trust it as it is.
@@ -673,6 +680,15 @@ patch trust's store and rules.
   (`settingSources: ["user", "local"]`, home named as an extra directory
   for its CLAUDE.md), as the project source would have Claude pick up the
   `.claude/skills` of any folder under home as the agent works there.
+  Similarly, a non-git container folder (a folder outside any git checkout
+  with no `.claude/settings.json`, `.claude/settings.local.json`,
+  `.mcp.json`, `.claude/agents`, `.claude/commands`, `.claude/skills`,
+  `.claude/rules`, `.claude/CLAUDE.md`, `CLAUDE.local.md`, or ancestor
+  `CLAUDE.md` up to home) that holds nested git repositories or more than
+  500 subfolders stops the nested-skills walk early and starts Claude
+  without project or local settings (`settingSources: ["user"]`, with the
+  folder named as an extra directory for its `CLAUDE.md`), with no
+  `patches` entry or thread `system.note`.
   Frontmatter is read as top-level keys at the left margin.
 - Otherwise the hash covers those parts, by file, and every file inside
   the repo that they reach: each word in them that is a file there, with

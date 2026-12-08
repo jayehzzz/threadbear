@@ -78,7 +78,7 @@ between headings (RowFlight), the demo's sample data beyond what tests need.
 Behind the iPhone, and written down where a test keeps it true: the backend API
 74 (search everywhere, the librarian's keywords) in
 `shared/cases/wire-rows.json` (its `differs`, which `WireRowsTest.kt` skips), and
-tool output and a schedule's message drawn as a schedule in docs/parity.md's
+tool output in docs/parity.md's
 Android columns (`runner/src/parity.ts` and `draw-parity.ts`, which check each
 against the kit's calls and the app's code). Answers on a message (API 89) are
 read but drawn as their plain text, and a live page (API 95) shows as a note to

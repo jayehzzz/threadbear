@@ -696,6 +696,18 @@ data class ModelPickerContext(
         return resolvePickerProvider(column, picked)
     }
 
+    /**
+     * Category tab to keep when switching to [nextColumn] from a pool whose
+     * active tab was [currentProvider]: keeps Starred, keeps any provider that
+     * also exists in [nextColumn], and returns null otherwise so the target
+     * pool falls back to its own default tab.
+     */
+    fun providerAfterPoolSwitch(nextColumn: String, currentProvider: String?): String? {
+        if (currentProvider == null) return null
+        if (currentProvider == ModelPicker.STARRED_PROVIDER) return ModelPicker.STARRED_PROVIDER
+        return if (currentProvider in pickerProviders(nextColumn)) currentProvider else null
+    }
+
     fun starredRows(column: String, starred: List<String>): List<StarredModelRow> {
         if (starred.isEmpty()) return emptyList()
         val providers = pickerProviders(column)
@@ -1096,8 +1108,11 @@ data class ModelPickerContext(
                 resolvedAccountId = explicitAccount.id
                 resolvedProvider = settings.provider ?: explicitAccount.providerId
             } else if (pools.isNotEmpty()) {
+                val openPools = pools.filterNot { it.folderKept }
                 val pool = settings.poolId?.let { id -> pools.firstOrNull { it.id == id } }
-                    ?: remembered?.poolId?.let { id -> pools.firstOrNull { it.id == id } }
+                    ?: remembered?.poolId?.let { id -> openPools.firstOrNull { it.id == id } }
+                    ?: defaults?.poolId?.let { id -> openPools.firstOrNull { it.id == id } }
+                    ?: openPools.firstOrNull()
                     ?: defaults?.poolId?.let { id -> pools.firstOrNull { it.id == id } }
                     ?: pools.firstOrNull()
                 resolvedPoolId = pool?.id

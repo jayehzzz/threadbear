@@ -20,6 +20,8 @@
 // is coloured, and MEMORY_PERF_JSON=<file> writes the numbers.
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { GpuiDriver } from '../support/gpui.ts';
 import { sleep } from '../support/driver.ts';
 import { ensurePerfLock } from './perf-lock.ts';
@@ -51,14 +53,22 @@ function reply(seed: number): string {
   return out;
 }
 
-function footprint(pid: number): { footprintMb: number; mallocSmallMb: number } {
+function footprint(pid: number): { footprintMb: number; mallocSmallMb: number; top: string } {
   const text = execFileSync('footprint', [String(pid)], { encoding: 'utf8' });
   const mb = (value: string, unit: string) => Number(value) * ({ B: 1 / 1024 / 1024, KB: 1 / 1024, MB: 1, GB: 1024 }[unit] ?? 1);
   const total = /Footprint: ([\d.]+) (B|KB|MB|GB)/.exec(text);
   const small = /^\s*([\d.]+) (B|KB|MB|GB)\s.*Malloc Small$/m.exec(text);
+  // The biggest kinds of dirty memory, which say where a change came from:
+  // the heap (Malloc), the window's drawing surfaces (IOSurface, graphics).
+  const kinds = [...text.matchAll(/^\s*([\d.]+) (B|KB|MB|GB)\s+[\d.]+ (?:B|KB|MB|GB)\s+[\d.]+ (?:B|KB|MB|GB)\s+\d+\s+(.+)$/gm)]
+    .map((m) => ({ name: m[3].trim(), mb: mb(m[1], m[2]) }))
+    .filter((k) => k.name !== 'TOTAL')
+    .sort((a, b) => b.mb - a.mb)
+    .slice(0, 5);
   return {
     footprintMb: total ? Math.round(mb(total[1], total[2])) : NaN,
     mallocSmallMb: small ? Math.round(mb(small[1], small[2])) : 0,
+    top: kinds.map((k) => `${k.name} ${Math.round(k.mb)}`).join(', '),
   };
 }
 
@@ -66,8 +76,14 @@ const results: Record<string, unknown> = { chars, hz, fences: plain ? 'plain' : 
 const note = (name: string, pid: number) => {
   const f = footprint(pid);
   results[name] = f;
-  console.log(`  ${name.padEnd(22)} footprint ${String(f.footprintMb).padStart(5)} MB, Malloc Small ${String(f.mallocSmallMb).padStart(5)} MB`);
+  console.log(`  ${name.padEnd(22)} footprint ${String(f.footprintMb).padStart(5)} MB, Malloc Small ${String(f.mallocSmallMb).padStart(5)} MB (${f.top})`);
+  return f;
 };
+
+// ADEMark's seed reply, for the A10 threads below: one short line.
+const scripted = path.join(os.tmpdir(), `memory-perf-turns-${process.pid}.json`);
+fs.writeFileSync(scripted, JSON.stringify([{ match: '^replay:seed$', firstMs: 400, reply: 'Seeded. This thread is open and the repository is unchanged.' }]));
+process.env.MOCK_SCRIPTED_TURNS = scripted;
 
 const app = new GpuiDriver();
 await app.start();
@@ -114,6 +130,52 @@ try {
   await sleep(20_000);
   note('20 s later', pid);
 
+  // ADEMark's own A10: fifteen more threads, each sent a prompt whose reply
+  // is one short line, then a minute's samples. Its memory per thread is
+  // (that, less the idle app) / 15, so what the five above left behind counts too.
+  // Each sent from the new-thread box, as ADEMark types it, and answered by
+  // the mock with ADEMark's seed reply (MOCK_SCRIPTED_TURNS, set below).
+  for (let i = 1; i <= 15; i += 1) {
+    await app.do({ cmd: 'new' });
+    await sleep(300);
+    await app.do({ cmd: 'send', text: 'replay:seed' });
+    await sleep(3000);
+  }
+  await sleep(5000);
+  // ADEMark's A10 minute on the M4 (3 Dec) had the app at 15% of a core,
+  // drawing all the while, so its drawing surfaces stayed allocated.
+  const cpuSeconds = () => {
+    const t = execFileSync('ps', ['-o', 'time=', '-p', String(pid)], { encoding: 'utf8' }).trim();
+    const parts = t.split(':').map(Number);
+    return parts.reduce((acc, v) => acc * 60 + v, 0);
+  };
+  // MEMORY_PERF_SAMPLE=<file>: what the app is doing while it should be resting.
+  if (process.env.MEMORY_PERF_SAMPLE) {
+    execFileSync('sample', [String(pid), '5', '-file', process.env.MEMORY_PERF_SAMPLE], { stdio: 'ignore' });
+  }
+  const cpuBefore = cpuSeconds();
+  const restStarted = Date.now();
+  const shortRest: number[] = [];
+  for (let n = 0; n < 5; n += 1) {
+    shortRest.push(footprint(pid).footprintMb);
+    await sleep(4000);
+  }
+  const shortMb = shortRest.sort((a, b) => a - b)[2];
+  results.shortRestCpuPct = Math.round(((cpuSeconds() - cpuBefore) / ((Date.now() - restStarted) / 1000)) * 1000) / 10;
+  console.log(`  app CPU while the fifteen rest: ${results.shortRestCpuPct}%`);
+  const idleMb = (results.idle as { footprintMb: number }).footprintMb;
+  note('fifteen short threads', pid);
+  results.ademarkPerThreadMb = Math.round(((shortMb - idleMb) / 15) * 100) / 100;
+  console.log(`  ADEMark-style memory per thread: (${shortMb} - ${idleMb}) / 15 = ${results.ademarkPerThreadMb} MB`);
+  // MEMORY_PERF_STACKS=<file>, with MallocStackLogging=lite set for the run:
+  // every live allocation's stack here, for finding what holds the heap.
+  const stacks = (file: string) => {
+    const out = fs.openSync(file, 'w');
+    execFileSync('malloc_history', [String(pid), '-allBySize'], { stdio: ['ignore', out, 'ignore'] });
+    fs.closeSync(out);
+  };
+  if (process.env.MEMORY_PERF_STACKS) stacks(`${process.env.MEMORY_PERF_STACKS}-fifteen.txt`);
+
   // A10: fifteen more threads with replies like those, then all twenty opened.
   for (let i = 6; i <= 20; i += 1) {
     const id = await thread(`Seeded ${i}`);
@@ -127,6 +189,7 @@ try {
   }
   await sleep(5000);
   note(`${all.length} threads opened`, pid);
+  if (process.env.MEMORY_PERF_STACKS) stacks(`${process.env.MEMORY_PERF_STACKS}-opened.txt`);
   if (process.env.MEMORY_PERF_JSON) fs.writeFileSync(process.env.MEMORY_PERF_JSON, JSON.stringify(results, null, 2));
 } catch (error) {
   console.error(error instanceof Error ? error.message : error);

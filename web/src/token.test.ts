@@ -3,7 +3,7 @@
 // the browser's token, and an old link's token is never kept.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readSignInHash } from './token.ts';
+import { readSignInHash, safeSignInNext } from './token.ts';
 
 test('a sign-in link gives a one-use code to trade', () => {
   const code = 'tbp_' + 'a1'.repeat(24);
@@ -82,4 +82,57 @@ test('a second Sign in again press while the first is claiming changes nothing',
   await Promise.all([answerPendingSignIn(true), answerPendingSignIn(true)]);
   assert.equal(claims, 1);
   assert.equal(localStorage.getItem('threadbear.token'), 'tb_new');
+});
+
+test('a sign-in link carries an optional safe artifact page redirect and rejects anything else', () => {
+  const code = 'tbp_' + 'c3'.repeat(24);
+  const slug = '8fd09e30f5903a93471048c1c6c32d33';
+  assert.deepEqual(readSignInHash(`#code=${code}&next=%2Fa%2F${slug}`), {
+    code,
+    next: `/a/${slug}`,
+    oldLink: false,
+  });
+  assert.deepEqual(readSignInHash(`#code=${code}&next=%2Fa%2F${slug}%3Fowner%3D1`), {
+    code,
+    next: `/a/${slug}?owner=1`,
+    oldLink: false,
+  });
+  for (const bad of [
+    'https://evil.example/a/' + slug,
+    '//evil.example/a/' + slug,
+    '/t/some-thread',
+    `/a/${slug}?owner=2`,
+    `/a/${slug.toUpperCase()}`,
+    `/a/${slug}/extra`,
+    'javascript:alert(1)',
+  ]) {
+    assert.equal(safeSignInNext(bad), undefined, bad);
+    assert.deepEqual(readSignInHash(`#code=${code}&next=${encodeURIComponent(bad)}`), {
+      code,
+      oldLink: false,
+    }, bad);
+  }
+});
+
+test('onSignedIn fires with next after sign-in, and never when keeping an existing sign-in', async () => {
+  const slug = '8fd09e30f5903a93471048c1c6c32d33';
+  const next = `/a/${slug}`;
+  localStorage.removeItem('threadbear.token');
+  const seen: string[] = [];
+  startSignIn(async () => ({ token: 'tb_fresh' }), CODE, refused, { next, onSignedIn: (p) => seen.push(p) });
+  await tick();
+  assert.deepEqual(seen, [next]);
+
+  // Already signed in: Keep this sign-in must NOT redirect.
+  localStorage.setItem('threadbear.token', 'tb_mine');
+  seen.length = 0;
+  startSignIn(async () => ({ token: 'tb_other' }), CODE, refused, { next, onSignedIn: (p) => seen.push(p) });
+  await tick();
+  await answerPendingSignIn(false);
+  assert.deepEqual(seen, []);
+
+  // Explicitly swapping redirects to the safe artifact path.
+  startSignIn(async () => ({ token: 'tb_swapped' }), CODE, refused, { next, onSignedIn: (p) => seen.push(p) });
+  await answerPendingSignIn(true);
+  assert.deepEqual(seen, [next]);
 });

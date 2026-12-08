@@ -29,8 +29,8 @@ export const defaultExec: Exec = (command, args, opts = {}) =>
       );
     } catch (err) {
       // execFile can throw synchronously (for example ENOEXEC on a broken stub).
-      const e = err as NodeJS.ErrnoException;
-      resolve({ code: -1, stdout: '', stderr: '', error: e.message });
+      const error = err instanceof Error ? err.message : String(err);
+      resolve({ code: -1, stdout: '', stderr: '', error });
       return;
     }
     if (opts.input && child.stdin) {

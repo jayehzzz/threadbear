@@ -25,6 +25,7 @@ const STATES: Record<string, PlaceFields> = {
   inboxFromSchedule: { unarchivedBySchedule: { by: 'agent' }, archivedBy: 'agent' },
   time: { snoozedUntil: FUTURE, snoozedAt: EARLIER },
   timePassed: { snoozedUntil: PAST, snoozedAt: EARLIER },
+  timeOrEmpty: { snoozedUntil: FUTURE, wakeOnEmptyInbox: true, snoozedAt: EARLIER },
   restart: { snoozedUntil: UNTIL_RESTART, snoozedUntilRestart: true, snoozedAt: EARLIER },
   release: { snoozedUntil: UNTIL_RESTART, snoozedUntilRestart: true, untilRelease: 'r1', snoozedAt: EARLIER },
   wordsPending: { snoozedUntil: NO_WAKE_TIME, wakeWhen: { said: 'soon', pending: true }, snoozedAt: EARLIER },
@@ -46,6 +47,7 @@ const STATES: Record<string, PlaceFields> = {
 const EVENTS: Record<string, PlaceEvent> = {
   snoozeTime: { kind: 'snooze', until: { kind: 'time', at: FUTURE } },
   snoozeTimeAgent: { kind: 'snooze', until: { kind: 'time', at: FUTURE, by: 'agent' } },
+  snoozeTimeOrEmpty: { kind: 'snooze', until: { kind: 'time', at: FUTURE, orInboxEmpty: true } },
   snoozeRestart: { kind: 'snooze', until: { kind: 'restart' } },
   snoozeRelease: { kind: 'snooze', until: { kind: 'restart', release: 'r2' } },
   unsnooze: { kind: 'unsnooze' },
@@ -72,13 +74,13 @@ const EVENTS: Record<string, PlaceEvent> = {
 // The pairs that are refused: the callers never sent them (each checks
 // first), and the record is left as it was.
 const REFUSED: Record<string, string[]> = {
-  wordsAsked: allBut('time', 'timePassed'),
+  wordsAsked: allBut('time', 'timePassed', 'timeOrEmpty'),
   wordsAnswered: allBut('wordsPending'),
   wordsAnsweredByAgent: allBut('wordsPending'),
   wordsFailed: allBut('wordsPending'),
-  waitOn: allBut('time', 'timePassed'),
-  forApp: allBut('time', 'timePassed'),
-  forRuns: allBut('time', 'timePassed'),
+  waitOn: allBut('time', 'timePassed', 'timeOrEmpty'),
+  forApp: allBut('time', 'timePassed', 'timeOrEmpty'),
+  forRuns: allBut('time', 'timePassed', 'timeOrEmpty'),
   checked: allBut('wordsPending', 'words', 'wordsTopicOnly', 'archivedWords', 'oddSleep'),
 };
 function allBut(...keep: string[]): string[] {
@@ -90,7 +92,7 @@ type Rec = Record<string, unknown>;
 // update, sendTo and the end of a turn, hibernation.ts, reviews.ts), on a
 // copy of the fields.
 function byHand(r: Rec, e: PlaceEvent): void {
-  const sleepDetail = ['snoozedUntilRestart', 'untilRelease', 'wakeWhen', 'waitingOn', 'hibernatedForApp', 'waitingOnRuns', 'snoozedByAgent'];
+  const sleepDetail = ['snoozedUntilRestart', 'untilRelease', 'wakeWhen', 'waitingOn', 'hibernatedForApp', 'waitingOnRuns', 'snoozedByAgent', 'wakeOnEmptyInbox'];
   const bucket = () => (r.archivedAt ? 'archived' : r.snoozedUntil && Date.parse(r.snoozedUntil as string) > NOW ? 'snoozed' : 'inbox');
   const del = (...ks: string[]) => ks.forEach((k) => delete r[k]);
   switch (e.kind) {
@@ -100,6 +102,7 @@ function byHand(r: Rec, e: PlaceEvent): void {
       if (e.until.kind === 'time') {
         r.snoozedUntil = e.until.at;
         if (e.until.by === 'agent') r.snoozedByAgent = true;
+        else if (e.until.orInboxEmpty) r.wakeOnEmptyInbox = true;
       }
       else {
         r.snoozedUntil = UNTIL_RESTART;
@@ -111,7 +114,7 @@ function byHand(r: Rec, e: PlaceEvent): void {
       del('woke', ...sleepDetail, 'snoozedUntil');
       return;
     case 'wordsAsked':
-      del('snoozedByAgent');
+      del('snoozedByAgent', 'wakeOnEmptyInbox');
       r.wakeWhen = { said: e.said, pending: true, ...(e.by ? { by: e.by } : {}) };
       return;
     case 'wordsAnswered': {
@@ -125,15 +128,15 @@ function byHand(r: Rec, e: PlaceEvent): void {
       del('snoozedUntil', 'wakeWhen');
       return;
     case 'waitOn':
-      del('snoozedByAgent');
+      del('snoozedByAgent', 'wakeOnEmptyInbox');
       r.waitingOn = e.waits;
       return;
     case 'forApp':
-      del('snoozedByAgent');
+      del('snoozedByAgent', 'wakeOnEmptyInbox');
       r.hibernatedForApp = true;
       return;
     case 'forRuns':
-      del('snoozedByAgent');
+      del('snoozedByAgent', 'wakeOnEmptyInbox');
       r.waitingOnRuns = e.keys;
       return;
     case 'checked': {
@@ -213,7 +216,7 @@ for (const [eventName, event] of Object.entries(EVENTS)) {
 test('where each place shows, and what a start wakes', () => {
   const where = Object.fromEntries(Object.entries(STATES).map(([n, f]) => [n, placeBucket(placeOf(f), NOW)]));
   assert.deepEqual(where, {
-    inbox: 'inbox', inboxMarked: 'inbox', inboxFromSchedule: 'inbox', time: 'snoozed', timePassed: 'inbox', restart: 'snoozed', release: 'snoozed',
+    inbox: 'inbox', inboxMarked: 'inbox', inboxFromSchedule: 'inbox', time: 'snoozed', timePassed: 'inbox', timeOrEmpty: 'snoozed', restart: 'snoozed', release: 'snoozed',
     wordsPending: 'snoozed', words: 'snoozed', wordsTopicOnly: 'snoozed', threads: 'snoozed', app: 'snoozed', runs: 'snoozed', oddSleep: 'snoozed', oddRestart: 'snoozed',
     stray: 'inbox', strayRestart: 'inbox', archived: 'archived', archivedBare: 'archived', archivedAsleep: 'archived', archivedWords: 'archived',
   });
@@ -236,7 +239,7 @@ test('the places read as their kinds', () => {
     return [n, sleep ? `${p.kind}/${sleep.for.kind}` : p.kind];
   }));
   assert.deepEqual(kinds, {
-    inbox: 'inbox', inboxMarked: 'inbox', inboxFromSchedule: 'inbox', time: 'snoozed/time', timePassed: 'snoozed/time', restart: 'snoozed/restart', release: 'snoozed/restart',
+    inbox: 'inbox', inboxMarked: 'inbox', inboxFromSchedule: 'inbox', time: 'snoozed/time', timePassed: 'snoozed/time', timeOrEmpty: 'snoozed/time', restart: 'snoozed/restart', release: 'snoozed/restart',
     wordsPending: 'snoozed/words', words: 'snoozed/words', wordsTopicOnly: 'snoozed/words', threads: 'snoozed/threads', app: 'snoozed/app', runs: 'snoozed/runs', oddSleep: 'snoozed/odd', oddRestart: 'snoozed/odd',
     stray: 'inbox', strayRestart: 'inbox', archived: 'archived', archivedBare: 'archived', archivedAsleep: 'archived/threads', archivedWords: 'archived/words',
   });
@@ -253,6 +256,7 @@ const VALUES: { [K in keyof PlaceFields]-?: unknown[] } = {
   hibernatedForApp: [true, false],
   waitingOnRuns: [['commit:a'], []],
   snoozedByAgent: [true, false],
+  wakeOnEmptyInbox: [true, false],
   snoozedAt: [EARLIER],
   woke: [{ at: PAST }],
   wakeChecked: [{ said: 'x', from: {} }],

@@ -85,6 +85,7 @@ struct ReviewRow: View {
         case .fixed: "checkmark.circle"
         case .disputed: "exclamationmark.bubble"
         case .left: "person.crop.circle"
+        case .parked: "minus.circle"
         case .none: "circle"
         }
     }
@@ -94,7 +95,7 @@ struct ReviewRow: View {
         case .fixed: .green
         case .disputed: .orange
         case .left: .accentColor
-        case .none: .secondary
+        case .parked, .none: .secondary
         }
     }
 }

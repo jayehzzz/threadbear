@@ -14,7 +14,7 @@ type Input = {
   source: 'home' | 'project';
   file: string;
   mtimeMs: number;
-  guarded?: { dir: string; hash: string };
+  guarded?: { dir: string; hash: string; digests?: Record<string, string> };
 };
 
 const chunks: Buffer[] = [];
@@ -22,7 +22,7 @@ for await (const c of process.stdin) chunks.push(c as Buffer);
 const p = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Input;
 let out: unknown;
 try {
-  const url = p.guarded ? patchUrl(p.file, p.guarded.dir, p.guarded.hash) : `${pathToFileURL(p.file).href}?mtime=${p.mtimeMs}`;
+  const url = p.guarded ? patchUrl(p.file, p.guarded.dir, p.guarded.hash, p.guarded.digests) : `${pathToFileURL(p.file).href}?mtime=${p.mtimeMs}`;
   const mod = (await import(url)) as { default?: unknown };
   out = staticPatch(readPatchModule(p.id, p.source, p.file, mod.default));
 } catch (e) {

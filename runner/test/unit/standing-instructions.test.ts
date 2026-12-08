@@ -11,7 +11,7 @@ test('standing instructions reach a fresh session, and each change reaches a liv
   const h = makeHarness(tmpDir(), {}, { standingInstructions: () => standing });
   const { thread } = h.runner.create({ text: 'Write a tagline', cwd, accountId: 'claude-3' });
   await tick();
-  assert.match(h.adapter.last.opts.instructions ?? '', /standing instructions \(set in Threadbear, Settings > General[\s\S]*world-class copywriter/);
+  assert.match(h.adapter.last.opts.instructions ?? '', /standing instructions \(set in Threadbear, Settings > Instructions[\s\S]*world-class copywriter/);
   assert.equal(h.adapter.last.sent.at(-1)!.text, 'Write a tagline');
   const finish = async () => {
     h.adapter.last.init();

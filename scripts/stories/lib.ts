@@ -1,5 +1,6 @@
 // Shared helpers for Threadbear's Cross-Platform State Matrix (shared/stories/).
 // Pure Node 24 TypeScript (erasableSyntaxOnly), zero external dependencies.
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -36,6 +37,26 @@ export interface IosRecipe {
   waitSeconds?: number;
 }
 
+export interface WebRecipe {
+  status: 'supported';
+  session?: 'seeded' | 'empty';
+  path: string;
+  unauthenticated?: boolean;
+  typeText?: string;
+  waitFor?: string;
+  size?: string;
+}
+
+export interface AndroidRecipe {
+  status: 'supported';
+  session?: 'seeded' | 'empty';
+  screen: 'inbox' | 'thread' | 'new-thread' | 'slash' | 'pair';
+  threadId?: string;
+  unpaired?: boolean;
+  draftText?: string;
+  waitFor?: string;
+}
+
 export interface PlannedRecipe {
   status: 'planned';
 }
@@ -45,7 +66,7 @@ export interface UnsupportedRecipe {
   reason: string;
 }
 
-export type PlatformRecipe = DesktopRecipe | IosRecipe | PlannedRecipe | UnsupportedRecipe;
+export type PlatformRecipe = DesktopRecipe | IosRecipe | WebRecipe | AndroidRecipe | PlannedRecipe | UnsupportedRecipe;
 
 export interface StoryDefinition {
   id: string;
@@ -55,8 +76,8 @@ export interface StoryDefinition {
   platforms: {
     desktop: DesktopRecipe | PlannedRecipe | UnsupportedRecipe;
     ios: IosRecipe | PlannedRecipe | UnsupportedRecipe;
-    android: PlannedRecipe | UnsupportedRecipe;
-    web: PlannedRecipe | UnsupportedRecipe;
+    android: AndroidRecipe | PlannedRecipe | UnsupportedRecipe;
+    web: WebRecipe | PlannedRecipe | UnsupportedRecipe;
   };
 }
 
@@ -69,6 +90,68 @@ export interface StoryCatalog {
 
 export type BaselineDiffStatus = 'no-baseline' | 'unchanged' | 'changed' | 'new';
 
+export interface ShotSource {
+  /** Full repo HEAD commit SHA at capture time. */
+  commit: string;
+  /** 9-character short SHA for display. */
+  shortCommit: string;
+  /** Latest commit SHA touching any watched path for this platform (empty if none). */
+  platformCommit: string;
+  /** Deterministic SHA-256 fingerprint of watched paths' git trees (plus dirty edits when dirty). */
+  treeHash: string;
+  /** True when any watched path had uncommitted local edits at capture time. */
+  dirty: boolean;
+}
+
+export interface PlatformSourceSnapshot extends ShotSource {
+  /** Paths watched for this platform. */
+  watchPaths: string[];
+}
+
+export type FreshnessState = 'fresh' | 'stale' | 'dirty' | 'missing' | 'unknown';
+
+export interface ShotFreshness {
+  state: FreshnessState;
+  label: string;
+  commitsBehind: number;
+  dirtyFileCount: number;
+  capturedShortCommit?: string;
+  reason: string;
+}
+
+export interface PlatformFreshness {
+  platform: PlatformId;
+  state: FreshnessState;
+  label: string;
+  capturedCommit?: string;
+  capturedShortCommit?: string;
+  capturedAt?: string;
+  capturedDirty?: boolean;
+  currentCommit?: string;
+  currentShortCommit?: string;
+  commitsBehind: number;
+  recentCommits: string[];
+  changedFiles: string[];
+  changedFileCount: number;
+  dirtyFiles: string[];
+  dirtyFileCount: number;
+  freshShots: number;
+  staleShots: number;
+  totalShots: number;
+  expectedShots: number;
+  errorCount: number;
+  reason: string;
+}
+
+export interface StoriesFreshnessReport {
+  checkedAt: string;
+  repoCommit: string;
+  repoShortCommit: string;
+  platforms: Record<PlatformId, PlatformFreshness>;
+  /** Keyed by `${platform}:${theme}:${storyId}` */
+  shots: Record<string, ShotFreshness>;
+}
+
 export interface CapturedShot {
   storyId: string;
   platform: PlatformId;
@@ -80,6 +163,7 @@ export interface CapturedShot {
   bytes: number;
   sha256: string;
   capturedAt: string;
+  source?: ShotSource;
   baselineFile?: string;
   baselineDiff: BaselineDiffStatus;
 }
@@ -98,6 +182,8 @@ export interface PlatformRunMeta {
   themes: ThemeId[];
   capturedCount: number;
   errorCount: number;
+  source?: PlatformSourceSnapshot;
+  partial?: boolean;
 }
 
 export interface BaselineManifest {
@@ -126,6 +212,19 @@ export interface StoryManifest {
 
 export const KNOWN_PLATFORMS: readonly PlatformId[] = ['desktop', 'ios', 'android', 'web'];
 export const KNOWN_THEMES: readonly ThemeId[] = ['dark', 'light'];
+/** Repo paths whose edits can change rendered UI screenshots for each platform. */
+const SHARED_UI_WATCH_PATHS: readonly string[] = [
+  'shared/art',
+  'shared/icons',
+  'shared/rich',
+  'shared/stories/catalog.json',
+];
+export const PLATFORM_WATCH_PATHS: Record<PlatformId, readonly string[]> = {
+  desktop: ['desktop', ...SHARED_UI_WATCH_PATHS, 'mock-runner/fixtures'],
+  ios: ['ios', ...SHARED_UI_WATCH_PATHS],
+  android: ['android-native', ...SHARED_UI_WATCH_PATHS, 'scripts/stories/seed-convex.ts'],
+  web: ['web', ...SHARED_UI_WATCH_PATHS, 'scripts/stories/seed-convex.ts'],
+};
 const STORY_ID_RE = /^[a-z0-9-]+(?:\/[a-z0-9-]+)?$/;
 const SAFE_HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._@-]*$/;
 
@@ -308,6 +407,24 @@ export function validateCatalog(raw: unknown, repoRoot?: string): { catalog: Sto
         if (!Array.isArray(recipe.args) || !recipe.args.every((a) => typeof a === 'string')) {
           errors.push(`${id}.ios: supported recipe needs string[] args`);
         }
+      } else if (pid === 'web') {
+        if (recipe.session !== undefined && recipe.session !== 'seeded' && recipe.session !== 'empty') {
+          errors.push(`${id}.web: invalid session ${JSON.stringify(recipe.session)}`);
+        }
+        if (typeof recipe.path !== 'string' || !recipe.path.startsWith('/')) {
+          errors.push(`${id}.web: supported recipe needs a path starting with /`);
+        }
+      } else if (pid === 'android') {
+        if (recipe.session !== undefined && recipe.session !== 'seeded' && recipe.session !== 'empty') {
+          errors.push(`${id}.android: invalid session ${JSON.stringify(recipe.session)}`);
+        }
+        const validScreens = ['inbox', 'thread', 'new-thread', 'slash', 'pair'];
+        if (typeof recipe.screen !== 'string' || !validScreens.includes(recipe.screen)) {
+          errors.push(`${id}.android: invalid screen ${JSON.stringify(recipe.screen)}`);
+        }
+        if ((recipe.screen === 'thread' || recipe.screen === 'slash') && (typeof recipe.threadId !== 'string' || !recipe.threadId)) {
+          errors.push(`${id}.android: ${String(recipe.screen)} screen needs threadId`);
+        }
       }
     }
   }
@@ -386,6 +503,17 @@ export function compareShotToBaseline(
   };
 }
 
+export function toShotSource(snap?: PlatformSourceSnapshot | ShotSource): ShotSource | undefined {
+  if (!snap) return undefined;
+  return {
+    commit: snap.commit,
+    shortCommit: snap.shortCommit,
+    platformCommit: snap.platformCommit,
+    treeHash: snap.treeHash,
+    dirty: snap.dirty,
+  };
+}
+
 export function buildCapturedShot(
   outDir: string,
   platform: PlatformId,
@@ -393,6 +521,7 @@ export function buildCapturedShot(
   storyId: string,
   baseline: BaselineManifest | null,
   capturedAt: string = new Date().toISOString(),
+  source?: PlatformSourceSnapshot | ShotSource,
 ): CapturedShot {
   const rel = shotRelativePath(platform, theme, storyId, 'shots');
   const full = path.join(outDir, rel);
@@ -400,6 +529,7 @@ export function buildCapturedShot(
   const dims = readPngSize(full);
   const key = shotKey(platform, theme, storyId);
   const { baselineDiff, baselineFile } = compareShotToBaseline(outDir, baseline, key, sha256);
+  const shotSource = toShotSource(source);
   return {
     storyId,
     platform,
@@ -410,6 +540,7 @@ export function buildCapturedShot(
     bytes,
     sha256,
     capturedAt,
+    ...(shotSource ? { source: shotSource } : {}),
     ...(baselineFile ? { baselineFile } : {}),
     baselineDiff,
   };
@@ -426,6 +557,8 @@ export function mergePlatformCaptures(
     errors: CaptureError[];
     attemptedStoryIds?: string[];
     capturedAt?: string;
+    source?: PlatformSourceSnapshot;
+    partial?: boolean;
   },
 ): StoryManifest {
   fs.mkdirSync(outDir, { recursive: true });
@@ -454,8 +587,10 @@ export function mergePlatformCaptures(
       if (fs.existsSync(path.join(outDir, s.file))) {
         const diff = compareShotToBaseline(outDir, baseline, k, s.sha256);
         const { baselineFile: _staleBaseline, ...rest } = s;
+        const inheritedSource = rest.source ?? toShotSource(existing.runs?.[s.platform]?.source);
         mergedShots[k] = {
           ...rest,
+          ...(inheritedSource ? { source: inheritedSource } : {}),
           baselineDiff: diff.baselineDiff,
           ...(diff.baselineFile ? { baselineFile: diff.baselineFile } : {}),
         };
@@ -478,6 +613,9 @@ export function mergePlatformCaptures(
         !replacedThemes.has(e.theme) ||
         (attemptedSet !== null && !attemptedSet.has(e.storyId))),
   );
+
+  const existingRunSource = existing?.runs?.[platform]?.source;
+  const runSource = update.partial ? existingRunSource ?? update.source : update.source;
 
   const manifest: StoryManifest = {
     version: 1,
@@ -516,6 +654,8 @@ export function mergePlatformCaptures(
         themes: update.themes,
         capturedCount: update.shots.length,
         errorCount: update.errors.length,
+        ...(runSource ? { source: runSource } : {}),
+        ...(update.partial ? { partial: true } : {}),
       },
     },
     ...(baseline ? { baselineSavedAt: baseline.savedAt } : {}),
@@ -616,7 +756,34 @@ export function configuredBuildHosts(
  *   rather than silently running heavy Xcode/simulator work on the user's primary Mac.
  * - With no configured hosts (e.g. a fork), returns null so it runs locally.
  */
-export function pickIosHost(opts: {
+/**
+ * Resolve the Android app's applicationId from android-native/app/build.gradle.kts
+ * so forks with their own package name work without hardcoding Mike's app id.
+ */
+export function resolveAndroidAppId(repoRoot: string, env: NodeJS.ProcessEnv = process.env): string {
+  if (env.TB_ANDROID_APP_ID && /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(env.TB_ANDROID_APP_ID)) {
+    return env.TB_ANDROID_APP_ID;
+  }
+  const gradle = path.join(repoRoot, 'android-native', 'app', 'build.gradle.kts');
+  if (fs.existsSync(gradle)) {
+    const text = fs.readFileSync(gradle, 'utf8');
+    const m = text.match(/applicationId\s*=\s*"([A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+)"/);
+    if (m?.[1]) return m[1];
+  }
+  throw new Error(`Could not determine Android applicationId from ${gradle}; set TB_ANDROID_APP_ID.`);
+}
+
+/**
+ * Generic remote build-host picker shared by iOS and Android captures:
+ * - `--local` always returns null (local machine).
+ * - Explicit `--host` validates and probes the host (never silently falls back to local).
+ * - Configured `updateBuildHosts` picks the first host passing `probeHost`, or throws rather
+ *   than silently running heavy simulator/emulator work on the user's primary Mac.
+ * - With no configured hosts (e.g. a fork), returns null so it runs locally.
+ */
+export function pickRemoteHost(opts: {
+  label: string;
+  requirement: string;
   host?: string;
   local?: boolean;
   configuredHosts: string[];
@@ -628,7 +795,7 @@ export function pickIosHost(opts: {
       throw new Error(`Invalid SSH host: ${JSON.stringify(opts.host)}`);
     }
     if (!opts.probeHost(opts.host)) {
-      throw new Error(`iOS build host ${opts.host} is unreachable or lacks Xcode; pass --local to run on this Mac.`);
+      throw new Error(`${opts.label} build host ${opts.host} is unreachable or lacks ${opts.requirement}; pass --local to run on this Mac.`);
     }
     return opts.host;
   }
@@ -637,10 +804,19 @@ export function pickIosHost(opts: {
       if (opts.probeHost(candidate)) return candidate;
     }
     throw new Error(
-      `None of the configured updateBuildHosts (${opts.configuredHosts.join(', ')}) answered with Xcode; pass --local to run on this Mac.`,
+      `None of the configured updateBuildHosts (${opts.configuredHosts.join(', ')}) answered with ${opts.requirement}; pass --local to run on this Mac.`,
     );
   }
   return null;
+}
+
+export function pickIosHost(opts: {
+  host?: string;
+  local?: boolean;
+  configuredHosts: string[];
+  probeHost: (host: string) => boolean;
+}): string | null {
+  return pickRemoteHost({ ...opts, label: 'iOS', requirement: 'Xcode' });
 }
 
 /** Safely parse and decode an HTTP request URL pathname, returning null on malformed escapes. */
@@ -655,6 +831,7 @@ export function decodeRequestPath(rawUrl: string | undefined): string | null {
 
 export interface BundlePayload {
   manifest: StoryManifest;
+  freshness?: StoriesFreshnessReport;
   assets: Record<string, string>;
   aliases: Record<string, string>;
 }
@@ -667,6 +844,7 @@ export function buildBundlePayload(
   dir: string,
   manifest: StoryManifest,
   encodeFile: (relPath: string, data: Buffer) => string | null,
+  freshness?: StoriesFreshnessReport,
 ): BundlePayload {
   const assets: Record<string, string> = {};
   const aliases: Record<string, string> = {};
@@ -702,7 +880,12 @@ export function buildBundlePayload(
     }
   }
 
-  return { manifest, assets, aliases };
+  return {
+    manifest,
+    ...(freshness ? { freshness } : {}),
+    assets,
+    aliases,
+  };
 }
 
 /** Inject a JSON bundle into viewer.html safely (callback avoids $' / $& / $$ replacement hazards). */
@@ -719,4 +902,491 @@ export function syncViewerHtml(repoRoot: string, outDir: string): string {
     fs.copyFileSync(src, dst);
   }
   return dst;
+}
+
+function runGit(repoRoot: string, args: string[]): { ok: boolean; stdout: string } {
+  const r = spawnSync('git', ['-C', repoRoot, ...args], {
+    encoding: 'utf8',
+    maxBuffer: 10 * 1024 * 1024,
+  });
+  return { ok: r.status === 0, stdout: r.stdout ?? '' };
+}
+
+function plural(n: number, singular: string, pluralWord: string = `${singular}s`): string {
+  return n === 1 ? singular : pluralWord;
+}
+
+interface DirtyEntry {
+  status: string;
+  file: string;
+}
+
+function listDirtyWatchFiles(repoRoot: string, watchPaths: readonly string[]): DirtyEntry[] {
+  const res = runGit(repoRoot, ['status', '--porcelain=v1', '-z', '-uall', '--', ...watchPaths]);
+  if (!res.ok || !res.stdout) return [];
+  const entries: DirtyEntry[] = [];
+  const parts = res.stdout.split('\0');
+  for (let i = 0; i < parts.length; i++) {
+    const rec = parts[i];
+    if (!rec || rec.length < 4) continue;
+    const status = rec.slice(0, 2);
+    const file = rec.slice(3);
+    entries.push({ status, file });
+    // Renames/copies emit an extra NUL-terminated original path right after the new path.
+    if (status[0] === 'R' || status[0] === 'C') i++;
+  }
+  entries.sort((a, b) => a.file.localeCompare(b.file));
+  return entries;
+}
+
+function computeTreeHashes(
+  repoRoot: string,
+  watchPaths: readonly string[],
+  dirtyEntries: readonly DirtyEntry[],
+): { cleanTreeHash: string; treeHash: string } {
+  const ls = runGit(repoRoot, ['ls-tree', 'HEAD', '--', ...watchPaths]);
+  const cleanTreeHash = crypto
+    .createHash('sha256')
+    .update(ls.ok ? ls.stdout : '')
+    .digest('hex');
+  if (dirtyEntries.length === 0) {
+    return { cleanTreeHash, treeHash: cleanTreeHash };
+  }
+  const h = crypto.createHash('sha256');
+  h.update(`${cleanTreeHash}\nDIRTY\n`);
+  for (const entry of dirtyEntries) {
+    h.update(`${entry.status}\0${entry.file}\0`);
+    const full = path.join(repoRoot, entry.file);
+    try {
+      const st = fs.lstatSync(full);
+      if (st.isSymbolicLink()) {
+        h.update(`L:${fs.readlinkSync(full)}\0`);
+      } else if (st.isFile()) {
+        if (st.size <= 10 * 1024 * 1024) {
+          const digest = crypto.createHash('sha256').update(fs.readFileSync(full)).digest('hex');
+          h.update(`F:${digest}\0`);
+        } else {
+          h.update(`B:${st.size}:${Math.trunc(st.mtimeMs)}\0`);
+        }
+      } else {
+        h.update('X\0');
+      }
+    } catch {
+      h.update('D\0');
+    }
+  }
+  return { cleanTreeHash, treeHash: h.digest('hex') };
+}
+
+/**
+ * Snapshot the git commit, platform folder tree hash, and dirty status for a platform
+ * right before capturing screenshots, so later freshness checks know if its UI changed.
+ */
+export function captureSourceSnapshot(repoRoot: string, platform: PlatformId): PlatformSourceSnapshot | undefined {
+  const head = runGit(repoRoot, ['rev-parse', 'HEAD']);
+  if (!head.ok) return undefined;
+  const commit = head.stdout.trim();
+  if (!commit) return undefined;
+  const watchPaths = [...PLATFORM_WATCH_PATHS[platform]];
+  const platLog = runGit(repoRoot, ['log', '-n', '1', '--format=%H', '--', ...watchPaths]);
+  const dirtyEntries = listDirtyWatchFiles(repoRoot, watchPaths);
+  const { treeHash } = computeTreeHashes(repoRoot, watchPaths, dirtyEntries);
+  return {
+    commit,
+    shortCommit: commit.slice(0, 9),
+    platformCommit: platLog.ok ? platLog.stdout.trim() : '',
+    treeHash,
+    dirty: dirtyEntries.length > 0,
+    watchPaths,
+  };
+}
+
+interface GitDelta {
+  ancestor: boolean;
+  commitsBehind: number;
+  recentCommits: string[];
+  changedFiles: string[];
+  changedFileCount: number;
+}
+
+function queryGitDelta(
+  repoRoot: string,
+  capturedCommit: string,
+  currentCommit: string,
+  watchPaths: readonly string[],
+): GitDelta {
+  if (!capturedCommit || capturedCommit === currentCommit) {
+    return { ancestor: true, commitsBehind: 0, recentCommits: [], changedFiles: [], changedFileCount: 0 };
+  }
+  const anc = runGit(repoRoot, ['merge-base', '--is-ancestor', capturedCommit, currentCommit]);
+  if (anc.ok) {
+    const logRes = runGit(repoRoot, ['log', '--oneline', `${capturedCommit}..HEAD`, '--', ...watchPaths]);
+    const commits = logRes.ok ? logRes.stdout.split('\n').filter(Boolean) : [];
+    const diffRes = runGit(repoRoot, ['diff', '--name-only', `${capturedCommit}..HEAD`, '--', ...watchPaths]);
+    const files = diffRes.ok ? diffRes.stdout.split('\n').filter(Boolean) : [];
+    return {
+      ancestor: true,
+      commitsBehind: commits.length,
+      recentCommits: commits.slice(0, 10),
+      changedFiles: files.slice(0, 15),
+      changedFileCount: files.length,
+    };
+  }
+  const diffRes = runGit(repoRoot, ['diff', '--name-only', capturedCommit, 'HEAD', '--', ...watchPaths]);
+  const files = diffRes.ok ? diffRes.stdout.split('\n').filter(Boolean) : [];
+  return {
+    ancestor: false,
+    commitsBehind: 0,
+    recentCommits: [],
+    changedFiles: files.slice(0, 15),
+    changedFileCount: files.length,
+  };
+}
+
+/**
+ * Compare captured screenshots in a manifest against the current git checkout so the viewer,
+ * CLI, and nightly refresh know which platforms are fresh, stale, or have local edits.
+ */
+export function computeFreshness(
+  repoRoot: string,
+  manifest: StoryManifest | null,
+  checkedAt: string = new Date().toISOString(),
+): StoriesFreshnessReport {
+  const headRes = runGit(repoRoot, ['rev-parse', 'HEAD']);
+  const repoCommit = headRes.ok ? headRes.stdout.trim() : '';
+  const repoShortCommit = repoCommit.slice(0, 9);
+
+  const deltaCache = new Map<string, GitDelta>();
+  const getDelta = (platform: PlatformId, capturedCommit: string, watchPaths: readonly string[]): GitDelta => {
+    const k = `${platform}:${capturedCommit}`;
+    let cached = deltaCache.get(k);
+    if (!cached) {
+      cached = queryGitDelta(repoRoot, capturedCommit, repoCommit, watchPaths);
+      deltaCache.set(k, cached);
+    }
+    return cached;
+  };
+
+  const platforms = {} as Record<PlatformId, PlatformFreshness>;
+  const shots: Record<string, ShotFreshness> = {};
+
+  for (const pid of KNOWN_PLATFORMS) {
+    const watchPaths = [...PLATFORM_WATCH_PATHS[pid]];
+    const dirtyEntries = repoCommit ? listDirtyWatchFiles(repoRoot, watchPaths) : [];
+    const dirtyFiles = dirtyEntries.map((e) => e.file);
+    const { cleanTreeHash, treeHash: currentTreeHash } = repoCommit
+      ? computeTreeHashes(repoRoot, watchPaths, dirtyEntries)
+      : { cleanTreeHash: '', treeHash: '' };
+    const isDirty = dirtyFiles.length > 0;
+
+    const expectedShots = manifest
+      ? manifest.stories.filter((s) => s.platformStatus[pid]?.status === 'supported').length * manifest.themes.length
+      : 0;
+    const platformShots = manifest ? Object.entries(manifest.shots).filter(([, s]) => s.platform === pid) : [];
+    const errorCount = manifest ? manifest.errors.filter((e) => e.platform === pid).length : 0;
+    const runMeta = manifest?.runs?.[pid];
+
+    const evalShotSource = (src: ShotSource | undefined): { freshness: ShotFreshness; delta: GitDelta } => {
+      const emptyDelta: GitDelta = { ancestor: true, commitsBehind: 0, recentCommits: [], changedFiles: [], changedFileCount: 0 };
+      if (!src) {
+        return {
+          freshness: {
+            state: 'unknown',
+            label: 'Untracked',
+            commitsBehind: 0,
+            dirtyFileCount: dirtyFiles.length,
+            reason: 'Captured before freshness tracking; re-capture to track commits.',
+          },
+          delta: emptyDelta,
+        };
+      }
+      if (!repoCommit) {
+        return {
+          freshness: {
+            state: 'unknown',
+            label: 'Unknown',
+            commitsBehind: 0,
+            dirtyFileCount: 0,
+            capturedShortCommit: src.shortCommit,
+            reason: 'Git repository state unavailable.',
+          },
+          delta: emptyDelta,
+        };
+      }
+      if (!isDirty && !src.dirty && src.treeHash === currentTreeHash) {
+        return {
+          freshness: {
+            state: 'fresh',
+            label: 'Fresh',
+            commitsBehind: 0,
+            dirtyFileCount: 0,
+            capturedShortCommit: src.shortCommit,
+            reason: `Up to date with ${repoShortCommit}`,
+          },
+          delta: emptyDelta,
+        };
+      }
+      if (isDirty && src.dirty && src.treeHash === currentTreeHash) {
+        return {
+          freshness: {
+            state: 'dirty',
+            label: 'Local edits',
+            commitsBehind: 0,
+            dirtyFileCount: dirtyFiles.length,
+            capturedShortCommit: src.shortCommit,
+            reason: `Matches current uncommitted edits (${dirtyFiles.length} ${plural(dirtyFiles.length, 'file')}).`,
+          },
+          delta: emptyDelta,
+        };
+      }
+      const delta = getDelta(pid, src.commit, watchPaths);
+      if (isDirty) {
+        if (!src.dirty && src.treeHash === cleanTreeHash) {
+          return {
+            freshness: {
+              state: 'dirty',
+              label: `Dirty · ${dirtyFiles.length} ${plural(dirtyFiles.length, 'file')}`,
+              commitsBehind: 0,
+              dirtyFileCount: dirtyFiles.length,
+              capturedShortCommit: src.shortCommit,
+              reason: `${dirtyFiles.length} uncommitted ${plural(dirtyFiles.length, 'file')} since ${src.shortCommit}`,
+            },
+            delta,
+          };
+        }
+        const label = delta.commitsBehind > 0 ? `Stale · ${delta.commitsBehind}c + dirty` : 'Stale · dirty';
+        const reason =
+          delta.commitsBehind > 0
+            ? `${delta.commitsBehind} ${plural(delta.commitsBehind, 'commit')} since ${src.shortCommit} plus ${dirtyFiles.length} uncommitted ${plural(dirtyFiles.length, 'file')}`
+            : `Source changed since capture at ${src.shortCommit} (${dirtyFiles.length} uncommitted ${plural(dirtyFiles.length, 'file')})`;
+        return {
+          freshness: {
+            state: 'stale',
+            label,
+            commitsBehind: delta.commitsBehind,
+            dirtyFileCount: dirtyFiles.length,
+            capturedShortCommit: src.shortCommit,
+            reason,
+          },
+          delta,
+        };
+      }
+      if (delta.commitsBehind > 0) {
+        return {
+          freshness: {
+            state: 'stale',
+            label: `Stale · ${delta.commitsBehind} ${plural(delta.commitsBehind, 'commit')}`,
+            commitsBehind: delta.commitsBehind,
+            dirtyFileCount: 0,
+            capturedShortCommit: src.shortCommit,
+            reason: `${delta.commitsBehind} ${plural(delta.commitsBehind, 'commit')} landed since ${src.shortCommit}`,
+          },
+          delta,
+        };
+      }
+      if (src.dirty) {
+        return {
+          freshness: {
+            state: 'stale',
+            label: 'Stale · was dirty',
+            commitsBehind: 0,
+            dirtyFileCount: 0,
+            capturedShortCommit: src.shortCommit,
+            reason: `Captured from uncommitted local edits at ${src.shortCommit}`,
+          },
+          delta,
+        };
+      }
+      if (delta.changedFileCount > 0) {
+        return {
+          freshness: {
+            state: 'stale',
+            label: `Stale · ${delta.changedFileCount} ${plural(delta.changedFileCount, 'file')}`,
+            commitsBehind: 0,
+            dirtyFileCount: 0,
+            capturedShortCommit: src.shortCommit,
+            reason: `${delta.changedFileCount} changed ${plural(delta.changedFileCount, 'file')} vs ${src.shortCommit}`,
+          },
+          delta,
+        };
+      }
+      return {
+        freshness: {
+          state: 'stale',
+          label: 'Stale',
+          commitsBehind: 0,
+          dirtyFileCount: 0,
+          capturedShortCommit: src.shortCommit,
+          reason: `Captured at ${src.shortCommit}, differs from ${repoShortCommit}`,
+        },
+        delta,
+      };
+    };
+
+    let freshShots = 0;
+    let staleShots = 0;
+    let dirtyShots = 0;
+    let unknownShots = 0;
+    let worstStale: { freshness: ShotFreshness; delta: GitDelta; src?: ShotSource; capturedAt: string } | null = null;
+    let worstDirty: { freshness: ShotFreshness; delta: GitDelta; src?: ShotSource; capturedAt: string } | null = null;
+    let repShot: { freshness: ShotFreshness; delta: GitDelta; src?: ShotSource; capturedAt: string } | null = null;
+
+    for (const [key, shot] of platformShots) {
+      const src = shot.source ?? (runMeta?.source ? toShotSource(runMeta.source) : undefined);
+      const evaluated = evalShotSource(src);
+      shots[key] = evaluated.freshness;
+      if (evaluated.freshness.state === 'fresh') freshShots++;
+      else if (evaluated.freshness.state === 'stale') {
+        staleShots++;
+        if (
+          !worstStale ||
+          evaluated.freshness.commitsBehind > worstStale.freshness.commitsBehind ||
+          (evaluated.freshness.commitsBehind === worstStale.freshness.commitsBehind && shot.capturedAt < worstStale.capturedAt)
+        ) {
+          worstStale = { ...evaluated, src, capturedAt: shot.capturedAt };
+        }
+      } else if (evaluated.freshness.state === 'dirty') {
+        dirtyShots++;
+        if (!worstDirty || shot.capturedAt < worstDirty.capturedAt) {
+          worstDirty = { ...evaluated, src, capturedAt: shot.capturedAt };
+        }
+      } else {
+        unknownShots++;
+      }
+      if (!repShot || shot.capturedAt > repShot.capturedAt) {
+        repShot = { ...evaluated, src, capturedAt: shot.capturedAt };
+      }
+    }
+
+    const totalShots = platformShots.length;
+    const chosen = worstStale ?? worstDirty ?? repShot;
+    let state: FreshnessState;
+    let label: string;
+    let reason: string;
+
+    if (totalShots === 0) {
+      state = 'missing';
+      label = 'Not captured';
+      reason = expectedShots > 0 ? `0 of ${expectedShots} shots captured.` : 'No supported stories.';
+    } else if (errorCount > 0) {
+      state = 'stale';
+      label = `Failed · ${errorCount}`;
+      reason = `${errorCount} capture ${plural(errorCount, 'error')} recorded.`;
+    } else if (staleShots > 0 && worstStale) {
+      state = 'stale';
+      label = worstStale.freshness.label;
+      reason =
+        staleShots < totalShots
+          ? `${staleShots} of ${totalShots} shots stale (${worstStale.freshness.reason})`
+          : worstStale.freshness.reason;
+    } else if (expectedShots > 0 && totalShots < expectedShots) {
+      state = 'stale';
+      label = `Incomplete · ${totalShots}/${expectedShots}`;
+      reason = `Only ${totalShots} of ${expectedShots} supported shots captured.`;
+    } else if (dirtyShots > 0 && worstDirty) {
+      state = 'dirty';
+      label = worstDirty.freshness.label;
+      reason = worstDirty.freshness.reason;
+    } else if (unknownShots > 0) {
+      state = 'unknown';
+      label = 'Untracked';
+      reason = 'Captured before freshness tracking; re-capture to track commits.';
+    } else {
+      state = 'fresh';
+      label = 'Fresh';
+      reason = repoShortCommit ? `Up to date with ${repoShortCommit}` : 'Up to date';
+    }
+
+    const srcForMeta = chosen?.src ?? runMeta?.source;
+    platforms[pid] = {
+      platform: pid,
+      state,
+      label,
+      ...(srcForMeta?.commit ? { capturedCommit: srcForMeta.commit } : {}),
+      ...(srcForMeta?.shortCommit ? { capturedShortCommit: srcForMeta.shortCommit } : {}),
+      ...(runMeta?.capturedAt ?? chosen?.capturedAt ? { capturedAt: runMeta?.capturedAt ?? chosen?.capturedAt } : {}),
+      ...(srcForMeta ? { capturedDirty: srcForMeta.dirty } : {}),
+      ...(repoCommit ? { currentCommit: repoCommit, currentShortCommit: repoShortCommit } : {}),
+      commitsBehind: chosen?.delta.commitsBehind ?? 0,
+      recentCommits: chosen?.delta.recentCommits ?? [],
+      changedFiles: chosen?.delta.changedFiles ?? [],
+      changedFileCount: chosen?.delta.changedFileCount ?? 0,
+      dirtyFiles: dirtyFiles.slice(0, 15),
+      dirtyFileCount: dirtyFiles.length,
+      freshShots,
+      staleShots,
+      totalShots,
+      expectedShots,
+      errorCount,
+      reason,
+    };
+  }
+
+  return {
+    checkedAt,
+    repoCommit,
+    repoShortCommit,
+    platforms,
+    shots,
+  };
+}
+
+/** Find the main git worktree root for a repo or linked worktree, or null if unavailable. */
+export function findMainWorktree(repoRoot: string): string | null {
+  const res = runGit(repoRoot, ['worktree', 'list', '--porcelain']);
+  if (!res.ok) return null;
+  for (const line of res.stdout.split('\n')) {
+    if (line.startsWith('worktree ')) {
+      const wt = line.slice('worktree '.length).trim();
+      if (wt) return wt;
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolve the .stories directory for reading (viewer, --status, agents in worktrees):
+ * uses explicitDir when given, else local .stories/ if it has a manifest, else falls
+ * back to the main checkout's .stories/ when running inside a linked git worktree.
+ */
+export function resolveStoriesDir(
+  repoRoot: string,
+  explicitDir?: string,
+): { dir: string; fromMainWorktree: boolean } {
+  if (explicitDir) return { dir: path.resolve(explicitDir), fromMainWorktree: false };
+  const localDir = path.join(repoRoot, '.stories');
+  if (fs.existsSync(path.join(localDir, 'manifest.json'))) {
+    return { dir: localDir, fromMainWorktree: false };
+  }
+  const mainWt = findMainWorktree(repoRoot);
+  if (mainWt) {
+    try {
+      const mainReal = fs.realpathSync(mainWt);
+      const repoReal = fs.realpathSync(repoRoot);
+      if (mainReal !== repoReal) {
+        const mainDir = path.join(mainReal, '.stories');
+        if (fs.existsSync(path.join(mainDir, 'manifest.json'))) {
+          return { dir: mainDir, fromMainWorktree: true };
+        }
+      }
+    } catch {
+      // Ignore if worktree path no longer exists.
+    }
+  }
+  return { dir: localDir, fromMainWorktree: false };
+}
+
+/** Format a compact relative age like "4m", "3h", "2d" for CLI tables. */
+export function formatRelativeAge(iso?: string, nowMs: number = Date.now()): string {
+  if (!iso) return '-';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return '-';
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 60) return `${diffSec}s`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 48) return `${diffHr}h`;
+  const diffDay = Math.floor(diffHr / 24);
+  return `${diffDay}d`;
 }

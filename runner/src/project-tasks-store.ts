@@ -13,7 +13,7 @@ import type { Notification } from './runner.ts';
 import type { Post, Subscribe } from './sync.ts';
 import { ErrorCode, RpcError } from './protocol.ts';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
-import { badProjectTask, MAX_TASKS_PER_CALL, TASK_OPTIONS_MAX, TASK_TEXT_MAX, TASK_THREADS_MAX, TASK_TITLE_MAX } from './project-task-limits.ts';
+import { badProjectTask, MAX_TASK_BYTES_PER_RUNNER, MAX_TASKS_PER_CALL, MAX_TASKS_PER_RUNNER, taskBytes, TASK_NUMBER_MAX, TASK_OPTIONS_MAX, TASK_TEXT_MAX, TASK_THREADS_MAX, TASK_TITLE_MAX } from './project-task-limits.ts';
 
 export { TASK_TITLE_MAX };
 export const TASK_TYPES = ['task', 'question'] as const;
@@ -96,8 +96,10 @@ export type ProjectTaskDeps = {
   projectExists: (projectId: string) => boolean;
 };
 
-// What putProjectTasks answers for each task.
-type PutResult = { id: string; rev?: number; conflict?: ProjectTask };
+// What putProjectTasks answers for each task. `full`: this runner key has
+// as many tasks, or bytes of them, as Convex keeps for one (API 128), so
+// it wasn't written.
+type PutResult = { id: string; rev?: number; conflict?: ProjectTask; full?: boolean };
 
 export class ProjectTaskStore {
   private file: string;
@@ -185,11 +187,14 @@ export class ProjectTaskStore {
   create(p: NewTask): ProjectTask {
     this.writable();
     if (!this.deps.projectExists(p.projectId)) throw bad(`No project ${p.projectId}.`);
+    // As many as Convex keeps for a runner (closed ones count): it would
+    // turn a new one down, so the agent hears it here.
+    if (this.items.size >= MAX_TASKS_PER_RUNNER) throw bad(`This runner has ${MAX_TASKS_PER_RUNNER} tasks, the most Convex keeps for one (closed ones count).`);
     const now = this.iso();
     const siblings = [...this.items.values()].filter((t) => t.projectId === p.projectId && (t.parentId ?? null) === (p.parentId ?? null));
     const task: ProjectTask = {
       id: newTaskId(),
-      number: Math.max(0, ...[...this.items.values()].filter((t) => t.projectId === p.projectId).map((t) => t.number)) + 1,
+      number: Math.min(TASK_NUMBER_MAX, Math.max(0, ...[...this.items.values()].filter((t) => t.projectId === p.projectId).map((t) => t.number)) + 1),
       projectId: p.projectId,
       type: p.type ?? 'task',
       title: cleanTitle(p.title),
@@ -205,6 +210,7 @@ export class ProjectTaskStore {
     if (isClosed(task)) task.closedAt = now;
     this.checkParent(task, p.parentId ?? undefined);
     this.check(task);
+    this.checkRoom([task]);
     this.items.set(task.id, task);
     this.pending.set(task.id, undefined);
     this.changed([task.projectId]);
@@ -242,6 +248,10 @@ export class ProjectTaskStore {
     if (JSON.stringify({ ...task, rev: 0, updatedAt: '' }) === JSON.stringify({ ...old, rev: 0, updatedAt: '' })) return old;
     task.updatedAt = now;
     task.rev = old.rev + 1;
+    // Each as it will go up (a later rev can be a digit longer, a dropped
+    // subtask gains closedAt): one Convex refuses holds up every later write.
+    for (const t of changes) this.check(t);
+    this.checkRoom(changes);
     for (const t of changes) {
       const before = this.items.get(t.id)!;
       if (!this.pending.has(t.id)) this.pending.set(t.id, before.rev);
@@ -296,6 +306,13 @@ export class ProjectTaskStore {
           if (!sent) continue;
           this.uploaded.add(r.id);
           const now = this.items.get(r.id);
+          if (r.full) {
+            // No room for it in Convex: kept here, sent later as a new one.
+            this.uploaded.add(r.id);
+            if (!this.pending.has(r.id)) this.pending.set(r.id, undefined);
+            this.deps.log.warn("project tasks: Convex has no room for more of this runner's tasks; trying again later", { id: r.id });
+            continue;
+          }
           if (r.conflict) {
             // One Convex had: adopting never overwrites it, even with a
             // change made here while this was on its way (that change's
@@ -359,6 +376,7 @@ export class ProjectTaskStore {
     if (!src || !this.pending.size) return;
     this.flushing = (async () => {
       let sentSome = false;
+      let full = false;
       try {
         const ids = [...this.pending.keys()].slice(0, MAX_TASKS_PER_CALL);
         const sent = ids.map((id) => ({ task: this.items.get(id)!, baseRev: this.pending.get(id) }));
@@ -373,6 +391,16 @@ export class ProjectTaskStore {
           // lost to Convex's copy.
           if (now !== was) {
             if (!r.conflict && r.rev !== undefined) this.pending.set(r.id, r.rev);
+            continue;
+          }
+          if (r.full) {
+            // Kept here and still to send, at the back of the queue, tried
+            // again on the next tick rather than at once.
+            const base = this.pending.get(r.id);
+            this.pending.delete(r.id);
+            this.pending.set(r.id, base);
+            full = true;
+            this.deps.log.warn("project tasks: Convex has no room for more of this runner's tasks; trying again later", { id: r.id });
             continue;
           }
           this.pending.delete(r.id);
@@ -395,7 +423,7 @@ export class ProjectTaskStore {
       }
       // More than one call's worth, or changed again on the way: on with
       // the rest. After a failure the 30-second tick tries again.
-      if (sentSome && this.pending.size) void this.flush();
+      if (sentSome && !full && this.pending.size) void this.flush();
     })();
     return this.flushing;
   }
@@ -405,6 +433,24 @@ export class ProjectTaskStore {
   private writable(): void {
     if (!this.deps.on()) throw new RpcError(ErrorCode.other, 'Project tasks are an experiment that is off (projectTasks).');
     if (this.frozen) throw new RpcError(ErrorCode.other, 'This runner is handing over; tasks are changed on the new one.');
+  }
+
+  // Convex keeps a runner key's tasks only up to MAX_TASK_BYTES_PER_RUNNER
+  // (and reads no more than that for any runner): a write past it is
+  // refused here, so the agent hears it rather than Convex answering `full`.
+  // Only a write that grows them: one that shrinks them always goes, so
+  // there's a way back under. `changes` is the write's every task (a drop's
+  // subtasks too).
+  private checkRoom(changes: ProjectTask[]): void {
+    let grows = 0;
+    for (const t of changes) {
+      const was = this.items.get(t.id);
+      grows += taskBytes(t) - (was ? taskBytes(was) : 0);
+    }
+    if (grows <= 0) return;
+    let total = grows;
+    for (const other of this.items.values()) total += taskBytes(other);
+    if (total > MAX_TASK_BYTES_PER_RUNNER) throw bad(`This runner's tasks would be over ${MAX_TASK_BYTES_PER_RUNNER / 1024 / 1024} MB in all, the most Convex keeps for one: shorten some first.`);
   }
 
   private check(t: ProjectTask): void {
@@ -429,16 +475,22 @@ export class ProjectTaskStore {
     const parent = this.items.get(parentId) ?? this.find(parentId, task.projectId);
     if (!parent) throw bad(`No task ${parentId}.`);
     if (parent.projectId !== task.projectId) throw bad('A task can only go under a task of the same project.');
+    // A loop already there (rows from elsewhere) is refused, not walked for ever.
+    const seen = new Set<string>();
     for (let at: ProjectTask | undefined = parent; at; at = at.parentId ? this.items.get(at.parentId) : undefined) {
       if (at.id === task.id) throw bad('That would put the task under itself.');
+      if (seen.has(at.id)) throw bad(`Task ${parent.id}'s parents go round in a loop.`);
+      seen.add(at.id);
     }
     task.parentId = parent.id;
   }
 
   private descendants(id: string): ProjectTask[] {
     const out: ProjectTask[] = [];
+    const seen = new Set<string>([id]);
     const walk = (pid: string) => {
-      for (const t of this.items.values()) if (t.parentId === pid) {
+      for (const t of this.items.values()) if (t.parentId === pid && !seen.has(t.id)) {
+        seen.add(t.id);
         out.push(t);
         walk(t.id);
       }

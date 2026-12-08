@@ -186,26 +186,51 @@ export function draftPlainText(draft: Draft): string {
 }
 
 // The same as HTML, put on the clipboard beside the plain text, so pasting
-// into Slack or Mail keeps the bold and the links.
+// into Slack or Mail keeps the bold, links and bullet lists.
 export function draftHTML(draft: Draft): string {
-  const body = draftLines(draft).map((line) => {
-    let afterSpace = true;
-    const inner = line.spans
-      .map((span) => {
-        const out = spanHTML(span, afterSpace);
-        afterSpace = span.text.endsWith(' ');
-        return out;
-      })
-      .join('');
-    return line.quote ? `<blockquote>${inner}</blockquote>` : inner;
-  });
-  // Quotes are blocks of their own, so no <br> beside one.
+  const body: string[] = [];
+  const bullets: string[] = [];
+  for (const raw of draft.source.split('\n')) {
+    if (draft.kind === 'slack') {
+      const rest = raw.startsWith('• ') ? raw.slice(2) : raw.startsWith('- ') ? raw.slice(2) : undefined;
+      if (rest !== undefined && rest.trim() !== '') {
+        bullets.push(`<li>${spansHTML(slackSpans(rest))}</li>`);
+        continue;
+      }
+    }
+    if (bullets.length > 0) {
+      body.push(`<ul>${bullets.join('')}</ul>`);
+      bullets.length = 0;
+    }
+    const line: Line =
+      draft.kind !== 'slack'
+        ? { spans: [{ text: raw }], quote: false }
+        : raw.startsWith('> ') || raw === '>' || raw.startsWith('&gt; ')
+          ? { spans: slackSpans(raw.startsWith('&gt; ') ? raw.slice(5) : raw.slice(2)), quote: true }
+          : { spans: slackSpans(raw), quote: false };
+    const inner = spansHTML(line.spans);
+    body.push(line.quote ? `<blockquote>${inner}</blockquote>` : inner);
+  }
+  if (bullets.length > 0) body.push(`<ul>${bullets.join('')}</ul>`);
+  // Quotes and lists are blocks of their own, so no <br> beside one.
+  const isBlock = (s: string) => s.startsWith('<blockquote>') || s.startsWith('<ul>');
   let out = '';
   body.forEach((part, index) => {
     out += part;
-    if (index < body.length - 1 && !part.startsWith('<blockquote>') && !body[index + 1]!.startsWith('<blockquote>')) out += '<br>';
+    if (index < body.length - 1 && !isBlock(part) && !isBlock(body[index + 1]!)) out += '<br>';
   });
   return `<meta charset="utf-8"><div>${out}</div>`;
+}
+
+function spansHTML(spans: Span[]): string {
+  let afterSpace = true;
+  return spans
+    .map((span) => {
+      const out = spanHTML(span, afterSpace);
+      afterSpace = span.text.endsWith(' ');
+      return out;
+    })
+    .join('');
 }
 
 function spanHTML(span: Span, afterSpace: boolean): string {

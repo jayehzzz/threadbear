@@ -415,7 +415,7 @@ export function ProjectPage({ token, runnerId, id }: { token: string; runnerId?:
   // A task's threads can be past the first page: the inbox has the live ones.
   const inbox = useInbox();
   // A new project starts from the first page again.
-  useEffect(() => setLimit(PROJECT_THREADS_FIRST), [id]);
+  useEffect(() => { setLimit(PROJECT_THREADS_FIRST); }, [id]);
   if (!rows) return <div className="pad muted">Loading…</div>;
   if (!head || p === null) return <PageGone view="projects" what="That project has gone." />;
   if (!p) return <div className="pad muted">Loading…</div>;

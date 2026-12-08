@@ -67,6 +67,7 @@ function makeRunnerRig(o: {
   idleMs?: number;
   maxLive?: number;
   withEndTurn?: boolean;
+  extraTools?: import('../../src/adapters/codex/tools.ts').ToolDefinition[];
   clock?: FakeClock;
   env?: Record<string, string>;
 }) {
@@ -89,13 +90,17 @@ function makeRunnerRig(o: {
     },
     backgroundShellPollMs: o.pollMs ?? 25,
     unsolicitedSettleMs: o.settleMs ?? { endTurn: 40, text: 80, idle: 180 },
-    ...(o.withEndTurn
+    ...(o.withEndTurn || o.extraTools
       ? {
-          toolsFor: (threadId) =>
-            buildThreadbearTools(runnerRef!, threadId, Date.now, undefined, undefined, undefined, {
-              provider: 'codex',
-              oneReply: () => true,
-            }),
+          toolsFor: (threadId) => [
+            ...(o.withEndTurn
+              ? buildThreadbearTools(runnerRef!, threadId, Date.now, undefined, undefined, undefined, {
+                  provider: 'codex',
+                  oneReply: () => true,
+                })
+              : []),
+            ...(o.extraTools ?? []),
+          ],
         }
       : {}),
   });
@@ -810,7 +815,7 @@ test('non-OpenCode ACP agent ignores shellID metadata and never tracks backgroun
   await registry.killAll(200);
 });
 
-test('unsolicited wake with a stalled unclosed tool recovers via toolStall deadline and never leaks Running', async () => {
+test('unsolicited wake with a stalled local fast tool fails cleanly via toolStall and never silently completes', async () => {
   const alive = new Set([42055]);
   const rig = makeRunnerRig({
     alivePids: alive,
@@ -828,19 +833,262 @@ test('unsolicited wake with a stalled unclosed tool recovers via toolStall deadl
     alive.delete(42055);
     await until(() => rig.h.runner.get(thread.id).background?.some((b) => b.finished === true) === true);
 
-    // Wake starts a tool that never sends a final tool_call_update.
+    // Wake starts a local read tool that never sends a final tool_call_update.
     sendWake(rig.session(), {
-      tool: { id: 'stalled-tool', command: 'hung-step', leaveOpen: true },
+      tool: { id: 'stalled-read', name: 'read', kind: 'read', command: 'read', rawInput: { path: '/tmp/a.txt' }, leaveOpen: true },
     });
     await until(() => rig.h.runner.get(thread.id).status === 'running');
 
-    assert.equal(rig.h.runner.get(thread.id).status, 'running');
-    await until(() => rig.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 2);
-    const closed = rig.h.events(thread.id).find((e) => e.type === 'tool.result' && e.itemId === 'stalled-tool');
-    assert.ok(closed, 'stalled tool should be closed on recovery');
+    // Unrelated catalog updates must not reset the local-tool stall deadline.
+    const rawSession = rig.session() as unknown as { sessionId?: string; notification: (m: string, p: unknown) => void };
+    const catalogSpam = setInterval(() => {
+      rawSession.notification('session/update', { sessionId: rawSession.sessionId, update: { sessionUpdate: 'available_commands_update', availableCommands: [] } });
+    }, 30);
+    try {
+      await until(() => rig.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 2);
+    } finally {
+      clearInterval(catalogSpam);
+    }
+    const evs = rig.h.events(thread.id);
+    const closed = evs.find((e) => e.type === 'tool.result' && e.itemId === 'stalled-read');
+    assert.ok(closed, 'stalled local tool should be closed on recovery');
     assert.equal(closed.ok, false);
-    assert.equal(rig.h.runner.get(thread.id).status, 'idle');
+    assert.equal(closed.text, 'Timed out');
+    const completed = evs.filter((e) => e.type === 'turn.completed')[1];
+    assert.equal(completed?.outcome, 'failed', 'tool stall must fail the turn rather than silently completing');
+    assert.match(completed?.error ?? '', /OpenCode stopped responding while running read/);
+    assert.equal(rig.h.runner.get(thread.id).status, 'error');
     assert.equal(rig.h.runner.workingThreads(), 0);
+
+    // Follow-up message starts a fresh session and succeeds cleanly.
+    await rig.h.runner.send(thread.id, 'continue');
+    await until(() => rig.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 3);
+    assert.equal(rig.h.events(thread.id).filter((e) => e.type === 'turn.completed')[2]?.outcome, 'completed');
+    assert.equal(rig.h.runner.get(thread.id).status, 'idle');
+  } finally {
+    await rig.close();
+  }
+});
+
+// Regression for thread e4828320 (3 Dec 2026): an unsolicited wake ran a foreground
+// shell command (remote.sh tinker-desk) whose 600 s timeout raced UNSOLICITED_TOOL_STALL_MS
+// (also 600 s). The adapter prematurely emitted tool.result "Stopped" + turn.completed
+// "completed" milliseconds before OpenCode moved the shell to background, letting a
+// draining runner kill OpenCode and stranding the thread dead in Inbox for 4.5 hours.
+test('unsolicited wake running a long foreground shell does not fire toolStall, survives drain, and tracks background handoff', async (t) => {
+  const clock = new FakeClock();
+  const alive = new Set([42056, 42057]);
+  const rig = makeRunnerRig({
+    alivePids: alive,
+    pollMs: 20,
+    settleMs: { endTurn: 30, text: 40, idle: 60, toolStall: 80 },
+    clock,
+  });
+  try {
+    const { thread } = rig.h.runner.create({
+      text: `bg_shell ${JSON.stringify({ shellId: 'sh_first_build', pid: 42056, command: 'desktop/scripts/remote.sh tinker-desk', description: 'remote build 1' })}`,
+      accountId: 'opencode-main',
+      permissionMode: 'full',
+    });
+    await until(() => rig.h.runner.get(thread.id).status === 'idle');
+    assert.equal(rig.h.runner.get(thread.id).waitState, 'job');
+
+    // Draining runner is waiting to hand this thread over (just like PID 22296 on e4828320).
+    const handed: string[] = [];
+    await rig.h.runner.beginDrain([thread.id], { onHandedOver: (id) => handed.push(id), backgroundMs: 30 * 60_000 });
+    assert.equal(handed.length, 0);
+
+    // First shell finishes; OpenCode wakes and launches a long foreground shell (plus a parallel read).
+    alive.delete(42056);
+    await until(() => rig.h.runner.get(thread.id).background?.some((b) => b.finished === true) === true);
+
+    sendWake(rig.session(), {
+      tool: {
+        id: 'call_long_shell',
+        name: 'shell',
+        kind: 'execute',
+        command: 'shell',
+        rawInput: { cwd: rig.root },
+        waitGate: 'long-shell-bg',
+        output: 'Command moved to the background (shell ID: sh_second_build).\nPID: 42057\nOutput is streaming to: /tmp/sh_second_build.out',
+        rawOutput: { metadata: { shellID: 'sh_second_build', status: 'running', pid: 42057, truncated: false } },
+      },
+      text: 'Waiting on the second remote build.',
+    });
+    await until(() => rig.h.events(thread.id).some((e) => e.type === 'tool.call' && e.itemId === 'call_long_shell'));
+
+    // Even with a parallel open local read, the non-local shell must keep toolStall paused.
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const rawSession = rig.session() as unknown as { sessionId?: string; notification: (m: string, p: unknown) => void };
+    rawSession.notification('session/update', {
+      sessionId: rawSession.sessionId,
+      update: { sessionUpdate: 'tool_call', toolCallId: 'parallel-read', name: 'read', kind: 'read', title: 'read', status: 'in_progress', rawInput: { path: '/tmp/b.txt' } },
+    });
+
+    // Advance well past toolStall (80ms) and idle (60ms): turn must stay running and CLI must NOT be released.
+    t.mock.timers.tick(500);
+    t.mock.timers.reset();
+    assert.equal(rig.h.runner.get(thread.id).status, 'running');
+    assert.equal(rig.h.runner.workingThreads(), 1);
+    assert.equal(handed.length, 0, 'draining runner must not release CLI during a long foreground shell in a wake turn');
+    assert.equal(rig.h.events(thread.id).filter((e) => e.type === 'turn.completed').length, 1);
+
+    // Finish parallel-read and let OpenCode move the long shell to the background; wake turn settles and keeps sh_second_build awaited.
+    rawSession.notification('session/update', {
+      sessionId: rawSession.sessionId,
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'parallel-read', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'ok' } }] },
+    });
+    sendWakeGate(rig.session(), 'long-shell-bg');
+    await until(() => rig.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 2);
+
+    const evs = rig.h.events(thread.id);
+    const shellRes = evs.find((e) => e.type === 'tool.result' && e.itemId === 'call_long_shell');
+    assert.equal(shellRes?.ok, true, 'foreground shell handoff result must arrive intact (not prematurely Stopped)');
+    assert.equal(evs.filter((e) => e.type === 'turn.completed')[1]?.outcome, 'completed');
+    assert.equal(rig.h.runner.get(thread.id).waitState, 'job');
+    assert.deepEqual(rig.h.runner.get(thread.id).background, [{ kind: 'shell', description: 'shell' }]);
+    assert.equal(handed.length, 0, 'draining runner must keep holding CLI while sh_second_build runs');
+
+    // Once sh_second_build exits and wake grace elapses, the draining runner hands over with a queued nudge.
+    alive.delete(42057);
+    await until(() => rig.h.runner.get(thread.id).background?.some((b) => b.finished === true) === true);
+    clock.advance(ACP_WAKE_GRACE_MS);
+    await until(() => handed.includes(thread.id));
+  } finally {
+    await rig.close();
+  }
+});
+
+test('unsolicited wake pauses settle while a Threadbear HTTP MCP call is in flight and settles once it returns', async (t) => {
+  const alive = new Set([42058]);
+  let resolveMcp!: (text: string) => void;
+  let mcpStarted!: () => void;
+  const mcpArrived = new Promise<void>((r) => (mcpStarted = r));
+  const rig = makeRunnerRig({
+    alivePids: alive,
+    pollMs: 20,
+    settleMs: { endTurn: 30, text: 40, idle: 60, toolStall: 80 },
+    extraTools: [
+      {
+        name: 'hold_on_user',
+        description: 'Test blocking Threadbear MCP tool',
+        inputSchema: {},
+        handler: () => {
+          mcpStarted();
+          return new Promise((r) => {
+            resolveMcp = (text) => r({ content: [{ type: 'text', text }] });
+          });
+        },
+      },
+    ],
+  });
+  try {
+    const { thread } = rig.h.runner.create({
+      text: `bg_shell ${JSON.stringify({ shellId: 'sh_mcp', pid: 42058, command: 'sleep 30' })}`,
+      accountId: 'opencode-main',
+      permissionMode: 'full',
+    });
+    await until(() => rig.h.runner.get(thread.id).status === 'idle');
+
+    alive.delete(42058);
+    await until(() => rig.h.runner.get(thread.id).background?.some((b) => b.finished === true) === true);
+
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    sendWake(rig.session(), {
+      thought: 'Calling Threadbear tool...',
+      mcpCall: { name: 'hold_on_user', args: {} },
+      text: 'Got the user answer.',
+    });
+    await mcpArrived;
+
+    // Advance well past idle (60ms) and toolStall (80ms): activeOwnMcpCalls must keep the turn open.
+    t.mock.timers.tick(500);
+    t.mock.timers.reset();
+    assert.equal(rig.h.runner.get(thread.id).status, 'running');
+    assert.equal(rig.h.events(thread.id).filter((e) => e.type === 'turn.completed').length, 1);
+
+    resolveMcp('picked option A');
+    await until(() => rig.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 2);
+    assert.equal(rig.h.events(thread.id).filter((e) => e.type === 'turn.completed')[1]?.outcome, 'completed');
+    assert.equal(rig.h.runner.get(thread.id).status, 'idle');
+  } finally {
+    await rig.close();
+  }
+});
+
+test('unsolicited wake with a denied execute permission card settles cleanly instead of hanging', async () => {
+  const alive = new Set([42059]);
+  const rig = makeRunnerRig({
+    alivePids: alive,
+    pollMs: 20,
+    settleMs: { endTurn: 30, text: 40, idle: 60, toolStall: 80 },
+  });
+  try {
+    const { thread } = rig.h.runner.create({
+      text: `bg_shell ${JSON.stringify({ shellId: 'sh_deny', pid: 42059, command: 'sleep 30' })}`,
+      accountId: 'opencode-main',
+      permissionMode: 'ask',
+    });
+    // Approve Turn 1's bg_shell tool if ask mode prompts (bg_shell in fake-acp-agent does not ask permission).
+    await until(() => rig.h.runner.get(thread.id).status === 'idle');
+
+    alive.delete(42059);
+    await until(() => rig.h.runner.get(thread.id).background?.some((b) => b.finished === true) === true);
+
+    // Wake asks permission for an execute tool and sends no final tool_call_update after denial.
+    sendWake(rig.session(), {
+      tool: { id: 'denied-shell', name: 'shell', kind: 'execute', command: 'rm -rf build', askPermission: true, leaveOpen: true },
+    });
+    await until(() => rig.h.events(thread.id).some((e) => e.type === 'approval.requested'));
+    const req = rig.h.events(thread.id).find((e) => e.type === 'approval.requested')!;
+    rig.h.runner.respondApproval({ threadId: thread.id, approvalId: req.approvalId, decision: 'deny' });
+
+    // Because answer() marks the tool allowed=false before syncing settle, openTools() excludes it and idle settles.
+    await until(() => rig.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 2);
+    assert.equal(rig.h.events(thread.id).filter((e) => e.type === 'turn.completed')[1]?.outcome, 'completed');
+    assert.equal(rig.h.runner.get(thread.id).status, 'idle');
+  } finally {
+    await rig.close();
+  }
+});
+
+test('unsolicited wake with a rejected end_turn whose duplicate ACP result never arrives still settles', async () => {
+  const alive = new Set([42060]);
+  const rig = makeRunnerRig({
+    alivePids: alive,
+    pollMs: 20,
+    withEndTurn: true,
+    // The suppressed ACP end_turn row arrives before its HTTP MCP call, so the idle
+    // settle runs in between; it must outlast that gap on a loaded machine (bruce
+    // saw 1.3 s event-loop stalls and settled before the call, 4 Dec 2026).
+    settleMs: { endTurn: 30, endTurnWaitText: 40, text: 40, idle: 3000, toolStall: 80 },
+  });
+  try {
+    const { thread } = rig.h.runner.create({
+      text: `bg_shell ${JSON.stringify({ shellId: 'sh_reject_end', pid: 42060, command: 'sleep 30' })}`,
+      accountId: 'opencode-main',
+      permissionMode: 'full',
+    });
+    await until(() => rig.h.runner.get(thread.id).status === 'idle');
+
+    alive.delete(42060);
+    await until(() => rig.h.runner.get(thread.id).background?.some((b) => b.finished === true) === true);
+
+    // Rejected end_turn (snooze="off" is rejected by end_turn) whose duplicate ACP tool_call_update never arrives.
+    // HTTP MCP finishes with ok=false (activeOwnMcpCalls -> 0), and suppressedToolIds excludes the duplicate
+    // ACP tool row even when endTurnAccepted is false so the wake turn settles instead of hanging.
+    sendWake(rig.session(), {
+      endTurn: { needs: 'nothing', snooze: 'off' },
+      endTurnLeaveOpen: true,
+    });
+    await until(() => rig.h.events(thread.id).filter((e) => e.type === 'turn.completed').length === 2);
+    const evs = rig.h.events(thread.id);
+    const endCall = evs.find((e) => e.type === 'tool.call' && e.name === 'mcp__threadbear__end_turn');
+    assert.ok(endCall, 'MCP end_turn tool.call must be recorded');
+    const endRes = evs.find((e) => e.type === 'tool.result' && e.itemId === endCall.itemId);
+    assert.equal(endRes?.ok, false, 'end_turn must be rejected so turn.endTurnAccepted stays false');
+    assert.equal(evs.filter((e) => e.type === 'turn.completed')[1]?.outcome, 'completed');
+    assert.equal(rig.h.runner.get(thread.id).status, 'idle');
   } finally {
     await rig.close();
   }

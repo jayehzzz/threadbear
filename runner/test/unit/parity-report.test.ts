@@ -56,3 +56,20 @@ test('nightly parity reports a quota block once and keeps reporting new failures
   fs.writeFileSync(path.join(galleries, `2026-11-${String(day).padStart(2, '0')}-0400`, 'results.json'), 'null');
   assert.match(report([], ['missing phone picture'], { compared: true }), /missing phone picture/, 'marker I/O cannot hide a real failure');
 });
+
+test('nightly parity reports a finished gallery while the host is unreachable', (t) => {
+  // 4 Dec: Tinker Desk didn't answer at 04:00 and --check failed picking a
+  // host, though it only had the 02:00 gallery to read here.
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'parity-report-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(home, 'ssh'), '#!/bin/sh\nexit 255\n', { mode: 0o700 });
+  const gallery = path.join(home, 'Library', 'Caches', 'Threadbear', 'parity', '2026-12-04-0200');
+  fs.mkdirSync(gallery, { recursive: true });
+  fs.writeFileSync(path.join(gallery, 'results.json'), JSON.stringify({ failures: ['missing phone picture'], differences: [], looked: true, compared: true, lookErrors: [] }));
+  const out = execFileSync('bash', [nightly, '--check'], {
+    encoding: 'utf8',
+    env: { ...process.env, HOME: home, PATH: `${home}:${process.env.PATH}`, THREADBEAR_HOME: home },
+  });
+  assert.match(out, /missing phone picture/);
+  assert.ok(fs.existsSync(path.join(gallery, '.reported')));
+});

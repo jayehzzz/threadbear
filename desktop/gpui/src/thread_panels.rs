@@ -631,7 +631,7 @@ impl Threadbear {
                     .insert(panel.to_owned(), group.id);
                 let layout = self.dock.read(cx).layout().clone();
                 self.settings.saved.dock_layout =
-                    serde_json::to_value(self.layout_for_save(&layout)).ok();
+                    serde_json::to_value(self.layout_for_save(&layout, cx)).ok();
                 self.save_settings_soon(cx);
             }
         }
@@ -660,6 +660,8 @@ impl Threadbear {
                 self.reopen_file_panel(panel, cx);
             } else if threadbear_core::highlights::folder_panel_path(panel).is_some() {
                 self.reopen_folder_panel(panel, cx);
+            } else if crate::review_window::review_panel_thread(panel).is_some() {
+                self.reopen_review_panel(panel, cx);
             }
         }
         let select = saved.selected.or(prev_selected);

@@ -23,10 +23,14 @@ const strings = (v: unknown): string[] =>
 
 const app = new GpuiDriver();
 const results: { name: string; file: string; missing: string[] }[] = [];
+// Progress on stderr, into the run's mac.log, so a stopped run says where.
+const say = (m: string) => console.error(`${new Date().toTimeString().slice(0, 8)} ${m}`);
 try {
+  say('starting the app');
   await app.start();
   await app.do({ cmd: 'appearance', mode: 'dark' });
   for (const [i, t] of seed.threads.entries()) {
+    say(`scenario ${i + 1}: ${t.name}`);
     let missing = t.shows;
     let dump = '';
     // The relay's list and the thread's rows take a moment to come through Convex.

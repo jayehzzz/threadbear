@@ -272,6 +272,13 @@ enum Source<'a> {
 impl<'a> Source<'a> {
     fn of(row: &'a Row) -> Option<Self> {
         Some(match &row.content {
+            // A schedule's or another thread's message folds to a line
+            // (`UserMessage::folds`): a match in it opens it.
+            RowContent::User(message) if message.folds() => Source::Markdown {
+                text: &message.text,
+                doc_key: None,
+                folded: true,
+            },
             RowContent::User(message) => Source::Plain(&message.text),
             RowContent::Assistant(item) => Source::Markdown {
                 text: &item.text,

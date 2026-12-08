@@ -62,6 +62,7 @@ export const THREAD_REQUESTS: Record<string, Row> = {
   'panels.convexDeployments': { what: "The Convex panel's deployments", relay: { no: 'Patches run on that Mac.' }, phone: { no: 'No panels on the phone.' } },
   'panels.convexLogin': { what: "The Convex panel's login", relay: { no: 'Patches run on that Mac.' }, phone: { no: 'No panels on the phone.' } },
   'actions.run': { what: 'An action chip', relay: { no: 'Patches run on that Mac.' }, phone: { no: 'No action chips on the phone.' } },
+  'threads.land': { what: 'Landing a worktree outside a sandbox after approval', relay: { no: 'Landing runs on the Mac that has the worktree.' }, phone: { no: 'Landing asks on the Mac that has the worktree.' } },
   'patches.trust': { what: "Trusting a repo's patches", relay: { no: 'Trust is given on that Mac.' }, phone: { no: 'Not on the phone.' } },
   'patches.untrust': { what: "No longer trusting a repo's patches", relay: { no: 'Trust is kept on that Mac.' }, phone: { no: 'Not on the phone.' } },
   'plans.approve': { what: 'Approving a plan', relay: { no: 'Not sent through Convex from the Mac yet.' }, phone: { no: 'Not on the phone yet.' } },

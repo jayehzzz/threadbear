@@ -174,3 +174,10 @@ Feature: The panels round the thread
     When I move the "updates" panel to the "left" edge
     And I open the thread "Rename the Settings tabs"
     Then the dock has the "updates" panel
+
+  @manual @dock.bars
+  Scenario: A tab with a long title keeps its × in a crowded bar
+    When I open a file with a long name in the pane beside Highlights
+    And the pane is too narrow for the whole name
+    Then the file's tab cuts its name short with "…"
+    And hovering the tab shows its × on the tab, where a click closes it

@@ -10,7 +10,7 @@ import * as Icon from './icons';
 import { go } from './route';
 import { findingDetail, outcomeOf, reviewHeading, type LabReviewLedger } from './lab-review';
 
-const MARKS = { fixed: Icon.CircleCheck, disputed: Icon.BubbleWarning, left: Icon.CircleUser, none: Icon.Circle };
+const MARKS = { fixed: Icon.CircleCheck, disputed: Icon.BubbleWarning, left: Icon.CircleUser, parked: Icon.Circle, none: Icon.Circle };
 
 function ThreadLink({ path, className, children }: { path: string; className: string; children: ReactNode }) {
   return (

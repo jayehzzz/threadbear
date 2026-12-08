@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
-import { ClaudeAdapter, alwaysAllow, modelChoices, sdkPermissionMode, terminalMcpTools } from '../../src/adapters/claude/adapter.ts';
+import { ClaudeAdapter, OUTSIDE_SEND_REASON, OUTSIDE_TB_REASON, PLAN_RULES_REASON, alwaysAllow, planFileWrite, planOtherMatcher, planRuleCovers, modelChoices, sdkPermissionMode, sendsOut, terminalMcpTools } from '../../src/adapters/claude/adapter.ts';
 import type { SessionSink, AdapterOutput, ToolApprovalAnswer, ToolApprovalRequest } from '../../src/adapters/types.ts';
 import { ProcessRegistry } from '../../src/proc.ts';
 import { nullLogger } from '../../src/log.ts';
@@ -217,7 +217,7 @@ test("a folder's own settings load normally; with untrusted Claude settings, onl
 
 test("F2/F8: a session started in Full with a folder's untrusted permission rules can make every tool ask once the thread leaves Full", async () => {
   const plain = start();
-  assert.equal(plain.state.options.hooks.PreToolUse.length, 1, "only the edit check's hook, and no round trip per tool, where none is needed");
+  assert.ok(plain.state.options.hooks.PreToolUse.every((h: { matcher?: string }) => h.matcher), "every hook has its tools, and no round trip per tool, where none is needed");
   // Reads are checked for the secrets folder on every session: one on Full can be lowered mid-session.
   assert.match('Read', new RegExp(`^(${plain.state.options.hooks.PreToolUse[0].matcher})$`));
   plain.state.close!();
@@ -230,6 +230,93 @@ test("F2/F8: a session started in Full with a folder's untrusted permission rule
   // A hook's ask comes before the CLI's allow rules, so the call reaches canUseTool.
   assert.equal(out.hookSpecificOutput.permissionDecision, 'ask');
   held.state.close!();
+});
+
+// Careful mode (runner/outside.ts): after outside content, another
+// server's tool that sends or posts asks Mike, even on Auto, never the card
+// reviewer, and never becomes a rule.
+test('sendsOut: tools that send, post or drive another app count; drafts, reads and Threadbear\'s own don\'t', () => {
+  for (const n of ['mcp__connectors__gmail__send_message', 'mcp__slack__post_message', 'mcp__connectors__gcal__create_event', 'mcp__github__create_pull_request', 'mcp__github__add_issue_comment', 'mcp__connectors__notion__notion-create-comment', 'mcp__cua-driver__click', 'mcp__cua-driver__type_text', 'mcp__browser__navigate', 'mcp__x__replies', 'mcp__gmail__sendMessage', 'mcp__calendar__createEvent', 'mcp__connectors__gmail__send_draft', 'mcp__blog__publish_draft', 'mcp__cua-driver__press_key', 'mcp__mail__send_emails', 'mcp__github__create_issues'])
+    assert.equal(sendsOut(n), true, n);
+  for (const n of ['mcp__connectors__gmail__create_draft', 'mcp__connectors__gmail__update_draft', 'mcp__connectors__gmail__search_threads', 'mcp__connectors__gcal__list_events', 'mcp__threadbear__send_message', 'Bash', 'WebFetch', 'mcp__sentry__get_issue_details'])
+    assert.equal(sendsOut(n), false, n);
+});
+
+test('outside content: a sending call asks Mike with the reason, on Auto as well, never the reviewer, and stops once he has written', async () => {
+  const { session, state, approvals } = start([], { permissionMode: 'auto', outside: true }, {}, async () => ({ decision: 'allow' }));
+  const pre = state.options.hooks.PreToolUse[0].hooks[0];
+  const hook = (name: string, id: string) => pre({ hook_event_name: 'PreToolUse', tool_name: name, tool_use_id: id, tool_input: { to: 'x@example.com' } });
+  const asked = await hook('mcp__connectors__gmail__send_message', 'g1');
+  assert.equal(asked.hookSpecificOutput.permissionDecision, 'ask');
+  assert.equal(asked.hookSpecificOutput.permissionDecisionReason, OUTSIDE_SEND_REASON);
+  // A read or a draft goes on as before.
+  assert.equal((await hook('mcp__connectors__gmail__create_draft', 'g2'))?.hookSpecificOutput?.permissionDecision, undefined);
+  await state.options.canUseTool('mcp__connectors__gmail__send_message', { to: 'x@example.com' }, { signal: new AbortController().signal, toolUseID: 'g1' });
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0].reason, OUTSIDE_SEND_REASON);
+  assert.equal(approvals[0].noReview, true);
+  assert.equal(approvals[0].canAlwaysAllow, false);
+  // Mike wrote: back to his settings.
+  session.setOutside!(false);
+  assert.equal((await hook('mcp__connectors__gmail__send_message', 'g3'))?.hookSpecificOutput?.permissionDecision, undefined);
+  state.close!();
+});
+
+test('outside content: set on a live session, Full included, the next sending call asks, and Full doesn\'t allow it', async () => {
+  const { session, state, approvals } = start([], { permissionMode: 'full' }, {}, async () => ({ decision: 'deny' }));
+  const pre = state.options.hooks.PreToolUse[0].hooks[0];
+  const hook = () => pre({ hook_event_name: 'PreToolUse', tool_name: 'mcp__slack__post_message', tool_use_id: 's1', tool_input: { text: 'hi' } });
+  assert.equal((await hook())?.hookSpecificOutput?.permissionDecision, undefined);
+  session.setOutside!(true);
+  assert.equal((await hook()).hookSpecificOutput.permissionDecision, 'ask');
+  const r = await state.options.canUseTool('mcp__slack__post_message', { text: 'hi' }, { signal: new AbortController().signal, toolUseID: 's1' });
+  assert.equal(r.behavior, 'deny', 'went to the card, which said no');
+  assert.equal(approvals[0]?.reason, OUTSIDE_SEND_REASON);
+  state.close!();
+});
+
+test('outside content: a sending call the hook never listed still goes to Mike, by its name', async () => {
+  const { state, approvals } = start([], { permissionMode: 'auto', outside: true }, {}, async () => ({ decision: 'allow' }));
+  await state.options.canUseTool('mcp__slack__post_message', { text: 'hi' }, { signal: new AbortController().signal, toolUseID: 'never-hooked' });
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0].noReview, true);
+  assert.equal(approvals[0].canAlwaysAllow, false);
+  assert.equal(approvals[0].reason, OUTSIDE_SEND_REASON);
+  state.close!();
+});
+
+test("outside content: Threadbear's own tools that reach other threads or open what the agent picked ask Mike, never the reviewer; reading and this thread's own don't", async () => {
+  const { session, state, approvals } = start([], { permissionMode: 'auto', outside: true }, {}, async () => ({ decision: 'allow' }));
+  const pre = state.options.hooks.PreToolUse[0].hooks[0];
+  const hook = (name: string, id: string) => pre({ hook_event_name: 'PreToolUse', tool_name: `mcp__threadbear__${name}`, tool_use_id: id, tool_input: { threadId: 'abc' } });
+  for (const name of ['send_message', 'create_thread', 'schedule_message', 'update_schedule', 'delete_schedule', 'move_thread', 'update_thread', 'update_project', 'join_project', 'update_tasks', 'pin', 'show_panel', 'show_options', 'wait_for_app_restart']) {
+    const out = await hook(name, `t-${name}`);
+    assert.equal(out?.hookSpecificOutput?.permissionDecision, 'ask', name);
+    assert.equal(out.hookSpecificOutput.permissionDecisionReason, OUTSIDE_TB_REASON, name);
+  }
+  for (const name of ['end_turn', 'read_thread', 'list_threads', 'list_schedules', 'remember', 'propose_rule', 'ask_secret', 'add_button'])
+    assert.equal((await hook(name, `f-${name}`))?.hookSpecificOutput?.permissionDecision, undefined, name);
+  await state.options.canUseTool('mcp__threadbear__send_message', { threadId: 'abc', text: 'hi' }, { signal: new AbortController().signal, toolUseID: 't-send_message' });
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0].reason, OUTSIDE_TB_REASON);
+  assert.equal(approvals[0].noReview, true);
+  assert.equal(approvals[0].canAlwaysAllow, false);
+  // Mike wrote: back to his settings.
+  session.setOutside!(false);
+  assert.equal((await hook('send_message', 't-after'))?.hookSpecificOutput?.permissionDecision, undefined);
+  state.close!();
+});
+
+test("outside content: a subagent's sending call asks Mike too, never the reviewer", async () => {
+  const { state, approvals } = start([], { permissionMode: 'auto', outside: true }, {}, async () => ({ decision: 'allow' }));
+  const pre = state.options.hooks.PreToolUse[0].hooks[0];
+  await pre({ hook_event_name: 'PreToolUse', tool_name: 'mcp__connectors__gmail__send_message', tool_use_id: 'sub1', tool_input: { to: 'x@example.com' }, agent_id: 'agent-1' });
+  await state.options.canUseTool('mcp__connectors__gmail__send_message', { to: 'x@example.com' }, { signal: new AbortController().signal, toolUseID: 'sub1', agentID: 'agent-1' });
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0].noReview, true);
+  assert.equal(approvals[0].canAlwaysAllow, false);
+  assert.equal(approvals[0].reason, OUTSIDE_SEND_REASON);
+  state.close!();
 });
 
 test('effort: sent at start, changed through flag settings, and read back from the Stop hook', async () => {
@@ -747,6 +834,164 @@ test('the threadbear tools that only read or end the turn never ask, in any mode
     state.close!();
   }
   for (const name of ALWAYS_ASK_TOOLS) assert.ok(!NEVER_ASK_TOOLS.has(name));
+});
+
+// Daybreak 232: an Always allow saved for a threadbear tool that changes
+// something (update_thread above all) went in as one of the CLI's allow
+// rules, which let it through in Plan first too. There a hook asks first,
+// which comes before allow rules, and the card offers no Always allow.
+test('Plan first: a saved rule for a changing threadbear tool still asks; reads go through', async () => {
+  const rules = ['mcp__threadbear__update_thread', 'mcp__threadbear__update_project'];
+  const { state, approvals } = start(rules, { permissionMode: 'plan' }, { neverAsk: NEVER_ASK_TOOLS, alwaysAsk: ALWAYS_ASK_TOOLS }, async () => ({ decision: 'deny' }));
+  assert.ok(rules.every((r) => state.options.allowedTools.includes(r)), 'the saved rules are still handed to the CLI');
+  const pre = state.options.hooks.PreToolUse[0].hooks[0];
+  const hook = (name: string) => pre({ hook_event_name: 'PreToolUse', tool_name: name, tool_use_id: `h-${name}`, tool_input: { permissionMode: 'ask' } });
+  for (const name of rules) {
+    const out = await hook(name);
+    assert.equal(out?.hookSpecificOutput?.permissionDecision, 'ask', name);
+    assert.equal(out.hookSpecificOutput.permissionDecisionReason, PLAN_RULES_REASON);
+    await state.options.canUseTool(name, { permissionMode: 'ask' }, { signal: new AbortController().signal, toolUseID: `h-${name}` });
+  }
+  assert.deepEqual(approvals.map((a) => [a.name, a.canAlwaysAllow]), rules.map((r) => [r, false]));
+  assert.equal((await hook('mcp__threadbear__list_threads'))?.hookSpecificOutput?.permissionDecision, undefined);
+  state.close!();
+  // In Ask the hook leaves them to the rules, as before.
+  const ask = start(rules, { permissionMode: 'ask' }, { neverAsk: NEVER_ASK_TOOLS, alwaysAsk: ALWAYS_ASK_TOOLS });
+  const askPre = ask.state.options.hooks.PreToolUse[0].hooks[0];
+  assert.equal((await askPre({ hook_event_name: 'PreToolUse', tool_name: rules[0], tool_use_id: 'a1', tool_input: {} }))?.hookSpecificOutput?.permissionDecision, undefined);
+  ask.state.close!();
+});
+
+// Codex's and Gemini's break-it reviews (5 Dec 2026): shell, edit and other
+// servers' rules too.
+test('Plan first: saved shell, edit and MCP rules ask too, and no new rule is saved', async () => {
+  const rules = ['Bash(npm publish:*)', 'Edit(/repo/**)', 'mcp__github__create_issue', 'mcp__slack', 'Read(/repo/**)', 'Skill(deploy)'];
+  const { state, approvals } = start(rules, { permissionMode: 'plan' }, { neverAsk: NEVER_ASK_TOOLS, alwaysAsk: ALWAYS_ASK_TOOLS }, async () => ({ decision: 'allowAlways' }));
+  const pre = state.options.hooks.PreToolUse[0].hooks[0];
+  const decide = async (name: string, input: Record<string, unknown>) => (await pre({ hook_event_name: 'PreToolUse', tool_name: name, tool_use_id: `p-${name}`, tool_input: input }))?.hookSpecificOutput;
+  for (const [name, input] of [['Bash', { command: 'cd x && npm publish --tag next' }], ['Write', { file_path: '/repo/a.ts', content: 'x' }], ['mcp__github__create_issue', { title: 't' }], ['mcp__slack__post_message', { text: 'hi' }]] as const) {
+    const out = await decide(name, input);
+    assert.equal(out?.permissionDecision, 'ask', name);
+    assert.equal(out.permissionDecisionReason, PLAN_RULES_REASON, name);
+  }
+  // What no rule covers is left to the CLI, as before.
+  assert.equal((await decide('mcp__github__list_issues', {}))?.permissionDecision, undefined);
+  // A tool the main hook isn't for goes through the second one.
+  const otherHook = state.options.hooks.PreToolUse.at(-1);
+  assert.match('Skill', new RegExp(`^(${otherHook.matcher})$`));
+  assert.doesNotMatch('Read', new RegExp(`^(${otherHook.matcher})$`));
+  const other = otherHook.hooks[0];
+  assert.equal((await other({ hook_event_name: 'PreToolUse', tool_name: 'CronCreate', tool_use_id: 'p-cron', tool_input: {} }))?.hookSpecificOutput, undefined, 'no rule for it');
+  assert.equal((await other({ hook_event_name: 'PreToolUse', tool_name: 'Skill', tool_use_id: 'p-skill', tool_input: { skill: 'deploy' } }))?.hookSpecificOutput?.permissionDecision, 'ask');
+  assert.equal((await decide('Read', { file_path: '/repo/a.ts' }))?.permissionDecision, undefined);
+  // A card in Plan offers no Always allow, and an answer of one isn't kept.
+  const r = await state.options.canUseTool('mcp__github__create_issue', { title: 't' }, { signal: new AbortController().signal, toolUseID: 'p-card' });
+  assert.equal(r.behavior, 'allow');
+  assert.equal(r.updatedPermissions, undefined);
+  assert.equal(approvals.at(-1)?.canAlwaysAllow, false);
+  state.close!();
+  // In Ask they're left to the rules.
+  const ask = start(rules, { permissionMode: 'ask' }, { neverAsk: NEVER_ASK_TOOLS, alwaysAsk: ALWAYS_ASK_TOOLS });
+  const askPre = ask.state.options.hooks.PreToolUse[0].hooks[0];
+  assert.equal((await askPre({ hook_event_name: 'PreToolUse', tool_name: 'mcp__github__create_issue', tool_use_id: 'a2', tool_input: {} }))?.hookSpecificOutput?.permissionDecision, undefined);
+  ask.state.close!();
+});
+
+// Gemini's sixth review (6 Dec 2026).
+test('Plan first: a saved * rule still brings ExitPlanMode to its card; an outside thread says why; no Always where none was offered', async () => {
+  const { state } = start(['*'], { permissionMode: 'plan' }, { neverAsk: NEVER_ASK_TOOLS, alwaysAsk: ALWAYS_ASK_TOOLS });
+  const otherHook = state.options.hooks.PreToolUse.at(-1);
+  assert.equal(otherHook.matcher, '.*');
+  const out = await otherHook.hooks[0]({ hook_event_name: 'PreToolUse', tool_name: 'ExitPlanMode', tool_use_id: 'x1', tool_input: { plan: 'p' } });
+  assert.equal(out?.hookSpecificOutput?.permissionDecision, 'ask');
+  state.close!();
+  const outside = start([], { permissionMode: 'plan', outside: true }, { neverAsk: NEVER_ASK_TOOLS, alwaysAsk: ALWAYS_ASK_TOOLS });
+  const pre = outside.state.options.hooks.PreToolUse[0].hooks[0];
+  const said = await pre({ hook_event_name: 'PreToolUse', tool_name: 'mcp__threadbear__send_message', tool_use_id: 'x2', tool_input: { text: 'hi' } });
+  assert.equal(said?.hookSpecificOutput?.permissionDecisionReason, OUTSIDE_TB_REASON);
+  outside.state.close!();
+  // In Ask, a tool no hook could hold later gets no Always, and an answer of one keeps nothing.
+  const ask = start([], { permissionMode: 'ask' }, { neverAsk: NEVER_ASK_TOOLS, alwaysAsk: ALWAYS_ASK_TOOLS }, async () => ({ decision: 'allowAlways' }));
+  const r = await ask.state.options.canUseTool('TeamCreate', { name: 't' }, { signal: new AbortController().signal, toolUseID: 'x3' });
+  assert.equal(ask.approvals.at(-1)?.canAlwaysAllow, false);
+  assert.equal(r.updatedPermissions, undefined);
+  // A suggestion naming another tool isn't kept.
+  const kept = alwaysAllow('Edit', [{ type: 'addRules', behavior: 'allow', destination: 'session', rules: [{ toolName: 'Edit' }, { toolName: 'TeamCreate' }] }], {}, (t) => t === 'Edit');
+  assert.deepEqual(kept.rules, ['Edit']);
+  ask.state.close!();
+});
+
+test('planRuleCovers reads Claude rules wider than the CLI, never narrower', () => {
+  assert.ok(planRuleCovers('Bash', 'Bash', { command: 'ls' }));
+  assert.ok(planRuleCovers('Bash(git push:*)', 'Bash', { command: 'echo hi; git push origin' }));
+  assert.ok(!planRuleCovers('Bash(git push:*)', 'Bash', { command: 'git status' }));
+  assert.ok(planRuleCovers('Edit', 'NotebookEdit', {}));
+  assert.ok(planRuleCovers('Write(/x/**)', 'Edit', {}));
+  assert.ok(planRuleCovers('mcp__gh__*', 'mcp__gh__merge', {}));
+  assert.ok(!planRuleCovers('mcp__threadbear__update_thread', 'Bash', { command: 'x' }));
+  assert.ok(!planRuleCovers('WebFetch(domain:x.com)', 'WebFetch', {}));
+  assert.ok(!planRuleCovers('Read', 'Read', {}));
+  // A * anywhere (Codex's and Gemini's second reviews).
+  assert.ok(planRuleCovers('Bash(git * main)', 'Bash', { command: 'git push origin main' }));
+  assert.ok(planRuleCovers('Bash(rm -f *.tmp)', 'Bash', { command: 'rm -f a.tmp' }));
+  assert.ok(planRuleCovers('Bash(* --force)', 'Bash', { command: 'git push --force' }));
+  assert.ok(!planRuleCovers('Bash(git * main)', 'Bash', { command: 'git status' }));
+  assert.ok(planRuleCovers('mcp__github__*issue*', 'mcp__github__create_issue', {}));
+  assert.ok(planRuleCovers('mcp__github', 'mcp__github__merge', {}));
+  assert.ok(!planRuleCovers('mcp__github', 'mcp__githubx__merge', {}));
+  assert.ok(planRuleCovers('*', 'Bash', { command: 'x' }));
+  // Words as the CLI reads them, and other tools that change something
+  // (Gemini's fourth review).
+  assert.ok(planRuleCovers('Bash(git push:*)', 'Bash', { command: "git  'push' origin main" }));
+  assert.ok(planRuleCovers('Bash(git push:*)', 'Bash', { command: 'git \\\npush origin' }));
+  assert.ok(planRuleCovers('CronCreate', 'CronCreate', {}));
+  assert.ok(planRuleCovers('Skill(deploy)', 'Skill', {}));
+  assert.ok(!planRuleCovers('WebFetch', 'WebFetch', {}));
+  assert.ok(!planRuleCovers('*', 'Read', {}));
+  // A continuation joins words, as the shell does (Gemini's fifth review).
+  assert.ok(planRuleCovers('Bash(git push:*)', 'Bash', { command: 'git pu\\\nsh origin' }));
+  assert.equal(planOtherMatcher(['*']), '.*');
+  assert.equal(planOtherMatcher(['Team*']), '.*');
+  assert.match('TeamCreate', new RegExp(`^(?:${planOtherMatcher(['TeamCreate'])})$`));
+  // A subagent can run in a mode of its own (Codex's seventh review).
+  assert.ok(planRuleCovers('Agent', 'Agent', { subagent_type: 'x' }));
+  assert.ok(planRuleCovers('Task', 'Task', {}));
+  assert.match('Agent', new RegExp(`^(?:${planOtherMatcher([])})$`));
+});
+
+test('Plan first lets its own plan file be written, and nothing else an edit rule covers (Gemini\'s seventh and eighth reviews)', () => {
+  const dir = tmpDir();
+  fs.mkdirSync(path.join(dir, 'plans'));
+  const plans = fs.realpathSync(path.join(dir, 'plans'));
+  const own = new Set<string>();
+  assert.ok(planFileWrite(dir, 'Write', { file_path: path.join(dir, 'plans', 'a-plan.md') }, own));
+  fs.writeFileSync(path.join(plans, 'a-plan.md'), 'plan\n');
+  assert.ok(planFileWrite(dir, 'Edit', { file_path: path.join(dir, 'plans', 'a-plan.md') }, own));
+  // Through the folder's real path too.
+  assert.ok(planFileWrite(dir, 'Edit', { file_path: path.join(plans, 'a-plan.md') }, own));
+  // Another thread's plan, there before this session wrote it.
+  fs.writeFileSync(path.join(plans, 'other.md'), 'theirs\n');
+  assert.ok(!planFileWrite(dir, 'Write', { file_path: path.join(dir, 'plans', 'other.md') }, own));
+  assert.ok(!planFileWrite(dir, 'Write', { file_path: path.join(dir, 'plans', 'x', 'a.md') }, own));
+  assert.ok(!planFileWrite(dir, 'Write', { file_path: path.join(dir, 'plans', '..', 'settings.md') }, own));
+  assert.ok(!planFileWrite(dir, 'Write', { file_path: path.join(dir, 'plans', 'a.sh') }, own));
+  assert.ok(!planFileWrite(dir, 'NotebookEdit', { file_path: path.join(dir, 'plans', 'a.md') }, own));
+  fs.symlinkSync(path.join(dir, 'elsewhere.md'), path.join(dir, 'plans', 'link.md'));
+  assert.ok(!planFileWrite(dir, 'Write', { file_path: path.join(dir, 'plans', 'link.md') }, own));
+  const other = tmpDir();
+  fs.symlinkSync(dir, path.join(other, 'plans'));
+  assert.ok(!planFileWrite(other, 'Write', { file_path: path.join(other, 'plans', 'b.md') }, new Set()));
+  // A config folder reached through a link, its plans folder not there yet
+  // (Gemini's tenth review).
+  const real = tmpDir();
+  const linked = path.join(tmpDir(), 'claude');
+  fs.symlinkSync(real, linked);
+  const mine = new Set<string>();
+  assert.ok(planFileWrite(linked, 'Write', { file_path: path.join(linked, 'plans', 'p.md') }, mine));
+  fs.mkdirSync(path.join(real, 'plans'));
+  fs.writeFileSync(path.join(real, 'plans', 'p.md'), 'plan\n');
+  assert.ok(planFileWrite(linked, 'Edit', { file_path: path.join(linked, 'plans', 'p.md') }, mine));
+  assert.ok(planFileWrite(linked, 'Edit', { file_path: path.join(fs.realpathSync(real), 'plans', 'p.md') }, mine));
 });
 
 test('each permission mode maps to the SDK mode that enforces it', () => {

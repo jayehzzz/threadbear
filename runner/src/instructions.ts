@@ -39,7 +39,7 @@ const MAX_CHARS = 20_000;
 // What 20,000 characters can come to, and well past anything saved here.
 const MAX_BYTES = 64 * 1024;
 const SIGNING_CONTEXT = 'threadbear-standing-instructions-v1\n';
-const OUTSIDE_NOTICE = "Your standing instructions were changed outside Settings, so agents aren't being given them. Look in Settings > General to keep or clear them.";
+const OUTSIDE_NOTICE = "Your standing instructions were changed outside Settings, so agents aren't being given them. Look in Settings > Instructions to keep or clear them.";
 
 export class InstructionsStore {
   private file: string;

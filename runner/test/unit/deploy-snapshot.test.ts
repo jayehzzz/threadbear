@@ -148,7 +148,9 @@ test('backend snapshots carry every runner file convex/ and web/ import', async 
   const repo = path.resolve(import.meta.dirname, '../../..');
   for (const [dir, paths] of [['convex', backend.FUNCTION_PATHS], ['web/src', backend.SITE_PATHS]] as const) {
     for (const file of fs.readdirSync(path.join(repo, dir), { recursive: true, encoding: 'utf8' })) {
-      if (!/\.tsx?$/.test(file) || file.includes('_generated')) continue;
+      // A web test isn't part of the site build (web/tsconfig.json leaves
+      // them out), so a test helper it imports needn't ship.
+      if (!/\.tsx?$/.test(file) || file.includes('_generated') || (dir === 'web/src' && /\.test\.tsx?$/.test(file))) continue;
       const full = path.join(repo, dir, file);
       for (const m of fs.readFileSync(full, 'utf8').matchAll(/from '((?:\.\.\/)+runner\/[^']+)'/g)) {
         const target = path.relative(repo, path.resolve(path.dirname(full), m[1])).replace(/\.ts$/, '') + '.ts';

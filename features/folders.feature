@@ -47,6 +47,12 @@ Feature: A folder in the side pane
     When I right-click the folder row "docs"
     Then the folder menu offers "Open | Open in Finder | Reveal in Finder | Copy path | --- | Show as icons | Sort by | Show hidden files"
 
+  @folder.menu
+  Scenario: The empty space's right-click menu opens or copies the folder that's showing
+    Given the thread's folder is showing in the pane for "Rebuild the three landing pages"
+    When I right-click the folder's empty space
+    Then the folder menu offers "Open in Finder | Copy path | --- | Show as icons | Sort by | Show hidden files"
+
   @folder.list @foundation.filewatch
   Scenario: A file made in the open folder shows up, and one taken away goes
     Given the thread's folder is showing in the pane for "Rebuild the three landing pages"

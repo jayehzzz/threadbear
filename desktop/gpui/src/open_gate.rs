@@ -150,7 +150,7 @@ pub(crate) fn open_link(url: &str, origin: Origin, cwd: &str, cx: &mut App) {
     match policy::link_kind(url) {
         LinkKind::Web(web) => open_web_page(&web, cx),
         LinkKind::File(path) => match policy::absolute(&path, cwd, &crate::files::home_dir()) {
-            Some(path) => open_file(&path, origin, cx),
+            Some(path) => open_link_file(&path, origin, cx),
             None => refuse(
                 format!(
                     "Threadbear couldn't tell where {} is.",
@@ -576,7 +576,19 @@ fn clicked(url: &str, event: &ClickEvent, origin: Origin, base: &str, cx: &mut A
 /// it can't place opens without asking once Mike has said always open that
 /// kind in that app. `path` is absolute.
 pub(crate) fn open_file(path: &str, origin: Origin, cx: &mut App) {
-    match policy::decide_file(path, origin, &app_for) {
+    open_decided(path, policy::decide_file(path, origin, &app_for), cx);
+}
+
+/// `open_file` for a file a link names (a reply's link or inline-code path,
+/// a page's, a pin's link, a path in Terminal): one whose name or real path
+/// hides or reorders text, or is too long to show whole, isn't opened
+/// (`decide_link_file`, Daybreak 235).
+pub(crate) fn open_link_file(path: &str, origin: Origin, cx: &mut App) {
+    open_decided(path, policy::decide_link_file(path, origin, &app_for), cx);
+}
+
+fn open_decided(path: &str, verdict: FileVerdict, cx: &mut App) {
+    match verdict {
         FileVerdict::Open {
             url, look, with, ..
         } => {

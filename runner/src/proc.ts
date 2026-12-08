@@ -389,6 +389,11 @@ export class ProcessRegistry {
     return now;
   }
 
+  // Every group noted for the CLI's tool commands, running or not.
+  groupsOf(pid: number): number[] {
+    return (this.entries.get(pid)?.groups ?? []).map((g) => g.pgid);
+  }
+
   // Groups the CLI's tool commands ran in that are still running.
   toolGroups(pid: number): number[] {
     return (this.entries.get(pid)?.groups ?? []).filter((g) => sameGroup(g)).map((g) => g.pgid);
@@ -509,7 +514,7 @@ export class ProcessRegistry {
       if (!e || typeof e.pid !== 'number' || e.exited) continue;
       // Its job has ended, and with it the CLI: its pid may be anyone's now.
       if (e.job && ended[jobbed.indexOf(e)] === 'ended') continue;
-      if (sameGroup({ pgid: e.pid, lstart: e.lstart ?? '', started: e.started }, e.lstart || e.started ? undefined : path.basename(e.command ?? ''))) targets.push(e.pid);
+      if (sameGroup({ pgid: e.pid, lstart: e.lstart ?? '', started: e.started, startedAt: e.startedAt }, e.lstart || e.started ? undefined : path.basename(e.command ?? ''))) targets.push(e.pid);
       for (const g of e.groups ?? []) if (sameGroup(g)) targets.push(g.pgid);
     }
     for (const pgid of targets) {
@@ -626,7 +631,7 @@ function killTreeWindows(pid: number): boolean {
 }
 
 // True if the group is alive and still the one that was recorded.
-function sameGroup(g: Group, commandHint?: string): boolean {
+function sameGroup(g: Group & { startedAt?: string }, commandHint?: string): boolean {
   if (!g || typeof g.pgid !== 'number' || g.pgid <= 1 || !groupAlive(g.pgid)) return false;
   const leader = processInfo(g.pgid);
   // A pid is reused on Windows, and nothing holds it as a group does on a
@@ -640,6 +645,7 @@ function sameGroup(g: Group, commandHint?: string): boolean {
 }
 
 const C_LOCALE = { ...process.env, LC_ALL: 'C' };
+const UTC_C_LOCALE = { ...C_LOCALE, TZ: 'UTC0' };
 
 // A process's identity is its pid and when it started, kept in records
 // (run/runner.pid, children*.json) that outlive the runner. lstart is ps's
@@ -652,6 +658,10 @@ const C_LOCALE = { ...process.env, LC_ALL: 'C' };
 // boot id stops a record from before a reboot matching a new process.
 // Records keep lstart as well, as older releases (a rollback, a handover's
 // other runner) read only that.
+// On macOS lstart is in the Mac's time zone, so it changes when the zone does
+// (Perth to Sydney on 6 Dec 2026 made every thread's CLI look recycled, and
+// every tb call failed). There started is "utc:" and the start in seconds
+// since 1970, read with TZ=UTC0, which doesn't.
 export type Started = { started?: string };
 export type ProcessInfo = { pgid: number; lstart: string; command: string } & Started;
 
@@ -665,21 +675,57 @@ export function processInfo(pid: number): ProcessInfo | null {
       // exited just after ps, or /proc couldn't say), so keep the other
       // rather than answer "gone": sameGroup takes a gone leader as its
       // group being the recorded one, which a stale record mustn't get.
+      // On macOS the UTC reading comes first and the local one must be the
+      // same process (group, command, and start moved by a real UTC
+      // offset), or the pid may have changed hands between them: read
+      // again. If they never agree (a process renaming itself, an odd TZ
+      // in the runner's environment) the local reading stands alone, as
+      // before utc: was added; never null, which sameGroup takes for gone.
       const before = linuxStart(pid);
-      const out = execFileSync('/bin/ps', ['-o', 'pgid=,lstart=,command=', '-p', String(pid)], { encoding: 'utf8', env: C_LOCALE }).trim();
+      const utc = process.platform === 'linux' ? undefined : psRow(pid, UTC_C_LOCALE);
+      const info = psRow(pid, C_LOCALE);
       const after = linuxStart(pid);
-      if (before && after && before !== after && tries < 3) continue;
-      // lstart is five fields in the C locale: "Mon Oct 26 15:04:05 2026".
-      const m = /^(\d+)\s+(\S+\s+\S+\s+\d+\s+[\d:]+\s+\d+)\s+(.*)$/.exec(out);
-      if (!m) return null;
-      const info = { pgid: Number(m[1]), lstart: m[2].replace(/\s+/g, ' '), command: m[3] };
+      const agree = utc !== undefined && sameRow(utc, info);
+      if (((before && after && before !== after) || (utc !== undefined && !agree)) && tries < 3) continue;
+      if (!info) return null;
       if (before && after && before !== after) return null; // a pid recycled three times over
-      const started = before ?? after;
+      const started = before ?? after ?? (agree ? `utc:${lstartSeconds(utc!.lstart)}` : undefined);
       return started ? { ...info, started } : info;
     }
   } catch {
     return null;
   }
+}
+
+// One ps reading; throws if the process is gone.
+function psRow(pid: number, env: NodeJS.ProcessEnv): ProcessInfo | null {
+  const out = execFileSync('/bin/ps', ['-o', 'pgid=,lstart=,command=', '-p', String(pid)], { encoding: 'utf8', env }).trim();
+  // lstart is five fields in the C locale: "Mon Oct 26 15:04:05 2026".
+  const m = /^(\d+)\s+(\S+\s+\S+\s+\d+\s+[\d:]+\s+\d+)\s+(.*)$/.exec(out);
+  return m ? { pgid: Number(m[1]), lstart: m[2].replace(/\s+/g, ' '), command: m[3] } : null;
+}
+
+// The same process read in UTC and in local time.
+function sameRow(utc: ProcessInfo | null, local: ProcessInfo | null): boolean {
+  if (!utc || !local || utc.pgid !== local.pgid || utc.command !== local.command) return false;
+  const at = lstartSeconds(utc.lstart);
+  const there = lstartSeconds(local.lstart);
+  return at !== undefined && there !== undefined && isUtcOffset(there - at);
+}
+
+// lstart ("Sun Dec 6 07:30:11 2026", whitespace already squeezed) as seconds
+// since 1970, taking its wall-clock time as UTC.
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+function lstartSeconds(s: string): number | undefined {
+  const m = /^[A-Z][a-z]{2} ([A-Z][a-z]{2}) (\d{1,2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/.exec(s);
+  const month = m ? MONTHS.indexOf(m[1]) : -1;
+  if (!m || month < 0) return undefined;
+  return Date.UTC(Number(m[6]), month, Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5])) / 1000;
+}
+
+// Every UTC offset in use is a whole number of quarter hours from -12:00 to +14:00.
+function isUtcOffset(seconds: number): boolean {
+  return seconds % 900 === 0 && seconds >= -12 * 3600 && seconds <= 14 * 3600;
 }
 
 // The start time (as a 100 ns count since 1601, which is exact and has no
@@ -781,10 +827,26 @@ export function startOf(info: ProcessInfo): { lstart: string } & Started {
 // checked on that alone; one an older runner wrote has only lstart. If /proc
 // couldn't say either side of ps (it shouldn't, for our own processes), a
 // record with started falls back to lstart, which is how it always was.
-export function sameStart(recorded: { lstart?: string } & Started, info: ProcessInfo | null | undefined): boolean {
+// A record from before utc: (lstart alone) was written in whatever zone the
+// Mac was in then. With startedAt (a CLI's, noted just after the spawn) it
+// matches when the process's UTC start is within five minutes of that and its
+// lstart is that start moved by a real UTC offset, to the second: a moved
+// zone still matches, a recycled pid doesn't, even one with the same local
+// time after a DST change. Without startedAt (a tool group, which the sweep
+// kills) it must match exactly, as before. anyZone (the runner lock, where a
+// live runner taken for gone means two on one data dir) also lets it match
+// at any real UTC offset, about a hundred seconds in 26 hours where it was one.
+export function sameStart(recorded: { lstart?: string; startedAt?: string } & Started, info: ProcessInfo | null | undefined, anyZone = false): boolean {
   if (!info) return false;
   if (recorded.started && info.started) return recorded.started === info.started;
-  return Boolean(recorded.lstart) && sameStartTime(recorded.lstart!, info.lstart);
+  if (!recorded.lstart) return false;
+  const utc = recorded.started ? null : /^utc:(\d+)$/.exec(info.started ?? '');
+  const then = lstartSeconds(recorded.lstart);
+  const noted = recorded.startedAt ? Date.parse(recorded.startedAt) / 1000 : NaN;
+  if (!utc || then === undefined || (Number.isNaN(noted) && !anyZone)) return sameStartTime(recorded.lstart, info.lstart);
+  const at = Number(utc[1]);
+  if (!isUtcOffset(then - at)) return false;
+  return Number.isNaN(noted) || Math.abs(noted - at) <= 300;
 }
 
 let bootId: string | undefined;
@@ -813,6 +875,55 @@ export function psTable(): Promise<{ pid: number; ppid: number; pgid: number }[]
         if (m) rows.push({ pid: Number(m[1]), ppid: Number(m[2]), pgid: Number(m[3]) });
       }
       resolve(rows);
+    });
+  });
+}
+
+// ps's etime ([[dd-]hh:]mm:ss) in seconds, or undefined.
+export function etimeSeconds(etime: string): number | undefined {
+  const m = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec(etime.trim());
+  if (!m) return undefined;
+  return Number(m[1] ?? 0) * 86_400 + Number(m[2] ?? 0) * 3600 + Number(m[3]) * 60 + Number(m[4]);
+}
+
+// Whether a process that started at or after `since` (ms, two seconds' slack
+// for ps's whole seconds) is still running below `pid`, or in one of
+// its own group or `groups` (the tool command groups ProcessRegistry.scan
+// noted for it), which keep a worker whose shell has exited and left it to
+// launchd. A recycled group id can only make it wait longer: how an
+// agent's shell tool that has gone silent is told from one still running a
+// command (the ACP stall watchdog). Zombies don't count. undefined where it
+// can't be told (Windows, ps failing), which callers take as "maybe".
+export function descendantStartedSince(pid: number, since: number, groups: number[] = [], now = Date.now()): Promise<boolean | undefined> {
+  if (IS_WINDOWS) return Promise.resolve(undefined);
+  return new Promise((resolve) => {
+    execFile('/bin/ps', ['-axo', 'pid=,ppid=,pgid=,etime=,stat='], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: 30_000 }, (err, stdout) => {
+      if (err) return resolve(undefined);
+      type Row = { pid: number; pgid: number; fresh: boolean };
+      const kids = new Map<number, Row[]>();
+      // The agent's own group too: a non-detached shell's worker stays in it.
+      const inGroups = new Set([pid, ...groups].filter((g) => g > 1));
+      for (const line of stdout.split('\n')) {
+        const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)/.exec(line);
+        const secs = m ? etimeSeconds(m[4]!) : undefined;
+        // Not the runner, and not the agent itself (it leads its own group).
+        if (!m || secs === undefined || Number(m[1]) === process.pid || Number(m[1]) === pid) continue;
+        const row = { pid: Number(m[1]), pgid: Number(m[3]), fresh: !m[5]!.startsWith('Z') && now - secs * 1000 >= since - 2000 };
+        if (row.fresh && inGroups.has(row.pgid)) return resolve(true);
+        const list = kids.get(Number(m[2])) ?? [];
+        list.push(row);
+        kids.set(Number(m[2]), list);
+      }
+      const seen = new Set<number>();
+      const stack = [...(kids.get(pid) ?? [])];
+      while (stack.length) {
+        const p = stack.pop()!;
+        if (seen.has(p.pid)) continue;
+        seen.add(p.pid);
+        if (p.fresh) return resolve(true);
+        stack.push(...(kids.get(p.pid) ?? []));
+      }
+      resolve(false);
     });
   });
 }

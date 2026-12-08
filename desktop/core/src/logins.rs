@@ -1173,6 +1173,28 @@ impl<'a> ChipSettings<'a> {
         self.resolve_picker_provider(column, picked)
     }
 
+    /// The category tab to keep when switching to `next_column` from a pool
+    /// whose active tab was `current_provider`:
+    /// - keeps `STARRED_PROVIDER` (every pool has a Starred tab);
+    /// - keeps any provider that also exists in `next_column`;
+    /// - otherwise returns `None` so `resolve_picker_provider_with_starred`
+    ///   falls back to `next_column`'s default tab.
+    pub fn provider_after_pool_switch(
+        &self,
+        next_column: &str,
+        current_provider: Option<&str>,
+    ) -> Option<String> {
+        let current = current_provider?;
+        if current == STARRED_PROVIDER {
+            return Some(STARRED_PROVIDER.to_owned());
+        }
+        let next_providers = self.picker_providers(next_column);
+        next_providers
+            .iter()
+            .any(|p| p == current)
+            .then(|| current.to_owned())
+    }
+
     /// Starred models available in `column`, preserving the order the user
     /// starred them in and skipping models whose provider isn't in `column`.
     pub fn starred_rows(&self, column: &str, starred: &[String]) -> Vec<StarredPickerRow> {
@@ -1342,6 +1364,69 @@ pub fn permission_help(mode: &str) -> &'static str {
         "plan" => "Reads and plans, and changes nothing until you approve its plan",
         "unknown" => "Its runner doesn't say what access this thread has. Updating Threadbear there shows it",
         _ => "A mode from a newer runner that this app doesn't know. Update the app to see it. Anything made from this thread here asks before edits",
+    }
+}
+
+/// Tooltip for the permission chip while outside content holds the thread back.
+pub fn outside_permission_chip_help(outside: &crate::inbox::OutsideMark) -> &'static str {
+    let email = outside.source == "email";
+    let capped_from_full = outside.saved_mode.as_deref() == Some("full");
+    match (email, capped_from_full) {
+        (true, true) => {
+            "Held on Auto after an email. Pick Full access to lift now, or reply to return."
+        }
+        (true, false) => {
+            "Held after an email. Sends ask first until you reply or pick Full access."
+        }
+        (false, true) => {
+            "Held on Auto by outside content. Pick Full access to lift now, or reply to return."
+        }
+        (false, false) => {
+            "Held by outside content. Sends ask first until you reply or pick Full access."
+        }
+    }
+}
+
+/// Badge shown beside "Full access" in the permission menu while an outside
+/// hold is active.
+pub fn outside_full_badge(outside: &crate::inbox::OutsideMark) -> &'static str {
+    if outside.source == "email" {
+        "Lifts email hold"
+    } else {
+        "Lifts hold"
+    }
+}
+
+/// Subtitle under "Full access" in the permission menu while an outside hold
+/// is active.
+pub fn outside_full_help(outside: &crate::inbox::OutsideMark) -> &'static str {
+    let email = outside.source == "email";
+    let capped_from_full = outside.saved_mode.as_deref() == Some("full");
+    match (email, capped_from_full) {
+        (true, true) => "Held on Auto after an email. Click to lift now, or reply to return.",
+        (true, false) => "Held after an email. Click to lift the hold and switch to Full access.",
+        (false, true) => "Held on Auto by outside content. Click to lift now, or reply to return.",
+        (false, false) => {
+            "Held by outside content. Click to lift the hold and switch to Full access."
+        }
+    }
+}
+
+/// Confirmation prompt shown when lifting an outside hold while a turn is
+/// still running or waiting on a card.
+pub fn outside_lift_confirm_copy(
+    outside: &crate::inbox::OutsideMark,
+) -> (&'static str, &'static str) {
+    if outside.source == "email" {
+        (
+            "Lift the email hold now?",
+            "An email started this turn, and its agent is still working. Switching to Full access lifts the hold for this turn too.",
+        )
+    } else {
+        (
+            "Lift the hold now?",
+            "Outside content started this turn, and its agent is still working. Switching to Full access lifts the hold for this turn too.",
+        )
     }
 }
 
@@ -2128,6 +2213,43 @@ mod tests {
             s.resolve_picker_provider_with_starred("mixed", Some(STARRED_PROVIDER), &[])
                 .as_deref(),
             Some(STARRED_PROVIDER)
+        );
+    }
+
+    #[test]
+    fn switching_pools_keeps_the_active_category_when_available() {
+        let l = logins();
+        let starred = vec!["opencode:google/gemini-4-neon".into(), "claude:opus".into()];
+        let mut s = settings(&l);
+        s.pool_id = Some("mixed".into());
+        s.model = Some("opus".into());
+
+        // Picker opened on Starred (provider was None before any tab click):
+        // switching from mixed -> claude stays on Starred.
+        let initial = s.resolve_picker_provider_with_starred("mixed", None, &starred);
+        assert_eq!(initial.as_deref(), Some(STARRED_PROVIDER));
+        let carried = s.provider_after_pool_switch("claude", initial.as_deref());
+        assert_eq!(carried.as_deref(), Some(STARRED_PROVIDER));
+        assert_eq!(
+            s.resolve_picker_provider_with_starred("claude", carried.as_deref(), &starred)
+                .as_deref(),
+            Some(STARRED_PROVIDER)
+        );
+
+        // Staying on a provider that exists in the target pool keeps it.
+        assert_eq!(
+            s.provider_after_pool_switch("claude", Some("claude"))
+                .as_deref(),
+            Some("claude")
+        );
+
+        // Switching to a pool without that provider drops it so resolution falls back.
+        let missing = s.provider_after_pool_switch("claude", Some("codex"));
+        assert_eq!(missing, None);
+        assert_eq!(
+            s.resolve_picker_provider_with_starred("claude", missing.as_deref(), &starred)
+                .as_deref(),
+            Some("claude")
         );
     }
 

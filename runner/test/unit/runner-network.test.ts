@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import { makeHarness, tick } from '../helpers/fakes.ts';
 import { checkSummary } from '../helpers/protocol-check.ts';
 import { CARRY_ON_NETWORK } from '../../src/runner.ts';
+import { SessionNetworkError } from '../../src/adapters/types.ts';
 import type { Provider } from '../../src/protocol.ts';
 
 const DOWN = "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)";
@@ -185,4 +186,259 @@ test('a turn the CLI opens by itself during the wait is part of the same outage'
   h.clock.advance(120_000);
   await tick();
   assert.equal(runnerMessages(h, thread.id).length, 0);
+});
+
+test('a CLI exiting with SessionNetworkError enters waitingForNetwork and carries on once reachable', async () => {
+  const h = netHarness();
+  const { thread } = h.runner.create({ text: 'build the thing' });
+  const s = h.adapter.last;
+  s.init();
+  s.sink.exited(new SessionNetworkError('OpenCode stopped responding (20 minutes with no update), so the session was stopped.'));
+  await tick();
+  assert.equal(h.store.load(thread.id)!.waitingForNetwork?.tries, 0);
+  const completed = h.events(thread.id).findLast((e) => e.type === 'turn.completed');
+  assert.equal(completed?.outcome, 'failed');
+  assert.equal(completed?.errorKind, 'network');
+  assert.ok(h.runner.hadNetworkDisruptionSince(0));
+  // Still down: probes back off.
+  h.clock.advance(5_000);
+  await tick();
+  assert.equal(h.net.probes.length, 1);
+  // Waking from sleep (onClockJump) resets the backoff so the next probe goes in 5s, not 10s.
+  h.net.up = true;
+  h.runner.onClockJump(120_000);
+  h.clock.advance(5_000);
+  await tick();
+  assert.equal(h.net.probes.length, 2);
+  assert.equal(h.adapter.sessions.length, 2);
+  assert.equal(h.adapter.last.opts.resume, true);
+  assert.equal(h.adapter.last.sent[0]?.text, CARRY_ON_NETWORK);
+  assert.equal(h.store.load(thread.id)!.waitingForNetwork, undefined);
+});
+
+test('a CLI exiting with SessionNetworkError and an unread message does not queue a stuck carry-on behind it', async () => {
+  const h = netHarness();
+  const { thread } = h.runner.create({ text: 'first' });
+  const s = h.adapter.last;
+  s.init();
+  const sentId = s.sent[0]!.id!;
+  s.sink.exited(new SessionNetworkError('lost connection before taking input'), [sentId]);
+  await tick();
+  assert.ok(h.store.load(thread.id)!.interruptedMessages?.length, 'unread message was saved');
+  assert.equal(h.store.load(thread.id)!.waitingForNetwork, undefined);
+});
+
+test('a continuously offline wait expires after 24 hours instead of carrying on after a day', async () => {
+  const h = netHarness();
+  const { thread } = h.runner.create({ text: 'build the thing' });
+  const s = h.adapter.last;
+  s.init();
+  lose(s);
+  await tick();
+  assert.ok(h.store.load(thread.id)!.waitingForNetwork);
+  // Advance past 24 hours while still offline, then reconnect: wait expires with a note and no carry-on.
+  h.clock.advance(25 * 3_600_000);
+  await tick();
+  h.net.up = true;
+  h.clock.advance(60_000);
+  await tick();
+  assert.equal(h.store.load(thread.id)!.waitingForNetwork, undefined);
+  assert.equal(runnerMessages(h, thread.id).length, 0);
+  assert.equal(notes(h, thread.id).at(-1), "Still can't reach the API, so this thread has stopped trying by itself. Send a message to carry on.");
+});
+
+// 7 Dec 2026, thread 96dea95b on plane wifi: right after the turn that lost
+// the API, the Claude CLI opened a turn of its own for a killed shell and
+// "completed" it in 5 ms with no tokens. Taken as the agent carrying on, it
+// ended the wait, and nothing carried the thread on.
+const NO_TOKENS = { usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 } };
+const SOME_TOKENS = { usage: { inputTokens: 18, outputTokens: 351, cacheReadTokens: 5000, cacheWriteTokens: 0 } };
+
+test('a turn the CLI opens by itself that never reaches the API leaves the wait, and the thread still carries on', async () => {
+  const h = netHarness();
+  const { thread } = h.runner.create({ text: 'x' });
+  const s = h.adapter.last;
+  s.init();
+  lose(s);
+  await tick();
+  s.out({ kind: 'cliTurn', note: 'Background command "tb land" was stopped' });
+  s.result('completed', undefined, undefined, NO_TOKENS);
+  await tick();
+  assert.equal(h.store.load(thread.id)!.waitingForNetwork?.tries, 0, 'still waiting');
+  h.net.up = true;
+  h.clock.advance(5_000);
+  await tick();
+  assert.equal(s.sent.at(-1)?.text, CARRY_ON_NETWORK);
+  assert.equal(runnerMessages(h, thread.id).length, 1);
+});
+
+test('one that does reach the API ends the wait with no carry-on', async () => {
+  const h = netHarness();
+  const { thread } = h.runner.create({ text: 'x' });
+  const s = h.adapter.last;
+  s.init();
+  lose(s);
+  await tick();
+  s.out({ kind: 'cliTurn', note: 'Background command "tb land" completed' });
+  s.result('completed', undefined, undefined, SOME_TOKENS);
+  await tick();
+  assert.equal(h.store.load(thread.id)!.waitingForNetwork, undefined);
+  h.net.up = true;
+  h.clock.advance(120_000);
+  await tick();
+  assert.equal(runnerMessages(h, thread.id).length, 0);
+});
+
+test('the API coming back while the CLI is in a turn of its own waits for that turn to say how it went', async () => {
+  const h = netHarness();
+  const { thread } = h.runner.create({ text: 'x' });
+  const s = h.adapter.last;
+  s.init();
+  lose(s);
+  await tick();
+  s.out({ kind: 'cliTurn', note: 'Background command "tb land" completed' });
+  h.net.up = true;
+  h.clock.advance(5_000);
+  await tick();
+  assert.equal(runnerMessages(h, thread.id).length, 0, 'no carry-on into a running turn');
+  assert.ok(h.store.load(thread.id)!.waitingForNetwork, 'the wait stays while it runs');
+  // That turn can't get through either: the same outage, and once idle the
+  // next probe carries the thread on.
+  lose(s);
+  await tick();
+  assert.equal(notes(h, thread.id).filter((n) => n.startsWith('Lost the connection')).length, 1);
+  h.clock.advance(60_000);
+  await tick();
+  assert.equal(s.sent.at(-1)?.text, CARRY_ON_NETWORK);
+});
+
+test("a released CLI's own turn, killed on its way out, leaves the wait for the carry-on", async () => {
+  const h = netHarness();
+  const { thread } = h.runner.create({ text: 'x' });
+  const s = h.adapter.last;
+  s.slowExit = true;
+  s.init();
+  lose(s);
+  await tick();
+  // Idle long enough to be released; as its input ends the CLI opens a turn
+  // for a shell's result, which can't reach the API, and is killed.
+  h.clock.advance(60 * 60_000);
+  await tick();
+  assert.ok(s.ended, 'released');
+  s.out({ kind: 'cliTurn', note: 'Background command "tb land" was stopped' });
+  s.exit();
+  await tick();
+  assert.equal(h.events(thread.id).findLast((e) => e.type === 'turn.completed')?.outcome, 'interrupted');
+  assert.ok(h.store.load(thread.id)!.waitingForNetwork, 'still waiting');
+  h.net.up = true;
+  h.clock.advance(60_000);
+  await tick();
+  assert.equal(h.adapter.last.sent.at(-1)?.text, CARRY_ON_NETWORK);
+});
+
+test("Stop on the CLI's own turn during a wait ends the wait", async () => {
+  const h = netHarness();
+  const { thread } = h.runner.create({ text: 'x' });
+  const s = h.adapter.last;
+  s.init();
+  lose(s);
+  await tick();
+  s.out({ kind: 'cliTurn', note: 'Background command "tb land" completed' });
+  h.runner.interrupt(thread.id, { byMike: true });
+  s.result('interrupted');
+  await tick();
+  assert.equal(h.store.load(thread.id)!.waitingForNetwork, undefined);
+  h.net.up = true;
+  h.clock.advance(120_000);
+  await tick();
+  assert.equal(runnerMessages(h, thread.id).length, 0);
+});
+
+test('Stop racing a no-token "completed" from the CLI still ends the wait', async () => {
+  const h = netHarness();
+  const { thread } = h.runner.create({ text: 'x' });
+  const s = h.adapter.last;
+  s.init();
+  lose(s);
+  await tick();
+  s.out({ kind: 'cliTurn', note: 'Background command "tb land" completed' });
+  h.runner.interrupt(thread.id, { byMike: true });
+  s.result('completed', undefined, undefined, NO_TOKENS);
+  await tick();
+  assert.equal(h.store.load(thread.id)!.waitingForNetwork, undefined);
+  h.net.up = true;
+  h.clock.advance(120_000);
+  await tick();
+  assert.equal(runnerMessages(h, thread.id).length, 0);
+});
+
+test('a limit hit in a turn the CLI opens during the wait ends it: no network carry-on into the limit', async () => {
+  const h = netHarness();
+  const { thread } = h.runner.create({ text: 'x' });
+  const s = h.adapter.last;
+  s.init();
+  lose(s);
+  await tick();
+  s.out({ kind: 'cliTurn', note: 'Background command "tb land" completed' });
+  s.result('failed', undefined, "You've hit your usage limit", { errorKind: 'usageLimit', ...NO_TOKENS });
+  await tick();
+  assert.equal(h.store.load(thread.id)!.waitingForNetwork, undefined);
+  h.net.up = true;
+  h.clock.advance(120_000);
+  await tick();
+  assert.ok(!runnerMessages(h, thread.id).some((m) => m.text === CARRY_ON_NETWORK));
+});
+
+test("a message steered into the CLI's own turn during a wait ends the wait", async () => {
+  const h = netHarness();
+  const { thread } = h.runner.create({ text: 'x' });
+  const s = h.adapter.last;
+  s.init();
+  lose(s);
+  await tick();
+  s.out({ kind: 'cliTurn', note: 'Background command "tb land" completed' });
+  h.runner.send(thread.id, 'what happened?');
+  await tick();
+  assert.equal(s.sent.at(-1)?.text, 'what happened?', 'steered into the running turn');
+  assert.equal(h.store.load(thread.id)!.waitingForNetwork, undefined);
+  s.result('completed', undefined, undefined, NO_TOKENS);
+  h.net.up = true;
+  h.clock.advance(120_000);
+  await tick();
+  assert.equal(runnerMessages(h, thread.id).length, 0);
+});
+
+test('a CLI aborting its own turn as it closes leaves the wait', async () => {
+  const h = netHarness();
+  const { thread } = h.runner.create({ text: 'x' });
+  const s = h.adapter.last;
+  s.init();
+  lose(s);
+  await tick();
+  s.out({ kind: 'cliTurn', note: 'Background command "tb land" completed' });
+  s.result('interrupted');
+  await tick();
+  assert.ok(h.store.load(thread.id)!.waitingForNetwork);
+  h.net.up = true;
+  h.clock.advance(5_000);
+  await tick();
+  assert.equal(s.sent.at(-1)?.text, CARRY_ON_NETWORK);
+});
+
+test('Stop the CLI never answered before the runner stopped still ends the wait', async () => {
+  const h = netHarness();
+  const { thread } = h.runner.create({ text: 'x' });
+  const s = h.adapter.last;
+  s.init();
+  lose(s);
+  await tick();
+  s.out({ kind: 'cliTurn', note: 'Background command "tb land" completed' });
+  h.runner.interrupt(thread.id, { byMike: true });
+  await h.runner.shutdown();
+  const h2 = h.again();
+  assert.equal(h2.store.load(thread.id)!.waitingForNetwork, undefined);
+  h2.net.up = true;
+  h2.clock.advance(120_000);
+  await tick();
+  assert.equal(runnerMessages(h2, thread.id).length, 0);
 });

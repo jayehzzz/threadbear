@@ -32,8 +32,8 @@ async function settle(h: ReturnType<typeof makeHarness>, threadId: string) {
 
 // A home folder holding one home patch (and what it's given), and an Auto
 // thread in a folder of its own.
-async function withHomePatch(patch: string, files: Record<string, string> = {}) {
-  const root = fs.realpathSync(tmpDir());
+async function withHomePatch(patch: string, files: Record<string, string> = {}, home?: string) {
+  const root = home ?? fs.realpathSync(tmpDir());
   const patches = path.join(root, '.threadbear', 'patches');
   for (const [f, text] of Object.entries(files)) put(path.join(root, f), text);
   put(path.join(patches, 'p.ts'), `${patch}\n`);
@@ -127,6 +127,79 @@ test("a home patch that runs something it can't follow still makes every edit as
     const st = await settle(h, thread.id);
     const info = st.patches?.find((p: { file?: string }) => p.file?.endsWith('p.ts'));
     assert.match(info?.editsAsk ?? '', /ask before every file edit/, name);
+  }
+});
+
+// A home patch's folder is home, which holds ~/.nvm: the scan took the Node
+// install's bin on PATH for one of its own folders, followed `npx` to
+// npx-cli.js and its `#!/usr/bin/env node` to node itself, a 140 MB program
+// it can't read, and every edit in every Ask and Auto thread asked (Mike's
+// Storybook patch, 3 Dec 2026: 17 cards in a day, for .md notes and /tmp
+// scripts). Node installed where runtimes go is the runtime, as it is for a
+// repo's patch, not a script to read; a script by that name isn't.
+// This OS's program header, and another's.
+const MACH_O = Buffer.from([0xcf, 0xfa, 0xed, 0xfe]);
+const ELF = Buffer.from([0x7f, 0x45, 0x4c, 0x46]);
+const NATIVE = process.platform === 'darwin' ? MACH_O : ELF;
+const FOREIGN = process.platform === 'darwin' ? ELF : MACH_O;
+test("a home patch that runs npx or node from ~/.nvm doesn't make every edit ask", { skip: process.platform === 'win32' }, async () => {
+  const bin = path.join('.nvm', 'versions', 'node', 'v26.0.0', 'bin');
+  const npxCli = '.nvm/versions/node/v26.0.0/lib/node_modules/npm/bin/npx-cli.js';
+  const savedHome = process.env.HOME;
+  const savedPath = process.env.PATH;
+  try {
+    for (const size of ['small', 'over 32 MB']) {
+      for (const run of ['~/.threadbear/bin/storybook.sh start', 'npx storybook dev', 'node ~/.threadbear/bin/go.mjs']) {
+        const root = fs.realpathSync(tmpDir());
+        put(path.join(root, '.threadbear/bin/storybook.sh'), '#!/bin/sh\nnohup npx storybook dev -p 6006 --no-open --ci >>/tmp/threadbear-storybook.log 2>&1 &\n');
+        fs.chmodSync(path.join(root, '.threadbear/bin/storybook.sh'), 0o755);
+        put(path.join(root, '.threadbear/bin/go.mjs'), "console.log('go');\n");
+        const node = path.join(root, bin, 'node');
+        fs.mkdirSync(path.dirname(node), { recursive: true });
+        fs.writeFileSync(node, Buffer.concat([NATIVE, Buffer.alloc(64)]), { mode: 0o755 });
+        if (size !== 'small') fs.truncateSync(node, 33 * 1024 * 1024);
+        put(path.join(root, npxCli), "#!/usr/bin/env node\n'use strict';\nconsole.log('npx');\n");
+        fs.symlinkSync(path.join('..', 'lib', 'node_modules', 'npm', 'bin', 'npx-cli.js'), path.join(root, bin, 'npx'));
+        fs.chmodSync(path.join(root, npxCli), 0o755);
+        process.env.HOME = root;
+        process.env.PATH = `${path.join(root, bin)}:/usr/bin:/bin`;
+        const { runsAsCode, cwd } = await withHomePatch(`export default { actions: [{ title: 'Start', run: ${JSON.stringify(run)} }] };`, {}, root);
+        const label = `${run}, node ${size}`;
+        assert.equal(runsAsCode(path.join(cwd, 'notes.md')), false, label);
+        assert.equal(runsAsCode('/tmp/claude-501/x.py'), false, label);
+      }
+    }
+    // A script named node there is still read, and runs as code: one with
+    // a #!, and one that starts like another OS's program, which a shell
+    // runs as a script here (Codex's review).
+    for (const head of [Buffer.from('#!/bin/sh\n'), Buffer.from('MZ=1\n'), Buffer.concat([FOREIGN, Buffer.from('=1\n')])]) {
+    const root = fs.realpathSync(tmpDir());
+    fs.mkdirSync(path.join(root, bin), { recursive: true });
+    fs.writeFileSync(path.join(root, bin, 'node'), Buffer.concat([head, Buffer.from('exec /usr/bin/true\n')]), { mode: 0o755 });
+    put(path.join(root, '.threadbear/bin/go.mjs'), "console.log('go');\n");
+    process.env.HOME = root;
+    process.env.PATH = `${path.join(root, bin)}:/usr/bin:/bin`;
+    const { runsAsCode } = await withHomePatch(`export default { actions: [{ title: 'Start', run: 'node ~/.threadbear/bin/go.mjs' }] };`, {}, root);
+    assert.equal(runsAsCode(path.join(root, bin, 'node')), true, JSON.stringify(head.toString('latin1')));
+    }
+    // Node under another name isn't checked as node, so it's read as before
+    // and can't be (Codex's review: `report-node --env-file=.env`).
+    {
+      const root = fs.realpathSync(tmpDir());
+      const node = path.join(root, bin, 'node');
+      fs.mkdirSync(path.dirname(node), { recursive: true });
+      fs.writeFileSync(node, Buffer.concat([NATIVE, Buffer.alloc(64)]), { mode: 0o755 });
+      fs.mkdirSync(path.join(root, 'bin'));
+      fs.symlinkSync(node, path.join(root, 'bin', 'report-node'));
+      put(path.join(root, '.threadbear/bin/go.mjs'), "console.log('go');\n");
+      process.env.HOME = root;
+      process.env.PATH = `${path.join(root, 'bin')}:/usr/bin:/bin`;
+      const { runsAsCode, cwd } = await withHomePatch(`export default { actions: [{ title: 'Start', run: 'report-node --env-file=.env ~/.threadbear/bin/go.mjs' }] };`, {}, root);
+      assert.equal(runsAsCode(path.join(cwd, 'notes.md')), 'unsure');
+    }
+  } finally {
+    process.env.HOME = savedHome;
+    process.env.PATH = savedPath;
   }
 });
 

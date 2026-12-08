@@ -58,6 +58,11 @@ pub(crate) fn listen(
                     cx.update(|cx| open_settings_link(&app, tab, true, cx));
                     break;
                 }
+                if let Some(link) = thread_link::sign_in(url) {
+                    let app = app.clone();
+                    cx.update(|cx| open_sign_in(&app, window, link, true, cx));
+                    break;
+                }
                 if let Some(id) = thread_link::thread_id(url) {
                     let app = app.clone();
                     cx.update(|cx| show(&app, window, id, true, cx));
@@ -76,6 +81,31 @@ fn open_settings_link(app: &WeakEntity<Threadbear>, tab: Tab, activate: bool, cx
         cx.activate(true);
     }
     app.update(cx, |this, cx| this.open_settings(Some(tab), cx))
+        .ok();
+}
+
+/// Opens the browser sign-in approval modal for `threadbear://sign-in`,
+/// bringing the app and main window forward for real external links.
+fn open_sign_in(
+    app: &WeakEntity<Threadbear>,
+    window: AnyWindowHandle,
+    link: thread_link::SignInLink,
+    activate: bool,
+    cx: &mut App,
+) {
+    if activate {
+        cx.activate(true);
+    }
+    window
+        .update(cx, |_, window, cx| {
+            if activate {
+                window.activate_window();
+            }
+            app.update(cx, |this, cx| {
+                this.open_sign_in_modal(link, window, cx);
+            })
+            .ok();
+        })
         .ok();
 }
 
@@ -145,6 +175,8 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The newest link wins over one still waiting.
+        self.waiting_link = None;
         let project = link
             .project
             .as_deref()
@@ -186,14 +218,15 @@ impl Threadbear {
         // Not until the lists it could be in have come: this Mac's, and the
         // other Macs' (which can come later, and a link to one of their
         // threads opened at launch went nowhere: Codex's review, 12 Nov).
-        if !self.sidebar.loaded || (!self.threads.contains_key(&id) && !self.remote.heard) {
+        // Nor straight away for one the lists don't have: a thread just
+        // made (`tb new`, then its link) can come before its first update
+        // does, and said it wasn't there (the YouTube panel's Ask Claude, 4 Dec).
+        if !self.sidebar.loaded || !self.threads.contains_key(&id) {
             self.wait_for_link(id, cx);
             return;
         }
-        if !self.threads.contains_key(&id) {
-            self.show_error("That link is to a thread that isn't in your sidebar. It was deleted, or it's on a machine this app can't reach.".into(), cx);
-            return;
-        }
+        // The newest link wins over one still waiting.
+        self.waiting_link = None;
         self.set_mode(crate::shell::SidebarMode::Inbox, cx);
         self.open(id, window, cx);
     }
@@ -201,29 +234,49 @@ impl Threadbear {
 
 /// How long a link waits for the lists before saying its thread isn't there.
 const LINK_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+/// How long a link to a thread the lists don't have waits for it to come,
+/// once they're in.
+const LINK_NEW_WAIT: std::time::Duration = std::time::Duration::from_secs(4);
 
 impl Threadbear {
-    /// Holds a link's thread until the lists are in (`try_waiting_link`),
-    /// and gives up after a while, saying so.
+    /// Holds a link's thread until the lists are in and it's in them
+    /// (`try_waiting_link`), and gives up after a while, saying so.
     fn wait_for_link(&mut self, id: String, cx: &mut Context<Self>) {
-        self.waiting_link = Some((id, std::time::Instant::now()));
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(LINK_WAIT).await;
-            this.update(cx, |this, cx| this.try_waiting_link(cx)).ok();
-        })
-        .detach();
+        // Where the window is, so a thread that comes after Mike has moved
+        // on doesn't pull him back (Gemini's and Codex's reviews, 4 Dec).
+        // Not before the sidebar's loaded: putting back the last place at
+        // launch isn't him moving on.
+        let from = self.sidebar.loaded.then(|| self.place());
+        self.waiting_link = Some((id, std::time::Instant::now(), from));
+        // A little over, so a timer that wakes a hair early doesn't find
+        // the wait not quite up and leave the link waiting for nothing.
+        for wait in [LINK_NEW_WAIT, LINK_WAIT] {
+            cx.spawn(async move |this, cx| {
+                let slack = std::time::Duration::from_millis(100);
+                cx.background_executor().timer(wait + slack).await;
+                this.update(cx, |this, cx| this.try_waiting_link(cx)).ok();
+            })
+            .detach();
+        }
     }
 
     /// A list has come: opens the waiting link's thread if it's there now,
     /// says it isn't once both lists are in or it's waited long enough, or
     /// goes on waiting.
     pub(crate) fn try_waiting_link(&mut self, cx: &mut Context<Self>) {
-        let Some((id, since)) = self.waiting_link.clone() else {
+        let Some((id, since, from)) = self.waiting_link.clone() else {
             return;
         };
-        let there = self.threads.contains_key(&id);
-        let lists_in = self.sidebar.loaded && self.remote.heard;
-        if !there && !lists_in && since.elapsed() < LINK_WAIT {
+        if from.is_some_and(|from| from != self.place()) {
+            self.waiting_link = None;
+            return;
+        }
+        let there = self.threads.contains_key(&id) && self.sidebar.loaded;
+        // Lists from before a disconnect may be missing a thread made since,
+        // so only connected ones cut the wait short (Codex's review, 4 Dec).
+        let lists_in = self.sidebar.loaded && self.remote.heard && self.connected();
+        let waited = since.elapsed();
+        if !there && !(lists_in && waited >= LINK_NEW_WAIT) && waited < LINK_WAIT {
             return;
         }
         self.waiting_link = None;
@@ -266,6 +319,11 @@ pub(crate) fn automation(
     if let Some(tab) = settings_tab(url) {
         let weak = app.downgrade();
         cx.defer(move |cx| open_settings_link(&weak, tab, false, cx));
+        return Ok(serde_json::json!("ok"));
+    }
+    if let Some(link) = thread_link::sign_in(url) {
+        let weak = app.downgrade();
+        cx.defer(move |cx| open_sign_in(&weak, window, link, false, cx));
         return Ok(serde_json::json!("ok"));
     }
     match thread_link::thread_id(url) {

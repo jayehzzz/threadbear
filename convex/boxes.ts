@@ -28,7 +28,8 @@ import { FLY_SUSPEND_MAX_MB } from './boxProviders/fly';
 import { PUT_AWAY, UNSTARTED, WAKES_FROM } from './boxHooks';
 import { MOVE_GOING } from './moves';
 import { BOX_KEY_DEAD, BOX_KEY_PREFIX, isThreadId, mayUseStorage } from './runnerAccess';
-import { commandStorageIds, deleteIfUnused, endCommandFiles, finishedArgs, MAX_RUNNER_UPLOAD_BYTES, moveView, uploadedBy } from './sync';
+import { commandStorageIds, deleteIfUnused, endCommandFiles, failUntaken, finishedArgs, MAX_RUNNER_UPLOAD_BYTES, moveView, uploadedBy } from './sync';
+import { senderGone } from './commandSender';
 import { HELD_BACK, scrubText } from './redaction';
 
 // A virtual runner's limits when it's made (runnerServices.limits).
@@ -930,6 +931,8 @@ export const wakeFor = machines.internalMutation({
     if (commandId) {
       const cmd = await ctx.db.get('commands', commandId);
       if (!cmd || cmd.runnerId !== runnerId || cmd.state !== 'pending') return false;
+      // Nor one whose phone was signed out since: its runner won't take it.
+      if (await senderGone(ctx, cmd)) return false;
     }
     const why = await wakeBlocked(ctx, row);
     // Past its hours it waits for tomorrow's, apart from those waiting for room (wakeWaiting).
@@ -1156,9 +1159,24 @@ export const archiveUnstarted = internalMutation({
   handler: async (ctx, { threadId, commandId }) => {
     const row = await ctx.db.query('boxes').withIndex('by_threadId', (q) => q.eq('threadId', threadId)).unique();
     if (!row) return null;
+    const c = commandId ? await ctx.db.get('commands', commandId) : null;
+    // An archive whose phone or browser was signed out since it asked does
+    // nothing here either, as its runner wouldn't take it (commandSender.ts
+    // senderGone); nor one that's failed already, that or another way (the
+    // revoke's sweep got to it first).
+    // Nor one named that's gone (pruned long after it failed: a job delivered
+    // very late) or isn't this box's runner's.
+    if (commandId && (!c || c.runnerId !== row.runnerId)) return null;
+    if (c) {
+      if (c.state === 'failed') return null;
+      const gone = c.state === 'pending' ? await senderGone(ctx, c) : undefined;
+      if (gone) {
+        await failUntaken(ctx, c, 'SENDER_GONE', gone);
+        return null;
+      }
+    }
     if (UNSTARTED.includes(row.boxState.kind) && (await boxMachine.send(ctx, row._id, { type: 'ARCHIVE' })).status !== 'done') return null;
     if (!PUT_AWAY.includes(row.boxState.kind) && !UNSTARTED.includes(row.boxState.kind)) return null;
-    const c = commandId ? await ctx.db.get('commands', commandId) : null;
     if (c && c.runnerId === row.runnerId && c.state === 'pending') {
       await commandMachine.send(ctx, c._id, { type: 'TAKE' });
       await commandMachine.send(ctx, c._id, { type: 'FINISH', ok: true });

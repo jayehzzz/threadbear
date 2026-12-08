@@ -327,7 +327,7 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
     setCameraState(c);
   }, []);
 
-  const flight = useRef<{ from: Camera; to: Camera; start: number; frame: number } | null>(null);
+  const flight = useRef<{ from: Camera; to: Camera; start: number; frame: number; timer: number } | null>(null);
   // Whether a fly is under way, as state so the host hears when one sets off and lands.
   const [flying, setFlying] = useState(false);
   const [stop, setStop] = useState(0);
@@ -351,6 +351,7 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
   const land = useCallback(() => {
     if (!flight.current) return;
     cancelAnimationFrame(flight.current.frame);
+    clearTimeout(flight.current.timer);
     flight.current = null;
     setFlying(false);
   }, []);
@@ -359,22 +360,29 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
     (to: Camera) => {
       land();
       const from = cameraRef.current;
-      const f = { from, to, start: performance.now(), frame: 0 };
+      const f = { from, to, start: performance.now(), frame: 0, timer: 0 };
+      const arrive = () => {
+        if (flight.current !== f) return;
+        cancelAnimationFrame(f.frame);
+        clearTimeout(f.timer);
+        flight.current = null;
+        setFlying(false);
+        setCamera(to);
+      };
       const stepFrame = () => {
         if (flight.current !== f) return;
         const k = (performance.now() - f.start) / M.flightMs;
-        if (k >= 1) {
-          flight.current = null;
-          setFlying(false);
-          setCamera(to);
-          return;
-        }
+        if (k >= 1) return arrive();
         setCamera(toward(f.from, f.to, ease(k), { w: areaRef.current.w, h: areaRef.current.h }));
         f.frame = requestAnimationFrame(stepFrame);
       };
       flight.current = f;
       setFlying(true);
       f.frame = requestAnimationFrame(stepFrame);
+      // WebKit draws no frames for a window out of sight (minimised, covered,
+      // the screen locked), so the clock lands it too, as the app's own board
+      // does: else it says it's still flying, at the old place, till it's seen.
+      f.timer = window.setTimeout(arrive, M.flightMs + 50);
     },
     [land, setCamera],
   );
@@ -951,6 +959,8 @@ export const ReviewCanvasView = forwardRef<ReviewCanvasHandle, ReviewCanvasViewP
     let gestureScale = 1;
     const gStart = (e: Event) => {
       e.preventDefault();
+      // A pinch takes the camera, as a wheel does: a fly left going would land over it.
+      land();
       gestureScale = 1;
     };
     const gChange = (e: Event) => {
@@ -1389,8 +1399,10 @@ function Still({ url, preview, isPage, onSize }: { url?: string; preview: boolea
     return isPage ? <span className="spinner rb-still-spin" /> : <div className="rb-still-note">The preview is on its way from the Mac.</div>;
   }
   if (failed) return <div className="rb-still-note">Couldn’t load this picture.</div>;
-  // Native stills are captured and bounded by the native host before its
-  // private scheme serves them. Web storage, including legacy files, is checked here.
+  // The native host's private scheme serves only stills it decoded within the
+  // desktop's picture budget and remade as bounded PNGs, held in its books
+  // while the review is open (html_canvas.rs, still_for_webkit; Daybreak 236).
+  // Web storage, including legacy files, is checked here.
   const Picture = url.startsWith('tb-canvas:') ? 'img' : BudgetedPicture;
   return (
     <>

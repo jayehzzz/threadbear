@@ -46,6 +46,61 @@ macro_rules! tipped {
     }};
 }
 
+/// Contents and ids for an elevated undoable toast (`render_undo_toast`),
+/// shared by the Archived and Hibernated notes.
+pub(crate) struct UndoToastSpec {
+    pub(crate) id: &'static str,
+    pub(crate) open_id: &'static str,
+    pub(crate) undo_id: &'static str,
+    pub(crate) dismiss_id: &'static str,
+    pub(crate) icon: &'static str,
+    pub(crate) verb: &'static str,
+    pub(crate) title: String,
+    pub(crate) undo_key: Option<&'static str>,
+    pub(crate) undo_tip: String,
+    pub(crate) dismiss_tip: String,
+}
+
+/// The undo toast's ⌘Z keycap inside its Undo button, lit amber while ⌘ is
+/// held, as the other keys are (key_hints.rs).
+fn undo_keycap(key: &'static str, dark: bool, accent: Hsla) -> Div {
+    let lit = crate::key_hints::showing();
+    let (bg, border, fg): (Hsla, Hsla, Hsla) = if lit {
+        let amber: Hsla = crate::key_hints::amber().into();
+        (amber, amber, crate::key_hints::on_amber().into())
+    } else if dark {
+        (
+            gpui_kit::white().opacity(0.12),
+            gpui_kit::white().opacity(0.18),
+            gpui_kit::white().opacity(0.9),
+        )
+    } else {
+        (accent.opacity(0.14), accent.opacity(0.28), accent)
+    };
+    div()
+        .flex_none()
+        .px(px(4.5))
+        .py(px(1.5))
+        .rounded(px(4.))
+        .bg(bg)
+        .border(gpui_kit::px(0.5))
+        .border_color(border)
+        .text_color(fg)
+        .text_size(px(10.5))
+        .line_height(px(style::natural_line(10.5)))
+        .font_weight(FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+        .when(lit, |d| {
+            d.shadow(vec![BoxShadow::new(
+                gpui_kit::px(0.),
+                px(1.),
+                hsla(0., 0., 0., 0.45),
+            )
+            .blur_radius(px(3.))])
+        })
+        .child(key)
+}
+
 /// `Banner`: a line about the runner, quiet or warning.
 struct Banner {
     quiet: bool,
@@ -651,6 +706,11 @@ impl Threadbear {
         } else {
             "chevron.right"
         };
+        let placement = if back {
+            crate::key_hints::Placement::BelowRightAligned
+        } else {
+            crate::key_hints::Placement::BelowLeftAligned
+        };
         tipped!(
             div()
                 .id(if back {
@@ -658,12 +718,12 @@ impl Threadbear {
                 } else {
                     "history-forward"
                 })
+                .relative()
                 .w(px(22.))
                 .h(px(26.))
                 .flex()
                 .items_center()
-                .justify_center()
-                .when(!enabled, |s| s.opacity(0.35)),
+                .justify_center(),
             tip
         )
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -677,7 +737,15 @@ impl Threadbear {
                 this.sync_menus(cx);
             }))
         })
-        .child(icon(symbol, style::size::LABEL, secondary))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(!enabled, |s| s.opacity(0.35))
+                .child(icon(symbol, style::size::LABEL, secondary)),
+        )
+        .children(crate::key_hints::hint(shortcut, placement))
         .into_any_element()
     }
 
@@ -1075,11 +1143,14 @@ impl Threadbear {
         // the row's menu ends with that divider and item.
         rows.truncate(rows.len().saturating_sub(2));
         rows.push(MenuRow::separator());
-        rows.push(MenuRow::item(
-            "Copy transcript as Markdown",
-            "doc.plaintext",
-            MenuAction::CopyTranscript,
-        ));
+        rows.push(
+            MenuRow::item(
+                "Copy transcript as Markdown",
+                "doc.plaintext",
+                MenuAction::CopyTranscript,
+            )
+            .with_shortcut(self.shortcut_display(ShortcutCommand::CopyTranscript)),
+        );
         rows.push(MenuRow::item(
             "Copy thread id",
             "number",
@@ -1117,6 +1188,15 @@ impl Threadbear {
         }
         if let Some(error) = self.error_message.clone() {
             column = column.child(self.render_error_banner(error, cx));
+        }
+        let access_requests: Vec<_> = self
+            .artifact_access_requests
+            .iter()
+            .take(4)
+            .cloned()
+            .collect();
+        for req in access_requests {
+            column = column.child(self.render_artifact_access_banner(req, cx));
         }
         if let Some(thread) = &thread {
             // A thread at its limit says so in a box on its composer
@@ -1424,6 +1504,98 @@ impl Threadbear {
                     }),
                 )
             })
+            .into_any_element()
+    }
+
+    fn render_artifact_access_banner(
+        &mut self,
+        req: crate::app::ArtifactAccessRequest,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let accent = style::accent(cx);
+        let fill = accent.opacity(0.11);
+        let text = req.headline();
+        let tip = text.clone();
+        let resolving = self.resolving_access_requests.get(&req.id).copied();
+        let busy = resolving.is_some();
+        let id_pub = req.id.clone();
+        let id_ign = req.id.clone();
+        let pub_btn = tipped!(
+            div()
+                .id(SharedString::from(format!("access-req-pub-{}", req.id)))
+                .flex_none()
+                .h(px(24.))
+                .px(px(11.))
+                .rounded(px(5.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(5.))
+                .bg(accent)
+                .text_size(px(13.))
+                .line_height(px(style::natural_line(13.)))
+                .font_weight(FontWeight::MEDIUM)
+                .whitespace_nowrap()
+                .text_color(gpui::white())
+                .when(busy, |s| s.opacity(0.65))
+                .when(!busy, |s| {
+                    s.cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .active(|s| s.opacity(0.8))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.resolve_artifact_access_request(id_pub.clone(), "makePublic", cx);
+                        }))
+                })
+                .when(resolving == Some("makePublic"), |s| {
+                    s.child(
+                        Spinner::new()
+                            .icon(IconName::LoaderCircle)
+                            .color(gpui::white())
+                            .with_size(px(12.)),
+                    )
+                })
+                .child("Make public"),
+            "Switch this page to Anyone with link"
+        );
+        let ign_btn = crate::push_button::PushButton::new(
+            SharedString::from(format!("access-req-ign-{}", req.id)),
+            "Ignore",
+            "Dismiss this access request and keep the page private",
+        )
+        .busy(resolving == Some("ignore"))
+        .render(
+            cx,
+            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if this.resolving_access_requests.contains_key(&id_ign) {
+                    return;
+                }
+                this.resolve_artifact_access_request(id_ign.clone(), "ignore", cx);
+            }),
+        );
+        h_flex()
+            .flex_none()
+            .px(px(14.))
+            .py(px(7.))
+            .gap(px(8.))
+            .items_center()
+            .bg(fill)
+            .border_b(gpui_kit::px(0.5))
+            .border_color(style::hairline(cx))
+            .text_size(px(style::size::LABEL))
+            .child(icon("globe", 13., accent))
+            .child(
+                tipped!(
+                    div()
+                        .id(SharedString::from(format!("access-req-text-{}", req.id)))
+                        .flex_1()
+                        .min_w_0(),
+                    tip,
+                    gpui_kit::Role::GenericContainer
+                )
+                .child(div().truncate().child(text)),
+            )
+            .child(pub_btn)
+            .child(ign_btn)
             .into_any_element()
     }
 
@@ -2565,33 +2737,86 @@ impl Threadbear {
             }))
     }
 
-    /// "Archived" and the thread's name with Undo; a click on it opens the
-    /// thread in the Archived section (`ArchivedToast`). An x, or a
-    /// sideways swipe on a trackpad, puts it away; it follows the fingers
-    /// and goes past `SWIPE_AWAY`, else springs back.
-    fn render_archived_toast(
+    /// A high-contrast elevated pill toast with an Undo pill button (and
+    /// optional inline keycap that lights up amber while ⌘ is held), swipe-to-
+    /// dismiss, and an × button. Shared by the Archived toast and any other
+    /// undoable sidebar-action toast (e.g. Hibernate).
+    pub(crate) fn render_undo_toast(
         &mut self,
-        note: shell::ArchivedNote,
+        spec: UndoToastSpec,
+        on_open: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        on_undo: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        on_dismiss: impl Fn(&mut Self, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         const SWIPE_AWAY: f32 = 60.;
-        let (secondary, separator, accent) = (
+        let dark = cx.theme().mode.is_dark();
+        let (fg, secondary, accent) = (
+            cx.theme().foreground,
             style::secondary_text(cx),
-            style::hairline(cx),
             style::accent(cx),
         );
-        let title = if note.title.is_empty() {
+        let bg: Hsla = if dark {
+            rgb(0x2d313b).into()
+        } else {
+            rgb(0xffffff).into()
+        };
+        let border = if dark {
+            gpui_kit::white().opacity(0.22)
+        } else {
+            gpui_kit::black().opacity(0.16)
+        };
+        let dismiss_hover = if dark {
+            gpui_kit::white().opacity(0.1)
+        } else {
+            gpui_kit::black().opacity(0.07)
+        };
+        let shadows = vec![
+            BoxShadow::new(
+                gpui_kit::px(0.),
+                px(12.),
+                hsla(0., 0., 0., if dark { 0.68 } else { 0.16 }),
+            )
+            .blur_radius(px(32.)),
+            BoxShadow::new(gpui_kit::px(0.), gpui_kit::px(0.), accent.opacity(0.2))
+                .spread_radius(gpui_kit::px(1.)),
+        ];
+        let undo_bg = accent.opacity(if dark { 0.22 } else { 0.13 });
+        let undo_hover = accent.opacity(if dark { 0.34 } else { 0.22 });
+        let undo_border = accent.opacity(0.55);
+        let undo_fg: Hsla = if dark { fg } else { accent };
+        let title = if spec.title.is_empty() {
             "Untitled".to_string()
         } else {
-            note.title
+            spec.title
         };
+        let on_dismiss = std::rc::Rc::new(on_dismiss);
+        let swipe_dismiss = on_dismiss.clone();
         let shift = self.toast_swipe.x;
         let fade = (1. - (f32::from(shift).abs() / (SWIPE_AWAY * 2.))).clamp(0.3, 1.);
-        self.toast_capsule("archived-toast", cx)
+        div()
+            .id(spec.id)
+            .occlude()
             .relative()
             .left(shift)
             .opacity(fade)
-            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .pl(px(14.))
+            .pr(px(10.))
+            .py(px(6.))
+            .rounded_full()
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .shadow(shadows)
+            .text_size(px(style::size::LABEL))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.toast_hovered = *hovered;
+                cx.notify();
+            }))
+            .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _, cx| {
                 // A trackpad's own pixels only: a mouse wheel's lines have
                 // no end to the gesture to spring back on.
                 if !ev.delta.precise() {
@@ -2602,7 +2827,7 @@ impl Threadbear {
                         if f32::from(this.toast_swipe.x).abs() > SWIPE_AWAY
                             && ev.touch_phase == TouchPhase::Ended
                         {
-                            this.dismiss_archived_note(cx);
+                            swipe_dismiss(this, cx);
                         } else {
                             this.toast_swipe = Point::default();
                             cx.notify();
@@ -2623,47 +2848,118 @@ impl Threadbear {
             }))
             .child(
                 tipped!(
-                    h_flex().id("archived-open").gap(px(7.)).items_center(),
+                    h_flex()
+                        .id(spec.open_id)
+                        .gap(px(7.))
+                        .items_center()
+                        .cursor_pointer(),
                     "Open this thread"
                 )
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.open_archived_note(window, cx)
-                }))
-                .child(icon("archivebox", style::size::LABEL, secondary))
-                .child(div().text_color(secondary).child("Archived"))
-                .child(div().max_w(px(280.)).truncate().child(title)),
+                .on_click(
+                    cx.listener(move |this, _: &ClickEvent, window, cx| on_open(this, window, cx)),
+                )
+                .child(icon(spec.icon, style::size::LABEL, accent))
+                .child(div().text_color(secondary).child(spec.verb))
+                .child(
+                    div()
+                        .max_w(px(280.))
+                        .truncate()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(fg)
+                        .child(title),
+                ),
             )
-            .child(div().w(gpui_kit::px(1.)).h(px(14.)).bg(separator))
             .child(
                 tipped!(
-                    div()
-                        .id("archived-undo")
-                        .text_color(accent)
-                        .font_weight(FontWeight::MEDIUM),
-                    "Put it back in the inbox"
+                    h_flex()
+                        .id(spec.undo_id)
+                        .items_center()
+                        .gap(px(6.))
+                        .pl(px(10.))
+                        .pr(px(9.))
+                        .py(px(3.))
+                        .rounded_full()
+                        .bg(undo_bg)
+                        .border_1()
+                        .border_color(undo_border)
+                        .text_color(undo_fg)
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(undo_hover)),
+                    spec.undo_tip
                 )
                 .on_click(
-                    cx.listener(|this, _: &ClickEvent, window, cx| this.undo_archive(window, cx)),
+                    cx.listener(move |this, _: &ClickEvent, window, cx| on_undo(this, window, cx)),
                 )
-                .child("Undo"),
+                .child("Undo")
+                .when_some(spec.undo_key, |btn, key| {
+                    btn.child(undo_keycap(key, dark, accent))
+                }),
             )
             .child(
                 tipped!(
                     div()
-                        .id("archived-dismiss")
+                        .id(spec.dismiss_id)
                         .flex()
                         .items_center()
                         .justify_center()
-                        .size(px(18.))
+                        .size(px(20.))
                         .rounded_full()
                         .cursor_pointer()
-                        .hover(|d| d.bg(separator)),
-                    "Dismiss (⌘Z still brings it back)"
+                        .hover(move |d| d.bg(dismiss_hover)),
+                    spec.dismiss_tip
                 )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.dismiss_archived_note(cx)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| on_dismiss(this, cx)))
                 .child(icon("xmark", style::size::LABEL - 2., secondary)),
             )
             .into_any_element()
+    }
+
+    /// "Archived" (or "Hibernated") and the thread's name with Undo; a click
+    /// on it opens the thread in its section (`ArchivedToast`). An x, or a
+    /// sideways swipe on a trackpad, puts it away; it follows the fingers
+    /// and goes past `SWIPE_AWAY`, else springs back.
+    fn render_archived_toast(
+        &mut self,
+        note: shell::ArchivedNote,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let undo_key = cfg!(target_os = "macos").then_some("⌘Z");
+        let undo_tip = match undo_key {
+            Some(key) => format!("Put it back in the inbox ({key})"),
+            None => "Put it back in the inbox".to_owned(),
+        };
+        let dismiss_tip = match undo_key {
+            Some(key) => format!("Dismiss ({key} still brings it back)"),
+            None => "Dismiss".to_owned(),
+        };
+        self.render_undo_toast(
+            UndoToastSpec {
+                id: "archived-toast",
+                open_id: "archived-open",
+                undo_id: "archived-undo",
+                dismiss_id: "archived-dismiss",
+                icon: if note.hibernated {
+                    "moon.zzz"
+                } else {
+                    "archivebox"
+                },
+                verb: if note.hibernated {
+                    "Hibernated"
+                } else {
+                    "Archived"
+                },
+                title: note.title,
+                undo_key,
+                undo_tip,
+                dismiss_tip,
+            },
+            |this, window, cx| this.open_archived_note(window, cx),
+            |this, window, cx| this.undo_archive(window, cx),
+            |this, cx| this.dismiss_archived_note(cx),
+            cx,
+        )
     }
 
     /// Next Inbox Thread with nowhere to go (`InboxEndToast`): a click takes

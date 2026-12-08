@@ -264,6 +264,20 @@ impl TranscriptModel {
         self.first_seq > 1 && !self.known_start
     }
 
+    /// The message the thread started with, once the transcript reaches
+    /// back that far: a schedule's or another thread's message there sets
+    /// the thread up, so it stays open where later ones fold
+    /// (`UserMessage::folds`).
+    pub fn opening_message(&self) -> Option<&str> {
+        if self.has_older_events() {
+            return None;
+        }
+        self.items
+            .iter()
+            .find(|r| matches!(r.content, RowContent::User(_)))
+            .map(|r| r.id.as_str())
+    }
+
     /// A row in `rows` (shown in the list).
     pub fn row(&self, id: &str) -> Option<&Row> {
         self.index.get(id).map(|&i| &self.rows[i])

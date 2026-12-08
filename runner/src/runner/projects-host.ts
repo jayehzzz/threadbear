@@ -4,10 +4,26 @@
 // is the Runner; runner.ts puts them on its prototype.
 import type { Runner } from '../runner.ts';
 import type { RunnerPart } from './part.ts';
-import type { ThreadSummary } from '../protocol.ts';
-import { ErrorCode, RpcError } from '../protocol.ts';
+import type { PersistedEvent, ThreadSummary } from '../protocol.ts';
+import { ErrorCode, RpcError, sentByAgent } from '../protocol.ts';
 import type { ThreadRecord } from '../store.ts';
 import { cutOut } from '../store.ts';
+
+// What the librarian reads of an event: Mike's messages (from the phone is
+// still Mike talking) and its agent's words, nothing else.
+function gistOf(e: PersistedEvent): { who: 'user' | 'assistant'; text: string; images?: number } | undefined {
+  if (e.type === 'user.message' && (e.origin === undefined || e.origin === 'phone')) return { who: 'user', text: e.text, ...(e.images?.length ? { images: e.images.length } : {}) };
+  if (e.type === 'assistant.text' && e.text.trim()) return { who: 'assistant', text: e.text };
+  return undefined;
+}
+
+// What a wait on a thread for something in particular goes by (hibernation.ts,
+// waitMet; the librarian's waited-on look): what gistOf reads, less another
+// thread's message to it, which asks for the work rather than shows it.
+function workSaid(e: PersistedEvent): ReturnType<typeof gistOf> {
+  const said = gistOf(e);
+  return said && !(said.who === 'user' && sentByAgent(said.text)) ? said : undefined;
+}
 
 export const projectsHostPart = {
   // Every thread's record, put away ones included. Read only.
@@ -63,13 +79,35 @@ export const projectsHostPart = {
       const page = log.read(Math.max(1, to - 199), to);
       for (const e of page.reverse()) {
         if (recent.length >= want) break;
-        if (cutOut(st.rec, e.seq)) continue;
-        // From the phone is still Mike talking.
-        if (e.type === 'user.message' && (e.origin === undefined || e.origin === 'phone')) recent.unshift({ who: 'user', text: cut(e.text), ...(e.images?.length ? { images: e.images.length } : {}) });
-        else if (e.type === 'assistant.text' && e.text.trim()) recent.unshift({ who: 'assistant', text: cut(e.text) });
+        const said = cutOut(st.rec, e.seq) ? undefined : gistOf(e);
+        if (said) recent.unshift({ ...said, text: cut(said.text) });
       }
     }
     return { first: first ? cut(first) : undefined, ...(opening.images ? { firstImages: opening.images } : {}), recent };
+  },
+
+  // What a thread has said after `seq` that a wait on it for something in
+  // particular goes by (workSaid): the last `n` of it, oldest first, each
+  // cut to `chars`; with `agent`, only its agent's words. A wait has nothing
+  // to go by until there's some (hibernation.ts, saidSince). Read back from
+  // the end, never past `seq`, and picked before it's counted: taking the
+  // gist's last six and then leaving out other threads' messages let six of
+  // them hide a report (Codex's and Gemini's reviews, 3 Dec 2026).
+  saidAfter(this: Runner, threadId: string, seq: number, opts: { n?: number; chars?: number; agent?: true } = {}): { who: 'user' | 'assistant'; text: string; images?: number; seq: number }[] {
+    const st = this.mustGet(threadId);
+    const log = this.store.log(st.rec.id);
+    const n = opts.n ?? 6;
+    const chars = opts.chars ?? 600;
+    const out: { who: 'user' | 'assistant'; text: string; images?: number; seq: number }[] = [];
+    for (let to = log.lastSeq; to > seq && out.length < n; to -= 200) {
+      for (const e of log.read(Math.max(seq + 1, to - 199), to).reverse()) {
+        const said = cutOut(st.rec, e.seq) ? undefined : workSaid(e);
+        if (!said || (opts.agent && said.who !== 'assistant')) continue;
+        out.unshift({ ...said, text: said.text.length > chars ? said.text.slice(0, chars) + '…' : said.text, seq: e.seq });
+        if (out.length >= n) break;
+      }
+    }
+    return out;
   },
 
   // The seq ranges edits cut out of the thread (docs/protocol/threads.md, "Editing

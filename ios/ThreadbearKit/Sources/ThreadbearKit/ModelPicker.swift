@@ -772,10 +772,14 @@ public struct ModelPickerContext: Sendable, Hashable {
             resolvedAccountId = account.id
             resolvedProvider = settings.provider ?? account.providerId
         } else if !pools.isEmpty {
-            let pool = settings.poolId.flatMap { id in pools.first { $0.id == id } }
-                ?? remembered?.poolId.flatMap { id in pools.first { $0.id == id } }
-                ?? defaults?.poolId.flatMap { id in pools.first { $0.id == id } }
+            let openPools = pools.filter { !$0.isFolderKept }
+            let explicitPool = settings.poolId.flatMap { id in pools.first { $0.id == id } }
+            let openFallback = remembered?.poolId.flatMap { id in openPools.first { $0.id == id } }
+                ?? defaults?.poolId.flatMap { id in openPools.first { $0.id == id } }
+                ?? openPools.first
+            let anyFallback = defaults?.poolId.flatMap { id in pools.first { $0.id == id } }
                 ?? pools.first
+            let pool = explicitPool ?? openFallback ?? anyFallback
             resolvedPoolId = pool?.id
             let poolProvs = pool.map { ModelPicker.poolProviders($0, accounts: runnerAccounts) } ?? []
             let rememberedPoolProvider = pool.flatMap { remembered?.poolProviders?[$0.id] }
@@ -1032,6 +1036,16 @@ public struct ModelPickerContext: Sendable, Hashable {
             return ModelPicker.starredProvider
         }
         return resolvePickerProvider(for: column, picked: picked)
+    }
+
+    /// The category tab to keep when switching to `nextColumn` from a pool whose
+    /// active tab was `currentProvider`: keeps Starred, keeps any provider that
+    /// also exists in `nextColumn`, and returns `nil` otherwise so the target
+    /// pool falls back to its own default tab.
+    public func providerAfterPoolSwitch(to nextColumn: String, from currentProvider: String?) -> String? {
+        guard let currentProvider else { return nil }
+        if currentProvider == ModelPicker.starredProvider { return ModelPicker.starredProvider }
+        return pickerProviders(for: nextColumn).contains(currentProvider) ? currentProvider : nil
     }
 
     /// Starred models available in `column`, preserving the order the user starred them.

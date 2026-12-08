@@ -1,9 +1,4 @@
 {
-  "convex/boxImage.ts": {
-    "@convex-dev/no-process-env": {
-      "count": 4
-    }
-  },
   "convex/boxMachine.ts": {
     "@typescript-eslint/no-explicit-any": {
       "count": 2
@@ -19,9 +14,6 @@
     "@convex-dev/no-collect-in-query": {
       "count": 5
     },
-    "@convex-dev/no-process-env": {
-      "count": 3
-    },
     "machines/no-direct-state-writes": {
       "count": 2
     },
@@ -32,9 +24,6 @@
   "convex/boxes.ts": {
     "@convex-dev/no-collect-in-query": {
       "count": 2
-    },
-    "@convex-dev/no-process-env": {
-      "count": 1
     }
   },
   "convex/commandMachine.ts": {
@@ -48,6 +37,9 @@
     },
     "@convex-dev/no-collect-in-query": {
       "count": 1
+    },
+    "mikecann-lint/no-filter-after-take": {
+      "count": 1
     }
   },
   "convex/http.ts": {
@@ -58,9 +50,6 @@
   "convex/lib.ts": {
     "@convex-dev/explicit-table-ids": {
       "count": 3
-    },
-    "@convex-dev/no-process-env": {
-      "count": 2
     }
   },
   "convex/memorySync.ts": {
@@ -94,9 +83,6 @@
     "@convex-dev/no-collect-in-query": {
       "count": 5
     },
-    "@convex-dev/no-process-env": {
-      "count": 1
-    },
     "@typescript-eslint/no-explicit-any": {
       "count": 1
     },
@@ -110,9 +96,6 @@
     },
     "@convex-dev/no-collect-in-query": {
       "count": 4
-    },
-    "@convex-dev/no-process-env": {
-      "count": 2
     }
   },
   "convex/projectHeads.ts": {
@@ -132,9 +115,6 @@
     }
   },
   "convex/push.ts": {
-    "@convex-dev/no-process-env": {
-      "count": 9
-    },
     "@typescript-eslint/no-explicit-any": {
       "count": 1
     }
@@ -143,14 +123,14 @@
     "@convex-dev/explicit-table-ids": {
       "count": 6
     },
-    "@convex-dev/no-process-env": {
-      "count": 1
-    },
     "@typescript-eslint/no-explicit-any": {
       "count": 2
     },
     "machines/no-direct-state-writes": {
       "count": 2
+    },
+    "mikecann-lint/no-filter-after-take": {
+      "count": 1
     }
   },
   "convex/requestMachine.ts": {
@@ -169,13 +149,16 @@
     },
     "machines/no-optional-on-machine-tables": {
       "count": 61
+    },
+    "mikecann-lint/status-on-state-machine": {
+      "count": 2
     }
   },
   "convex/share.ts": {
     "@convex-dev/explicit-table-ids": {
       "count": 1
     },
-    "@convex-dev/no-process-env": {
+    "mikecann-lint/no-filter-after-take": {
       "count": 1
     }
   },
@@ -189,7 +172,7 @@
   },
   "convex/sync.ts": {
     "@convex-dev/explicit-table-ids": {
-      "count": 110
+      "count": 109
     },
     "@convex-dev/no-collect-in-query": {
       "count": 15
@@ -197,14 +180,14 @@
     "@convex-dev/no-filter-in-query": {
       "count": 3
     },
-    "@convex-dev/no-process-env": {
-      "count": 4
-    },
     "@typescript-eslint/no-explicit-any": {
       "count": 41
     },
     "machines/no-direct-state-writes": {
       "count": 10
+    },
+    "mikecann-lint/no-filter-after-take": {
+      "count": 4
     }
   },
   "convex/tokens.ts": {
@@ -225,16 +208,6 @@
   "convex/webPush.ts": {
     "@typescript-eslint/no-floating-promises": {
       "count": 1
-    }
-  },
-  "relay/convex/apns.ts": {
-    "@convex-dev/no-process-env": {
-      "count": 1
-    }
-  },
-  "relay/convex/fcm.ts": {
-    "@convex-dev/no-process-env": {
-      "count": 2
     }
   },
   "relay/convex/relay.ts": {
@@ -308,11 +281,6 @@
   "runner/src/patch-trust.ts": {
     "@eslint-community/eslint-comments/require-description": {
       "count": 1
-    }
-  },
-  "runner/src/protocol.ts": {
-    "mikecann-lint/prefer-kind-discriminant": {
-      "count": 23
     }
   },
   "runner/src/reviews.ts": {
@@ -452,6 +420,11 @@
       "count": 1
     }
   },
+  "runner/test/unit/artifact-sandbox-browser.test.ts": {
+    "mikecann-lint/no-sleep-in-tests": {
+      "count": 1
+    }
+  },
   "runner/test/unit/backend-limits.test.ts": {
     "@typescript-eslint/no-explicit-any": {
       "count": 28
@@ -517,10 +490,10 @@
   },
   "runner/test/unit/handover.test.ts": {
     "@typescript-eslint/no-explicit-any": {
-      "count": 35
+      "count": 34
     },
     "mikecann-lint/no-sleep-in-tests": {
-      "count": 6
+      "count": 5
     }
   },
   "runner/test/unit/hangup-guard.test.ts": {

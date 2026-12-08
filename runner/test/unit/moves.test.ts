@@ -653,3 +653,61 @@ test('the backend keeps only a description of the right shape, and only a digest
   assert.deepEqual(moveRow(w).info, { ...base, origin: 'github.com:o/r.git' });
   assert.equal(moveRow(w).expect, 'a'.repeat(64));
 });
+
+test('a failed putAway on S retries instead of abandoning a stale live copy (Moves F6)', async () => {
+  const w = await world();
+  const s = source('T-F6');
+  const t = target({ cwd: '/Users/alex/dev/x', accountId: 'claude-main', leftBehind: [] });
+  let attempts = 0;
+  let onDisk = true;
+  s.host.putAway = async () => {
+    attempts++;
+    // Simulate letGo removing the thread from memory before fs.renameSync throws EBUSY.
+    s.present = false;
+    if (attempts === 1) throw new Error('EBUSY');
+    s.putAway++;
+    onDisk = false;
+  };
+  s.host.hasOnDisk = () => onDisk;
+  const timers: (() => void)[] = [];
+  await call(w.b.ctx, sync.upsertThreads, { key: MINI_KEY, threads: [{ threadId: 'T-F6', runnerId: MINI, ...THREAD_BASICS, title: 'T', view: 'inbox', needsYou: false }] });
+  const { ms, mt } = runners(w, s, t, timers);
+  await startBound(w, 'T-F6', s, t);
+  await w.refresh();
+  await until(() => attempts === 1, 'first putAway failed');
+  assert.equal(s.putAway, 0);
+  assert.ok(timers.length > 0, 'retry timer scheduled');
+  for (const fn of timers.splice(0)) fn();
+  await until(() => s.putAway === 1, 'second putAway succeeded');
+  ms.close();
+  mt.close();
+});
+
+test('an unlisted persisted moving thread looks up its move by id and unfreezes when failed (Moves F4/F5)', async () => {
+  const unseen: (ThreadMoving | undefined)[] = [];
+  let current: ThreadMoving | undefined = { moveId: 'm-old', to: 'r-t', toName: 'T', state: 'ready' };
+  const m = new Moves({
+    self: () => 'r-s',
+    backend: () => ({
+      watch: () => () => {},
+      call: async () => null,
+      move: async () => ({
+        move: { moveId: 'm-old', threadId: 'T-old', from: 'r-s', to: 'r-t', state: 'failed', note: 'timed out', createdAt: 1, updatedAt: 1 },
+      }),
+      upload: async () => '',
+      download: async () => Buffer.alloc(0),
+    }),
+    host: {
+      has: () => true,
+      movingThreads: () => (current ? [{ threadId: 'T-old', moving: current }] : []),
+      setMoving: (_id: string, mv: ThreadMoving | undefined) => {
+        current = mv;
+        unseen.push(mv);
+      },
+      runnerName: (id: string) => id,
+    } as unknown as MovesHost,
+    log,
+  });
+  m.update([]);
+  await until(() => unseen.length > 0 && current === undefined, 'unfrozen after unlisted move lookup');
+});

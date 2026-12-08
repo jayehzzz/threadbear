@@ -295,6 +295,11 @@ impl Threadbear {
             ));
         }
         pages.push(entry(
+            Page::Recipes,
+            "Recipes",
+            Some(ShortcutCommand::ShowRecipes),
+        ));
+        pages.push(entry(
             Page::Settings(None),
             "Settings",
             Some(ShortcutCommand::Settings),
@@ -311,10 +316,8 @@ impl Threadbear {
     }
 
     fn anything_catalog(&self) -> Catalog {
-        let plugins_on = self.agent_plugins_enabled();
         let tabs: Vec<(String, String)> = crate::settings_window::Tab::ALL
             .iter()
-            .filter(|t| **t != crate::settings_window::Tab::Plugins || plugins_on)
             .map(|t| (t.name().to_owned(), t.title().to_owned()))
             .collect();
         Catalog::new(
@@ -399,6 +402,7 @@ impl Threadbear {
             Page::Scheduled => Command::ShowScheduled,
             Page::Projects => Command::ShowProjects,
             Page::Librarian => Command::ShowLibrarian,
+            Page::Recipes => Command::ShowRecipes,
             Page::Settings(tab) => {
                 self.open_settings(
                     tab.as_deref()

@@ -60,6 +60,17 @@ pub struct QuietlyArchived {
     pub why: String,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OutsideMark {
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub source: String,
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub since: String,
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub saved_mode: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadSummary {
@@ -86,6 +97,14 @@ pub struct ThreadSummary {
     pub effort_in_use: Option<String>,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub permission_mode: String,
+    /// Set while outside content (an email) holds the thread on no more than
+    /// Auto and asks before sending (docs/protocol/outside.md).
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub outside: Option<OutsideMark>,
+    /// Timestamp of the latest outside-content mark on this thread, used to
+    /// scope mid-turn lift confirmations to the hold the user saw.
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub outside_at: Option<String>,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub context_tokens: Option<i64>,
     #[serde(default, deserialize_with = "crate::wire::field")]

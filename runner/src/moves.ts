@@ -338,11 +338,23 @@ export type ThreadMoving = { moveId: string; to: string; toName: string; state: 
 // A move that failed or was cancelled shows its note a while (FAILED_SHOWN_MS)
 // but no longer holds the thread: S unfreezes it at once (docs/protocol/moves.md).
 export const movingFreezes = (m: ThreadMoving | undefined): boolean => Boolean(m && m.state !== 'failed' && m.state !== 'cancelled');
+// From packing on, S has read the thread for its bundle (or is about to): a
+// message queued now would stay behind, so runner.send refuses it, as the
+// scheduler does a new schedule (schedules.ts, refusePacked).
+export const movingPacked = (m: ThreadMoving | undefined): boolean => Boolean(m && (m.state === 'packing' || m.state === 'unpacking' || m.state === 'claimed' || m.state === 'done'));
+// Why a packed thread takes nothing more: a message or a review's answer
+// (Runner.send, respondReview; an edit is refused for the whole move,
+// editMessage). Sent again once the move is done, it reaches the thread
+// wherever it went.
+export const PACKED_REFUSAL = "That thread is moving to another runner and has been packed already, so a message sent now wouldn't go with it. Send it again once the move is done.";
 
 export type MovesBackend = {
   // Every update of the moves this runner is in (moves:moves).
   watch(onMoves: (rows: MoveRow[]) => void, onError: (e: unknown) => void): () => void;
   call(fn: 'moveInfo' | 'moveReady' | 'moveFrozen' | 'moveChunkUrl' | 'movePacked' | 'moveChunks' | 'moveClaim' | 'moveDone' | 'moveFailed' | 'moveDropChunks', args: Record<string, unknown>): Promise<unknown>;
+  // Looks up a single move by id (moves:move, API 127), for a thread whose
+  // persisted moving state outlived moves:moves's 24-hour listing (Moves F4/F5).
+  move?(moveId: string, threadId: string): Promise<{ move: MoveRow | null; owner?: string }>;
   upload(url: string, bytes: Buffer): Promise<string>;
   download(url: string): Promise<Buffer>;
   stream?(url: string): AsyncIterable<Uint8Array>;
@@ -353,11 +365,17 @@ export type MovesHost = {
   describe(threadId: string): Promise<MoveInfo | undefined>;
   idle(threadId: string): boolean;
   setMoving(threadId: string, moving: ThreadMoving | undefined): void;
+  // Threads currently frozen for a move on this runner (including persisted
+  // state restored across a restart), so Moves can reconcile unlisted moves.
+  movingThreads?(): { threadId: string; moving: ThreadMoving }[];
   // Releases the thread's CLI and gathers what goes (its files, the
   // transcript, git work, schedules); `leftBehind` is what won't.
   pack(threadId: string, row: MoveRow): Promise<{ entries: PackEntry[]; leftBehind: string[] }>;
   putAway(threadId: string, row: MoveRow): Promise<void>;
   has(threadId: string): boolean;
+  // Whether the thread's folder still exists on disk even after `letGo`
+  // removed it from memory (so a retried `putAway` finishes renaming it).
+  hasOnDisk?(threadId: string): boolean;
   // T
   plan(row: MoveRow): Promise<MovePlan | { problem: string }>;
   // Places it beside the live threads (its staging folder, worktree, git
@@ -420,6 +438,10 @@ export class Moves {
   private idleTimer?: { cancel(): void };
   // Steps to try again (see `retry`), by move, with how many tries so far.
   private retries = new Map<string, { timer?: { cancel(): void }; tries: number }>();
+  // Unlisted moves currently being looked up by id (Moves F4/F5).
+  private lookingUp = new Set<string>();
+  // True once `moves:moves` has delivered at least one snapshot on this start.
+  private heard = false;
 
   constructor(deps: MovesDeps) {
     this.d = deps;
@@ -469,12 +491,75 @@ export class Moves {
   }
 
   update(rows: MoveRow[]): void {
+    this.heard = true;
     // A move seen ended stays ended here, whatever a later row says (see
     // `ended`), so a cancel waiting on a step in flight isn't replaced.
     rows = rows.filter((r) => ENDED.includes(r.state) || !this.ended.has(r.moveId));
     for (const r of rows) this.rows.set(r.moveId, r);
     for (const r of rows) this.d.seen?.(r);
     for (const r of rows) void this.step(r);
+    this.reconcileMissingMoving();
+  }
+
+  // Any thread still frozen from before a restart (or long sleep) whose move
+  // aged out of moves:moves's 24-hour window: look the move up by id so S
+  // either puts its copy away or unfreezes instead of staying frozen for good
+  // (Moves F4/F5). Also called periodically from `movesTimer` so a transient
+  // network error on the first lookup is retried.
+  reconcileMissingMoving(): void {
+    if (!this.heard) return;
+    const frozen = this.d.host.movingThreads?.();
+    if (!frozen?.length) return;
+    const backend = this.d.backend();
+    if (!backend) return;
+    if (!backend.move) {
+      // Backend below API 127 has no moves:move lookup: safe to unfreeze a
+      // move that never packed once a snapshot didn't include it.
+      for (const { threadId, moving } of frozen) {
+        if (!this.rows.has(moving.moveId) && !movingPacked(moving)) this.d.host.setMoving(threadId, undefined);
+      }
+      return;
+    }
+    for (const { threadId, moving } of frozen) {
+      if (this.rows.has(moving.moveId) || this.lookingUp.has(moving.moveId)) continue;
+      this.lookingUp.add(moving.moveId);
+      void backend
+        .move(moving.moveId, threadId)
+        .then((res) => {
+          if (this.rows.has(moving.moveId)) return;
+          if (res.move) {
+            this.update([res.move]);
+            return;
+          }
+          // Pruned (> 7 days): if another move of this thread is active, leave it.
+          const active = this.movingOf(threadId);
+          if (active && active.moveId !== moving.moveId) return;
+          // For a packed move whose row was pruned: if Convex no longer says
+          // this runner owns the thread (either moved on or deleted on T),
+          // feed a synthetic `done` row through `update()` so putAway runs
+          // with normal F6 retry semantics if rename fails after letGo.
+          if (movingPacked(moving) && res.owner !== this.d.self()) {
+            if (this.d.host.has(threadId) || this.d.host.hasOnDisk?.(threadId)) {
+              const synth: MoveRow = {
+                moveId: moving.moveId,
+                threadId,
+                from: this.d.self(),
+                to: moving.to,
+                state: 'done',
+                createdAt: 0,
+                updatedAt: 0,
+              };
+              this.update([synth]);
+            }
+          } else {
+            this.d.host.setMoving(threadId, undefined);
+          }
+        })
+        .catch((e) => this.d.log.warn('could not look up an unlisted move', { moveId: moving.moveId, threadId, error: String(e) }))
+        .finally(() => {
+          this.lookingUp.delete(moving.moveId);
+        });
+    }
   }
 
   private async step(row: MoveRow): Promise<void> {
@@ -515,18 +600,30 @@ export class Moves {
       // 2026). moveClaim answers a claimed move as done, so asking again is
       // safe either way, and one that never goes through ends at the
       // backend's thirty minutes (TOO_SLOW), whose failed row discards it.
-      if (row.state === 'claimed' || (row.state === 'unpacking' && this.placed.has(row.moveId))) {
+      if (row.state === 'claimed' || (row.state === 'done' && row.from === me) || (row.state === 'unpacking' && this.placed.has(row.moveId))) {
         this.d.log.warn('a move step will be tried again', { moveId: row.moveId, state: row.state, error: note });
         this.retry(row);
         return;
       }
       this.d.log.warn('a move step failed', { moveId: row.moveId, state: row.state, error: note });
       if (!ENDED.includes(row.state)) {
-        this.ended.add(row.moveId);
+        let failedOk = false;
         // backend() throws once sync has stopped (a handover): caught too.
         await Promise.resolve()
           .then(() => this.backend().call('moveFailed', { moveId: row.moveId, note }))
+          .then(() => {
+            failedOk = true;
+          })
           .catch((err) => this.d.log.warn("couldn't fail a move", { moveId: row.moveId, error: String(err) }));
+        if (failedOk) {
+          this.ended.add(row.moveId);
+          // Unfreeze S once the backend confirms the move failed (Moves F5),
+          // unless another move of the thread has started since.
+          if (row.from === me && this.d.host.has(row.threadId)) {
+            const active = this.movingOf(row.threadId);
+            if (!active || active.moveId === row.moveId) this.d.host.setMoving(row.threadId, this.moving({ ...row, state: 'failed' }, note));
+          }
+        }
       }
       this.done.add(key);
     } finally {
@@ -625,7 +722,9 @@ export class Moves {
       case 'done':
         // Not if it has come back since (a later move to here): heard again
         // after a restart, an old move's done would put the thread away.
-        if (host.has(id) && this.lastSwitched(id)?.moveId === row.moveId) await host.putAway(id, row);
+        // Also check `hasOnDisk` so a retried `putAway` after `letGo` succeeded
+        // and the folder rename threw still finishes moving the folder away.
+        if ((host.has(id) || host.hasOnDisk?.(id)) && this.lastSwitched(id)?.moveId === row.moveId) await host.putAway(id, row);
         return;
       case 'failed':
       case 'cancelled': {

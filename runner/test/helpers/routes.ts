@@ -74,6 +74,8 @@ export type Play = {
   sendFromPhone(text: string): void;
   /** A reminder left in a busy thread's queue by an older runner. */
   queuedReminder(text: string, scheduleId: string): void;
+  /** A schedule runs and sends this (its `[Scheduled: "<title>", <when>]` line and words) to the idle thread. */
+  fromSchedule(text: string, scheduleId: string): void;
   /** Alex presses Go ahead on the last plan (plans.approve). */
   approvePlan(): void;
   /** The agent puts a Plan first plan to Alex (plan.proposed). */
@@ -87,12 +89,17 @@ export type Play = {
   fail(error: string): void;
   /** Stop before the model received any tokens. */
   earlyStop(): void;
+  /** The CLI stops by itself mid-turn with this error (an ACP stall stop),
+   * naming the messages sent into the turn it never read. */
+  stalled(error: string): void;
   /** The runner stops this turn while handing a coordinator to a new release. */
   stopForHandover(): Promise<void>;
   /** The thread's login ran out and the runner moved it to another (runner/pools.ts moveLogin). */
   loginMoved(): void;
   /** The thread's folder was deleted, so it moves to the default folder (runner.ts leaveMissingFolder). */
   folderDeleted(): void;
+  /** The email watcher passes the idle thread an email (runner/mail.ts passMail), which holds it back until Alex writes (runner/outside.ts). */
+  emailPassed(email: string): void;
   /** The quiet inbox archives the finished thread, as Opus guessed it a skip (runner/inbox-guess.ts quietArchive, Settings.quietInbox). */
   quietlyArchived(why: string): void;
   /** Alex brings it back with "Should have shown me" (threads.update's unarchive verdict). */
@@ -270,6 +277,10 @@ export async function playInto(post: Post, runner: { key: string; runnerId: stri
         h.runner.interrupt(thread.id, { byMike: true });
         s.result('interrupted', 0, undefined, { usage: { inputTokens: 0, outputTokens: 0 }, queuedTurns: 0 });
       },
+      stalled: (error) => {
+        const unread = (h.runner.mustGet(thread.id).rt.turn?.messages ?? []).slice(1);
+        h.adapter.last.sink.exited(new Error(error), unread);
+      },
       stopForHandover: () => h.runner.stopThreadForHandover(h.runner.mustGet(thread.id)),
       loginMoved: () => {
         const st = h.runner.threads.get(thread.id)!;
@@ -279,6 +290,10 @@ export async function playInto(post: Post, runner: { key: string; runnerId: stri
         const st = h.runner.threads.get(thread.id)!;
         st.rec.cwd = path.join(tmpDir('tb-folder-deleted-'), 'gone');
         h.runner.leaveMissingFolder(st);
+      },
+      emailPassed: (email) => {
+        if (!h.runner.passMail(thread.id, email, {})) throw new Error('emailPassed: the runner would not pass it');
+        h.adapter.last.init();
       },
       send: (text, images = []) => {
         h.runner.send(thread.id, text, images, {});
@@ -300,6 +315,10 @@ export async function playInto(post: Post, runner: { key: string; runnerId: stri
       },
       queuedReminder: (text, scheduleId) => {
         h.runner.send(thread.id, text, [], { origin: 'schedule', scheduleId, queue: true });
+      },
+      fromSchedule: (text, scheduleId) => {
+        h.runner.send(thread.id, text, [], { origin: 'schedule', scheduleId });
+        h.adapter.last.init();
       },
       reviewed: (ledger) => {
         h.runner.threads.get(thread.id)!.rec.labReview = { ...ledger, delivered: ledger.rounds };
@@ -342,7 +361,7 @@ function plansOf(events: Record<string, any>[]): string[] {
 // The notes that go up to the backend (a login's, a saved message's, and a
 // move to or from Hibernating or the archive), as their words.
 function loginNotes(events: Record<string, any>[]): string[] {
-  return events.filter((e) => e.type === 'system.note' && (e.login === true || e.folder === true || e.savedMessage === true || e.boxLost === true || isPlaceNote(String(e.text)))).map((e) => String(e.text));
+  return events.filter((e) => e.type === 'system.note' && (e.login === true || e.folder === true || e.savedMessage === true || e.boxLost === true || e.outside === true || isPlaceNote(String(e.text)))).map((e) => String(e.text));
 }
 
 function lastFailed(events: Record<string, any>[]): boolean {

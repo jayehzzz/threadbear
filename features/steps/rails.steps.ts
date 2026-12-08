@@ -3,7 +3,7 @@ import { Then, When } from '@cucumber/cucumber';
 import assert from 'node:assert/strict';
 import type { ThreadbearWorld } from '../support/world.ts';
 
-const shortcut: Record<string, string> = { Threads: '⌘1', Scheduled: '⌘2', Projects: '⌘3', Librarian: '⌘4' };
+const shortcut: Record<string, string> = { Threads: '⌘1', Scheduled: '⌘2', Projects: '⌘3', Librarian: '⌘4', Recipes: '⌘5' };
 
 When('I click {string} in the activity bar', async function (this: ThreadbearWorld, title: string) {
   // Scheduled, Projects and Librarian are only there once the runner has
@@ -14,7 +14,9 @@ When('I click {string} in the activity bar', async function (this: ThreadbearWor
 });
 
 When('I click {string} in the right rail', async function (this: ThreadbearWorld, title: string) {
-  await this.app.do({ cmd: 'click', tip: title });
+  // A button with a key (Highlights) names it in its tooltip, as the dump says.
+  const button = await this.until(`a ${title} button in the right rail`, (d) => d.rails?.right.find((b) => b.title === title));
+  await this.app.do({ cmd: 'click', tip: button.tip ?? title });
 });
 
 Then('the sidebar shows the {string} view', async function (this: ThreadbearWorld, mode: string) {

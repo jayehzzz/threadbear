@@ -11,9 +11,9 @@
 // system's own view over the pane (media_view.rs), read from this Mac's own
 // file once the open gate has checked it. Office and iWork documents show a
 // read-only Quick Look thumbnail. On Windows and Linux these open in their
-// own app (`file.quicklook`). A
-// local web page shows sealed in the web runtime, its scripts off until Run
-// them (`file.htmlpreview`, `file.runthem`: web_panels.rs `local_page`).
+// own app (`file.quicklook`). A local web page shows sealed in the web
+// runtime, with its scripts running automatically whenever Chromium is
+// sandboxed (`file.htmlpreview`: web_panels.rs `local_page`).
 use crate::app::Threadbear;
 use crate::file_edit::{FileEdit, SaveFile};
 use crate::file_find::{FindBar, FindNext, FindPrevious};
@@ -251,8 +251,8 @@ pub(crate) enum FileBody {
     Media(crate::media_view::Kind),
     /// A local web page on this Mac, sealed in the web runtime (web_panels.rs
     /// `local_page`): it reads only itself and the assets it names, never the
-    /// network, with its scripts off unless Mike chose Run them for these
-    /// bytes (`LocalPagePreview`).
+    /// network, with its scripts on automatically whenever Chromium is
+    /// sandboxed (`web_runtime::pages_may_run`).
     Page(LocalPage),
 }
 
@@ -264,8 +264,6 @@ pub(crate) struct LocalPage {
     /// Whether it has scripts, and the digest of the bytes scanned; None
     /// until the scan's back (or a file that couldn't be scanned).
     pub scan: Option<(bool, String)>,
-    /// Mike chose Run them for these bytes (`ScriptConsent`).
-    pub allowed: bool,
     /// A live page opened big from its card: the card's running page shows
     /// here (live_pages::pane_view), not the file's own preview.
     pub live: bool,
@@ -338,21 +336,19 @@ enum PublishAction {
 }
 
 impl LocalPage {
-    /// The digest its scripts run for, while they're allowed, and only with
-    /// Chromium sandboxed: they're whoever wrote the page's
-    /// (web_runtime::pages_may_run).
+    /// The digest its scripts run for, whenever Chromium is sandboxed
+    /// (`web_runtime::pages_may_run`).
     pub(crate) fn scripts_for(&self) -> Option<&str> {
         match &self.scan {
-            Some((true, digest)) if self.allowed && crate::web_runtime::pages_may_run() => {
-                Some(digest)
-            }
+            Some((true, digest)) if crate::web_runtime::pages_may_run() => Some(digest),
             _ => None,
         }
     }
 
-    /// Whether the bar asking to run its scripts shows.
-    pub(crate) fn asks(&self) -> bool {
-        matches!(&self.scan, Some((true, _))) && !self.allowed
+    /// Whether the page has scripts that can't run in this copy because
+    /// Chromium isn't sandboxed here (`!web_runtime::pages_may_run`).
+    pub(crate) fn cant_run(&self) -> bool {
+        matches!(&self.scan, Some((true, _))) && !crate::web_runtime::pages_may_run()
     }
 }
 
@@ -754,7 +750,17 @@ impl SidePane {
     /// unsaved edits and drops its open state.
     pub(crate) fn drop_file_panel(&mut self, panel_id: &str, cx: &mut Context<Self>) {
         self.leave_edit(panel_id, cx);
-        self.files.open.remove(panel_id);
+        // A local page's view goes with it, and what it holds of the
+        // picture budget, rather than waiting hidden in the pages' pool.
+        if let Some(OpenFile {
+            body: FileBody::Page(page),
+            ..
+        }) = self.files.open.remove(panel_id)
+        {
+            if !page.live {
+                crate::web_panels::close_local_pages(&page.real, cx);
+            }
+        }
         self.file_panels.remove(panel_id);
         self.files.reads.remove(panel_id);
         if self
@@ -768,8 +774,8 @@ impl SidePane {
     }
 
     /// A local web page: checked by the gate, then scanned off the main
-    /// thread for scripts and its digest, which decide the bar over it and
-    /// whether Run them was already chosen for these bytes.
+    /// thread for scripts and its digest so it loads sealed with its scripts
+    /// on automatically whenever Chromium is sandboxed.
     fn show_local_page(
         &mut self,
         panel_id: &str,
@@ -807,7 +813,6 @@ impl SidePane {
             let page = LocalPage {
                 real: real_text,
                 scan: Some((false, String::new())),
-                allowed: false,
                 live: true,
                 publication: Publication::Syncing {
                     url: None,
@@ -826,7 +831,6 @@ impl SidePane {
         let page = LocalPage {
             real: real_text,
             scan: None,
-            allowed: false,
             live: false,
             publication: Publication::Syncing {
                 url: None,
@@ -856,12 +860,6 @@ impl SidePane {
                     return;
                 };
                 if let FileBody::Page(page) = &mut open.body {
-                    page.allowed = found.as_ref().is_some_and(|(scripts, digest)| {
-                        *scripts
-                            && crate::prefs::load()
-                                .preview_scripts
-                                .allows(&page.real, digest)
-                    });
                     page.scan = found;
                     if page.scan.is_some() {
                         pane.change_publication(&panel_id, opened, PublishAction::Sync, cx);
@@ -1342,32 +1340,59 @@ impl SidePane {
         )
     }
 
-    /// Run them: these bytes of this page may run their scripts, from now
-    /// until the file changes; it loads again with them on.
-    pub(crate) fn run_page_scripts(&mut self, thread_id: &str, cx: &mut Context<Self>) {
-        let Some(open) = self.files.open.get_mut(thread_id) else {
-            return;
+    /// Updates any open HTML preview panel whose hosted URL matches `slug` when
+    /// visibility changes outside the panel (for example after approving a
+    /// visitor access request).
+    pub(crate) fn page_visibility_changed(
+        &mut self,
+        slug: &str,
+        public: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let suffix = format!("/a/{slug}");
+        let next = if public {
+            Visibility::Public
+        } else {
+            Visibility::Private
         };
-        let FileBody::Page(page) = &mut open.body else {
-            return;
-        };
-        let Some((true, digest)) = page.scan.clone() else {
-            return;
-        };
-        let mut prefs = crate::prefs::load();
-        prefs.preview_scripts.allow(&page.real, &digest);
-        crate::prefs::save(&prefs);
-        page.allowed = true;
-        cx.notify();
+        let mut changed = false;
+        for open in self.files.open.values_mut() {
+            let FileBody::Page(page) = &mut open.body else {
+                continue;
+            };
+            match &mut page.publication {
+                Publication::Ready {
+                    url: Some(url),
+                    visibility,
+                    ..
+                }
+                | Publication::Syncing {
+                    url: Some(url),
+                    visibility,
+                }
+                | Publication::Working {
+                    url: Some(url),
+                    visibility,
+                } => {
+                    let bare = url.split(['?', '#']).next().unwrap_or(url.as_str());
+                    if bare.ends_with(&suffix) && *visibility != next {
+                        *visibility = next;
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if changed {
+            cx.notify();
+        }
     }
 
-    /// The bar over a page with scripts that aren't running
-    /// (`LocalPagePreview`): what it is, why, and Run them.
-    fn scripts_bar(&self, thread_id: &str, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+    /// The bar over a page with scripts when Chromium isn't sandboxed in this
+    /// copy (`!web_runtime::pages_may_run`): says why its scripts aren't
+    /// running yet.
+    fn scripts_bar(&self, p: Palette) -> AnyElement {
         use threadbear_core::local_preview::words;
-        let thread_id = thread_id.to_owned();
-        let run =
-            cx.listener(move |this, _: &ClickEvent, _, cx| this.run_page_scripts(&thread_id, cx));
         v_flex()
             .flex_none()
             .w_full()
@@ -1385,36 +1410,16 @@ impl SidePane {
                             .text_color(p.secondary)
                             .child(words::HAS_SCRIPTS),
                     )
+                    .child(div().flex_1())
                     .child(crate::highlights::tipped_as(
                         div()
-                            .id("hl-page-scripts-why")
-                            .flex_none()
-                            .child(crate::highlights::icon("info.circle", 11., p.faint)),
-                        words::EXPLANATION,
+                            .id("hl-page-scripts-later")
+                            .text_size(px(style::size::SMALL))
+                            .text_color(p.faint)
+                            .child("Can't run yet"),
+                        crate::web_runtime::not_sealed_words(),
                         gpui_kit::Role::Image,
-                    ))
-                    .child(div().flex_1())
-                    .child(if crate::web_runtime::pages_may_run() {
-                        crate::push_button::PushButton::new(
-                            "hl-page-run",
-                            words::RUN_THEM,
-                            words::RUN_THEM_TIP,
-                        )
-                        .render(cx, run)
-                    } else {
-                        // Chromium isn't sandboxed in this copy: say when
-                        // they can run instead of offering to.
-                        crate::highlights::tipped_as(
-                            div()
-                                .id("hl-page-scripts-later")
-                                .text_size(px(style::size::SMALL))
-                                .text_color(p.faint)
-                                .child("Can't run yet"),
-                            crate::web_runtime::not_sealed_words(),
-                            gpui_kit::Role::Image,
-                        )
-                        .into_any_element()
-                    }),
+                    )),
             )
             .child(div().h(px(1.)).w_full().bg(p.hairline))
             .into_any_element()
@@ -1875,7 +1880,8 @@ impl SidePane {
             .into_owned();
         let id = thread_id.to_owned();
         let mut watch = FolderWatch::new(cx, move |this: &mut SidePane, _, paths, cx| {
-            if !paths.iter().any(|p| p.file_name() == file.as_deref()) {
+            // No paths: its watch has just started (file_watch.rs).
+            if !paths.is_empty() && !paths.iter().any(|p| p.file_name() == file.as_deref()) {
                 return;
             }
             let Some(open) = this.files.open.get_mut(&id).filter(|o| o.edit.is_none()) else {
@@ -2451,10 +2457,10 @@ impl SidePane {
             FileBody::Opaque { note } => pane_note(note, p).into_any_element(),
             FileBody::Page(page) => {
                 let page = page.clone();
-                let bar = page.asks().then(|| self.scripts_bar(&panel_key, p, cx));
+                let bar = page.cant_run().then(|| self.scripts_bar(p));
                 let publish = self.publish_bar(&page, &panel_key, open.opened, p, cx);
                 // Until the scan's back nothing's made, so a page with scripts
-                // Mike already allowed doesn't load once without them first.
+                // loads once with them already on.
                 let body = if page.scan.is_none() {
                     div()
                         .size_full()
@@ -3107,7 +3113,7 @@ impl SidePane {
                         "off"
                     }),
                 );
-                if page.asks() {
+                if page.cant_run() {
                     pane.insert(
                         "previewNote".into(),
                         json!(threadbear_core::local_preview::words::HAS_SCRIPTS),
@@ -3564,8 +3570,15 @@ impl Threadbear {
                     "Open in its app".to_owned(),
                 )
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                // A panel's file is mostly one a link or a pin named (a
+                // reply's link previews here first), so it opens as a
+                // link's does (Daybreak 235; Codex's and Gemini's reviews).
                 .on_click(move |_, _, cx| {
-                    open_file_in_app(&open_path, crate::open_gate::Origin::ThisMac, cx)
+                    crate::open_gate::open_link_file(
+                        &open_path,
+                        crate::open_gate::Origin::ThisMac,
+                        cx,
+                    )
                 }),
             );
         }
@@ -3736,21 +3749,6 @@ pub(crate) fn preview_command(
         } else {
             Err("no PDF with a link is showing".into())
         };
-    }
-    if cmd["runScripts"].as_bool() == Some(true) {
-        // The bar's Run them over a local page with scripts.
-        let id = active_file_panel(side, cx).ok_or("no page is asking to run its scripts")?;
-        let asks = side
-            .read(cx)
-            .files
-            .open
-            .get(&id)
-            .is_some_and(|o| matches!(&o.body, FileBody::Page(page) if page.asks()));
-        if !asks {
-            return Err("no page is asking to run its scripts".into());
-        }
-        side.update(cx, |pane, cx| pane.run_page_scripts(&id, cx));
-        return Ok(json!("ok running its scripts"));
     }
     if cmd["copyImage"].as_bool() == Some(true) {
         let format = side

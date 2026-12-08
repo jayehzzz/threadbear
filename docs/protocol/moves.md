@@ -165,8 +165,17 @@ these strings, written from it. Its one state runners don't see is
   folder or login changed since the look asks again and shows that
   first.
 - **Freezing.** From S's first step (`asking`) until the move ends S starts
-  no new turn on the thread: messages (the app's, the phone's, agents',
-  schedules') go in its queue, which moves with it. A running turn goes on;
+  no new turn on the thread. Until it packs, messages (the app's, the
+  phone's, agents', schedules') go in its queue, which moves with it. From
+  `packing` on, S reads the thread for the bundle, so `threads.send`
+  refuses a message with `busy` ("…has been packed already…"; a phone's
+  command finishes failed with that note) rather than queue it where the
+  bundle has gone without it; `threads.respondReview` refuses the same
+  way, `threads.editMessage` refuses from the move's start (an edit
+  rewinds the thread, which mustn't happen as it's packed), and the
+  scheduler refuses a new schedule. Messages the runner makes itself (an email, a child
+  thread's report, a wake) still join the queue and stay with S's copy. Its sender sends it again once the move is over, to whichever
+  runner then has the thread. A running turn goes on;
   holding the queue is what lets it end, so `ready` can freeze. `ready`
   waits for that with no timeout (a long turn can take hours); Mike can
   Cancel. At `moveFrozen` the CLI is released, so background shells stop.
@@ -418,7 +427,7 @@ the mirror back as state. The Mac app doesn't use it.
 - **Messages.** Each persisted `user.message` and `assistant.text` goes
   up as a `messages` row (`threadId, seq, role, text, origin?, at`), text
   cut at 8,000 characters with a note; never a delta, with one row per tool
-  call (`role: "tool"`, one line), and one per `system.note` with `login`, `folder`, `savedMessage`, or `boxLost`,
+  call (`role: "tool"`, one line), and one per `system.note` with `login`, `folder`, `savedMessage`, `boxLost` or `outside`,
   or that is a move to or from Hibernating or the archive (`isPlaceNote` in
   runner/src/place-notes.ts, the Mac's `is_place_note` list)
   (`role: "note"`, since backend API 78: a thread on another runner changed

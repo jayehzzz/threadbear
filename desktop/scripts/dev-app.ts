@@ -259,6 +259,12 @@ function binDir(): string {
   return dir;
 }
 
+/** Where cargo puts this checkout's builds: CARGO_TARGET_DIR (from desktop/) when set, as remote.sh sets it. */
+function targetDir(): string {
+  const desktop = path.join(CHECKOUT, 'desktop');
+  return process.env.CARGO_TARGET_DIR ? path.resolve(desktop, process.env.CARGO_TARGET_DIR) : path.join(desktop, 'target');
+}
+
 /** Builds and returns the app's path, or says why it couldn't. */
 function build(opts: { noBuild: boolean; here: boolean; logName: string }): string {
   if (process.env.TB_GPUI_BIN) return process.env.TB_GPUI_BIN;
@@ -266,7 +272,7 @@ function build(opts: { noBuild: boolean; here: boolean; logName: string }): stri
   const app = path.join(bins, exe);
   if (opts.noBuild) {
     if (fs.existsSync(app)) return app;
-    const local = path.join(CHECKOUT, 'desktop/target/debug', exe);
+    const local = path.join(targetDir(), 'debug', exe);
     if (fs.existsSync(local)) return local;
     die(`no build to use: start without --no-build`);
   }
@@ -306,7 +312,10 @@ function build(opts: { noBuild: boolean; here: boolean; logName: string }): stri
     }
   } else {
     console.error(`${opts.here ? '' : 'No updateBuildHosts Mac answered, so '}building here, one build at a time and at background priority. Log: ${log}`);
-    const target = path.join(CHECKOUT, 'desktop/target');
+    // remote.sh (and anyone else) may send cargo's output elsewhere: a build
+    // looked for under desktop/target there copied nothing and started no app
+    // ("the app didn't take commands at start", 4 and 6 Dec).
+    const target = targetDir();
     const cmd = [path.join(CHECKOUT, 'scripts/one-build.sh'), ...(process.platform === 'darwin' ? ['taskpolicy', '-b'] : []), 'cargo', 'build', '-p', 'threadbear-gpui', '--features', 'automation'];
     const fd = fs.openSync(log, 'w');
     const r = spawnSync(cmd[0], cmd.slice(1), { cwd: path.join(CHECKOUT, 'desktop'), stdio: ['ignore', fd, fd] });
@@ -315,7 +324,10 @@ function build(opts: { noBuild: boolean; here: boolean; logName: string }): stri
     if (ok) {
       for (const bin of [exe, 'threadbear-web-helper']) {
         const from = path.join(target, 'debug', bin);
-        if (!fs.existsSync(from)) continue;
+        if (!fs.existsSync(from)) {
+          if (bin === exe) die(`the build finished but left no ${from}`);
+          continue;
+        }
         fs.copyFileSync(from, path.join(bins, `.${bin}.new`));
         fs.renameSync(path.join(bins, `.${bin}.new`), path.join(bins, bin));
       }
@@ -461,7 +473,7 @@ async function supervise(id: string): Promise<void> {
         THREADBEAR_PASTEBOARD: `com.mikerosoft.threadbear.automation.gpui-${id}`,
         // Not the machine's web runtime in the real data folder, whose
         // Chromium profile has Mike's sign-ins and whose helpers the installed
-        // app runs (Codex's review). One for every instance, so the 135 MB
+        // app runs (Codex's review). One for every instance, so the 141 MB
         // download happens once.
         THREADBEAR_WEB_RUNTIME_DIR: process.env.THREADBEAR_WEB_RUNTIME_DIR || path.join(stateRoot(), 'web-runtime'),
         // Chromium's profile, though, is the instance's own: two processes
@@ -474,6 +486,9 @@ async function supervise(id: string): Promise<void> {
     // A file of its own, so it never races start's write of instance.json.
     fs.writeFileSync(path.join(dir, 'app.json'), JSON.stringify({ app: app.pid, appSince: since(app.pid) }));
     log(`app ${app.pid} from ${current.binary}`);
+    // A binary that can't start (gone, not executable) gives no exit, only
+    // this: unheard, it killed the supervisor and left the mock running.
+    app.on('error', (e) => void end(`the app couldn't start (${e.message})`));
     app.on('exit', (code, signal) => {
       const again = path.join(dir, 'relaunch');
       if (fs.existsSync(again)) {

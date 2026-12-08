@@ -19,7 +19,9 @@ import type { Runner, ThreadState } from '../runner.ts';
 import type { RunnerPart } from './part.ts';
 import type { ArchivedBy, LooseEnd, PersistedEvent } from '../protocol.ts';
 import { placeOf } from '../place.ts';
+import { cutOut } from '../store.ts';
 import { latestMessages } from './card-review.ts';
+import { fromMike } from './messages.ts';
 import { OPUS } from '../models/index.ts';
 import { quietArchivedNote } from '../place-notes.ts';
 import { quietInboxOn } from '../settings.ts';
@@ -60,7 +62,9 @@ export type InboxGuess = { seq: number; guesses: Guess[] };
 // (10 of 10 rule-forced follow-up shows in the 7-day check-in were skips).
 // 5 (1 Dec 2026): a follow-up that finishes the job once something outside
 // happens is a show (the Walkies 1.0.2 release, below, pendingStepWhy).
-export const GUESS_PROMPT = 5;
+// 6 (3 Dec 2026): a turn started by something else after a reply to him he
+// has already seen gets that reply too, as already seen (earlierAnswer).
+export const GUESS_PROMPT = 6;
 export const GUESS_SYSTEM = `You help the user of Threadbear, an app that runs AI coding agents in threads, keep their inbox short. A thread's agent has just finished a turn and says it needs nothing more from the user. Decide whether the user needs to read its reply, or whether the thread could have gone straight to the archive unread.
 
 The user runs many threads at once and archives most finished ones after a glance: about nine in ten, they later say they didn't need to see. Each one they open costs them a few seconds of reloading what it was about. So "skip" is the usual answer. Answer "show" only when the reply holds something they'd be sorry to have missed.
@@ -122,6 +126,58 @@ const isReminder = (rec: { startedBy?: { kind: string; label: string } }): boole
 const PENDING_STEP = /(?<!\b(?:retry|try|run|at|only)\s)\bonce\s+(?!(?:more|again|in|or|a|per|and)\b)[\w']+|\b(?:has|have|is|are|gets?|got)\s+(?:been\s+)?(?:approved|merged|released|green)\b/i;
 export function pendingStepWhy(next: readonly string[]): string | undefined {
   return next.some((n) => PENDING_STEP.test(n)) ? 'A follow-up finishes the job once something happens.' : undefined;
+}
+
+// The turns that ended with a done card after Mike's latest message, before
+// the one at `seq`: replies to him, with the turns since started by something
+// else (another lab's review, a schedule, the runner, another thread's
+// agent). On 2 Dec 2026 Quiet inbox archived "Fix Resolve button label
+// contrast" as a receipt for a Codex finding: the turn before had answered
+// "what's this orange thing supposed to be?", and Mike never saw it.
+// `last` and `reply`: the latest of them and what it said, as any may hold
+// the real answer (a first turn that only said it was waiting on a job). A
+// turn that ended without a card (waiting on a shell it started) isn't one.
+// `putAway`: the thread was archived since his message (by him, by the agent
+// as asked, or by Quiet inbox judging an earlier card), so the answer was
+// dealt with.
+export type EarlierAnswer = { last: number; reply: string; putAway: boolean };
+// Only the runner's own lines for putting a thread in the archive
+// (place-notes.ts, ARCHIVE_NOTES, completeTurn's), made outside any turn,
+// not a background task's summary that happens to start "Archived".
+const ARCHIVE_LINE = /^(?:Archived(?: by |, as the agent was asked)|Back in the archive:)/;
+export function earlierAnswer(runner: Runner, st: ThreadState, seq: number): EarlierAnswer | undefined {
+  const { rec } = st;
+  const log = runner.store.log(rec.id);
+  // A thread a tool, schedule or another thread started opens with its
+  // brief, which may look like his (`tb new --from Sentry`), as in
+  // helperNobodyTouched. Only when the brief is its first line: a notice
+  // thread the runner starts opens with a note, and his first message in it
+  // is his.
+  const head = rec.startedBy ? log.read(log.firstSeq, log.firstSeq)[0] : undefined;
+  const opening = head?.type === 'user.message' ? head.seq : undefined;
+  let last: { seq: number; turnId: string } | undefined;
+  let reply = '';
+  let putAway = false;
+  for (let to = seq - 1; to >= log.firstSeq; to -= 200) {
+    const page = log.read(Math.max(log.firstSeq, to - 199), to);
+    for (let i = page.length - 1; i >= 0; i--) {
+      const e = page[i];
+      if (cutOut(rec, e.seq)) continue;
+      if (e.type === 'user.message' && e.seq !== opening && fromMike(e.text, { origin: e.origin })) return last && { last: last.seq, reply, putAway };
+      if (e.type === 'turn.completed' && e.outcome === 'completed' && e.needs && !last) last = { seq: e.seq, turnId: e.turnId };
+      // Its own last words, not a Codex sub-agent's (`<child>/<id>`) or a blank block.
+      else if (e.type === 'assistant.text' && e.turnId === last?.turnId && !reply && !e.itemId?.includes('/') && e.text.trim()) reply = e.text;
+      else if (e.type === 'system.note' && !e.turnId && !e.wake && typeof e.text === 'string' && ARCHIVE_LINE.test(e.text)) putAway = true;
+    }
+  }
+  return undefined;
+}
+
+// Kept in the inbox by rule: a reply to his latest message he hasn't seen,
+// with this turn started by something else. However routine this turn is,
+// archiving it would hide that answer (earlierAnswer).
+export function unseenAnswerWhy(st: ThreadState, earlier: EarlierAnswer | undefined): string | undefined {
+  return earlier && !earlier.putAway && st.rec.lastSeenSeq < earlier.last ? 'An earlier reply to your message is still unread.' : undefined;
 }
 
 // Strips CommonMark inline code spans (`...`) within one paragraph in linear
@@ -413,7 +469,9 @@ const clip = (text: string, most: number): string => (text.length <= most ? text
 
 // What a model is shown: who started the thread, what was last said to
 // it, the reply it finished with, and any suggested follow-ups on its done card.
-export function guessPrompt(runner: Runner, st: ThreadState, reply: string, next: readonly string[] = [], tag = crypto.randomBytes(9).toString('hex')): string {
+// `earlier`: the latest reply to his latest message from an earlier turn,
+// which he has seen (one he hasn't keeps the thread by rule).
+export function guessPrompt(runner: Runner, st: ThreadState, reply: string, next: readonly string[] = [], tag = crypto.randomBytes(9).toString('hex'), earlier?: string): string {
   const { rec } = st;
   const { mike, other } = latestMessages(runner, st);
   const started = rec.startedBy ? `${rec.startedBy.kind}${rec.startedBy.label ? ` (${rec.startedBy.label})` : ''}` : 'the user';
@@ -422,8 +480,9 @@ export function guessPrompt(runner: Runner, st: ThreadState, reply: string, next
     `Started by: ${started}.`,
     piece("The thread's title:", rec.title),
     mike ? piece("The user's latest message to it (an answer picked from the agent's choices shows as the question, then the pick):", clip(mike, ASKED_CHARS)) : 'The user has written nothing in it.',
+    earlier ? piece("The agent's earlier reply to that message, which the user has already seen:", clip(earlier, ASKED_CHARS)) : '',
     other ? piece(`A newer message, not from the user (from ${other.from}):`, clip(other.text, ASKED_CHARS)) : '',
-    piece("The agent's reply:", clip(reply, REPLY_CHARS)),
+    piece(earlier ? "The agent's reply in this later turn:" : "The agent's reply:", clip(reply, REPLY_CHARS)),
     next.length ? piece('Suggested follow-ups the agent offered on the done card:', clip(next.map((n) => `- ${n}`).join('\n'), ASKED_CHARS)) : '',
   ]
     .filter(Boolean)
@@ -490,13 +549,20 @@ export const inboxGuessPart = {
       // job once something happens (pendingStepWhy) always stays in the
       // inbox by rule. Other suggested follow-ups are passed to the model
       // instead (30 Nov 2026: 10 of 10 rule-forced follow-up shows were skips).
+      // So does a reply to his latest message from an earlier turn that he
+      // hasn't seen, when this turn was started by something else
+      // (unseenAnswerWhy).
       const visualWhy = turnVisualOrPinWhy(this, st, seq, reply);
       const pendingWhy = pendingStepWhy(next);
+      // The log is read back to his message only when no rule above settled it.
+      const earlier = ends.length || visualWhy || pendingWhy || (helper && !next.length) ? undefined : earlierAnswer(this, st, seq);
+      const unseenWhy = unseenAnswerWhy(st, earlier);
       if (ends.length) guesses = [{ by: 'rule', skip: false, why: 'Something is still open or booked.' }];
       else if (visualWhy) guesses = [{ by: 'rule', skip: false, why: visualWhy }];
       else if (pendingWhy) guesses = [{ by: 'rule', skip: false, why: pendingWhy }];
+      else if (unseenWhy) guesses = [{ by: 'rule', skip: false, why: unseenWhy }];
       else if (helper && !next.length) return;
-      else guesses = await this.askInboxGuess(st, reply, next);
+      else guesses = await this.askInboxGuess(st, reply, next, earlier && !earlier.putAway && earlier.reply ? earlier.reply : undefined);
       // A new turn, or him putting it away, while the model thought: skip it.
       if (!guesses.length || rt.deleted || this.looseEndsCard(st) !== seq) return;
       rec.inboxGuess = { seq, guesses };
@@ -550,10 +616,10 @@ export const inboxGuessPart = {
   // Asks the strong model (Opus, or Codex when Claude logins are out of room)
   // whether the user needed to read the reply. One that can't answer (no pool,
   // a private folder, no room) just has no guess.
-  async askInboxGuess(this: Runner, st: ThreadState, reply: string, next: readonly string[] = []): Promise<Guess[]> {
+  async askInboxGuess(this: Runner, st: ThreadState, reply: string, next: readonly string[] = [], earlier?: string): Promise<Guess[]> {
     const models = this.models;
     if (!models) return [];
-    const prompt = guessPrompt(this, st, reply, next);
+    const prompt = guessPrompt(this, st, reply, next, undefined, earlier);
     const res = await models.generate({ feature: INBOX_GUESS, cwd: st.rec.cwd, system: GUESS_SYSTEM, prompt, maxTokens: 200, strong: true });
     if (!res.ok) {
       this.log.info('inbox guess could not run', { threadId: st.rec.id, strong: true, reason: res.reason });

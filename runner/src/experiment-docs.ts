@@ -71,7 +71,7 @@ export function experimentDocs(experiments: readonly Experiment[]): string {
     '  guide), where it lives and how to take it out (for forks). Check',
     '  `experimentOn(home, \'<id>\')` where it starts. Put `"experiments": { "<id>": true }` in the',
     '  owner\'s `runner.json` (`~/Library/Application Support/Threadbear/runner.json`) so it\'s on',
-    '  for them. Settings > General > Experiments lists it by itself, with its name and "What it',
+    '  for them. Settings > Advanced > Experiments lists it by itself, with its name and "What it',
     '  does" behind the ⓘ (`settings.update`\'s `experiments`), so write those for the people',
     '  flipping it.',
     '- Run `npm run experiment-docs` in `runner/` and commit this file with it;',

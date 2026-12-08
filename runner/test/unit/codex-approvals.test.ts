@@ -174,7 +174,7 @@ test('refusals: cancel for approvals, decline for elicitations, -32601 otherwise
 
 // ---- The handler
 
-function harness(rules: string[] = [], o: { full?: () => boolean; openMcpCalls?: ApprovalsDeps['openMcpCalls']; coordinatorRole?: ApprovalsDeps['coordinatorRole']; checkCoordinator?: ApprovalsDeps['checkCoordinator'] } = {}) {
+function harness(rules: string[] = [], o: { full?: () => boolean; planFirst?: () => boolean; openMcpCalls?: ApprovalsDeps['openMcpCalls']; coordinatorRole?: ApprovalsDeps['coordinatorRole']; checkCoordinator?: ApprovalsDeps['checkCoordinator'] } = {}) {
   const replies: { id: unknown; result?: unknown; error?: { code: number; message: string } }[] = [];
   const asked: ToolApprovalRequest[] = [];
   const questions: QuestionRequest[] = [];
@@ -208,6 +208,7 @@ function harness(rules: string[] = [], o: { full?: () => boolean; openMcpCalls?:
     callTool: async () => ({ contentItems: [{ type: 'inputText', text: 'ok' }], success: true }),
     now: () => 1_793_000_000_000,
     ...(o.full ? { fullAccess: o.full } : {}),
+    ...(o.planFirst ? { planFirst: o.planFirst } : {}),
     ...(o.openMcpCalls ? { openMcpCalls: o.openMcpCalls } : {}),
     ...(o.coordinatorRole ? { coordinatorRole: o.coordinatorRole } : {}),
     ...(o.checkCoordinator ? { checkCoordinator: o.checkCoordinator } : {}),
@@ -311,6 +312,26 @@ test('"Always allow" keeps a runner rule, answers the next match itself, and ask
     const d = (r.result as { decision: unknown }).decision;
     assert.ok(d === 'accept' || d === 'decline' || d === 'cancel', JSON.stringify(d));
   }
+});
+
+// Daybreak 232 (5 Dec 2026): a rule saved in Ask or Auto doesn't answer a
+// card in Plan first, and none is saved there.
+test('Plan first: saved command and edit rules ask, and Always allow is neither offered nor kept', async () => {
+  let plan = true;
+  const rule = commandRule(['grep', 'TODO', 'b.txt'], '/work/proj');
+  const h = harness([rule, FILE_CHANGE_RULE], { planFirst: () => plan });
+  h.answerWith(async () => ({ decision: 'allowAlways' }));
+  h.a.handle(0, 'item/commandExecution/requestApproval', req('grep TODO b.txt'), { fromChild: false });
+  h.a.handle(1, 'item/fileChange/requestApproval', { threadId: 't', turnId: 'u', itemId: 'fc-1', reason: null, grantRoot: null }, { fromChild: false });
+  await flush();
+  assert.equal(h.asked.length, 2, 'both ask in Plan first');
+  assert.deepEqual(h.asked.map((a) => a.canAlwaysAllow), [false, false]);
+  assert.deepEqual(h.added, [], 'no rule kept');
+  // Out of Plan first the same rules answer again.
+  plan = false;
+  h.a.handle(2, 'item/commandExecution/requestApproval', req('grep TODO b.txt'), { fromChild: false });
+  await flush();
+  assert.equal(h.asked.length, 2);
 });
 
 // F6/F16 (Claude Security scan, 6 Nov 2026): "Always allow" on a harmless

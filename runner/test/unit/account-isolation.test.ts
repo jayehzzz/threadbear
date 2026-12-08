@@ -102,6 +102,24 @@ test('unit-test guard permits its update clone, filters release PATHs, and keeps
   assert.doesNotMatch(result.stderr, /AssertionError/);
 });
 
+test('unit-test guard drops PATH folders containing a symlink into a real account folder', () => {
+  const home = tmpDir();
+  const localBin = path.join(home, '.local/bin');
+  const codexBin = path.join(home, '.codex/packages/bin');
+  fs.mkdirSync(localBin, { recursive: true });
+  fs.mkdirSync(codexBin, { recursive: true });
+  fs.symlinkSync(path.join(codexBin, 'codex'), path.join(localBin, 'codex'));
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict';
+    import os from 'node:os';
+    const user = os.userInfo();
+    os.userInfo = () => ({ ...user, homedir: ${JSON.stringify(home)} });
+    await import(${JSON.stringify(path.join(import.meta.dirname, '../helpers/private-home.ts'))});
+    assert.equal(process.env.PATH, '/usr/bin');
+  `], { encoding: 'utf8', env: { ...process.env, HOME: home, PATH: `${localBin}${path.delimiter}/usr/bin` } });
+  assert.equal(result.status, 0, result.stderr);
+});
+
 test('unit-test preload works without a passwd entry or an existing HOME', () => {
   const incoming = path.join(tmpDir(), 'nonexistent');
   const result = spawnSync(process.execPath, ['--input-type=module', '-e', `

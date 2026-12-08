@@ -85,13 +85,15 @@ export function bytes(s: string): number {
   return Buffer.byteLength(s, 'utf8');
 }
 
-// At most `max` bytes, on a character's edge.
+// At most `max` bytes, on a character's edge. Steps back over continuation
+// bytes rather than dropping a U+FFFD the decoder put for a cut character,
+// which took a real one at the end too (utf8-cut-property.test.ts).
 export function cutUtf8(s: string, max: number): string {
-  if (bytes(s) <= max) return s;
-  let out = Buffer.from(s, 'utf8').subarray(0, max).toString('utf8');
-  // A character cut in half decodes to U+FFFD.
-  if (out.endsWith('�')) out = out.slice(0, -1);
-  return out;
+  const buf = Buffer.from(s, 'utf8');
+  if (buf.length <= max) return s;
+  let end = Math.max(0, Math.floor(max));
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
+  return buf.subarray(0, end).toString('utf8');
 }
 
 function shortenStrings(v: unknown): unknown {

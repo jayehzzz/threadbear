@@ -725,8 +725,13 @@ test("R5: liveCommandEnv's settings beat the repo's own config, so the attacks i
   fs.writeFileSync(script, `#!/bin/sh\ntouch ${marker}\nexit 1\n`);
   fs.chmodSync(script, 0o755);
   const env: Record<string, string | undefined> = { ...process.env, GIT_CONFIG_GLOBAL: path.join(root, 'no-global'), GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' };
-  // Nothing of the test host's own that would hide an attack.
-  for (const k of ['GIT_ASKPASS', 'SSH_ASKPASS', 'GIT_SSH_COMMAND', 'GIT_SSH', 'GIT_CONFIG_COUNT']) delete env[k];
+  // Nothing of the test host's own (or a sandbox's) that would hide an attack
+  // or leak extra GIT_CONFIG_* entries into liveCommandEnv.
+  for (const k of Object.keys(env)) {
+    if (/^(GIT_ASKPASS|SSH_ASKPASS|GIT_SSH|GIT_SSH_COMMAND|GIT_SSH_VARIANT|GIT_CONFIG|GIT_CONFIG_COUNT|GIT_CONFIG_PARAMETERS|GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+)$/.test(k)) {
+      delete env[k];
+    }
+  }
   const sh = (cmd: string, withEnv: boolean) => spawnSync('/bin/sh', ['-c', cmd], { cwd: repo, env: (withEnv ? { ...env, ...liveCommandEnv(env) } : env) as NodeJS.ProcessEnv, timeout: 20_000, input: '' });
   const ran = () => {
     const r = fs.existsSync(marker);
@@ -833,7 +838,12 @@ test("R5: a repo's filter drivers don't run: its own are refused, and your own d
   const file = path.join(repo, 'a.txt');
   fs.writeFileSync(file, 'two\n');
   fs.utimesSync(file, 1, 1);
-  const env: Record<string, string | undefined> = { ...process.env, GIT_CONFIG_GLOBAL: global };
+  const env: Record<string, string | undefined> = { ...process.env, GIT_CONFIG_GLOBAL: global, GIT_CONFIG_NOSYSTEM: '1' };
+  for (const k of Object.keys(env)) {
+    if (/^(GIT_ASKPASS|SSH_ASKPASS|GIT_SSH|GIT_SSH_COMMAND|GIT_SSH_VARIANT|GIT_CONFIG|GIT_CONFIG_COUNT|GIT_CONFIG_PARAMETERS|GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+)$/.test(k)) {
+      delete env[k];
+    }
+  }
   const e = { ...env, ...liveCommandEnv(env) } as NodeJS.ProcessEnv;
   for (const cmd of ['git merge-base --is-ancestor HEAD HEAD', 'git rev-list --count HEAD', "git branch -a --no-merged HEAD --format='%(refname:short)'"]) {
     assert.equal(live(repo, cmd).problem, undefined, cmd);

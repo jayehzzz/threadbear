@@ -586,3 +586,61 @@ test('during the stepping stone, done and failed go through as before, and keep 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('upsertThreads refuses an owner sync flush that would take back a just-moved thread (Moves F2)', async () => {
+  const s = await setup();
+  await s.owner.upsert(thread('T-F2', LAPTOP));
+  const { moveId } = (await s.owner.start('T-F2', MINI)) as { moveId: string };
+  await s.owner.info(moveId, { title: 'T', cwd: '/c' });
+  await s.mini.ready(moveId, { cwd: '/c' }, SEAL);
+  await s.owner.frozen(moveId);
+  s.file('chunk-f2');
+  await s.owner.packed(moveId, ['chunk-f2']);
+  await s.mini.claim(moveId);
+  assert.equal(s.rows('threads').find((r) => r.threadId === 'T-F2')?.runnerId, MINI);
+  // S (main Mac, owner key) flushes before hearing `claimed`: must be skipped, not take ownership back.
+  const res = (await s.owner.upsert(thread('T-F2', LAPTOP))) as { skipped: string[] };
+  assert.deepEqual(res.skipped, ['T-F2']);
+  assert.equal(s.rows('threads').find((r) => r.threadId === 'T-F2')?.runnerId, MINI, 'ownership stays on T');
+
+  // Chained move (T -> U): a late flush from S is still skipped even though existing.runnerId is now U.
+  await s.rehome();
+  await s.mini.done(moveId);
+  const { moveId: move2 } = (await s.owner.start('T-F2', CLOUD)) as { moveId: string };
+  await s.mini.info(move2, { title: 'T', cwd: '/c' });
+  await s.cloud.ready(move2, { cwd: '/c' }, SEAL);
+  await s.mini.frozen(move2);
+  const url2 = (await s.mini.chunkUrl(move2)) as string;
+  await s.uploadChunk(url2, 'chunk-f2-b');
+  await s.mini.packed(move2, ['chunk-f2-b']);
+  await s.cloud.claim(move2);
+  const res2 = (await s.owner.upsert(thread('T-F2', LAPTOP))) as { skipped: string[] };
+  assert.deepEqual(res2.skipped, ['T-F2']);
+  assert.equal(s.rows('threads').find((r) => r.threadId === 'T-F2')?.runnerId, CLOUD, 'chained move stays on U');
+});
+
+test('moves:moves keeps old claimed moves listed and moves:move resolves unlisted ones (Moves F4)', async () => {
+  const s = await setup();
+  await s.owner.upsert(thread('T-F4', LAPTOP));
+  const { moveId } = (await s.owner.start('T-F4', MINI)) as { moveId: string };
+  await s.owner.info(moveId, { title: 'T', cwd: '/c' });
+  await s.mini.ready(moveId, { cwd: '/c' }, SEAL);
+  await s.owner.frozen(moveId);
+  s.file('chunk-f4');
+  await s.owner.packed(moveId, ['chunk-f4']);
+  await s.mini.claim(moveId);
+  // Age the claimed move past 24 hours: still listed by moves:moves because it hasn't ended.
+  const row = moveOf(s, moveId);
+  await s.ctx.db.patch(row._id, { updatedAt: Date.now() - 3 * 24 * 60 * 60_000 });
+  const listed = (await s.mini.list(MINI)) as { moveId: string }[];
+  assert.ok(listed.some((m) => m.moveId === moveId), 'unended claimed move stays listed past 24h');
+  // Once done and aged past 24h, moves:moves drops it, but moves:move still finds it by id.
+  await s.rehome();
+  await s.mini.done(moveId);
+  await s.ctx.db.patch(row._id, { updatedAt: Date.now() - 3 * 24 * 60 * 60_000 });
+  const after = (await s.owner.list(LAPTOP)) as { moveId: string }[];
+  assert.equal(after.some((m) => m.moveId === moveId), false);
+  const looked = (await call(s.ctx, moves.move, { key: OWNER, moveId, threadId: 'T-F4' })) as { move: { state: string } | null; owner?: string };
+  assert.equal(looked.move?.state, 'done');
+  assert.equal(looked.owner, MINI);
+});

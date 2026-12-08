@@ -1,0 +1,102 @@
+{
+  "release": "2026-12-04",
+  "highlights": [
+    {
+      "kind": "changed",
+      "title": "Messages from schedules and threads fold to one line",
+      "text": "A message from a schedule or another thread's agent now shows as one line: who sent it and its first sentence. Click it to read the rest. Same on the iPhone, Android and the website.",
+      "media": {
+        "type": "clip",
+        "src": "folded-messages.mp4",
+        "poster": "folded-messages.webp",
+        "width": 1240,
+        "height": 820,
+        "alt": "A release notes thread where messages from two other threads and a schedule each show as one line: the sender's name, then the first sentence. Clicking one opens the whole message in a card, and clicking its top line folds it back."
+      }
+    },
+    {
+      "kind": "added",
+      "title": "Hibernate until your Inbox is empty",
+      "text": "In the Hibernate menu, the inbox icon at the end of a time puts the thread away until then, or until your Inbox empties if that comes first.",
+      "media": {
+        "type": "clip",
+        "src": "hibernate-inbox.mp4",
+        "poster": "hibernate-inbox.webp",
+        "width": 1240,
+        "height": 820,
+        "alt": "The Hibernate menu on a thread, with times from 1 hour to Next Monday. An inbox icon sits at the end of whichever time is highlighted; clicking it on 1 hour puts the thread away and it leaves the Inbox."
+      }
+    },
+    {
+      "kind": "changed",
+      "title": "Settings has a sidebar and search",
+      "text": "Settings' pages are grouped down the left, and the search box finds any setting and takes you to it.",
+      "media": {
+        "type": "clip",
+        "src": "settings-search.mp4",
+        "poster": "settings-search.webp",
+        "width": 880,
+        "height": 652,
+        "alt": "The Settings window with its pages grouped down the left. Typing \"quiet\" in the search box lists matching settings from General and Notifications, down to Quiet inbox."
+      }
+    },
+    {
+      "kind": "changed",
+      "title": "One model picker everywhere",
+      "text": "A schedule's model, and each reviewer's in Settings > Code review, now open the same picker as the message box, with pools, search, starred models and effort.",
+      "media": {
+        "type": "clip",
+        "src": "schedule-model-picker.mp4",
+        "poster": "schedule-model-picker.webp",
+        "width": 1240,
+        "height": 820,
+        "alt": "The Schedule a message window for a schedule that starts a new thread each time. Clicking its Model chip opens the message box's picker, with pools across the top, a search box, models and effort, and picking Sonnet 5.5 changes the chip."
+      }
+    },
+    {
+      "kind": "changed",
+      "title": "Usage settings on the panel",
+      "text": "The Usage panel's header has a menu with Show Weekly Fable and Tell me when a week's about to go unused, so you can see and change them right there.",
+      "media": {
+        "type": "image",
+        "src": "usage-menu.webp",
+        "width": 330,
+        "height": 380,
+        "alt": "The Usage panel's header with its menu open: Show Weekly Fable and Tell me when a week's about to go unused, both ticked."
+      }
+    }
+  ],
+  "added": [
+    "While a panel beside the thread shows a Storybook story, a chip over the message box names it and your next message tells the agent which story you're on.",
+    "A patch's panel can give each thread its own address, like the dev server of that thread's own copy of the repo."
+  ],
+  "changed": [
+    "Email watcher now passes an email to the open thread it's about within seconds of it arriving, not only to hibernating threads.",
+    "A link in a reply to the site in one of the thread's web panels opens in that panel. Cmd-click still opens your browser.",
+    "Signing in to see a private page asks you to approve it in Threadbear on your Mac.",
+    "When you're choosing between things you'd see, agents show you rough versions before they ask, not after you've picked.",
+    "Quiet inbox keeps a thread in your Inbox while it holds an answer to your question you haven't read, even when a later turn finishes on its own."
+  ],
+  "fixed": [
+    "Links to a #section of a hosted page jump to that section again.",
+    {
+      "text": "A Claude login running on extra usage is no longer marked as out of usage.",
+      "credit": "David Winer"
+    },
+    {
+      "text": "Command line tools inside apps in /Applications, like VS Code's, are no longer refused as unsafe.",
+      "credit": "Ville Lahdenvuo-Malta"
+    },
+    {
+      "text": "Claude no longer sometimes writes its whole reply again at the end of a turn.",
+      "credit": "David Clark"
+    },
+    {
+      "text": "Updates refuse a release with no commit, and say why when they can't read a release's files.",
+      "credit": "emilsbauga"
+    },
+    "Thread titles no longer come out as the instructions for making a title, or start with \"Thread title:\".",
+    "The Mac app no longer misses a file change made while it starts watching a folder.",
+    "Security: an email that reaches a thread with nobody watching can't get it to send or post for you. Until you next write in that thread it works at Auto at most and asks before anything goes out. And a thread lowered below Full access can no longer message an Auto thread without asking."
+  ]
+}

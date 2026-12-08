@@ -50,8 +50,18 @@
           "status": "supported",
           "args": []
         },
-        "android": { "status": "planned" },
-        "web": { "status": "planned" }
+        "android": {
+          "status": "supported",
+          "session": "seeded",
+          "screen": "inbox",
+          "waitFor": "Add dark mode to the dashboard"
+        },
+        "web": {
+          "status": "supported",
+          "session": "seeded",
+          "path": "/t/story_dark_mode",
+          "waitFor": "Add dark mode to the dashboard"
+        }
       }
     },
     {
@@ -71,8 +81,18 @@
           "status": "supported",
           "args": ["-ThreadbearEmptyInbox"]
         },
-        "android": { "status": "planned" },
-        "web": { "status": "planned" }
+        "android": {
+          "status": "supported",
+          "session": "empty",
+          "screen": "inbox",
+          "waitFor": "Nothing in the inbox"
+        },
+        "web": {
+          "status": "supported",
+          "session": "empty",
+          "path": "/",
+          "waitFor": "Pick a thread"
+        }
       }
     },
     {
@@ -93,8 +113,19 @@
           "status": "supported",
           "args": ["-ThreadbearOpen", "a1"]
         },
-        "android": { "status": "planned" },
-        "web": { "status": "planned" }
+        "android": {
+          "status": "supported",
+          "session": "seeded",
+          "screen": "thread",
+          "threadId": "story_approval",
+          "waitFor": "rm -rf .build DerivedData"
+        },
+        "web": {
+          "status": "supported",
+          "session": "seeded",
+          "path": "/t/story_approval",
+          "waitFor": "rm -rf .build DerivedData"
+        }
       }
     },
     {
@@ -115,15 +146,26 @@
           "status": "supported",
           "args": ["-ThreadbearOpen", "a2"]
         },
-        "android": { "status": "planned" },
-        "web": { "status": "planned" }
+        "android": {
+          "status": "supported",
+          "session": "seeded",
+          "screen": "thread",
+          "threadId": "story_question",
+          "waitFor": "Which colour should the Share button be?"
+        },
+        "web": {
+          "status": "supported",
+          "session": "seeded",
+          "path": "/t/story_question",
+          "waitFor": "Which colour should the Share button be?"
+        }
       }
     },
     {
       "id": "thread/secret",
       "group": "Thread",
       "title": "Secret request",
-      "description": "Sealed password or token request, kept off the web client.",
+      "description": "Sealed password or token request, answered on native apps and declined on web.",
       "platforms": {
         "desktop": {
           "status": "supported",
@@ -137,10 +179,18 @@
           "status": "supported",
           "args": ["-ThreadbearSecret", "-ThreadbearOpen", "secret"]
         },
-        "android": { "status": "planned" },
+        "android": {
+          "status": "supported",
+          "session": "seeded",
+          "screen": "thread",
+          "threadId": "story_secret",
+          "waitFor": "Mac administrator password"
+        },
         "web": {
-          "status": "unsupported",
-          "reason": "Secrets are sealed to the runner key on native apps; web declines ask_secret."
+          "status": "supported",
+          "session": "seeded",
+          "path": "/t/story_secret",
+          "waitFor": "Mac administrator password"
         }
       }
     },
@@ -162,8 +212,19 @@
           "status": "supported",
           "args": ["-ThreadbearOpen", "a3"]
         },
-        "android": { "status": "planned" },
-        "web": { "status": "planned" }
+        "android": {
+          "status": "supported",
+          "session": "seeded",
+          "screen": "thread",
+          "threadId": "story_needs_you",
+          "waitFor": "Accept the new agreement"
+        },
+        "web": {
+          "status": "supported",
+          "session": "seeded",
+          "path": "/t/story_needs_you",
+          "waitFor": "Accept the new agreement"
+        }
       }
     },
     {
@@ -184,8 +245,19 @@
           "status": "supported",
           "args": ["-ThreadbearOpen", "a5"]
         },
-        "android": { "status": "planned" },
-        "web": { "status": "planned" }
+        "android": {
+          "status": "supported",
+          "session": "seeded",
+          "screen": "thread",
+          "threadId": "story_running",
+          "waitFor": "Why is the build slow on CI?"
+        },
+        "web": {
+          "status": "supported",
+          "session": "seeded",
+          "path": "/t/story_running",
+          "waitFor": "Why is the build slow on CI?"
+        }
       }
     },
     {
@@ -207,8 +279,19 @@
           "args": ["-ThreadbearOpen", "a3", "-ThreadbearReview"],
           "waitSeconds": 5.5
         },
-        "android": { "status": "planned" },
-        "web": { "status": "planned" }
+        "android": {
+          "status": "supported",
+          "session": "seeded",
+          "screen": "thread",
+          "threadId": "story_review",
+          "waitFor": "Compare account picker designs"
+        },
+        "web": {
+          "status": "supported",
+          "session": "seeded",
+          "path": "/t/story_review",
+          "waitFor": "Compare account picker designs"
+        }
       }
     },
     {
@@ -234,8 +317,16 @@
           "args": ["-ThreadbearProject", "p_garden"],
           "waitSeconds": 5.5
         },
-        "android": { "status": "planned" },
-        "web": { "status": "planned" }
+        "android": {
+          "status": "unsupported",
+          "reason": "Android shows project icons on rows and does not have a project home page yet."
+        },
+        "web": {
+          "status": "supported",
+          "session": "seeded",
+          "path": "/projects/stories0001/p_threadbear",
+          "waitFor": "Pick a sidebar layout for tasks"
+        }
       }
     },
     {
@@ -262,8 +353,18 @@
           "args": ["-ThreadbearOpen", "a3", "-ThreadbearDraft", "/co"],
           "waitSeconds": 5.5
         },
-        "android": { "status": "planned" },
-        "web": { "status": "planned" }
+        "android": {
+          "status": "supported",
+          "session": "seeded",
+          "screen": "slash",
+          "threadId": "story_dark_mode",
+          "draftText": "/co",
+          "waitFor": "/compact"
+        },
+        "web": {
+          "status": "unsupported",
+          "reason": "The website does not have a slash command palette."
+        }
       }
     },
     {
@@ -295,8 +396,20 @@
             "Add a dark mode to the garden planner, matching the system setting"
           ]
         },
-        "android": { "status": "planned" },
-        "web": { "status": "planned" }
+        "android": {
+          "status": "supported",
+          "session": "seeded",
+          "screen": "new-thread",
+          "draftText": "Add a dark mode to the garden planner, matching the system setting",
+          "waitFor": "New thread"
+        },
+        "web": {
+          "status": "supported",
+          "session": "seeded",
+          "path": "/new",
+          "typeText": "Add a dark mode to the garden planner, matching the system setting",
+          "waitFor": "New thread"
+        }
       }
     },
     {
@@ -314,8 +427,20 @@
           "unpaired": true,
           "args": []
         },
-        "android": { "status": "planned" },
-        "web": { "status": "planned" }
+        "android": {
+          "status": "supported",
+          "session": "seeded",
+          "screen": "pair",
+          "unpaired": true,
+          "waitFor": "Scan the code"
+        },
+        "web": {
+          "status": "supported",
+          "session": "seeded",
+          "unauthenticated": true,
+          "path": "/",
+          "waitFor": "signed in"
+        }
       }
     }
   ]

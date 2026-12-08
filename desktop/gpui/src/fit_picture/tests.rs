@@ -493,10 +493,23 @@ fn decode_now_keeps_one_frame_within_the_books() {
         decode_now(|| Some(b"hello".to_vec()), plan(), Some).err(),
         Some(Missed::Failed)
     );
-    // What it does with the picture is done with its room still taken.
-    let before = books().used();
-    let during = decode_now(|| Some(png(4, 4)), plan(), |_| Some(books().used())).unwrap();
-    assert!(during > before);
+    // What it does with the picture is done with its room still taken, and
+    // given back after. Its own books: other tests share the app's, so its
+    // count can move under this one.
+    static LEDGER: LazyLock<Mutex<Books>> = LazyLock::new(|| Mutex::new(Books::new(24 << 20)));
+    let used = || LEDGER.lock().unwrap().used();
+    let (during, lease) = decode_now_within(
+        &LEDGER,
+        || Some(png(4, 4)),
+        plan(),
+        LIMITS.max_side,
+        |_| 0,
+        |_| Some(used()),
+    )
+    .unwrap();
+    assert!(during > 0);
+    drop(lease);
+    assert_eq!(used(), 0);
     // The plan is made from the picture's own size, and what it asks for
     // is what's kept.
     let picture = decode_now(
@@ -639,6 +652,10 @@ fn every_picture_path_shares_this_one() {
         (
             "review_window/reply_pictures.rs",
             include_str!("../review_window/reply_pictures.rs"),
+        ),
+        (
+            "review_window/html_canvas.rs",
+            include_str!("../review_window/html_canvas.rs"),
         ),
         ("composer.rs", include_str!("../composer.rs")),
         ("open_gate.rs", include_str!("../open_gate.rs")),
@@ -1316,4 +1333,123 @@ fn decode_now_is_waited_for_off_the_background_threads() {
             .unwrap_or_else(|| panic!("{name}"));
         assert!(work < 400, "{name}");
     }
+}
+
+// Daybreak 236, 237, 238: a browser is handed only a PNG the app made,
+// within the budget, never the bytes as they came.
+#[test]
+fn a_browser_is_handed_only_a_bounded_png_of_a_kind_read_here() {
+    let made = for_browser(|| Some(png(300, 200))).unwrap();
+    assert_eq!(made.size, (300, 200));
+    assert!(made.png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let back = image::load_from_memory(&made.png).unwrap();
+    assert_eq!((back.width(), back.height()), (300, 200));
+    assert_eq!(
+        made.held.bytes(),
+        browser_cost((300, 200), made.png.len() as u64)
+    );
+    // Past the browser's pixels: shrunk, its shape kept.
+    let wide = for_browser(|| Some(grey_png(9000, 2000))).unwrap();
+    let (w, h) = wide.size;
+    assert!(u64::from(w) * u64::from(h) <= BROWSER_PIXELS && w <= BROWSER_SIDE);
+    assert!((f64::from(w) / f64::from(h) - 4.5).abs() < 0.05, "{w}x{h}");
+    // A compressed PNG over 64 million pixels, from its header alone.
+    assert_eq!(
+        for_browser(|| Some(png_header(9000, 9000, 0))).err(),
+        Some(Missed::Failed)
+    );
+    assert_eq!(
+        for_browser(|| Some(png_header(16_384, 16_384, 6))).err(),
+        Some(Missed::Failed)
+    );
+    // An SVG, and kinds a browser reads but this app doesn't: refused.
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>"#;
+    assert_eq!(
+        for_browser(|| Some(svg.to_vec())).err(),
+        Some(Missed::Failed)
+    );
+    let avif = b"\0\0\0\x1cftypavif\0\0\0\0avifmif1miaf".to_vec();
+    assert_eq!(for_browser(|| Some(avif)).err(), Some(Missed::Failed));
+    let mut ico = vec![0, 0, 1, 0, 1, 0, 0, 0];
+    ico.extend(png(4, 4));
+    assert_eq!(for_browser(|| Some(ico)).err(), Some(Missed::Failed));
+    // A moving picture is handed over as its first frame, still.
+    let still = for_browser(|| Some(gif(10, 10, 5))).unwrap();
+    let decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(&still.png)).unwrap();
+    assert!(!decoder.is_apng().unwrap());
+}
+
+// Daybreak 236: what browsers hold is in the books with everything else,
+// so a review of many pictures can't hold more than the budget, and
+// letting one go makes room again.
+#[test]
+fn what_browsers_hold_stays_within_the_books() {
+    static LEDGER: LazyLock<Mutex<Books>> = LazyLock::new(|| Mutex::new(Books::new(24 << 20)));
+    let picture = png(512, 512);
+    let mut held = Vec::new();
+    let refused = loop {
+        let bytes = picture.clone();
+        // The janitor's part, played here: looks, then finds nothing to drop.
+        let waiting = std::thread::spawn(move || for_browser_in(&LEDGER, move || Some(bytes)));
+        while !waiting.is_finished() {
+            LEDGER
+                .lock()
+                .unwrap()
+                .clear_out(Instant::now(), Duration::ZERO);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        match waiting.join().unwrap() {
+            Ok(made) => held.push(made),
+            Err(missed) => break missed,
+        }
+        assert!(held.len() < 100, "never full");
+    };
+    assert_eq!(refused, Missed::Busy);
+    assert!(held.len() >= 2, "{}", held.len());
+    let total: u64 = held.iter().map(|m| m.held.bytes()).sum();
+    assert!(total <= 24 << 20);
+    assert_eq!(LEDGER.lock().unwrap().used(), total);
+    // A page closed gives its pictures' room back.
+    held.clear();
+    assert_eq!(LEDGER.lock().unwrap().used(), 0);
+    assert!(for_browser_in(&LEDGER, || Some(png(512, 512))).is_ok());
+}
+
+// Daybreak 237, 238: Chromium's pages ask the app's bounder, which is this.
+#[test]
+fn chromiums_pages_take_pictures_through_the_books() {
+    threadbear_web::pictures::set_bounder(browser_bounder);
+    let b64 = base64_encode;
+    let shelf = threadbear_web::pictures::Shelf::new();
+    let page = format!(
+        r#"<p>hi</p><img src="data:image/png;base64,{}"><img src="data:image/png;base64,{}"><img src="data:image/svg+xml;base64,{}">"#,
+        b64(&png_header(16_384, 16_384, 6)),
+        b64(&png(40, 30)),
+        b64(br#"<svg xmlns="http://www.w3.org/2000/svg"/>"#),
+    );
+    let out = shelf.take_from(&page);
+    assert!(out.starts_with("<p>hi</p>"));
+    assert!(out.contains(&shelf.address(0)) && out.contains(&shelf.address(1)));
+    // The SVG stays as written, for the page's policy to refuse.
+    assert!(out.contains("data:image/svg+xml"));
+    assert!(!out.contains("data:image/png"));
+    assert!(shelf.made(0).is_err(), "the bomb isn't decoded");
+    let made = shelf.made(1).unwrap();
+    assert_eq!((made.width, made.height), (40, 30));
+    assert!(made.png.starts_with(b"\x89PNG"));
+    // A local page's picture file, the same way.
+    assert!(shelf
+        .bound("/bomb.png", &png_header(9000, 9000, 0))
+        .is_err());
+    assert!(shelf.bound("/a.avif", b"\0\0\0\x1cftypavif").is_err());
+    let small = png(8, 8);
+    let once = shelf.bound("/a.png", &small).unwrap();
+    assert_eq!(once.width, 8);
+    // Asked again the same way: one PNG and one hold. Another spelling,
+    // which Chromium decodes apart: held apart.
+    assert!(Arc::ptr_eq(&once, &shelf.bound("/a.png", &small).unwrap()));
+    assert!(!Arc::ptr_eq(
+        &once,
+        &shelf.bound("/a.png?2", &small).unwrap()
+    ));
 }

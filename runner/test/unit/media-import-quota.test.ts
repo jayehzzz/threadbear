@@ -226,4 +226,6 @@ test('agents may not publish a hosted page or read its saved data', () => {
   assert.throws(() => gate.check(me.id, 'artifacts.manage', { action: 'publish', path: '/tmp/x.html' }), /Use Publish/);
   assert.throws(() => gate.check(me.id, 'artifacts.data', { path: '/tmp/x.html', req: { op: 'list', table: 't' } }), /Data view/);
   assert.throws(() => gate.check(me.id, 'artifacts.watchData', { path: '/tmp/x.html' }), /Data view/);
+  assert.throws(() => gate.check(me.id, 'artifacts.accessRequests', {}), /Page access requests/);
+  assert.throws(() => gate.check(me.id, 'artifacts.resolveAccessRequest', { id: 'r1', action: 'makePublic' }), /Page access requests/);
 });

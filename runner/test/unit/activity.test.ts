@@ -119,5 +119,5 @@ test('tb activity says how to turn it on when there is no log', async () => {
   const home = tmpDir('tb-activity-');
   const r = await run(['activity'], { THREADBEAR_HOME: home, THREADBEAR_PORT: '1' });
   assert.equal(r.code, 1);
-  assert.match(r.err, /Settings > General/);
+  assert.match(r.err, /Settings > Advanced/);
 });

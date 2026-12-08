@@ -67,10 +67,14 @@ Feature: The open card in the composer
     Then the transcript shows my message "1. Accept the new agreement in App Store Connect"
 
   @card.collapse
-  Scenario: The card can fold to its heading
-    When I open the thread "Ship the beta to TestFlight"
-    And I press "collapse" on the card
-    Then the card in the composer says "Needs you (collapsed)"
+  Scenario: Scrolling past the open card shows a sticky bar that jumps back to it
+    When I open the thread "Morning brief"
+    And the agent there finishes a long reply that asks for a decision
+    Then the open decision card is on screen with no sticky bar
+    When I scroll to the top of the transcript
+    Then the composer shows the sticky decision bar "Decision needed: Ship the depth cutout prototype?"
+    When I click the sticky decision bar
+    Then the open decision card is on screen with no sticky bar
 
   @card.done
   Scenario: A done card offers the agent's follow-ups
@@ -149,14 +153,16 @@ Feature: The open card in the composer
     And the transcript's review line says "#1 fixed: Drops the session on refresh."
 
   @card.collapse
-  Scenario: Folded, the card's picks show as chips over the box, and one can be taken back
-    When I open the thread "Ship the beta to TestFlight"
+  Scenario: Scrolled away from the open card, its picks show as chips over the box and can be taken back
+    When I open the thread "Morning brief"
+    And the agent there finishes a long reply that asks for a decision
     And I pick answer 1 of ask 1 on the card
-    And I press "collapse" on the card
-    Then the box shows the picked answers "1: done"
+    Then the box shows no picked answers
+    When I scroll to the top of the transcript
+    Then the box shows the picked answers "1: Ship it"
     When I take the picked answer back
     Then the box shows no picked answers
-    And the transcript doesn't show my message "1. Accept the new agreement in App Store Connect"
+    And the transcript doesn't show my message "Ship the depth cutout prototype?"
 
   @card.somethingelse
   Scenario: A picture put in a Something else box goes with that answer

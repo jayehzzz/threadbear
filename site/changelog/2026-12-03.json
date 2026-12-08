@@ -1,0 +1,52 @@
+{
+  "release": "2026-12-03",
+  "highlights": [
+    {
+      "kind": "added",
+      "title": "Pin notes on a web panel",
+      "text": "Press the pin on a web panel's bar, click anything on the page and type a note. Send puts your notes in the message box with a picture of the page, each one saying what it's pinned to.",
+      "media": {
+        "type": "clip",
+        "src": "panel-pins.mp4",
+        "poster": "panel-pins.webp",
+        "width": 1240,
+        "height": 820,
+        "alt": "A thread with a web page in the panel beside it. Pressing the pin brings up a bar with Pin, Use page, Cancel and Send; a note \"Make this bigger\" goes on the Book a walk button and \"Say this is per dog\" on the $18 price. Send puts a picture of the page and both notes, each naming what it's on, in the message box."
+      }
+    },
+    {
+      "kind": "added",
+      "title": "Email watcher",
+      "text": "Add it from Recipes and an agent connects your inbox. Then emails wake the threads waiting on them, and anything else that needs you comes as a list twice a day.",
+      "media": {
+        "type": "clip",
+        "src": "email-watcher.mp4",
+        "poster": "email-watcher.webp",
+        "width": 1240,
+        "height": 820,
+        "alt": "Recipes, with Daily brief and Email watcher cards switched on. Clicking Email watcher opens its page: what it does, its runs over 30 days, a log of recent runs and an example of the twice-daily list."
+      }
+    }
+  ],
+  "added": [],
+  "changed": [
+    "A page's Data view shows new rows by itself while it's open.",
+    "Trusting a repo's patches in Patches now trusts the repo, so later changes to them load without asking each time. A change made while a thread below Full access could have written them still asks.",
+    {
+      "text": "Usage: a login you rarely use at weekends gets a weekday pace, so a busy Friday isn't said to run out on Sunday.",
+      "credit": "Ville Lahdenvuo-Malta"
+    },
+    "The Mac app uses far less memory when replies have coloured code in them.",
+    "On a comparison board, the mouse wheel scrolls the card under the pointer, or zooms the board, and a flick's coasting stays where it started.",
+    "Continue with Codex Sol picks the newest Sol model.",
+    "The website shows a scheduled message as a card, and plan cards on the phones keep their steps numbered and say Approved or Sent back."
+  ],
+  "fixed": [
+    "A thread on OpenCode, Cursor or Grok that hangs without a word now stops by itself instead of running for hours.",
+    "The runner no longer jumps past 1 GB of memory for a few seconds after it starts.",
+    "A form on a shared page, like an RSVP's Send button, now works.",
+    "A private page's sign-in card is readable in dark mode, and coloured buttons pick a label colour you can read.",
+    "Android: a notification tap no longer moves a typed reply to another thread, pairing and alerts work again after Unpair, and lots of smaller fixes.",
+    "Security: a thread below Full access can no longer get its words or code acted on at Full access, through a thread it starts, a coordinator, a queued or stopped message, or a repo's patches."
+  ]
+}

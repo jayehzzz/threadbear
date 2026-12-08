@@ -406,13 +406,33 @@ function clearPartials(accountsDir: string): void {
   }
 }
 
+// The newest share this runner applied, by when the backend queued it (its
+// command's createdAt), kept beside the folders so a restart knows it too.
+// A share older than that is refused: a take whose answer was lost goes
+// again with the next heartbeat, maybe after a later share landed, and
+// would put back logins switched off or removed since, with the main Mac,
+// which has moved on, never sending again (spec/notes/login-pools.md, F5).
+const NEWEST_FILE = '.shared-newest.json';
+
+function newestShare(accountsDir: string): number | undefined {
+  try {
+    const at = (JSON.parse(fs.readFileSync(path.join(accountsDir, NEWEST_FILE), 'utf8')) as { createdAt?: unknown }).createdAt;
+    return typeof at === 'number' && Number.isFinite(at) ? at : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Makes this runner's shared logins exactly `wanted`: each set up, renewed
  * or taken on, and every marked folder whose email isn't wanted removed.
  * `failed` are emails asked for whose box didn't open: their folders stay.
- * `existing` is this runner's Claude logins as discovered now.
+ * `existing` is this runner's Claude logins as discovered now. `sentAt`:
+ * the share's createdAt; one older than the newest applied is refused.
  */
-export async function applyShared(layout: ShareLayout, wanted: SharedLogin[], failed: { email: string; message: string }[], existing: Account[]): Promise<ShareAnswer> {
+export async function applyShared(layout: ShareLayout, wanted: SharedLogin[], failed: { email: string; message: string }[], existing: Account[], sentAt?: number): Promise<ShareAnswer> {
+  const newest = sentAt === undefined ? undefined : newestShare(layout.accountsDir);
+  if (sentAt !== undefined && newest !== undefined && sentAt < newest) throw new Error('A newer share from the main Mac has landed here since; this older one is left alone.');
   const now = (layout.now ?? (() => new Date()))();
   clearPartials(layout.accountsDir);
   clearRemoved(layout.accountsDir);
@@ -484,6 +504,10 @@ export async function applyShared(layout: ShareLayout, wanted: SharedLogin[], fa
     } catch (e) {
       logins.push({ email, state: 'failed', accountId: id, message: `Couldn't remove ${id}: ${(e as Error).message}` });
     }
+  }
+  if (sentAt !== undefined && (newest === undefined || sentAt > newest)) {
+    fs.mkdirSync(layout.accountsDir, { recursive: true, mode: 0o700 });
+    atomicWriteFileSync(path.join(layout.accountsDir, NEWEST_FILE), JSON.stringify({ createdAt: sentAt }) + '\n', 0o600);
   }
   return { logins, removed };
 }

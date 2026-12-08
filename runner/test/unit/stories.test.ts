@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,19 +8,26 @@ import { fileURLToPath } from 'node:url';
 import {
   buildBundlePayload,
   buildCapturedShot,
+  captureSourceSnapshot,
+  computeFreshness,
   configuredBuildHosts,
   decodeRequestPath,
   filterStories,
+  formatRelativeAge,
   injectBundleIntoViewer,
   loadCatalog,
   mergePlatformCaptures,
   parseThemes,
   pickIosHost,
+  pickRemoteHost,
   readPngSize,
+  resolveAndroidAppId,
   resolveIosBundleId,
+  resolveStoriesDir,
   saveBaseline,
   shotKey,
   shotRelativePath,
+  type StoryCatalog,
   validateCatalog,
 } from '../../../scripts/stories/lib.ts';
 
@@ -47,8 +55,12 @@ test('shared/stories/catalog.json is valid and references existing mock-runner f
   // Every desktop story with an open step was checked against mock-runner/fixtures by loadCatalog.
   const desktopSupported = catalog.stories.filter((s) => s.platforms.desktop.status === 'supported');
   const iosSupported = catalog.stories.filter((s) => s.platforms.ios.status === 'supported');
+  const androidSupported = catalog.stories.filter((s) => s.platforms.android.status === 'supported');
+  const webSupported = catalog.stories.filter((s) => s.platforms.web.status === 'supported');
   assert.ok(desktopSupported.length >= 9);
   assert.ok(iosSupported.length >= 10);
+  assert.ok(androidSupported.length >= 10);
+  assert.ok(webSupported.length >= 10);
 });
 
 test('validateCatalog rejects unsafe ids, duplicate ids, missing fixtures, and unsupported without reason', () => {
@@ -293,13 +305,17 @@ test('filterStories, parseThemes, resolveIosBundleId, pickIosHost, and decodeReq
   assert.deepEqual(parseThemes('light,dark,light'), ['light', 'dark']);
   assert.throws(() => parseThemes('sepia'));
 
-  // Fork-safe check on real repo: any valid reverse-DNS bundle ID that isn't an extension/test target.
+  // Fork-safe check on real repo for both iOS and Android identifiers.
   const repoBundleId = resolveIosBundleId(REPO, {});
   assert.match(repoBundleId, /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/);
   assert.ok(!repoBundleId.includes('NotificationService') && !repoBundleId.includes('Tests'));
   assert.equal(resolveIosBundleId(REPO, { TB_IOS_BUNDLE_ID: 'dev.fork.threadbear' }), 'dev.fork.threadbear');
 
-  // Verify pbxproj parsing on a synthetic fork fixture.
+  const repoAndroidId = resolveAndroidAppId(REPO, {});
+  assert.match(repoAndroidId, /^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$/);
+  assert.equal(resolveAndroidAppId(REPO, { TB_ANDROID_APP_ID: 'dev.fork.threadbear.android' }), 'dev.fork.threadbear.android');
+
+  // Verify pbxproj and build.gradle.kts parsing on synthetic fork fixtures.
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-stories-cfg-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const pbxDir = path.join(tmp, 'ios', 'Threadbear.xcodeproj');
@@ -314,20 +330,265 @@ test('filterStories, parseThemes, resolveIosBundleId, pickIosHost, and decodeReq
   );
   assert.equal(resolveIosBundleId(tmp, {}), 'com.fork.threadbear');
 
+  const gradleDir = path.join(tmp, 'android-native', 'app');
+  fs.mkdirSync(gradleDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(gradleDir, 'build.gradle.kts'),
+    'android { defaultConfig { applicationId = "com.fork.threadbear.android" } }\n',
+  );
+  assert.equal(resolveAndroidAppId(tmp, {}), 'com.fork.threadbear.android');
+
   const cfg = path.join(tmp, 'runner.json');
   fs.writeFileSync(cfg, JSON.stringify({ updateBuildHosts: ['tinker-desk', 'bad host; rm -rf /', 'mac-2.local'] }));
   assert.deepEqual(configuredBuildHosts(cfg), ['tinker-desk', 'mac-2.local']);
   assert.deepEqual(configuredBuildHosts(path.join(tmp, 'missing.json')), []);
 
-  // pickIosHost never silently falls back to local when build hosts are configured but unreachable.
+  // pickIosHost & pickRemoteHost never silently fall back to local when build hosts are configured but unreachable.
   assert.equal(pickIosHost({ local: true, configuredHosts: ['tinker-desk'], probeHost: () => false }), null);
   assert.equal(pickIosHost({ configuredHosts: [], probeHost: () => false }), null);
   assert.equal(pickIosHost({ configuredHosts: ['down', 'up'], probeHost: (h) => h === 'up' }), 'up');
   assert.throws(() => pickIosHost({ configuredHosts: ['tinker-desk'], probeHost: () => false }), /pass --local/);
   assert.throws(() => pickIosHost({ host: 'tinker-desk', configuredHosts: [], probeHost: () => false }), /unreachable/);
+  assert.throws(
+    () => pickRemoteHost({ label: 'Android', requirement: 'Android emulator', configuredHosts: ['tinker-desk'], probeHost: () => false }),
+    /Android emulator.*pass --local/,
+  );
 
   // decodeRequestPath handles valid paths and malformed escapes without throwing.
   assert.equal(decodeRequestPath('/shots/desktop/dark/inbox__default.png'), '/shots/desktop/dark/inbox__default.png');
   assert.equal(decodeRequestPath('/%'), null);
   assert.equal(decodeRequestPath('/%E0%A4%A'), null);
+});
+
+function gitIn(dir: string, args: string[]): string {
+  const r = spawnSync('git', ['-C', dir, ...args], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    },
+  });
+  assert.equal(r.status, 0, `git ${args.join(' ')} failed: ${r.stderr}`);
+  return r.stdout.trim();
+}
+
+function makeMiniCatalog(): StoryCatalog {
+  return {
+    version: 1,
+    themes: ['dark'],
+    platforms: [
+      { id: 'desktop', label: 'Mac', engine: 'GPUI', kind: 'desktop', defaultSize: '1280x820' },
+      { id: 'ios', label: 'iPhone', engine: 'SwiftUI', kind: 'mobile', defaultSize: '1320x2868' },
+      { id: 'android', label: 'Android', engine: 'Compose', kind: 'mobile', defaultSize: '1080x2400' },
+      { id: 'web', label: 'Web', engine: 'React', kind: 'web', defaultSize: '1280x820' },
+    ],
+    stories: [
+      {
+        id: 'inbox/default',
+        group: 'Inbox',
+        title: 'Inbox',
+        description: 'Inbox view',
+        platforms: {
+          desktop: { status: 'supported', steps: [{ cmd: 'mode', mode: 'inbox' }] },
+          ios: { status: 'supported', args: [] },
+          android: { status: 'supported', screen: 'inbox' },
+          web: { status: 'supported', path: '/' },
+        },
+      },
+      {
+        id: 'thread/approval',
+        group: 'Thread',
+        title: 'Approval',
+        description: 'Approval view',
+        platforms: {
+          desktop: { status: 'supported', steps: [{ cmd: 'mode', mode: 'inbox' }] },
+          ios: { status: 'supported', args: [] },
+          android: { status: 'supported', screen: 'thread', threadId: 't1' },
+          web: { status: 'supported', path: '/t/t1' },
+        },
+      },
+    ],
+  };
+}
+
+test('freshness tracks per-platform commits, ignores unrelated folders, detects dirty edits and partial captures', (t) => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-stories-git-'));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+
+  gitIn(repo, ['init', '-b', 'main']);
+  for (const rel of [
+    'desktop/app.rs',
+    'ios/View.swift',
+    'android-native/App.kt',
+    'web/App.tsx',
+    'shared/stories/catalog.json',
+    'runner/src/main.ts',
+    'scripts/stories/seed-convex.ts',
+  ]) {
+    const full = path.join(repo, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, `initial ${rel}\n`);
+  }
+  gitIn(repo, ['add', '.']);
+  gitIn(repo, ['commit', '-m', 'initial']);
+
+  const catalog = makeMiniCatalog();
+  const outDir = path.join(repo, '.stories');
+
+  const writeShot = (platform: 'desktop' | 'ios' | 'android' | 'web', storyId: string, byte: number, snap = captureSourceSnapshot(repo, platform)) => {
+    const rel = shotRelativePath(platform, 'dark', storyId);
+    const full = path.join(outDir, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, makeFakePng(200, 100, byte));
+    return buildCapturedShot(outDir, platform, 'dark', storyId, null, '2026-12-06T00:00:00Z', snap);
+  };
+
+  // Capture all four platforms cleanly at initial commit.
+  for (const pid of ['desktop', 'ios', 'android', 'web'] as const) {
+    const snap = captureSourceSnapshot(repo, pid);
+    assert.ok(snap);
+    assert.equal(snap.dirty, false);
+    const shots = [writeShot(pid, 'inbox/default', 1, snap), writeShot(pid, 'thread/approval', 2, snap)];
+    mergePlatformCaptures(outDir, catalog, pid, {
+      host: 'test',
+      themes: ['dark'],
+      shots,
+      errors: [],
+      attemptedStoryIds: ['inbox/default', 'thread/approval'],
+      capturedAt: '2026-12-06T00:00:00Z',
+      source: snap,
+    });
+  }
+
+  let manifest = JSON.parse(fs.readFileSync(path.join(outDir, 'manifest.json'), 'utf8'));
+  let report = computeFreshness(repo, manifest, '2026-12-06T00:05:00Z');
+  for (const pid of ['desktop', 'ios', 'android', 'web'] as const) {
+    assert.equal(report.platforms[pid].state, 'fresh');
+    assert.equal(report.platforms[pid].label, 'Fresh');
+  }
+
+  // Commit in runner/ only (unrelated to UI watched paths): all 4 platforms stay Fresh.
+  fs.writeFileSync(path.join(repo, 'runner/src/main.ts'), 'runner tweak\n');
+  gitIn(repo, ['add', 'runner/src/main.ts']);
+  gitIn(repo, ['commit', '-m', 'runner change']);
+
+  report = computeFreshness(repo, manifest, '2026-12-06T00:10:00Z');
+  for (const pid of ['desktop', 'ios', 'android', 'web'] as const) {
+    assert.equal(report.platforms[pid].state, 'fresh', `${pid} should stay fresh after runner-only commit`);
+  }
+
+  // Commit in ios/: ONLY ios becomes Stale (1 commit), others stay Fresh.
+  fs.writeFileSync(path.join(repo, 'ios/View.swift'), 'updated ios view\n');
+  gitIn(repo, ['add', 'ios/View.swift']);
+  gitIn(repo, ['commit', '-m', 'tweak ios view']);
+
+  report = computeFreshness(repo, manifest, '2026-12-06T00:15:00Z');
+  assert.equal(report.platforms.ios.state, 'stale');
+  assert.equal(report.platforms.ios.label, 'Stale · 1 commit');
+  assert.equal(report.platforms.ios.commitsBehind, 1);
+  assert.deepEqual(report.platforms.ios.changedFiles, ['ios/View.swift']);
+  assert.ok(report.platforms.ios.recentCommits[0]?.includes('tweak ios view'));
+  assert.equal(report.platforms.desktop.state, 'fresh');
+  assert.equal(report.platforms.android.state, 'fresh');
+  assert.equal(report.platforms.web.state, 'fresh');
+
+  // Partial capture of just 1 iOS story must NOT falsely mark the other iOS story or whole platform Fresh.
+  const iosSnapNew = captureSourceSnapshot(repo, 'ios');
+  const partialShot = writeShot('ios', 'inbox/default', 3, iosSnapNew);
+  manifest = mergePlatformCaptures(outDir, catalog, 'ios', {
+    host: 'test',
+    themes: ['dark'],
+    shots: [partialShot],
+    errors: [],
+    attemptedStoryIds: ['inbox/default'],
+    capturedAt: '2026-12-06T00:16:00Z',
+    source: iosSnapNew,
+    partial: true,
+  });
+  report = computeFreshness(repo, manifest, '2026-12-06T00:17:00Z');
+  assert.equal(report.shots[shotKey('ios', 'dark', 'inbox/default')]?.state, 'fresh');
+  assert.equal(report.shots[shotKey('ios', 'dark', 'thread/approval')]?.state, 'stale');
+  assert.equal(report.platforms.ios.state, 'stale');
+  assert.equal(report.platforms.ios.freshShots, 1);
+  assert.equal(report.platforms.ios.staleShots, 1);
+
+  // Dirty uncommitted edit in web/ marks web Dirty while leaving others unaffected.
+  fs.writeFileSync(path.join(repo, 'web/App.tsx'), 'uncommitted web edit\n');
+  report = computeFreshness(repo, manifest, '2026-12-06T00:18:00Z');
+  assert.equal(report.platforms.web.state, 'dirty');
+  assert.equal(report.platforms.web.label, 'Dirty · 1 file');
+  assert.deepEqual(report.platforms.web.dirtyFiles, ['web/App.tsx']);
+
+  // Capturing web while dirty marks it "Local edits", then changing the dirty file again marks it Stale.
+  const dirtyWebSnap = captureSourceSnapshot(repo, 'web');
+  assert.equal(dirtyWebSnap?.dirty, true);
+  manifest = mergePlatformCaptures(outDir, catalog, 'web', {
+    host: 'test',
+    themes: ['dark'],
+    shots: [writeShot('web', 'inbox/default', 4, dirtyWebSnap), writeShot('web', 'thread/approval', 5, dirtyWebSnap)],
+    errors: [],
+    attemptedStoryIds: ['inbox/default', 'thread/approval'],
+    capturedAt: '2026-12-06T00:19:00Z',
+    source: dirtyWebSnap,
+  });
+  report = computeFreshness(repo, manifest, '2026-12-06T00:20:00Z');
+  assert.equal(report.platforms.web.state, 'dirty');
+  assert.equal(report.platforms.web.label, 'Local edits');
+
+  fs.writeFileSync(path.join(repo, 'web/App.tsx'), 'second dirty edit\n');
+  report = computeFreshness(repo, manifest, '2026-12-06T00:21:00Z');
+  assert.equal(report.platforms.web.state, 'stale');
+
+  // Bundle payload embeds freshness report cleanly when provided.
+  const bundle = buildBundlePayload(outDir, manifest, (_p, data) => `data:image/png;base64,${data.toString('base64')}`, report);
+  assert.equal(bundle.freshness?.repoShortCommit, report.repoShortCommit);
+  assert.equal(bundle.freshness?.platforms.web.state, 'stale');
+
+  // Linked worktree without its own .stories/ resolves to the main worktree's .stories/ cache.
+  const wtDir = path.join(os.tmpdir(), `tb-stories-wt-${process.pid}-${Date.now()}`);
+  t.after(() => fs.rmSync(wtDir, { recursive: true, force: true }));
+  gitIn(repo, ['worktree', 'add', '-b', 'feature-wt', wtDir]);
+  const resolved = resolveStoriesDir(wtDir);
+  assert.equal(resolved.fromMainWorktree, true);
+  assert.equal(fs.realpathSync(resolved.dir), fs.realpathSync(outDir));
+
+  // Relative age helper formats compact intervals cleanly.
+  const base = Date.parse('2026-12-06T12:00:00Z');
+  assert.equal(formatRelativeAge('2026-12-06T11:59:30Z', base), '30s');
+  assert.equal(formatRelativeAge('2026-12-06T11:45:00Z', base), '15m');
+  assert.equal(formatRelativeAge('2026-12-06T09:00:00Z', base), '3h');
+  assert.equal(formatRelativeAge('2026-12-03T12:00:00Z', base), '3d');
+});
+
+test('nightly.sh --check reports an unreported failure once and stays silent afterwards', { skip: process.platform === 'win32' }, (t) => {
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-stories-nightly-test-'));
+  t.after(() => fs.rmSync(outDir, { recursive: true, force: true }));
+
+  const nightly = path.join(REPO, 'scripts', 'stories', 'nightly.sh');
+  fs.writeFileSync(path.join(outDir, 'nightly.log'), 'capture error: boom\n');
+  fs.writeFileSync(path.join(outDir, '.nightly-failed'), 'exit 1\n');
+
+  const first = spawnSync('bash', [nightly, '--check'], {
+    cwd: REPO,
+    env: { ...process.env, THREADBEAR_STORIES_OUT: outDir },
+    encoding: 'utf8',
+  });
+  assert.equal(first.status, 0);
+  assert.match(first.stdout, /capture error: boom/);
+  assert.ok(fs.existsSync(path.join(outDir, '.nightly-reported')));
+
+  // Simulate an active run lock so the second --check stays completely silent.
+  const lockDir = path.join(outDir, '.nightly.lock');
+  fs.mkdirSync(lockDir, { recursive: true });
+  fs.writeFileSync(path.join(lockDir, 'pid'), String(process.pid));
+  const second = spawnSync('bash', [nightly, '--check'], {
+    cwd: REPO,
+    env: { ...process.env, THREADBEAR_STORIES_OUT: outDir },
+    encoding: 'utf8',
+  });
+  assert.equal(second.status, 0);
+  assert.equal(second.stdout, '');
 });

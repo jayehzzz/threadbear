@@ -38,8 +38,14 @@ mod band;
 mod canvas;
 #[cfg(target_os = "macos")]
 mod html_canvas;
+mod pane;
 mod parts;
 pub(crate) use band::inline_note;
+pub(crate) use pane::{
+    is_open as review_pane_is_open, panel_thread as review_panel_thread,
+    receive_event as review_pane_event, set_on as set_review_pane_on, sweep as sweep_review_panes,
+    EXPERIMENT as REVIEW_PANE,
+};
 mod reply_pictures;
 mod stage;
 
@@ -281,7 +287,24 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_review_window(thread_id, review, None, window, cx);
+        self.open_review_where(thread_id, review, None, window, cx);
+    }
+
+    /// The review beside its thread when it can be (the reviewPane
+    /// experiment, review_window/pane.rs), else in its window. `at`: the
+    /// option and shot to open on.
+    pub(crate) fn open_review_where(
+        &mut self,
+        thread_id: &str,
+        review: DesignReview,
+        at: Option<(usize, usize)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.open_review_pane(thread_id, &review, at.map(|(option, _)| option), cx) {
+            return;
+        }
+        self.open_review_window(thread_id, review, at, window, cx);
     }
 
     /// The review in a window of its own, most of the screen (Mike, 30 Oct:
@@ -316,7 +339,7 @@ impl Threadbear {
                     .ok()
                     .and_then(|v| DesignReview::decode(&v["review"]))
                 {
-                    Some(review) => t.open_review_window(&thread_id, review, None, window, cx),
+                    Some(review) => t.open_review_where(&thread_id, review, None, window, cx),
                     None => {
                         let why = match &found {
                             Err(e) => e.message.clone(),
@@ -484,7 +507,7 @@ impl crate::thread::ThreadPane {
         let id = self.summary.id.clone();
         window.defer(cx, move |window, cx| {
             app.update(cx, |t, cx| {
-                t.open_review_window(&id, review, option.map(|o| (o, 0)), window, cx)
+                t.open_review_where(&id, review, option.map(|o| (o, 0)), window, cx)
             })
         });
     }

@@ -278,5 +278,18 @@ import Testing
         )
         #expect(onSonnet.resolvePickerProvider(for: "main", picked: nil, starred: starred) == "claude")
         #expect(onSonnet.resolvePickerProvider(for: "main", picked: ModelPicker.starredProvider, starred: []) == ModelPicker.starredProvider)
+
+        // Switching pools keeps Starred even when the picker opened there without a tab tap.
+        let initial = ctx.resolvePickerProvider(for: "main", picked: nil, starred: starred)
+        #expect(initial == ModelPicker.starredProvider)
+        let carriedStar = ctx.providerAfterPoolSwitch(to: "work", from: initial)
+        #expect(carriedStar == ModelPicker.starredProvider)
+        #expect(ctx.resolvePickerProvider(for: "work", picked: carriedStar, starred: starred) == ModelPicker.starredProvider)
+
+        // Keeping an available provider stays on it; missing providers fall back cleanly.
+        #expect(ctx.providerAfterPoolSwitch(to: "work", from: "claude") == "claude")
+        let missing = ctx.providerAfterPoolSwitch(to: "work", from: "codex")
+        #expect(missing == nil)
+        #expect(ctx.resolvePickerProvider(for: "work", picked: missing, starred: starred) == "claude")
     }
 }

@@ -1,7 +1,7 @@
 // The hang watch (features/hang-watch.feature): both apps' `stall` blocks the
 // main thread, and their `hangs` says what the watch noted beside the
 // automation file (HangWatch.swift, desktop/gpui/src/hang_watch.rs).
-import { Then, When } from '@cucumber/cucumber';
+import { Given, Then, When } from '@cucumber/cucumber';
 import assert from 'node:assert/strict';
 import { sleep } from '../support/driver.ts';
 import type { ThreadbearWorld } from '../support/world.ts';
@@ -37,4 +37,14 @@ Then("its sample shows the main thread stuck in the app's scripted control", asy
   if (process.platform !== 'darwin') return 'skipped';
   const s = await stall(this, 'a sample of the stall', (x) => x.sampled);
   assert.match(s.stuckIn ?? '', /automation/i, `the sample has it stuck in ${s.stuckIn}, on the path ${JSON.stringify(s.frames)}`);
+});
+
+Given("the Mac's file events service takes {int} seconds to start a watch", async function (this: ThreadbearWorld, seconds: number) {
+  await this.app.do({ cmd: 'slow-folder-watch', seconds });
+});
+
+Then('the hang watch has noted no stall', async function (this: ThreadbearWorld) {
+  const out = await this.app.do({ cmd: 'hangs' });
+  const stalls = (JSON.parse(out.slice(out.indexOf('{'))) as { stalls: Stall[] }).stalls;
+  assert.deepEqual(stalls, [], `the hang watch noted ${JSON.stringify(stalls)}`);
 });

@@ -66,6 +66,38 @@ When('the agent in {string} sends this thread a message', async function (this: 
   await this.app.do({ cmd: 'send', text: `[Sent by the agent in the thread "${title}" (${sender.id.slice(0, 8)})]` });
 });
 
+When('the agent in {string} sends this thread {string}', async function (this: ThreadbearWorld, title: string, words: string) {
+  const sender = await this.until(`a thread called "${title}"`, (d) => this.thread(d, title));
+  await this.app.do({ cmd: 'send', text: `[Sent by the agent in the thread "${title}" (${sender.id.slice(0, 8)})]\n\n${words}` });
+});
+
+const fromThread = (d: Dump, title: string): Row | undefined =>
+  [...d.transcript.rows].reverse().find((r) => r.kind === 'user' && r.chips?.includes(`thread: ${title}`));
+const foldedHeight = new Map<string, number>();
+
+Then('the message from {string} is one line saying {string}', async function (this: ThreadbearWorld, title: string, gist: string) {
+  // The first dump after it folds can still hold the height the list measured
+  // for the sent bubble (72px on CI, 3 Dec); the next frame has the line's.
+  const row = await this.until(`a folded message from "${title}" one line tall`, (d) => {
+    const r = fromThread(d, title);
+    return r && r.expanded === false && r.gist === gist && (r.height ?? 0) > 0 && (r.height ?? 0) <= 40 ? r : undefined;
+  });
+  foldedHeight.set(title, row.height ?? 0);
+});
+
+When('I open the message from {string}', async function (this: ThreadbearWorld, title: string) {
+  const row = await this.until(`a message from "${title}"`, (d) => fromThread(d, title));
+  await this.app.do({ cmd: 'expand', row: row.id });
+});
+
+Then('the message from {string} is open and taller', async function (this: ThreadbearWorld, title: string) {
+  const before = foldedHeight.get(title) ?? 0;
+  await this.until(`the message from "${title}" open`, (d) => {
+    const r = fromThread(d, title);
+    return r?.expanded === true && (r.height ?? 0) > before;
+  });
+});
+
 Then('the message is headed by the thread chip {string}', async function (this: ThreadbearWorld, title: string) {
   await this.until(`a message headed by the chip "${title}"`, (d) => d.transcript.rows.some((r) => r.kind === 'user' && r.chips?.includes(`thread: ${title}`)));
 });

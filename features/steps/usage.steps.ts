@@ -14,6 +14,7 @@ type Usage = {
   chart?: { title: string; range: string; key: string[]; empty?: string | null } | null;
   cards: { title: string; today?: string | null; logins: Login[] }[];
   settings?: { switch: string; on: boolean } | null;
+  menu?: { title: string; on: boolean }[];
 };
 
 const usage = (d: Dump) => (d as unknown as { usage?: Usage }).usage;
@@ -27,6 +28,17 @@ When('I scroll to settings in Usage', async function (this: ThreadbearWorld) {
   await this.until('Usage has loaded its spend chart', (d) => Boolean(usage(d)?.chart?.title));
   await this.app.do({ cmd: 'usage', scrollToSettings: true });
   await this.app.dump();
+});
+
+// The menu on the panel's header: the dump's `usage.menu` says what each
+// line is set to, and a line is chosen by a real click on it while it's open.
+Then("Usage's settings menu has {string} {word}", async function (this: ThreadbearWorld, title: string, state: string) {
+  assert.ok(state === 'ticked' || state === 'unticked', `ticked or unticked, not ${state}`);
+  await this.until(`"${title}" ${state} in Usage's settings menu`, (d) => usage(d)?.menu?.find((l) => l.title === title)?.on === (state === 'ticked'));
+});
+
+When("I choose {string} in Usage's settings menu", async function (this: ThreadbearWorld, title: string) {
+  await this.app.do({ cmd: 'click', title });
 });
 
 When('I click the honey pot in the activity bar', async function (this: ThreadbearWorld) {

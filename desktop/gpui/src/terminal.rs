@@ -1478,7 +1478,7 @@ impl Session {
         });
         match target {
             Some(rules::Link::File(path)) => {
-                crate::open_gate::open_file(&path, crate::open_gate::Origin::ThisMac, cx)
+                crate::open_gate::open_link_file(&path, crate::open_gate::Origin::ThisMac, cx)
             }
             Some(rules::Link::Url(url)) => crate::open_gate::open_link(
                 &url,

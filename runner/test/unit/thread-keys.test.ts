@@ -212,7 +212,8 @@ for (const mode of MODES) {
 }
 
 test('every read the gate lets through is a real read, not a change', () => {
-  for (const m of GATED_READS) assert.doesNotMatch(m.split('.').pop()!, /^(create|update|delete|set|save|respond|press|trust|run|pair|revoke|restart|answer|edit|share|move|merge|send)/i, m);
+  for (const m of GATED_READS) assert.doesNotMatch(m.split('.').pop()!, /^(create|update|delete|set|save|respond|press|trust|run|pair|revoke|restart|answer|edit|share|move|merge|send|refresh)/i, m);
+  assert.equal(GATED_READS.has('usage.refresh'), false);
 });
 
 test('a thread on Full access still has the lot, through its key', async () => {

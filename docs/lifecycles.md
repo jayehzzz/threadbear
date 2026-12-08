@@ -12,7 +12,7 @@ reading the code, unless it says it was tested.
 |---|---|---|---|
 | `commands.state` (`convex/sync.ts`, "A command's lifecycle") | pending, taken, done, failed (plus `lapsedAt` on a failed one) | A take whose answer was lost made the runner's retry get `false`, so the command was dropped and stayed taken for 14 days. A finish overwrote however a command had ended. A runner that stopped mid-apply left the phone on "Sending…" for two weeks. | API 85: `takeCommand`'s `attempt`, a finish only from taken (or lapsed), a 3-hour lease (`lapseCommands`) that fails it without handing it out again |
 | `threadMoves.state` (`convex/moves.ts`) | asking, ready, packing, unpacking, claimed (and handedOver, shown as claimed), done, failed, cancelled | A move left `ready` (its source runner gone) was never ended, so the thread could never move again. A `moveDone` that didn't go through (a network blip) was never sent again, so the move stayed claimed and the thread couldn't move again until T restarted. | `expireMoves` fails a ready move once its source has been gone 10 minutes, or after 12 hours. The runner tries T's adopt and done again (runner/src/moves.ts `retry`), and any step the backend refuses while it's being updated |
-| `runnerRequests.state` (`convex/relay.ts`) | pending, claimed, allowed, denied, closed | A claim that went through but whose answer was lost left the request "being started" with nothing started. | API 85: `decideRequest`'s `claim`, one answer per request at a time. Still open: a lost claim followed by a runner restart stays claimed until the asking card expires (an hour); handing it back on a timer could start the thread twice, as a claimed request may already be starting elsewhere |
+| `runnerRequests.state` (`convex/relay.ts`) | pending, claimed, allowed, denied, closed | A claim that went through but whose answer was lost left the request "being started" with nothing started. | API 85: `decideRequest`'s `claim`, one answer per request at a time. Still open: a lost claim followed by a runner restart (or a hand back that fails twice, or a reclaim refused as stale) stays claimed: nothing in Convex ends a claimed request. The main Mac's Start it and Don't both say it's being started, the asking card resolves after its hour as approved with the result unknown, and the row goes only once it's a week old and that runner asks again (`relay.ts` `REQUEST_KEEP_MS`; found by `spec/runner-requests.qnt`). Handing it back on a timer could start the thread twice, as a claimed request may already be starting elsewhere |
 | `threads.pushHeldAt` / `pushedAt` with `runners.atMac` (`devices.ts` holdPush, `sync.ts` setPresence, sendHeldPushes, sendStaleHeldPushes) | none, held, sent or dropped | **Race:** `push.notify` read Mike at the Mac, he left and the drain ran with nothing held, then `holdPush` held the push anyway, and the stale-push cron only looked at runners still at the Mac: a missed "needs you" until he next sat down and left again. | Daybreak 148, 17 Nov 2026 (6ac6f8554 and the two before it): `holdPush` asks again in the same transaction and sends it to the away phones if he's gone (once; a second bounce is held), and the cron sends anything held for a runner that's away. `runner/test/unit/push-hold.test.ts` plays each order. Not a machine: it lives on the runner-mirrored `threads` row. One edge left as designed: the main Mac taking a thread over from another runner starts it clean, held push included |
 | `schedules.claim` (`{ holder, until }`, 2-minute lease) with `nextRunAt`, `lastRun` (`sync.ts` claimSchedule, scheduleRan; `runner/src/schedules.ts`) | due, claimed, ran or released | **Double run:** the claim was never renewed. A check can run 5 minutes, and a run whose record didn't get through kept the row due, so in a restart's handover the other runner process took the lapsed claim and sent the run again (tested). | 18 Nov 2026: the runner holds the claim (`hold`), taking it again every 45 seconds while it checks, sends and records the run, confirms it just before the send, and keeps it until `scheduleRan` lands. Runner-only: the backend already let the same holder take its claim again. Not a machine: schedules are the runners' own rows (`adoptSchedules`) |
 | `threadClears` (`sync.ts` clearThread, dropThreadRows) | clearing, awaitingOwner (a takeover's rows gone), cleared | **Stuck id:** a thread's old rows go in scheduled runs while the id is closed to every write. A run that threw was never started again, so the id stayed closed for good and every write under it was skipped. | 18 Nov 2026: a state machine (`convex/clearMachine.ts`) whose `clearing` state starts the runs again after 10 minutes with none moving it on (`STALLED`, an `at` timer each run moves); rows from before it get their timer from a cron (`armClears`) |
@@ -29,7 +29,7 @@ before, every virtual-runner thread left its `runners` row for good. A login's c
 (`cloudTokens.tokenState`: valid, with legacy dead rows)
 became one on 19 Nov 2026 (`convex/cloudTokenMachine.ts`), with a
 `tokenState` backfill (rows set before it are valid), and boxes gained
-`needsToken`, waiting for one. Refusals now belong to `boxTokenGrants.grantState` (`boxTokenGrantMachine.ts`: issued/refused), one per box; an owner SET releases previously refused grants. The catalog’s Machines page includes it. Its approved sealed token stays on the grant row, outside event/state history.
+`needsToken`, waiting for one. Refusals now belong to `boxTokenGrants.grantState` (`boxTokenGrantMachine.ts`: issued/refused), one per box; an owner SET releases previously refused grants. The catalog’s Machines page includes it. Its approved sealed token stays on the grant row, outside event/state history. Visitor access requests on private hosted HTML pages (`artifactAccessRequests.requestState`, `convex/artifactAccessRequestMachine.ts`: pending/approved/ignored/expired, API 129) were also born as a state machine with a 24-hour expiry timer.
 
 ## Still to do, most worth it first
 
@@ -112,6 +112,130 @@ there (which fixed a refused setting restarting the CLI after it). Drawn in docs
 **Sync command intake** (`runner/src/command-intake.ts`, 30 Nov 2026): replaces five parallel collections (`inFlight`, `untaken`, `attempts`, `unfinished`, `finishing`) in `ConvexSync` with one per-command state (`taking`, `retryTake`, `running`, `deferredFinish`, `finishing`, `retryFinish`).
 
 **Relayed field overrides** (`runner/src/relay-overrides.ts`, 30 Nov 2026): tracks per-`(threadId, field)` overrides in `Relay` (`idle`, `pending`, `settling`) with monotonic `opToken`s and fallback restoration.
+
+**An ACP turn's watch** (`runner/src/adapters/acp/turn-watch.ts`, 6 Dec 2026):
+what ends an ACP turn (OpenCode, Gemini, Cursor, Grok, Antigravity) whose
+agent goes quiet. It replaced nine loose things on `AcpSession` and its Turn
+(`turn.stall` and its async process look, `turn.settleTimer`,
+`quota.deadline`, `executorDiagnosticTimer`, `unsolicited`, `dispatched`,
+`interrupted`, the session's state) that `syncTurnStallWatchdog` and
+`syncUnsolicitedSettle` recomputed from some forty call sites, after three
+fixes in four days each patched one hole (95d5c05da, a9a5cfb12, 4732f3a27).
+The session reads what the turn waits on (`AcpSession.waitOf`: a card, one of
+Threadbear's tools, nothing, local tools, shells, or other open work,
+counting a prompted turn's sub-agents) and sends every event to
+`TurnWatch.send`, the only caller of `moveWatch`; the holder keeps the one
+timer and the one `ps` look, both the current state's, so leaving a state
+clears them. Its silent windows count only time the Mac was awake (a sleep clock,
+`awake-timer.ts`), as Node's timers run on through sleep (THREADBEAR-3S).
+Every state has a way out: a timer, a look under way, or Mike (a
+card, a Threadbear tool). Holes it closed: a wake (OpenCode starting a turn
+by itself) or a sub-agent with a shell or other non-local tool open waited
+forever; a look that couldn't tell (Windows) waited forever; a Stop the agent
+never answered held the next message forever (now 8 s, inside the runner's
+own 10 s, so the exit lands on the stopped turn); and a message typed into a turn
+a stall stop ended was lost (now saved for the next message, as after Stop,
+for any CLI that exits mid-turn: `Runner.saveUnreadAtExit`).
+`turn-watch.test.ts` holds the table of every state and event and the guard
+on adapter.ts.
+
+```mermaid
+stateDiagram-v2
+  direction LR
+  state "idle" as idle
+  state "preparing" as preparing
+  state "paused" as paused
+  note right of paused
+a card or a Threadbear tool:
+Mike or Stop ends it
+  end note
+  state "silent" as silent
+  note right of silent
+nothing 20 min, local 5 min (fail);
+shell 20 min, other work 2 h (look)
+  end note
+  state "looking" as looking
+  state "checking" as checking
+  note right of checking
+nothing or work timed out:
+check network/disruption; offline fails
+as network so runner carries on
+  end note
+  state "settling" as settling
+  note right of settling
+a wake with nothing open:
+5 to 60 s, then completed
+  end note
+  state "quota" as quota
+  state "diagnosing" as diagnosing
+  state "stopping" as stopping
+  [*] --> idle
+  idle --> preparing: prepare
+  idle --> settling: wake
+  idle --> silent: wake (open)
+  preparing --> silent: dispatch
+  silent --> silent: progress (fresh), changed (kept), clockJump (2 min grace on nothing >= 1 min, else fresh)
+  silent --> paused: changed (card, our call)
+  paused --> silent: progress (answered)
+  silent --> settling: progress (wake, nothing open)
+  settling --> silent: progress (something opened)
+  silent --> looking: timer (shell, work)
+  looking --> silent: looked running, or can't tell (or no answer in 1 min) under 2 h
+  looking --> checking: looked none or 2 h (work)
+  looking --> idle: looked none or 2 h (shell: fail)
+  silent --> checking: timer (nothing, not after sleep)
+  silent --> idle: timer (local: fail; nothing after sleep: network fail)
+  checking --> silent: progress
+  checking --> idle: checked / timer 10 s (fail; network if !up)
+  settling --> idle: timer (completed)
+  silent --> quota: Antigravity's quota note
+  quota --> idle: timer (fail), stop (kill)
+  silent --> diagnosing: diagnose
+  diagnosing --> idle: timer (fail)
+  silent --> stopping: stop (prompted)
+  stopping --> idle: timer 8 s (stop the process)
+  silent --> idle: end, stop (wake)
+```
+
+**`tb land`'s queue entry and check loop** (`runner/src/land-machine.ts`, 6 Dec 2026):
+replaces loose optional flags (`inCheckAt`, `limit`, `limitAt`, `ordinaryAt`, `result`, `refused`, `alone`) and an unbounded `for (;;)` check loop with two explicit state machines plus a sleep-aware `ActiveClock`.
+- **Entry lifecycle (`classifyLandEntry` / `moveLandEntry`)**: `queued`, `checking`, `carried`, `alone`, `landed`, `refused`, `dropped`. Dead carried entries expire after `CARRY_MS` (2 hours, down from 12 hours), drop after `CARRIED_MAX_FAILS` (2 failed group checks without being cleared), drop when superseded by a live entry on the same branch, and drop when a failed carried entry's branch moves on with new commits. Orphaned `.lock` files are pruned after `STALE_ENTRY_LOCK_MS` (10 minutes).
+- **Holder check/retry lifecycle (`moveLandRun`)**: `ready`, `checking` (`checkMaxMs` 45 min active / 4 h wall), `waiting_hosts` (bounded backoff up to `offlineMaxMs` 15 min active when configured check hosts are unreachable after laptop sleep or offline travel, instead of falling back onto this Mac), `isolating`, `committing`, `landed`, `failed`. Both the per-worktree lock wait and `lockLanding` enforce `waitMaxMs` (3 h active / 12 h wall) and abort `lockf` cleanly on timeout or signal so no orphaned `lockf` processes remain.
+`land-machine.test.ts` holds both machines, `ActiveClock`, offline retries, timeouts, and stale carried entry cleanup.
+
+**A thread's wait for the network** (`runner/src/net-wait.ts`, 7 Dec 2026):
+none, waiting or carrying (the runner's carry-on sent), the record's two
+fields (`waitingForNetwork`, `netCarryOn`, kept as they were) read by
+`netWaitOf` and written only by `moveNetWaitRecord` (`Runner.netWait`), which
+`net-wait.test.ts` holds the rest of runner/src to. Before, seven sites wrote
+them by hand, and two holes stopped threads dead on plane wifi (thread
+96dea95b): a turn the Claude CLI opened by itself right after the lost one
+came back "completed" in 5 ms with no tokens and was taken as the agent
+carrying on (now a turn ends the wait only if it reached the API, someone
+stopped it, or it failed some other way, such as a limit), and a probe finding
+the API back while such a turn ran ended the wait before that turn said how it
+went (now the wait stays until it does). While a wait holds, what finishes a
+thread's work (a review's findings, a scheduled run going back to the archive,
+the carry ceiling) waits for the carry-on, as it does for a turn that lost the line.
+
+```mermaid
+stateDiagram-v2
+  direction LR
+  state "none" as none
+  state "waiting" as waiting
+  note right of waiting
+probes 5 s to 1 min apart;
+24 hours or 5 carry-ons at most
+  end note
+  state "carrying" as carrying
+  [*] --> none
+  none --> waiting: lost (note)
+  waiting --> waiting: lost (same outage), up while a turn runs, turnEnded (never reached the API)
+  waiting --> none: up (idle: carry on), turnStarted, turnEnded (reached or stopped), up (moved on), tick or lost past the limit (note)
+  none --> carrying: carriedOn
+  carrying --> waiting: lost (its turn)
+  carrying --> none: turnEnded (its turn), turnStarted (another), reset
+```
 
 ## Moving them onto @convex-dev/state-machines
 

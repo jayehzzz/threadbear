@@ -342,6 +342,33 @@ impl TextSystem {
             .next()
     }
 
+    /// The specified font itself, without the default font stack: `None` when
+    /// its family can't be loaded. Cached as [`Self::resolve_font`] caches it,
+    /// so asking whether one family is there costs one lookup, not the listing
+    /// of every installed family [`Self::all_font_names`] makes.
+    pub fn try_font_id(&self, font: &Font) -> Option<FontId> {
+        // Held across the lookup, as resolve_font_uncached holds it, so an
+        // add_fonts in between can't have its cleared cache refilled with the
+        // answer from before it.
+        let mut font_ids = self.font_ids_by_font.upgradable_read();
+        let cached = if let Some(cached) = font_ids.get(font) {
+            cached.clone()
+        } else {
+            let cached = match self.platform_text_system.font_id(font) {
+                Ok(font_id) => CachedFont::Direct(font_id),
+                Err(error) => CachedFont::Missing(Arc::new(error)),
+            };
+            font_ids.with_upgraded(|font_ids| {
+                font_ids.insert(font.clone(), cached.clone());
+            });
+            cached
+        };
+        match cached {
+            CachedFont::Direct(font_id) => Some(font_id),
+            CachedFont::Fallback(_) | CachedFont::Missing(_) => None,
+        }
+    }
+
     /// Resolves the specified font, falling back to the default font stack if
     /// the font fails to load.
     ///

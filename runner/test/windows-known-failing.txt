@@ -4,7 +4,8 @@
 # it passes there; the list only shrinks, except for a new test of something
 # that only runs on a Mac or Linux (tb land's, added 18 Nov: its test
 # harness makes repos through /bin/sh, as do format-replay's and
-# format-tool's, 20 Nov, and format-trust's, 21 Nov),
+# format-tool's, 20 Nov, and format-trust's, 21 Nov, and land-machine's,
+# 6 Dec),
 # and box mode's (box-mode, box-save, added 19 Nov: a box is a Linux machine,
 # and their tests make its repos through /bin/sh), and check.sh's pass
 # records' (check-cache, 22 Nov: it runs check.sh, which is bash, as
@@ -51,6 +52,7 @@ land-alone.test.ts
 land-culprit-fixes.test.ts
 land-culprit.test.ts
 land-gate.test.ts
+land-machine.test.ts
 land-push.test.ts
 land-queue-carry.test.ts
 land-queue-recovery.test.ts

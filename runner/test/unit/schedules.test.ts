@@ -14,7 +14,7 @@ import type { CheckResult } from '../../src/schedule-check.ts';
 import { readRunnerJson } from '../../src/config.ts';
 import { convexPoster, toOwnedScheduleDoc, SCHEDULE_MODEL_FALLBACK_API_VERSION, SCHEDULE_POOLS_API_VERSION, SCHEDULE_PROVIDER_API_VERSION, SCHEDULE_STAR_API_VERSION } from '../../src/sync.ts';
 import { keptCheckFile } from '../../src/schedule-check.ts';
-import { dropScheduled, scheduledSendMethods, sendScheduled } from '../../src/handover.ts';
+import { dropScheduled, scheduleRouter, scheduledSendMethods, sendScheduled } from '../../src/handover.ts';
 import { DRAIN_MAX_OLD_MS, DRAIN_SETTLE_MS } from '../../src/runner.ts';
 import { PatchTrust } from '../../src/patch-trust.ts';
 import { CallerGate } from '../../src/rpc-gate.ts';
@@ -67,6 +67,11 @@ test('cron: daylight saving, skipped and repeated times', () => {
     new Date(t).toLocaleString('en-AU', { timeZone: 'Australia/Sydney', hour: 'numeric', minute: '2-digit', day: 'numeric', hour12: false }),
   );
   assert.deepEqual(syd, ['3, 02:30', '4, 03:00', '5, 02:30']);
+  // Asked from the last minute before the jump, that 2:30 still runs at 3:00
+  // (cron-property.test.ts found it went to the next day, 4 Dec).
+  assert.equal(iso(nextRuns(parseCron('30 2 * * *'), Date.parse('2026-10-03T15:59:30Z'), 'Australia/Sydney', 1)[0]!), '2026-10-03T16:00:00.000Z');
+  // Lord Howe's half-hour jump: 2:00 runs at 2:30.
+  assert.equal(iso(nextRuns(parseCron('0 * * * *'), Date.parse('2026-10-03T15:29:00Z'), 'Australia/Lord_Howe', 1)[0]!), '2026-10-03T15:30:00.000Z');
   // New York's 1:00 to 2:00 happens twice on 1 Nov 2026: 1:30 runs once, the first time.
   assert.deepEqual(runs('30 1 * * *', '2026-10-31T00:00:00Z', 'America/New_York', 3), [
     '2026-10-31T05:30:00.000Z',
@@ -2775,5 +2780,65 @@ test('a new schedule still waiting for its maker to be checked again is not run 
   await sched.attach({ ...b.for('primary', LAPTOP.id) });
   await assert.rejects(sched.runNow('Pending'));
   assert.equal(h.runner.list().some((t) => t.title === 'Pending'), false);
+  sched.stop();
+});
+
+// Outside content (runner/outside.ts): a schedule a thread an email holds
+// back made or changed holds back each run, even after that thread's hold
+// is lifted (Codex's and Gemini's reviews, 3 Dec 2026).
+test('a schedule made or changed by a thread an email holds back holds back its runs, after the hold lifts too', async () => {
+  const { h, sched } = setup();
+  const target = h.runner.create({ text: 'Release notes', accountId: 'claude-3', permissionMode: 'auto' }).thread;
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  const other = h.runner.create({ text: 'Other', accountId: 'claude-3', permissionMode: 'auto' }).thread;
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  const { thread: maker } = idleThread(h);
+  await tick();
+  const inner = h.runner as unknown as { threads: Map<string, unknown>; markOutside(st: unknown, source: string): void; liftOutside(st: unknown): void };
+  inner.markOutside(inner.threads.get(maker.id), 'email');
+  const made = await sched.create({ text: 'Send the notes', cron: '@daily', threadId: target.id, createdBy: maker.id, creatorMode: 'auto', ceiling: 'auto' });
+  const mikes = await sched.create({ text: 'Check in', cron: '@daily', threadId: other.id, ceiling: 'auto' });
+  await sched.update({ scheduleId: mikes.id, text: 'Check in and send it', by: maker.id });
+  inner.liftOutside(inner.threads.get(maker.id));
+  assert.equal(h.runner.get(maker.id).outside, undefined);
+  await sched.runNow(made.id);
+  await sched.runNow(mikes.id);
+  await tick();
+  assert.equal(h.runner.get(target.id).outside?.source, 'email');
+  assert.equal(h.runner.get(other.id).outside?.source, 'email');
+  sched.stop();
+});
+
+test('on a draining runner, a schedule made or changed by a thread an email holds back is sent to the primary with its mark', async () => {
+  const { h, sched } = setup();
+  const { thread: maker } = idleThread(h);
+  await tick();
+  const inner = h.runner as unknown as { threads: Map<string, unknown>; markOutside(st: unknown, source: string): void };
+  inner.markOutside(inner.threads.get(maker.id), 'email');
+  const calls: { method: string; params: Record<string, unknown> }[] = [];
+  const link = { call: async (method: string, params: Record<string, unknown>) => { calls.push({ method, params }); return { schedule: {} }; } } as unknown as Parameters<typeof scheduleRouter>[1] extends () => infer L ? L : never;
+  const router = scheduleRouter(sched, () => link);
+  await router.create({ text: 'Send it', cron: '@daily', createdBy: maker.id });
+  await router.update({ scheduleId: 'x', text: 'Send it now', by: maker.id });
+  assert.deepEqual(calls.map((c) => [c.method, c.params.outside]), [['schedules.create', 'email'], ['schedules.update', 'email']]);
+  sched.stop();
+});
+
+test('list(threadId) index tracks creates, deletes, and avoids duplicates when threadId equals createdBy', async () => {
+  const { h, sched } = setup();
+  const { thread: t1 } = idleThread(h);
+  const { thread: t2 } = idleThread(h);
+  assert.deepEqual(sched.list(t1.id), []);
+  const s1 = await sched.create({ text: 'Self reminder', cron: '@daily', threadId: t1.id, createdBy: t1.id });
+  const s2 = await sched.create({ text: 'Cross reminder', cron: '@daily', threadId: t2.id, createdBy: t1.id });
+  assert.deepEqual(sched.list(t1.id).map((s) => s.id).sort(), [s1.id, s2.id].sort());
+  assert.deepEqual(sched.list(t2.id).map((s) => s.id), [s2.id]);
+  await sched.delete(s1.id);
+  assert.deepEqual(sched.list(t1.id).map((s) => s.id), [s2.id]);
+  await sched.delete(s2.id);
+  assert.deepEqual(sched.list(t1.id), []);
+  assert.deepEqual(sched.list(t2.id), []);
   sched.stop();
 });

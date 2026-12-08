@@ -173,7 +173,9 @@ export function scheduledSendMethods(runner: Pick<Runner, 'sendScheduled' | 'fin
     // Raised above it here: not sent, and said so, so the primary records the
     // run as not sent rather than sent.
     if (!runner.underCeiling(runner.mustGet(p.threadId), ceiling)) throw new RpcError(ErrorCode.notAllowed, `${CEILING_REFUSED} Resume it from the app if it's still wanted.`);
-    const sent = runner.sendScheduled(p.threadId, p.text, p.scheduleId, run, since, p.preserve as boolean | undefined, ceiling);
+    // Made or changed by a thread outside content held back (runner/outside.ts).
+    const outside = typeof p.outside === 'string' && p.outside ? p.outside.slice(0, 40) : undefined;
+    const sent = runner.sendScheduled(p.threadId, p.text, p.scheduleId, run, since, p.preserve as boolean | undefined, ceiling, outside);
     if (runner.unqueue(p.threadId, sent.turnId)) throw new RpcError(ErrorCode.busy, 'That scheduled turn could not start yet; try again in a moment.');
     return sent;
   };
@@ -192,15 +194,15 @@ export function scheduledSendMethods(runner: Pick<Runner, 'sendScheduled' | 'fin
   };
 }
 
-export async function sendScheduled(runner: Pick<Runner, 'sendScheduled' | 'has'>, peers: Pick<Peers, 'call'>, threadId: string, text: string, scheduleId: string, run?: string, since?: number, preserve?: boolean, ceiling?: PermissionMode): Promise<{ turnId: string }> {
+export async function sendScheduled(runner: Pick<Runner, 'sendScheduled' | 'has'>, peers: Pick<Peers, 'call'>, threadId: string, text: string, scheduleId: string, run?: string, since?: number, preserve?: boolean, ceiling?: PermissionMode, outside?: string): Promise<{ turnId: string }> {
   try {
-    return await peers.call(threadId, run ? 'drain.sendScheduledOnce' : 'drain.sendScheduled', { threadId, text, scheduleId, ...(run ? { run, since } : {}), ...(preserve !== undefined ? { preserve } : {}), ...(ceiling !== undefined ? { ceiling } : {}) }) as { turnId: string };
+    return await peers.call(threadId, run ? 'drain.sendScheduledOnce' : 'drain.sendScheduled', { threadId, text, scheduleId, ...(run ? { run, since } : {}), ...(preserve !== undefined ? { preserve } : {}), ...(ceiling !== undefined ? { ceiling } : {}), ...(outside ? { outside } : {}) }) as { turnId: string };
   } catch (e) {
     // The handedOver notification precedes this refusal. The primary now
     // owns it; deliver locally instead of losing this tick to the race.
     if (isMoved(e)) {
       if (!runner.has(threadId)) throw new RpcError(ErrorCode.busy, 'That thread is still moving to this runner; try again in a moment.');
-      return runner.sendScheduled(threadId, text, scheduleId, run, since, preserve, ceiling);
+      return runner.sendScheduled(threadId, text, scheduleId, run, since, preserve, ceiling, outside);
     }
     // An unkeyed fallback cannot recognize a delivery after a lost reply.
     // Keep this one-time handover wait instead of restoring that duplicate.
@@ -1072,6 +1074,10 @@ export class ThreadRouter implements ThreadControl {
     return this.runner.unreadMessage(threadId);
   }
 
+  threadMessages(threadId: string): ReturnType<Runner['threadMessages']> {
+    return this.runner.threadMessages(threadId);
+  }
+
   cardReopened(threadId: string): boolean {
     return this.runner.cardReopened(threadId);
   }
@@ -1146,12 +1152,19 @@ export class ThreadRouter implements ThreadControl {
   async create(params: Parameters<Runner['create']>[0]): Promise<ReturnType<Runner['create']>> {
     // A draining runner makes no threads; the primary does.
     const e = this.runner.keeping() ? this.elsewhere() : undefined;
-    return e ? e.call('threads.create', { ...params }) : this.runner.createAfterModelProbe(params);
+    if (!e) return this.runner.createAfterModelProbe(params);
+    // Its starter is here, where the primary can't see its mark: passed on
+    // (runner/outside.ts).
+    const by = params.startedBy?.threadId;
+    const outside = params.outside ?? (by && this.runner.has(by) ? this.runner.get(by).outside?.source : undefined);
+    return e.call('threads.create', { ...params, ...(outside ? { outside } : {}) });
   }
 
   async send(threadId: string, text: string, images: Parameters<Runner['send']>[2] = [], opts: Parameters<Runner['send']>[3] = {}): Promise<{ turnId: string }> {
     const e = this.away(threadId);
-    return e ? e.call('threads.send', { threadId, text, images, ...(opts.answers ? { answers: opts.answers } : {}), ...(opts.ceiling ? { ceiling: opts.ceiling } : {}) }) : this.runner.send(threadId, text, images, opts);
+    // The runner's own note (tb red-watch) stays one on a draining runner.
+    const own = opts.origin === 'runner' ? { origin: 'runner', ...(opts.wakeReason ? { wakeReason: opts.wakeReason } : {}) } : {};
+    return e ? e.call('threads.send', { threadId, text, images, ...own, ...(opts.answers ? { answers: opts.answers } : {}), ...(opts.ceiling ? { ceiling: opts.ceiling } : {}), ...(opts.notOwner ? { notOwner: true } : {}), ...(opts.outside ? { outside: opts.outside } : {}), ...(opts.sender ? { sender: opts.sender } : {}) }) : this.runner.send(threadId, text, images, opts);
   }
 
   async createReview(threadId: string, input: Parameters<Runner['createReview']>[1]): Promise<ReturnType<Runner['createReview']>> {
@@ -1249,7 +1262,7 @@ export function phoneCommands(runner: Runner, remote?: Pick<Peers, 'owns' | 'cal
         body = placeVideoPaths(text, saved);
         fallbackOpts = { ...o, videos: undefined };
       }
-      return at(id, 'threads.send', { text: body, ...(images.length ? { images } : {}), origin: o.origin, ...(o.answers ? { answers: o.answers } : {}), ...(o.askViews ? { askViews: o.askViews } : {}) }, () => runner.send(id, body, images, fallbackOpts)) as { turnId: string };
+      return at(id, 'threads.send', { text: body, ...(images.length ? { images } : {}), origin: o.origin, ...(o.answers ? { answers: o.answers } : {}), ...(o.askViews ? { askViews: o.askViews } : {})}, () => runner.send(id, body, images, fallbackOpts)) as { turnId: string };
     },
     confirmRequestStart: (id, approvalId, claim, release) =>
       at(id, 'drain.confirmRequestStart', { approvalId, claim, release }, () => runner.confirmRequestStart(id, approvalId, claim, release)),
@@ -1283,9 +1296,11 @@ export function scheduleRouter(local: Scheduler, link: () => PrimaryLink | undef
     return (await l.call<{ schedules: ReturnType<Scheduler['list']> }>('schedules.list', threadId ? { threadId } : {})).schedules;
   };
   return {
+    // Its maker's mark, which the primary can't see from here (runner/outside.ts).
     create: async (p) => {
       const l = link();
-      return l ? (await l.call('schedules.create', { ...p })).schedule : local.create(p);
+      const outside = p.outside ?? (p.createdBy ? local.outsideOf(p.createdBy) : undefined);
+      return l ? (await l.call('schedules.create', { ...p, ...(outside ? { outside } : {}) })).schedule : local.create(p);
     },
     list,
     find: async (idOrPrefix) => {
@@ -1296,7 +1311,8 @@ export function scheduleRouter(local: Scheduler, link: () => PrimaryLink | undef
     },
     update: async (p) => {
       const l = link();
-      return l ? (await l.call('schedules.update', { ...p })).schedule : local.update(p);
+      const outside = p.outside ?? (p.by ? local.outsideOf(p.by) : undefined);
+      return l ? (await l.call('schedules.update', { ...p, ...(outside ? { outside } : {}) })).schedule : local.update(p);
     },
     delete: async (scheduleId, expectedAuthority) => {
       const l = link();

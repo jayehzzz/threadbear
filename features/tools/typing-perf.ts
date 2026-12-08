@@ -143,6 +143,12 @@ try {
       late: s?.late,
       hz: s?.hz,
       workMs: s?.workMs,
+      // Each key's own times, in the order typed: to the glass (-1 unseen),
+      // to its frame handed over and to being handled (null unmatched).
+      perKey: lines.map((l, i) => {
+        const k = got.keys.find((k) => k.dispatchedNs >= posts[i] && k.presentedNs);
+        return { glass: Number(l.split(' ')[1]), handover: k ? r1((k.presentedNs! - posts[i]) / 1e6) : null, handled: k ? r1((k.dispatchedNs - posts[i]) / 1e6) : null };
+      }),
     };
     results[name] = res;
     if (got.lost) console.log(`  (the journal lost ${got.lost} entries)`);

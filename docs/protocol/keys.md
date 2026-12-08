@@ -281,6 +281,26 @@ schedule on it, and mint phone tokens. Now there are two kinds of key, and
     tombstone's place first, then the oldest archived row among the oldest
     few, and a live row's only when there are neither. The owner reads at
     most 2,000 a runner.
+  - Threads in lists: what reads all of a runner's thread rows
+    (`threadsOf`, `messageHeads`, `sharedThreads`, `prune`) goes a page at
+    a time from API 128 (`cursor`, `{ page, cursor, done }`), each page at
+    most 2 MB of rows and its one lookup a row, as 3,000 rows at 8 KB are
+    more than one call may read. Called without a cursor (a runner from
+    before 128) a runner key's list is answered whole only up to 2,000 rows
+    and 8 MB, its lookups counted, and refused past that (update the
+    runner); the main key's as before. A page with more rows than its size
+    (a live query read again) or past 8 MB of lookups is refused too. A
+    box's key reads only its own thread's row, by id. `prune` drops at most
+    25 a call, its page read counted in what clearing them may read, and a
+    thread's rows go 1,000 deletes a call at most.
+  - Project tasks (API 122): 4,000 a runner key and 4 MB of them in all,
+    24 KB a task, counted as they're written (`runnerStorage.taskRows`,
+    `taskBytes`; counted from its rows the first time, as full if those are
+    more than a call may read). A new one past either, or a change growing
+    one past the bytes, isn't written: its answer says `full`. Every field
+    is bounded (ids, names and thread ids 200 characters, times 40). The
+    phone's own writes are counted but never refused. A purge takes them
+    too, and their counts.
   - Projects 50 at 32 KB (one row an id; icons only on its own, 1 KB),
     schedules 100 at 16 KB (text 12 KB: the longest real prompt on 5 Nov
     was 2,286 bytes), accounts 20 at 8 KB, pushes 10 a minute.
@@ -394,11 +414,11 @@ anyone's); "any runner" is any good key. Anything not sorted is owner only.
 | `setPresence` | its own | `runnerId` |
 | `upsertThreads` | its own | each row's `runnerId` is the key's, and so is the row it replaces: no taking or moving another runner's thread, its secret card's key or where its commands go. A new row only under an id that's had nothing but its runner (Thread ids, above) |
 | `removeThreads` | its own | the row's runner; for an id with no row a runner key leaves what's there alone. With `runnerId` (API 92, which the runner sends) only that runner's rows go, whatever the key, so the main Mac can't remove a thread it moved to another runner |
-| `prune` | its own | `runnerId`; each pruned thread's messages and pictures go too, and it gets a tombstone |
-| `sharedThreads` | its own | `runnerId`: the ids of its rows shared by link (API 60) |
-| `threadsOf` | its own | `runnerId` |
+| `prune` | its own | `runnerId`; each pruned thread's messages and pictures go too, and it gets a tombstone. From API 128 with `cursor` (null first): a page of 200 rows a call, at most 25 dropped, `{ removed, cursor, done }`; without it at most 25, its rows read as far as 2,000 or 8 MB, and the count |
+| `sharedThreads` | its own | `runnerId`: the ids of its rows shared by link (API 60); in pages with `cursor` (API 128) |
+| `threadsOf` | its own | `runnerId`; in pages with `cursor` (API 128) |
 | `appendMessages` | its own | each message's thread row is the key's runner's; one for an id with no row is dropped, and so is one whose seq isn't a whole number from 0 to 2^49 (any key, `appendBodies` too: the main Mac's relay makes event ids of seq times 8) |
-| `messageHeads` | its own | `runnerId` |
+| `messageHeads` | its own | `runnerId`; in pages with `cursor` (API 128) |
 | `replyImages` | its own | the thread's row is its runner's; none: empty |
 | `addReplyImage` | its own | the thread's row is its runner's, and the file no other runner's row uses; none: dropped, and the upload deleted if nothing uses it |
 | `sharedPreview` | its own | a private copy the user shared for the thread and path. The owner can read it across runners |
@@ -451,13 +471,16 @@ anyone's); "any runner" is any good key. Anything not sorted is owner only.
 | `userPrefs` | any runner | Mike's cross-device preferences (recent slash commands, last-used picker picks, accent colour, dictation words) |
 | `setUserPrefs` | owner only | only the main Mac (and paired phones) changes Mike's cross-device preferences |
 | `projectTasks` | its own | its own projects' tasks and open questions |
-| `putProjectTasks` | its own | writes its own projects' tasks, one rev at a time |
+| `putProjectTasks` | its own | writes its own projects' tasks, one rev at a time; a runner key's capped (Caps, above), a task past them answered `full` |
 | `otherRunnersThreads` | owner only | other runners' sidebars |
 | `threadIndexSince` | owner only | other runners' sidebars |
 | `issueToken` | owner only | a phone token reads everything and queues commands for every runner |
 | `manageArtifact` | owner only | publishes, changes or takes down a hosted HTML page |
 | `artifactData` | owner only | reads and writes a hosted page's own tables (API 121) |
 | `artifactDataWatch` | owner only | follows a hosted page's tables while its Data view is open (API 125) |
+| `artifactAccessRequests` | owner only | lists pending visitor access requests for private hosted pages (API 129) |
+| `artifactVisibilityOf` | owner only | reads a hosted page's current visibility when a pending access request settles elsewhere (API 129) |
+| `resolveArtifactAccessRequest` | owner only | makes a hosted page public or ignores pending visitor access requests for that page (API 129) |
 | `issuePairingCode` | owner only | a pairing code is traded for a phone token |
 | `listTokens` | owner only | |
 | `revokeToken` | owner only | |
@@ -488,6 +511,7 @@ anyone's); "any runner" is any good key. Anything not sorted is owner only.
 | `startMove` | owner only | starts moving a thread to another runner (`convex/moves.ts`, Moving a thread to another runner) |
 | `cancelMove` | owner only | before anything is unpacked |
 | `moves` | its own | the moves its runner is in, either side |
+| `move` | its own | looks up a single move by id (API 127), for a runner whose persisted move aged out of `moves` |
 | `moveInfo` | its own | the move's old runner: what the thread is (folder, repo, login), once |
 | `moveReady` | its own | the move's new runner: its plan and sealing key |
 | `moveFrozen` | its own | the move's old runner: the thread is frozen |

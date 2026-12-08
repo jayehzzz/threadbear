@@ -23,8 +23,14 @@ export function scheduledMessageId(threadId: string, scheduleId: string, run: st
 // Typed by Mike, at the Mac or on his phone: not the runner's, a
 // schedule's or an agent's (another thread's, or this one's own `then`
 // from move_thread, which once stopped the turn that sent it on a move to
-// another login).
-export function fromMike(text: string, opts: SendOptions): boolean {
+// another login). Never one carrying outside content (runner/outside.ts),
+// which a thread's own key can send with no origin (Gemini's review, 3 Dec
+// 2026: it could steer into a compacting turn as his would). Nor one sent
+// with a thread's key (notOwner, rpc-gate.ts), which drops any origin it
+// gave: tb red-watch's "failed on main again" note, run with one, revived a
+// hibernated fix thread as if he had picked it back up (4 Dec 2026).
+export function fromMike(text: string, opts: Pick<SendOptions, 'origin' | 'outside' | 'notOwner'>): boolean {
+  if (opts.outside || opts.notOwner) return false;
   if (opts.origin && opts.origin !== 'phone') return false;
   return !sentByAgent(text);
 }
@@ -276,22 +282,122 @@ export const TITLE_PROMPT = [
   'Title: Hello',
 ].join('\n');
 
-// A model's title, tidied: first line, no wrapping quotes or full stop,
-// nothing after a dash. One that runs long (rambling, or cut off by the
-// token limit) is no title at all, so the first line stays.
+// Label prefixes small models sometimes copy from TITLE_PROMPT's "Title:"
+// examples (e.g. "Thread title: ...", "Slack thread title: ...",
+// "Threadbear title: ...", "Screenshot title: ..."). Only known label
+// modifiers, so legitimate titles like "Fix thread title: wrap long lines"
+// or "Thread title UI: rename and project icons" pass untouched.
+const TITLE_LABEL_RE =
+  /^\*{0,2}(?:(?:suggested|proposed|short|new|slack|threadbear|chat|conversation|message|screenshot|email)\s+){0,2}(?:thread\s+)?title\*{0,2}:\*{0,2}\s*/i;
+
+// Prompt echoes and meta-responses where a small model parrots TITLE_PROMPT
+// or describes the naming job instead of naming the thread (e.g. "Reply with
+// the title only, for the first message", 3 Dec 2026). Kept narrow so real
+// titles about threads or titles ("Fix garbled thread titles from inline
+// chips", "Thread title UI: rename and project icons", "Reply with a title
+// when saving drafts", "Limit summaries to 2 to 6 words") are never dropped.
+const META_TITLE_RES: readonly RegExp[] = [
+  /^(?:reply|respond|answer)\s+with\s+(?:only\s+)?(?:the|a)\s+(?:short\s+|thread\s+)?title(?:\s+only\b|\s+for\s+(?:the|this)\b|[,:]|$)/i,
+  /^(?:reply|respond|answer|return|output|write|give|provide)\s+(?:with\s+)?(?:only\s+)?(?:the\s+|a\s+)?title\s+only\b/i,
+  /^(?:only|just)\s+(?:reply|respond|answer|return|output|write|give|provide)\s+(?:with\s+)?(?:the|a)\s+(?:short\s+|thread\s+)?title\b/i,
+  /^(?:just\s+|only\s+)?(?:the\s+|a\s+)?title\s+only\b/i,
+  /^(?:just|only)\s+(?:the|a)\s+(?:short\s+|thread\s+)?title\b/i,
+  /\byou\s+name\s+threads\b/i,
+  /\bwhat\s+(?:the|this)\s+thread\s+is\s+about\b/i,
+  /^(?:(?:(?:a|the)\s+)?(?:short\s+|thread\s+)?title\s*(?:in|of|:)?\s*)?(?:2|two)\s+to\s+(?:6|six)\s+words\b/i,
+  /\bnever\s+mention\s+titles\b/i,
+  /\bno\s+quotes,\s*no\s+full\s+stop\b/i,
+  /\ba\s+capital\s+for\s+the\s+first\s+word\b/i,
+  /^(?:(?:sure|certainly|okay|ok)[,!.]?\s+)?here(?:['’]s|\s+is)\s+(?:the|a|your)\s+(?:(?:suggested|proposed|short|new|thread|threadbear|slack)\s+){0,2}title\b/i,
+  /^(?:(?:a|the)\s+)?(?:(?:suggested|proposed|short|new|thread|threadbear|slack)\s+){0,2}title\s+(?:for|of)\s+(?:the|this)\s+(?:first\s+message|message|thread|conversation|chat)\b/i,
+  /^(?:(?:suggested|proposed|short|new|slack|threadbear|chat|conversation|message|screenshot|email)\s+){0,2}(?:thread\s+)?title$/i,
+  /^(?:no\s+title(?:\s+(?:needed|provided|available|possible|given|found|yet))?|untitled(?:\s+thread)?|n\/a|none)$/i,
+  /^(?:i\s+)?(?:cannot|can['’]t|couldn['’]t|unable\s+to)\s+(?:generate|create|provide|write|give|suggest|determine|come\s+up\s+with)\s+(?:a\s+)?(?:short\s+|thread\s+)?title\b/i,
+  /^(?:i\s+)?(?:cannot|can['’]t|couldn['’]t|unable\s+to)\s+name\s+(?:this|the)\s+thread\b/i,
+  /^(?:please\s+provide\s+(?:a|the)\s+(?:message|text|prompt|thread)|no\s+message\s+(?:provided|given|found)|empty\s+message)\b/i,
+];
+
+function isMetaTitle(title: string): boolean {
+  return META_TITLE_RES.some((re) => re.test(title));
+}
+
+function isSpace(ch: string): boolean {
+  return ch.trim() === '';
+}
+
+function isWrapQuote(ch: string): boolean {
+  return ch === '"' || ch === "'" || ch === '`';
+}
+
+// A model's title, tidied: first line, no label prefix, no wrapping quotes or
+// full stop, nothing after a dash. One that runs long (rambling, or cut off by
+// the token limit) or echoes the prompt is no title at all, so the first line
+// stays. Offsets in `raw` are tracked through every step so isSafeSlice checks
+// the exact surviving slice (not an earlier duplicate inside a stripped label).
 export function cleanTitle(text: string): string {
-  let t = (text ?? '').split('\n').map((l) => l.trim()).find(Boolean) ?? '';
-  t = t.replace(/^(title:\s*)/i, '').split(/\s[—–-]\s/)[0];
-  t = t.replace(/^\*+|\*+$/g, '').trim();
-  // Quotes only when they wrap the whole title; ones inside it stay.
-  if (/^(["'`]).*\1$/.test(t)) t = t.slice(1, -1);
-  t = t.replace(/\.$/, '').trim();
-  if (t.length > LIMITS.titleChars || t.split(/\s+/).length > 10) return '';
+  const raw = text ?? '';
+  let start = 0;
+  let end = 0;
+  for (let i = 0; i <= raw.length; ) {
+    const nl = raw.indexOf('\n', i);
+    const lineEnd = nl < 0 ? raw.length : nl;
+    let s = i;
+    let e = lineEnd;
+    while (s < e && isSpace(raw[s]!)) s++;
+    while (e > s && isSpace(raw[e - 1]!)) e--;
+    if (s < e) {
+      start = s;
+      end = e;
+      break;
+    }
+    if (nl < 0) break;
+    i = nl + 1;
+  }
+  if (start >= end) return '';
+
+  const trimSpan = (): void => {
+    while (start < end && isSpace(raw[start]!)) start++;
+    while (end > start && isSpace(raw[end - 1]!)) end--;
+  };
+  const stripStars = (): void => {
+    while (start < end && raw[start] === '*') start++;
+    while (end > start && raw[end - 1] === '*') end--;
+    trimSpan();
+  };
+  const unwrapQuotes = (): void => {
+    // Quotes only when they wrap the whole title; ones inside it stay.
+    if (end - start >= 2 && isWrapQuote(raw[start]!) && raw[end - 1] === raw[start]) {
+      start++;
+      end--;
+      trimSpan();
+    }
+  };
+
+  stripStars();
+  unwrapQuotes();
+  const label = TITLE_LABEL_RE.exec(raw.slice(start, end));
+  if (label) {
+    start += label[0].length;
+    trimSpan();
+  }
+  const dash = /\s[—–-]\s/.exec(raw.slice(start, end));
+  if (dash) {
+    end = start + dash.index;
+    trimSpan();
+  }
+  stripStars();
+  unwrapQuotes();
+  if (end > start && raw[end - 1] === '.') {
+    end--;
+    trimSpan();
+  }
+  const t = raw.slice(start, end);
+  if (!t || t.length > LIMITS.titleChars || t.split(/\s+/).length > 10) return '';
+  if (isMetaTitle(t)) return '';
   // Each tidy-up (its first line, before a dash, without quotes or a full
   // stop) is a cut of the model's text: one through a secret is no title
   // (safe-cut.ts), and the thread keeps the one titleFrom made.
-  const at = (text ?? '').indexOf(t);
-  if (t && (at < 0 || !isSafeSlice(text, at, at + t.length))) return '';
+  if (!isSafeSlice(raw, start, end)) return '';
   return t;
 }
 

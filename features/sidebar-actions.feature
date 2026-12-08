@@ -110,6 +110,14 @@ Feature: Acting on a thread from its sidebar row
     Then the "Inbox" section doesn't list "Morning brief"
     And the "Hibernating" section lists "Morning brief"
 
+  @sidebar.hibernate.presets
+  Scenario: A preset's inbox button hibernates it till then or the Inbox emptying
+    When I open the Hibernate menu for "Morning brief"
+    And I choose the inbox button on "1 hour" in the menu
+    Then the "Inbox" section doesn't list "Morning brief"
+    And the "Hibernating" section lists "Morning brief"
+    And the runner was asked to wake "Morning brief" when the Inbox empties
+
   # The calendar and the alert around it have no way in from a script on
   # either app; the GPUI one is checked by a picture for now.
   @manual @sidebar.hibernate.pick

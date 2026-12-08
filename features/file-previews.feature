@@ -194,25 +194,16 @@ Feature: Files opened in the side pane
     Then it was copied as a picture
 
   # A local page shows in the pane, sealed: only itself and the assets it
-  # names, no network, its scripts off until Run them for those bytes. The
-  # GPUI app draws it with the web runtime; the dump's bar words, the page's
-  # title and Run them are its own, so these wait on the Swift app's dump.
+  # names, no network, with its scripts running straight away when Chromium is
+  # sandboxed (no Run them bar).
   @file.htmlpreview @web-runtime
-  Scenario: A local page shows in the pane with its scripts off, and says it has some
+  Scenario: A local page runs its scripts straight away in the pane, sealed to what it names
     Given the web runtime is installed
     When I open the thread "Rebuild the three landing pages"
     And I open "mockups/drawn.html" in the thread's folder in the pane
     Then the pane shows a "web" page with the words "mockups/drawn.html"
-    And the pane's page says "This page has scripts"
-    And the local page in the pane is titled "Drawn mockup"
-
-  @file.runthem @web-runtime
-  Scenario: Run them runs the page's scripts, which still read only what it names
-    Given the web runtime is installed
-    When I open the thread "Rebuild the three landing pages"
-    And I open "mockups/drawn.html" in the thread's folder in the pane
-    And I press Run them over the page in the pane
-    Then the local page in the pane is titled "named 200, unnamed 404, dotfile 404, away blocked, frame guarded yes, webrtc none"
+    And the pane's page has no scripts bar
+    And the local page in the pane is titled "named 200, unnamed 404, dotfile 404, away blocked, frame guarded yes, webrtc none"
 
   @file.publish @web-runtime
   Scenario: Auto-upload an HTML preview, change visibility, open on web, and remove it
@@ -227,7 +218,6 @@ Feature: Files opened in the side pane
     Then the preview has a private link
     When I choose to unpublish the preview
     Then the preview has no web link
-
 
   @file.markdown
   Scenario: Comments on a preview can be collected in one message
@@ -248,3 +238,14 @@ Feature: Files opened in the side pane
     And I share the preview
     And the original preview file goes away
     Then the pane shows a "markdown" page with the words "Original shared text"
+
+  @file.host
+  Scenario: A visitor access request appears in a banner and can be approved or ignored
+    When a visitor "Mike" requests access to the private page "SF Trip Plan"
+    Then the access request banner shows "Mike" for "SF Trip Plan"
+    When I ignore the access request
+    Then there are no access request banners
+    When a visitor "Sam" requests access to the private page "SF Trip Plan"
+    Then the access request banner shows "Sam" for "SF Trip Plan"
+    When I make the requested page public
+    Then there are no access request banners

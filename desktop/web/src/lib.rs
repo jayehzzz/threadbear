@@ -11,6 +11,7 @@ pub mod download;
 #[cfg(target_os = "macos")]
 mod mac;
 pub mod panel_rules;
+pub mod pictures;
 pub mod preview_rules;
 
 pub use download::Progress;
@@ -223,6 +224,7 @@ mod elsewhere {
             rx
         }
         pub fn load(&self, _url: &str) {}
+        pub fn visit(&self, _url: &str) {}
         pub fn reload(&self) {}
         pub fn can_go_back(&self) -> bool {
             false

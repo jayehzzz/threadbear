@@ -21,9 +21,8 @@
 //
 // The page can still name a file beside it and show it, so the page's view lets
 // nothing out (no network, no navigating away, no windows, no downloads), and
-// its scripts are off unless Mike chose Run them for those exact bytes
-// (`ScriptConsent`, and `Site::page_digest`).
-use serde::{Deserialize, Serialize};
+// its scripts run automatically whenever Chromium's sandbox is on, pinned to
+// the scanned bytes (`Site::page_digest`).
 use sha2::{Digest as _, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -76,12 +75,9 @@ pub const MAX_VARIANTS_PER_FILE: usize = 8;
 /// spelling, a video seeked) isn't read again while it's unchanged.
 pub const MAX_CACHED_BYTES: usize = 256 * 1024 * 1024;
 
-/// The words over a page with scripts that aren't running (`LocalPagePreview`).
+/// The words over a page with scripts that can't run in an unsandboxed build.
 pub mod words {
     pub const HAS_SCRIPTS: &str = "This page has scripts";
-    pub const RUN_THEM: &str = "Run them";
-    pub const RUN_THEM_TIP: &str = "Reload this page with its scripts on";
-    pub const EXPLANATION: &str = "Pages open here with their scripts off, as a script could read the files the page names. Run them turns them on for this version of the page, still with no network and nothing read but what it names. If the file changes, you'll be asked again.";
 }
 
 fn extension(name: &str) -> String {
@@ -90,6 +86,13 @@ fn extension(name: &str) -> String {
         Some(i) if i > 0 => last[i + 1..].to_ascii_lowercase(),
         _ => String::new(),
     }
+}
+
+/// Whether a file name is a picture's (its type is `image/...`): one a
+/// preview hands the browser only once the app has made it fit
+/// (desktop/web's pictures.rs, Daybreak 238).
+pub fn is_picture_name(name: &str) -> bool {
+    mime_type(&extension(name)).starts_with("image/")
 }
 
 /// Whether a file name is one a preview shows as a page.
@@ -184,9 +187,9 @@ pub struct Site {
     pub root: PathBuf,
     /// The page's file name in `root`.
     pub page: String,
-    /// The page's bytes Mike allowed to run scripts (SHA-256, hex): the page
-    /// is served only while its bytes still match, so a page rewritten after
-    /// the click gets nothing.
+    /// The page's scanned bytes (SHA-256, hex): when scripts are on, the page
+    /// is served only while its bytes still match, so a rewrite mid-load gets
+    /// nothing.
     pub page_digest: Option<String>,
     /// The page alone, nothing beside it (a live page in the transcript,
     /// whose scripts run: one file, as the phone gets it).
@@ -909,41 +912,61 @@ fn css_urls(text: &str, limit: usize) -> Vec<String> {
     out
 }
 
-/// Whether a page has scripts of its own, which the preview runs only once
-/// Mike says so for those exact bytes: the pane asks rather than showing a
-/// page that draws itself as blank boxes. A `<script`, an `on...=` handler in
-/// a tag or a `javascript:` link anywhere counts, even in a comment: asking
-/// wrongly costs a bar, missing one looks broken.
+/// Whether a page has scripts of its own: a `<script` tag, an `on...=` handler
+/// in a tag or a `javascript:` URL in a tag, ignoring HTML comments. Static
+/// pages without scripts stay plain so their text can still be copied and
+/// `data:`/`blob:` frames keep working.
 pub fn has_scripts(html: &[u8]) -> bool {
     let text = &html[..html.len().min(SCRIPT_SCAN_BYTES)];
-    if find_all_ci(text, b"<script").next().is_some()
-        || find_all_ci(text, b"javascript:").next().is_some()
-    {
-        return true;
-    }
-    // A handler: a space, `on`, letters, spaces, `=`, where the last `<`
-    // before it comes after the last `>`.
-    let (mut last_open, mut last_close): (Option<usize>, Option<usize>) = (None, None);
+    let mut in_tag = false;
     let mut i = 0;
     while i < text.len() {
         let b = text[i];
-        if b == b'<' {
-            last_open = Some(i);
-        } else if b == b'>' {
-            last_close = Some(i);
-        } else if is_space(b) && starts_ci(text, i + 1, b"on") {
-            let mut j = i + 3;
-            let letters = j;
-            while j < text.len() && text[j].is_ascii_alphabetic() {
-                j += 1;
+        if !in_tag && text[i..].starts_with(b"<!--") {
+            if text[i..].starts_with(b"<!-->") {
+                i += 5;
+                continue;
             }
-            if j > letters {
-                while j < text.len() && is_space(text[j]) {
+            if text[i..].starts_with(b"<!--->") {
+                i += 6;
+                continue;
+            }
+            let Some(rel) = text[i + 4..].windows(3).position(|w| w == b"-->") else {
+                break;
+            };
+            i = i + 4 + rel + 3;
+            continue;
+        }
+        if b == b'<' {
+            if starts_ci(text, i, b"<script")
+                && text
+                    .get(i + 7)
+                    .is_none_or(|&c| is_space(c) || c == b'/' || c == b'>')
+            {
+                return true;
+            }
+            if text.get(i + 1).is_some_and(u8::is_ascii_alphabetic) {
+                in_tag = true;
+            }
+        } else if b == b'>' {
+            in_tag = false;
+        } else if in_tag {
+            if (b == b'j' || b == b'J') && starts_ci(text, i, b"javascript:") {
+                return true;
+            }
+            if is_space(b) && starts_ci(text, i + 1, b"on") {
+                let mut j = i + 3;
+                let letters = j;
+                while j < text.len() && text[j].is_ascii_alphabetic() {
                     j += 1;
                 }
-                let in_tag = last_open.is_some_and(|o| last_close.is_none_or(|c| o > c));
-                if text.get(j) == Some(&b'=') && in_tag {
-                    return true;
+                if j > letters {
+                    while j < text.len() && is_space(text[j]) {
+                        j += 1;
+                    }
+                    if text.get(j) == Some(&b'=') {
+                        return true;
+                    }
                 }
             }
         }
@@ -952,7 +975,7 @@ pub fn has_scripts(html: &[u8]) -> bool {
     false
 }
 
-/// SHA-256 of a page's bytes, hex: what a consent to run scripts is for.
+/// SHA-256 of a page's bytes, hex: pins what a preview or hosted upload serves.
 pub fn digest(data: &[u8]) -> String {
     Sha256::digest(data)
         .iter()
@@ -1017,28 +1040,6 @@ fn read_page(path: &Path, limit: u64) -> Option<Vec<u8>> {
         return None;
     }
     Some(data)
-}
-
-/// Which local pages Mike has let run their scripts: one digest per file, so a
-/// page an agent rewrites has to be allowed again (`PreviewScriptConsent`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ScriptConsent(pub Vec<(String, String)>);
-
-impl ScriptConsent {
-    /// Plenty for the pages someone looks at; the oldest go first.
-    pub const LIMIT: usize = 200;
-
-    pub fn allows(&self, path: &str, digest: &str) -> bool {
-        self.0.iter().any(|(p, d)| p == path && d == digest)
-    }
-
-    pub fn allow(&mut self, path: &str, digest: &str) {
-        self.0.retain(|(p, _)| p != path);
-        self.0.push((path.to_owned(), digest.to_owned()));
-        let over = self.0.len().saturating_sub(Self::LIMIT);
-        self.0.drain(..over);
-    }
 }
 
 #[cfg(test)]

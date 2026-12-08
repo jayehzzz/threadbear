@@ -11,7 +11,7 @@
 
 // Changing a rule changes what's stored, so bump this. Nothing re-sends for
 // it: `runner/scripts/scrub-stored.mjs` rewrites what's already stored.
-export const SCRUB_RULES_VERSION = 2;
+export const SCRUB_RULES_VERSION = 3;
 
 const REDACTED = "[REDACTED]";
 
@@ -213,8 +213,20 @@ const secretRules: SecretRule[] = [
   {
     // The lookbehind and bounded scheme length keep this linear on long
     // runs like "ab-ab-ab-...", which a plain \b start rescans quadratically.
+    // The run may open with digits, dots, pluses or dashes before the scheme
+    // ("1.postgres://", "...redis://"): starting only at a letter, none of
+    // those matched at all (a property test's counterexample, 4 Dec). The user
+    // may be empty (redis://:pw@host). An "@" is part of the password when
+    // another follows it before the userinfo ends, so one holding an "@"
+    // goes whole (cross-lab review, 4 Dec: "alice:Password@W0rd2@db" sent
+    // "W0rd2"). The userinfo ends where a URL parser ends it, at "?" or "#",
+    // so "host:8080?mail=a@b" isn't taken for one. Brackets and commas are a
+    // password's, as a parser takes them, so a markdown link's
+    // "](mailto:x@y)" right after a URL with a port is masked too: the price
+    // of not sending half of one. It can't run past a "/", and every "://"
+    // has one: still linear.
     pattern:
-      /((?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}:\/\/[^\s:@/"']+:)([^\s@/"']{8,})(@)/gi,
+      /((?<![a-z0-9+.-])[0-9+.-]*[a-z][a-z0-9+.-]{0,31}:\/\/[^\s:@/?#"']*:)((?:[^\s@/?#"']|@(?=[^\s@/?#"']*@)){8,})(@)/gi,
     replace: (_match, before, _password, at) => `${before}${REDACTED}${at}`,
   },
   // macOS Keychain passwords on the command line: security
@@ -244,15 +256,30 @@ const secretRules: SecretRule[] = [
   },
   // Assignments and fields whose name marks a credential, for example
   // AGENT_ARCHIVE_ENROLLMENT_SECRET=..., AUTH_PRIVATE_KEY="..." or JSON
-  // "password": "...". Only the value is replaced.
+  // "password": "...". Only the value is replaced. A quoted name needs nothing
+  // before it; a bare one starts a run, which may open with digits, dots or
+  // underscores ending in a dot or underscore, kept as they are
+  // (obj?.accessToken = "...", .password=..., items[0].password, _api_key:
+  // cross-lab review, 4 Dec; "1Password" stays a word). Those and the name's
+  // first letter can't overlap, so a run is tried once: still linear. "=="
+  // is a comparison, not an assignment (token===expected); ":=" is one.
   {
     pattern:
-      /(?<![A-Za-z0-9_.])(["']?)([A-Za-z][A-Za-z0-9_.-]{0,80})\1(\s*[:=]\s*)(?:"((?:[^"\\\n]|\\.){12,})"|'([^'\n]{12,})'|\\"([^"\\\n]{12,})\\"|([^\s"'`,;(){}[\]<>\\]{12,}))/g,
-    replace: (match, quote, name, separator, ...values) => {
+      /(?:(["'])([A-Za-z][A-Za-z0-9_.-]{0,80})\1|((?<![A-Za-z0-9_.])(?:[0-9_.]*[_.])?)([A-Za-z][A-Za-z0-9_.-]{0,80}))(\s*(?::=?|=(?!=))\s*)(?:"((?:[^"\\\n]|\\.){12,})"|'([^'\n]{12,})'|\\"([^"\\\n]{12,})\\"|([^\s"'`,;(){}[\]<>\\]{12,}))/g,
+    replace: (match, quote, quotedName, lead, bareName, separator, ...values) => {
+      const name = quotedName ?? bareName ?? "";
       const [doubleQuoted, singleQuoted, escapedQuoted, bare] = values;
       const value = doubleQuoted ?? singleQuoted ?? escapedQuoted ?? bare ?? "";
       if (!nameHoldsSecret(name) || refersToSecret(value, bare === undefined)) {
-        return match;
+        // Not a secret's name, but a quoted value may hold one of its own
+        // (options="user=alice password=..."): taking the whole match left
+        // it unread. Each level down needs a different kind of quote, so it
+        // goes a few levels at most and stays linear.
+        if (bare !== undefined) return match;
+        const inner = redactSecrets(value, true).text;
+        if (inner === value) return match;
+        const close = escapedQuoted !== undefined ? 2 : 1;
+        return match.slice(0, match.length - close - value.length) + inner + match.slice(match.length - close);
       }
       const redactedValue =
         doubleQuoted !== undefined
@@ -262,7 +289,8 @@ const secretRules: SecretRule[] = [
             : escapedQuoted !== undefined
               ? `\\"${REDACTED}\\"`
               : REDACTED;
-      return `${quote}${name}${quote}${separator}${redactedValue}`;
+      const named = quote === undefined ? `${lead ?? ""}${name}` : `${quote}${name}${quote}`;
+      return `${named}${separator}${redactedValue}`;
     },
   },
 ];
@@ -303,19 +331,27 @@ const CUT_SHORT = new RegExp(
     // What a cut leaves after it: an ellipsis, or the mark on a long message.
     String.raw`)((?:…|\.\.\.|\n\n\[cut: [^\]\n]*\](?:\n\n\[\d+ pictures?\])?)?\s*)$`,
 );
-secretRules.push((text) => {
+// Only at the end of the whole text: not a quoted value's end
+// (redactSecrets' `inside`), or every closing quote was one (cross-lab
+// review, 4 Dec).
+const cutShort = (text: string): string => {
   const from = Math.max(0, text.length - 600);
   const tail = text.slice(from);
   const out = tail.replace(CUT_SHORT, (_m, after: string) => `${REDACTED}${after}`);
   return out === tail ? text : text.slice(0, from) + out;
-});
+};
+secretRules.push(cutShort);
 
-export function redactSecrets(value: string): {
+export function redactSecrets(
+  value: string,
+  inside = false,
+): {
   text: string;
   redacted: boolean;
 } {
   let text = value;
   for (const rule of secretRules) {
+    if (inside && rule === cutShort) continue;
     text =
       typeof rule === "function"
         ? rule(text)

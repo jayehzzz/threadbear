@@ -29,18 +29,22 @@ set -uo pipefail
 RUNNER_JSON="${THREADBEAR_HOME:-$HOME/Library/Application Support/Threadbear}/runner.json"
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 . "$ROOT/scripts/parity/host.sh"
-HOST=$(
-  if [ -n "${THREADBEAR_PARITY_HOST:-}" ]; then
-    printf '%s\n' "$THREADBEAR_PARITY_HOST"
-  else
-    /usr/bin/python3 -c 'import json,sys
+# Only a run needs it: --check reading a finished gallery doesn't (4 Dec: the
+# host didn't answer at 04:00 and the report of the 02:00 run failed).
+pick_host() {
+  HOST=$(
+    if [ -n "${THREADBEAR_PARITY_HOST:-}" ]; then
+      printf '%s\n' "$THREADBEAR_PARITY_HOST"
+    else
+      /usr/bin/python3 -c 'import json,sys
 try:
   j=json.load(open(sys.argv[1])); h=j.get("checkHosts") or j.get("checkHost") or []
   h=[h] if isinstance(h,str) else h
   print("\n".join(x for x in h if isinstance(x,str)))
 except Exception: pass' "$RUNNER_JSON"
-  fi | parity_host
-) || { echo "Parity could not start: no reachable Mac with Desk Runner (THREADBEAR_PARITY_HOST or $RUNNER_JSON)."; exit 1; }
+    fi | parity_host
+  ) || { echo "Parity could not start: no reachable Mac with Desk Runner (THREADBEAR_PARITY_HOST or $RUNNER_JSON)."; exit 1; }
+}
 KEEP="$HOME/Library/Caches/Threadbear/parity"
 REMOTE=.cache/threadbear-parity
 mkdir -p "$KEEP"
@@ -62,9 +66,11 @@ if [ "${1:-}" = "--check" ]; then
     printf "The parity run of %s didn't finish:\n%s\n" "$(basename "$latest")" "$(tail -20 "$latest/run.log")"
     exit 0
   fi
-  nohup "$0" > /dev/null 2>&1 &
+  pick_host
+  THREADBEAR_PARITY_HOST=$HOST nohup "$0" > /dev/null 2>&1 &
   exit 0
 fi
+pick_host
 
 echo $$ > "$KEEP/.running"
 trap 'rm -f "$KEEP/.running"' EXIT
@@ -129,6 +135,12 @@ wait $watchdog 2>/dev/null
 trap - TERM HUP INT
 rsync -a -e "${SSH[*]}" "$HOST:$REMOTE/out/" "$dest/" >/dev/null 2>&1
 "${SSH[@]}" "$HOST" "[ ! -f ~/$REMOTE/run.log ] || grep -v '^dev-app: screencapture' ~/$REMOTE/run.log" >> "$dest/run.log" 2>&1
+# Where it was when stopped: the last lines of the step log it wrote last
+# (run.sh keeps each step's in out/), so --check's tail says which step and part.
+if [ -f "$dest/.timed-out" ]; then
+  last=$(ls -t "$dest"/*.log 2>/dev/null | grep -v '/run\.log$' | head -1)
+  [ -n "$last" ] && { echo "the last of ${last##*/}:"; tail -5 "$last"; } >> "$dest/run.log"
+fi
 # Last, so --check's tail of the log ends with it.
 [ -f "$dest/.timed-out" ] && echo "stopped after $((limit / 60)) minutes, nightly.sh's time limit (THREADBEAR_PARITY_LIMIT), so it gave up $HOST's build lock" >> "$dest/run.log"
 # The looks check, here where the Claude logins are, then the page again

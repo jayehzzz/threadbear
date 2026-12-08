@@ -27,6 +27,18 @@ Feature: Getting around the app
     When I press "]" with "cmd"
     Then the open thread is "Rename the Settings tabs"
 
+  # Back to the new-thread page left the keyboard with the thread's message
+  # box, no longer drawn, so the menu keys went nowhere until a click (a
+  # free-model run, 5 Dec).
+  @nav.history
+  Scenario: ⌘] goes forward after ⌘[ goes back to the new-thread page
+    When I start a new thread
+    And I open the thread "Add dark mode to the dashboard"
+    And I press "[" with "cmd"
+    Then the new-thread page is open
+    When I press "]" with "cmd"
+    Then the open thread is "Add dark mode to the dashboard"
+
   @nav.nextinbox
   Scenario: Next Inbox Thread walks down the Inbox
     When I open the first thread in the Inbox

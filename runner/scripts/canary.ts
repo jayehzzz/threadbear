@@ -40,6 +40,8 @@ type Login = { id: string; provider: string; signedOut?: boolean; planEnded?: bo
 const LIMIT = /hit your (weekly|session|usage) limit|out of usage|usage limit|can't use your claude subscription|payment is past due|disabled claude subscription access/i;
 
 // Network blips worth trying a read again for (read(), below).
+// This Mac's runner going away mid-run (see the retry up top).
+const CUT = /connection (closed \((1001|1006)\)|not open)/;
 const BLIP = /fetch failed|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|aborted due to timeout/i;
 
 // Each turn's wait; two turns per runner, all runners at once, inside a schedule check's 5 minutes.
@@ -53,22 +55,46 @@ const BRIEF = [
 ].join(' ');
 
 const { values } = parseArgs({ options: { runner: { type: 'string' } } });
-const results: { ok: boolean; line: string }[] = [];
+// Lines are printed once the run is final: a run cut short by this Mac's
+// runner restarting is thrown away and done again (below).
+let results: { ok: boolean; line: string }[] = [];
 const say = (ok: boolean, line: string) => {
   results.push({ ok, line });
-  // Its lines hold what other runners wrote (their names, followProblem,
-  // threads' replies): no escape sequences reach the terminal (tb status's
-  // rule, terminal-text.ts), and each check is one line.
-  console.log(`${ok ? 'ok  ' : 'FAIL'} ${forTerminal(line).replace(/\s+/g, ' ')}`);
 };
+// Every throwaway thread this run made, so a run cut short can archive them.
+const madeIds: string[] = [];
 
 const cfg = loadConfig(process.env, { readOnly: true });
 // This Mac's runner answers the sign-in within 5 s when it's well, but at
 // 7:00 several schedules fire at once and on 17 Nov it missed that, so the
 // canary failed before checking anything. It gets longer here and a couple
 // more tries; a runner that's really down or wrong still fails all three.
-const client = await connectPatiently();
+let client = await connectPatiently();
 try {
+  await run().catch((e) => say(false, (e as Error).message));
+  // This Mac's runner restarting (a new release switching in at 7:00, as on
+  // 7 Dec) closes the connection mid-run and every check fails with it. That
+  // isn't another runner broken: wait for it to come back, archive the
+  // threads the cut-short run left, and run it once more.
+  if (results.some((x) => !x.ok && CUT.test(x.line))) {
+    client.close();
+    client = await connectPatiently(12);
+    for (const id of madeIds.splice(0)) await client.call('threads.update', { threadId: id, archived: true }).catch(() => {});
+    results = [];
+    await run().catch((e) => say(false, (e as Error).message));
+  }
+} finally {
+  client.close();
+}
+for (const { ok, line } of results) {
+  // Its lines hold what other runners wrote (their names, followProblem,
+  // threads' replies): no escape sequences reach the terminal (tb status's
+  // rule, terminal-text.ts), and each check is one line.
+  console.log(`${ok ? 'ok  ' : 'FAIL'} ${forTerminal(line).replace(/\s+/g, ' ')}`);
+}
+process.exit(results.every((x) => x.ok) ? 0 : 1);
+
+async function run(): Promise<void> {
   await client.call('hello', { client: 'tb-canary', version: '1' });
   const status = (await read('runner.status', {})) as { sync?: { backend?: { apiVersion: number; expected: number } }; behindRunners?: { name: string; problem: string }[] };
   const backend = status.sync?.backend;
@@ -89,10 +115,7 @@ try {
       await check(r).catch((e) => say(false, `${r.name}: ${(e as Error).message}`));
     }),
   );
-} finally {
-  client.close();
 }
-process.exit(results.every((x) => x.ok) ? 0 : 1);
 
 async function check(r: Runner): Promise<void> {
   const logins = (await step("reading its logins", () => read('remoteThreads.logins', { runnerId: r.id }))) as { accounts: Login[] };
@@ -113,6 +136,7 @@ async function probe(r: Runner, login: Login): Promise<'done' | 'refused'> {
   const haiku = login.provider === 'claude' ? login.models?.find((m) => /haiku/i.test(m.id))?.id : undefined;
   const made = (await step('starting a thread there', () => client.call('threads.create', { runnerId: r.id, text: BRIEF, title: 'Canary: Threadbear daily check', accountId: login.id, ...(haiku ? { model: haiku } : {}) }))) as { thread: { id: string } };
   const id = made.thread.id;
+  madeIds.push(id);
   try {
     const first = await turnEnd(id, 0);
     // A failed turn is one line, not three FAILs that read as a broken
@@ -193,12 +217,13 @@ async function read<T>(method: string, params: Record<string, unknown>): Promise
   }
 }
 
-async function connectPatiently(): Promise<RunnerClient> {
+async function connectPatiently(tries = 3): Promise<RunnerClient> {
   for (let i = 1; ; i++) {
     try {
       return await RunnerClient.connect(runnerUrl(cfg), readToken(cfg.home), { authTimeoutMs: 15_000 });
     } catch (e) {
-      if (i >= 3 || !(e as { notProved?: boolean })?.notProved) throw e;
+      // After a restart the runner refuses connections until it's listening.
+      if (i >= tries || !((e as { notProved?: boolean })?.notProved || /ECONNREFUSED|connection closed/.test(String((e as Error)?.message)))) throw e;
       await new Promise((res) => setTimeout(res, 10_000));
     }
   }

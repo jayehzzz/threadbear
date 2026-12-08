@@ -2,7 +2,7 @@
 // Writes desktop/web/src/mac/loader.rs: every function in CEF's C API, as a
 // forwarder to the framework the app loads at run time from its data folder.
 //
-// Why: cef-dll-sys's build script downloads CEF (135 MB) and builds its C++
+// Why: cef-dll-sys's build script downloads CEF (141 MB) and builds its C++
 // wrapper with cmake and ninja on every machine that builds the app. All
 // that wrapper does on a Mac is this (libcef_dll_dylib.cc: each function
 // looked up in the framework once it's loaded). So desktop/web turns the
@@ -11,7 +11,7 @@
 // exactly the ones the `cef` crate calls them with.
 //
 //   node desktop/web/scripts/gen-loader.mjs \
-//     <cargo registry>/cef-dll-sys-156.7.0+156.0.31/src/bindings/aarch64_apple_darwin.rs \
+//     <cargo registry>/cef-dll-sys-158.1.0+158.0.7/src/bindings/aarch64_apple_darwin.rs \
 //     > desktop/web/src/mac/loader.rs
 //
 // Run it again when the cef pin in desktop/web/Cargo.toml moves (the two Mac

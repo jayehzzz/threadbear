@@ -153,10 +153,13 @@ impl RichPalette {
 }
 
 /// Every sealed page gets this as its Content-Security-Policy: nothing from
-/// anywhere, except inline styles and pictures written into the page itself.
-/// The runtime's rules (desktop/web's sealed.rs) stop the network as well;
-/// this is the page's own say on top.
-pub const POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; form-action 'none'; base-uri 'none'; frame-src 'none'";
+/// anywhere, except inline styles and fonts written into the page itself, and
+/// pictures only from the app's own picture address
+/// (`data_pictures::ORIGIN`): a picture written in as a data: address is
+/// taken out and decoded within the app's budget first, never handed to
+/// Chromium as it came (Daybreak 237). The runtime's rules (desktop/web's
+/// sealed.rs) stop the network as well; this is the page's own say on top.
+pub const POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src https://pictures.threadbear.invalid; font-src data:; form-action 'none'; base-uri 'none'; frame-src 'none'";
 
 fn escape_attribute(text: &str) -> String {
     text.replace('&', "&amp;")
@@ -919,7 +922,7 @@ mod tests {
     #[test]
     fn an_agents_page_gets_the_policy_first() {
         let page = html_page("<html><head><script>alert(1)</script></head><body>hi</body></html>");
-        assert!(page.starts_with("<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:;"));
+        assert!(page.starts_with("<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src https://pictures.threadbear.invalid;"));
         // The policy is ahead of anything the agent wrote.
         assert!(page.find("Content-Security-Policy").unwrap() < page.find("<script>").unwrap());
         assert!(
@@ -934,6 +937,32 @@ mod tests {
         );
         // Quotes in the policy can't close the attribute early.
         assert!(!escape_attribute("a\"b<c>").contains('"'));
+    }
+
+    // Daybreak 237: no picture reaches Chromium's decoders as the agent
+    // wrote it. Pictures come only from the app's picture address, which
+    // answers with what the app decoded within its budget; a data: or blob:
+    // one, an SVG among them, is refused by the page's own policy.
+    #[test]
+    fn an_agents_page_takes_pictures_only_from_the_apps_address() {
+        let img_src = POLICY
+            .split(';')
+            .map(str::trim)
+            .find(|d| d.starts_with("img-src"))
+            .unwrap();
+        assert_eq!(img_src, format!("img-src {}", crate::data_pictures::ORIGIN));
+        for directive in POLICY.split(';').map(str::trim) {
+            if directive.starts_with("img-src") || directive.starts_with("default-src") {
+                assert!(
+                    !directive.contains("data:") && !directive.contains("blob:"),
+                    "{directive}"
+                );
+            }
+        }
+        // Ordinary pages still have their inline styles, fonts and words.
+        let page = html_page("<style>p{color:red}</style><p>Hello</p>");
+        assert!(page.ends_with("<style>p{color:red}</style><p>Hello</p>"));
+        assert!(POLICY.contains("style-src 'unsafe-inline'") && POLICY.contains("font-src data:"));
     }
 
     #[test]

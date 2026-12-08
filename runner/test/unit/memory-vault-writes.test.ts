@@ -123,6 +123,22 @@ test('remember saves a topic with its provenance and keeps one index line per to
   assert.ok(r.changes() >= 4);
 });
 
+test('remember does not overwrite an existing unsigned MEMORY.md down to one line', async () => {
+  const r = rig();
+  const memPath = path.join(r.vault.dir, 'global', 'MEMORY.md');
+  fs.mkdirSync(path.dirname(memPath), { recursive: true });
+  const original = '# Existing unsigned index\n- [keep-me](topics/keep-me.md) — important note\n';
+  fs.writeFileSync(memPath, original);
+  assert.equal(r.vault.read('global/MEMORY.md'), undefined);
+
+  const tools = memoryTools({ cwd: r.repo, projects, permissionMode: 'full' }, r.memory);
+  const res = await call(tools, 'remember', { scope: 'global', topic: 'new-tip', type: 'fact', hook: 'new fact', text: '- New fact.' });
+  assert.equal(res.error, false, res.text);
+  assert.match(res.text, /without a valid signature/);
+  assert.match(r.vault.read('global/topics/new-tip.md')!, /New fact/);
+  assert.equal(fs.readFileSync(memPath, 'utf8'), original);
+});
+
 test("remember goes only to the thread's own projects", async () => {
   const r = rig();
   const two = [...projects, { id: 'p_site', title: 'Site', by: 'mike' as const, at: '2026-12-01T00:00:00Z' }];
@@ -514,6 +530,10 @@ test('a thread started from one started from outside, or at another runner\'s re
   assert.equal(await threadTaint({ kind: 'thread', label: 'Agent', threadId: 'a' }, (id) => ({ startedBy: { kind: 'thread', label: 'Agent', threadId: id === 'a' ? 'b' : 'a' } })), 'outside', 'a loop');
   assert.equal(await threadTaint({ kind: 'thread', label: 'Agent', threadId: 'p' }, () => ({ startedBy: { kind: 'schedule', label: 'Schedule' } })), undefined);
   assert.equal(await threadTaint(undefined, () => undefined), undefined);
+  // Outside content reached it, or a thread it came from, with nobody
+  // watching (runner/outside.ts), even after Mike wrote there.
+  assert.equal(await threadTaint(undefined, () => undefined, { outsideAt: '2026-12-03T04:00:00Z' }), 'outside');
+  assert.equal(await threadTaint({ kind: 'thread', label: 'Agent', threadId: 'p' }, (id) => (id === 'p' ? { startedBy: { kind: 'schedule', label: 'Schedule' }, outsideAt: '' } : undefined)), 'outside');
 
   // Through the tool: the child of an email-started thread.
   const r = rig();

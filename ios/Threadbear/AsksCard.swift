@@ -420,7 +420,7 @@ struct WorkedItems: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .step(message.seq)
                     } else {
-                        MessageView(message: message)
+                        MessageView(message: message, folds: message.folds)
                     }
                 case let .tools(run): ToolRunView(items: run)
                 case let .worked(inner): WorkedView(worked: inner)

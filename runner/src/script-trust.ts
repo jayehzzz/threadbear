@@ -506,6 +506,27 @@ export function isCompiledExecutable(file: string): boolean {
   }
 }
 
+// Whether `file` starts as a program this OS runs itself: Mach-O on a Mac,
+// ELF on Linux, PE on Windows. Any other file a shell is asked to run, even
+// one isCompiledExecutable takes (an `MZ...` script, an ELF on a Mac), is
+// run as a shell script when the exec fails (Codex's review, 5 Dec 2026).
+export function isNativeProgram(file: string, platform: NodeJS.Platform = process.platform): boolean {
+  if (!isCompiledExecutable(file)) return false;
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(file, 'r');
+    const buf = Buffer.alloc(4);
+    if (fs.readSync(fd, buf, 0, 4, 0) < 4) return false;
+    if (platform === 'win32') return buf[0] === 0x4d && buf[1] === 0x5a;
+    if (platform === 'darwin') return [0xfeedface, 0xcefaedfe, 0xfeedfacf, 0xcffaedfe, 0xcafebabe, 0xbebafeca, 0xcafebabf, 0xbfbafeca].includes(buf.readUInt32BE(0));
+    return buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
 // Homebrew's prefixes, whose Cellar holds each formula's real files: what
 // /opt/homebrew/bin/bun links to is /opt/homebrew/Cellar/bun/<version>/bin/bun.
 const HOMEBREW_PREFIXES = ['/opt/homebrew', '/usr/local', '/home/linuxbrew/.linuxbrew'];
@@ -600,35 +621,40 @@ function tempDirKeys(): string[] {
 
 // Whether a POSIX directory or file has unsafe ownership or write permissions
 // (world-writable, owned by another non-root user, or group-writable outside
-// the owner's own private group, root/wheel, or macOS Homebrew's admin group).
+// the owner's own private group, root/wheel, or macOS's admin group in its
+// standard roots: Homebrew prefixes, /Library/Frameworks, and /Applications).
 // The CI settings come from the environment as it was before any patch
 // ran (startup-env.ts), so a patch can't call every folder a tool cache
 // (Gemini's review of Daybreak 221).
 export function unsafeStatReason(st: Stats, label: string, env: Record<string, string | undefined> = startupEnv()): string | undefined {
   if (IS_WINDOWS) return undefined;
-  const realKey = dirKey(realOrNearest(label));
-  const ciToolCache =
+  let cachedRealKey: string | undefined;
+  const realKey = () => (cachedRealKey ??= dirKey(realOrNearest(label)));
+  const isCiToolCache = () =>
     env.GITHUB_ACTIONS === 'true' &&
     env.RUNNER_ENVIRONMENT === 'github-hosted' &&
-    (insideDirKey(realKey, dirKey('/opt/hostedtoolcache')) ||
-      insideDirKey(realKey, dirKey('/opt/pipx_bin')) ||
-      insideDirKey(realKey, dirKey('/opt/pipx')) ||
-      (env.RUNNER_TOOL_CACHE ? insideDirKey(realKey, dirKey(env.RUNNER_TOOL_CACHE)) : false));
-  if ((st.mode & 0o002) !== 0 && !ciToolCache) return `contains world-writable path "${label}"`;
+    (insideDirKey(realKey(), dirKey('/opt/hostedtoolcache')) ||
+      insideDirKey(realKey(), dirKey('/opt/pipx_bin')) ||
+      insideDirKey(realKey(), dirKey('/opt/pipx')) ||
+      (env.RUNNER_TOOL_CACHE ? insideDirKey(realKey(), dirKey(env.RUNNER_TOOL_CACHE)) : false));
+  if ((st.mode & 0o002) !== 0 && !isCiToolCache()) return `contains world-writable path "${label}"`;
   const myUid = MY_UID;
-  if (myUid !== undefined && st.uid !== 0 && st.uid !== myUid && !ciToolCache) return `contains path "${label}" owned by another user`;
+  if (myUid !== undefined && st.uid !== 0 && st.uid !== myUid && !isCiToolCache()) return `contains path "${label}" owned by another user`;
   if ((st.mode & 0o020) !== 0) {
     const myGid = MY_GID;
     const ownPrivateGroup = myUid !== undefined && st.uid === myUid && myGid !== undefined && st.gid === myGid;
     const rootGroup = st.gid === 0;
     const macAdminDir =
+      !ownPrivateGroup &&
+      !rootGroup &&
       process.platform === 'darwin' &&
       st.gid === 80 &&
       (st.uid === 0 || (myUid !== undefined && st.uid === myUid)) &&
-      (insideDirKey(realKey, dirKey('/opt/homebrew')) ||
-        insideDirKey(realKey, dirKey('/usr/local')) ||
-        insideDirKey(realKey, dirKey('/Library/Frameworks')));
-    if (!ownPrivateGroup && !rootGroup && !macAdminDir && !ciToolCache) {
+      (insideDirKey(realKey(), dirKey('/opt/homebrew')) ||
+        insideDirKey(realKey(), dirKey('/usr/local')) ||
+        insideDirKey(realKey(), dirKey('/Library/Frameworks')) ||
+        insideDirKey(realKey(), dirKey('/Applications')));
+    if (!ownPrivateGroup && !rootGroup && !macAdminDir && !isCiToolCache()) {
       return `contains group-writable path "${label}"`;
     }
   }
@@ -639,7 +665,7 @@ export function unsafeStatReason(st: Stats, label: string, env: Record<string, s
 // symlinked, case-variant and writable-folder rules (Daybreak 209).
 export function inspectPathEntry(
   rawEntry: string,
-  opts: { home?: string; top: string; strict?: boolean },
+  opts: { home?: string; top: string; strict?: boolean; topKeys?: string[]; temps?: string[] },
 ): { ok: true; dir: string; real: string } | { ok: false; reason: string } {
   if (!rawEntry) return { ok: false, reason: 'contains an empty entry (which searches the current folder)' };
   let dir = rawEntry;
@@ -649,8 +675,8 @@ export function inspectPathEntry(
     dir = w.path;
   }
   if (!path.isAbsolute(dir)) return { ok: false, reason: `contains relative entry "${rawEntry}"` };
-  const topKeys = [dirKey(opts.top), dirKey(realOrNearest(opts.top))];
-  const temps = tempDirKeys();
+  const topKeys = opts.topKeys ?? [dirKey(opts.top), dirKey(realOrNearest(opts.top))];
+  const temps = opts.temps ?? tempDirKeys();
   const real = realOrNearest(dir);
   const keys = [dirKey(dir), dirKey(real)];
   // Check dangling symlinks too: a symlink into the repo or temp that doesn't
@@ -768,9 +794,10 @@ export function resolveProgramOnPath(
   name: string,
   entries: string[],
   opts: { home?: string; top: string; strict?: boolean; cwd?: string },
-): { ok: true; resolved?: { file: string; real: string; userOwned: boolean } } | { ok: false; reason: string; inRepoFile?: string; fatalExecutable?: boolean } {
+): { ok: true; resolved?: { file: string; real: string; userOwned: boolean } } | { ok: false; reason: string; inRepoFile?: string; inRepoName?: string; fatalExecutable?: boolean } {
   const topKeys = [dirKey(opts.top), dirKey(realOrNearest(opts.top))];
   const temps = tempDirKeys();
+  const entryOpts = { ...opts, topKeys, temps };
   if (!entries.length) {
     return opts.strict ? { ok: false, reason: 'is empty (which may search the current folder)' } : { ok: true };
   }
@@ -779,12 +806,12 @@ export function resolveProgramOnPath(
   // command nor anything it starts can resolve from an untrusted entry.
   if (opts.strict) {
     for (const raw of entries) {
-      const check = inspectPathEntry(raw, opts);
+      const check = inspectPathEntry(raw, entryOpts);
       if (!check.ok) return { ok: false, reason: check.reason };
     }
   }
   for (const raw of entries) {
-    const check = inspectPathEntry(raw, opts);
+    const check = inspectPathEntry(raw, entryOpts);
     if (!check.ok) {
       // Non-strict mode: if an unsafe entry actually resolves `name` to a file
       // inside the repo, report it so the caller follows, hashes and guards it.
@@ -794,7 +821,7 @@ export function resolveProgramOnPath(
         if (hit) {
           const real = realOrNearest(hit);
           if ([dirKey(hit), dirKey(real)].some((k) => topKeys.some((t) => insideDirKey(k, t)))) {
-            return { ok: false, reason: `resolves "${name}" to repository file ${hit}`, inRepoFile: real };
+            return { ok: false, reason: `resolves "${name}" to repository file ${hit}`, inRepoFile: real, inRepoName: hit };
           }
           const aliasWhy = executableAliasProblem(name, hit, real);
           if (aliasWhy) return { ok: false, reason: aliasWhy, fatalExecutable: true };
@@ -807,7 +834,7 @@ export function resolveProgramOnPath(
     const real = realOrNearest(candidate);
     const keys = [dirKey(candidate), dirKey(real)];
     if (keys.some((k) => topKeys.some((t) => insideDirKey(k, t)))) {
-      return { ok: false, reason: `resolves "${name}" to repository file ${candidate}`, inRepoFile: real };
+      return { ok: false, reason: `resolves "${name}" to repository file ${candidate}`, inRepoFile: real, inRepoName: candidate };
     }
     if (keys.some((k) => temps.some((t) => insideDirKey(k, t)))) {
       return { ok: false, reason: `resolves "${name}" to temporary file ${candidate}`, fatalExecutable: true };
@@ -834,10 +861,11 @@ export function sanitizeExecutionPath(
   opts: { home?: string; top: string },
 ): { path: string; stripped: string[] } {
   const entries = (rawPath ?? '').split(path.delimiter);
+  const entryOpts = { ...opts, topKeys: [dirKey(opts.top), dirKey(realOrNearest(opts.top))], temps: tempDirKeys() };
   const kept: string[] = [];
   const stripped: string[] = [];
   for (const e of entries) {
-    const check = inspectPathEntry(e, opts);
+    const check = inspectPathEntry(e, entryOpts);
     if (check.ok) kept.push(check.dir);
     else stripped.push(e);
   }
@@ -899,10 +927,11 @@ export function trustBoundEnv(
 export function trustedProgramDirs(home: string, top: string, runnerPath: string = process.env.PATH ?? ''): Set<string> {
   const nvm = path.join(home, '.nvm', 'versions', 'node');
   const fromPath = runnerPath.split(path.delimiter).filter((e) => path.isAbsolute(e));
-  const all = [...SYSTEM_PROGRAM_DIRS, ...HOME_PROGRAM_DIRS.map((d) => path.join(home, d)), ...fromPath, ...listDir(nvm).map((v) => path.join(nvm, v, 'bin'))];
+  const all = new Set([...SYSTEM_PROGRAM_DIRS, ...HOME_PROGRAM_DIRS.map((d) => path.join(home, d)), ...fromPath, ...listDir(nvm).map((v) => path.join(nvm, v, 'bin'))]);
+  const entryOpts = { home, top, topKeys: [dirKey(top), dirKey(realOrNearest(top))], temps: tempDirKeys() };
   const out = new Set<string>();
   for (const d of all) {
-    const check = inspectPathEntry(d, { home, top });
+    const check = inspectPathEntry(d, entryOpts);
     if (!check.ok) continue;
     out.add(dirKey(check.dir));
   }
@@ -2929,8 +2958,10 @@ class Reach {
       }
       // Followed all the way, a program by its path (not a script outside
       // the repo, followed as one) only from a folder programs are installed in.
-      const program = targets.find((t) => !(this.o.outside && isFile(t) && !isCompiledExecutable(t)) && !this.programDir(path.dirname(t)));
-      if (this.o.strict && program) return this.fail(ctx, line, `runs ${name}, a program in ${path.dirname(program)}, which isn't a folder programs are installed in (the system's, Homebrew's, ~/.local/bin and the like), so patch trust can't tell what it is.`);
+      if (this.o.strict) {
+        const program = targets.find((t) => !(this.o.outside && isFile(t) && !isCompiledExecutable(t)) && !this.programDir(path.dirname(t)));
+        if (program) return this.fail(ctx, line, `runs ${name}, a program in ${path.dirname(program)}, which isn't a folder programs are installed in (the system's, Homebrew's, ~/.local/bin and the like), so patch trust can't tell what it is.`);
+      }
       return this.program(path.basename(name), args, ctx, line, extra);
     }
     // In a package script, node_modules/.bin comes first on PATH.
@@ -2983,6 +3014,26 @@ class Reach {
         // temporary target, or world-writable target fails closed even outside
         // strict mode (Gemini R3 #3).
         if (strictPath || res.fatalExecutable) return this.fail(ctx, line, `runs ${called}, and PATH ${res.reason}, so patch trust can't tell which program runs.`);
+        // A JS runtime installed where runtimes go (~/.nvm's, the runner's
+        // own...), found by name: the runtime, as it is when that folder isn't
+        // the repo's (noteBins), not a script to read. A home patch's folder
+        // is home, which holds ~/.nvm, so npx's `#!/usr/bin/env node` reached
+        // node itself, 140 MB, unreadable, and every edit in every Ask and
+        // Auto thread asked (Mike's Storybook patch, 3 Dec 2026). What it's
+        // given is still checked (program, after this), so only by its own
+        // name (`report-node` linked to node isn't checked as node), and only
+        // a program this OS runs as one: a shell runs anything else as a
+        // script. Noted as a program it runs, by the name found and the file,
+        // as one outside is: a check's digest hashes it and its write guard
+        // knows it (Codex's reviews, 5 Dec 2026).
+        const named = res.inRepoName ?? res.inRepoFile;
+        if (res.inRepoFile && named && programName(path.basename(res.inRepoFile)) === prog && isNativeProgram(res.inRepoFile) && isStandardRuntimeBinary(named, this.home)) {
+          for (const f of new Set([named, res.inRepoFile])) {
+            this.reached.add(f);
+            this.resolvedBins.add(f);
+          }
+          continue;
+        }
         if (res.inRepoFile) this.follow(res.inRepoFile, 'run', ctx, line);
         continue;
       }

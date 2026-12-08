@@ -6,13 +6,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { makeHarness, tmpDir } from '../helpers/fakes.ts';
-import { ConvexSync, BACKEND_API_VERSION, MOBILE_PICKER_API_VERSION, REMOVE_OWN_ROWS_API_VERSION, HEARTBEAT_MS, MISSING_GRACE_MS, PREVIEW_HOLD_MS, SETTLE_MS, USAGE_COPY_MS, PROJECT_ACTIVITY_MS, THREAD_DOC_SHAPE, forBackend, rowDigest, toThreadDoc, type ThreadDoc } from '../../src/sync.ts';
+import { ConvexSync, BACKEND_API_VERSION, LIST_PAGES_API_VERSION, MOBILE_PICKER_API_VERSION, REMOVE_OWN_ROWS_API_VERSION, HEARTBEAT_MS, MISSING_GRACE_MS, PREVIEW_HOLD_MS, SETTLE_MS, USAGE_COPY_MS, PROJECT_ACTIVITY_MS, THREAD_DOC_SHAPE, forBackend, rowDigest, toThreadDoc, type ThreadDoc } from '../../src/sync.ts';
 import { digest, loadSyncCache, projectByShape, saveSyncCache, SYNC_CACHE_MAX_AGE_MS } from '../../src/sync-cache.ts';
 import { nullLogger } from '../../src/log.ts';
 
 type Call = { kind: string; fn: string; args: Record<string, unknown> };
 
-function setup(opts: { apiVersion?: number; firstSeen?: () => boolean; heads?: { threadId: string; lastSeq: number }[] } = {}) {
+function setup(opts: { apiVersion?: number; firstSeen?: () => boolean; heads?: { threadId: string; lastSeq: number }[]; paged?: boolean; rejectCursor?: boolean } = {}) {
   const h = makeHarness();
   const cachePath = path.join(tmpDir('tb-sync-cache-'), 'sync-sent.json');
   const statePath = path.join(path.dirname(cachePath), 'sync-state.json');
@@ -56,6 +56,15 @@ function setup(opts: { apiVersion?: number; firstSeen?: () => boolean; heads?: {
         if (fn === 'sync:heartbeat') {
           if (rejectIcon.value && (args.runner as { icon?: string }).icon) throw new Error('ArgumentValidationError: icon');
           return { apiVersion: apiVersion.value, ...(firstSeen.value || opts.firstSeen?.() ? { firstSeen: true } : {}) };
+        }
+        // A backend of API 128 or later answers a call with a cursor a page
+        // (one item here) at a time, and prune a batch at a time (three).
+        if (opts.rejectCursor && args.cursor !== undefined) throw new Error('ArgumentValidationError: Object contains extra field `cursor`');
+        if (opts.paged && args.cursor !== undefined) {
+          const at = Number(args.cursor ?? 0);
+          const list = fn === 'sync:messageHeads' ? (opts.heads ?? []) : fn === 'sync:sharedThreads' ? shared.value : undefined;
+          if (list) return { page: list.slice(at, at + 1), cursor: String(at + 1), done: at + 1 >= list.length };
+          if (fn === 'sync:prune') return { removed: 0, cursor: String(at + 1), done: at + 1 >= 3 };
         }
         if (fn === 'sync:messageHeads') return opts.heads ?? [];
         if (fn === 'sync:sharedThreads') return shared.value;
@@ -1337,4 +1346,52 @@ test('THREAD_DOC_SHAPE preserves every populated top-level and nested field, and
   const active: ThreadDoc = { ...base, archivedAt: undefined, view: 'inbox' };
   const withExtraNested = { ...active, review: { ...active.review!, futureField: 'v2' } } as ThreadDoc;
   assert.notEqual(rowDigest(active).entry, rowDigest(withExtraNested).entry);
+});
+
+// Daybreak 230: a runner key's whole lists can be more than one call may
+// read, so from API 128 the runner reads them, and prunes, a page at a time.
+test('a start pages through the shared rows and message heads, and prunes until the backend says done', async () => {
+  const s = setup({ paged: true, heads: [] });
+  const t = s.h.runner.create({ text: 'private', cwd: s.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread;
+  const others = [1, 2, 3].map((i) => s.h.runner.create({ text: `kept ${i}`, cwd: s.h.cfg.defaults.cwd, accountId: 'claude-3' }).thread);
+  for (const o of others) s.h.runner.share(o.id, { access: 'link' });
+  s.h.runner.share(t.id, { access: 'link' });
+  await firstStart(s);
+  const prunes = s.named('sync:prune');
+  assert.deepEqual(prunes.map((c) => c.args.cursor), [null, '1', '2']);
+  assert.ok(prunes.every((c) => (c.args.keep as string[]).length === 4), 'every batch carries the whole keep list');
+  s.h.runner.delete(t.id);
+  s.shared.value = [...others.map((o) => o.id), t.id];
+  s.calls.length = 0;
+  const again = s.make();
+  again.start();
+  await settle();
+  s.h.clock.advance(SETTLE_MS + MISSING_GRACE_MS);
+  await settle();
+  await again.flushNow();
+  await again.flushNow();
+  const shares = s.named('sync:sharedThreads');
+  assert.ok(shares.length >= 4, 'each page of the shared rows asked for');
+  assert.deepEqual(shares.slice(0, 4).map((c) => c.args.cursor), [null, '1', '2', '3']);
+  s.h.clock.advance(MISSING_GRACE_MS);
+  await settle();
+  await again.flushNow();
+  assert.ok(s.named('sync:removeThreads').some((c) => (c.args.threadIds as string[]).includes(t.id)), 'the one on the last page goes');
+  await again.stop();
+});
+
+test('a backend from before pages gets the old calls, with no cursor', async () => {
+  const s = setup({ paged: true, apiVersion: LIST_PAGES_API_VERSION - 1 });
+  s.h.runner.create({ text: 'one', cwd: s.h.cfg.defaults.cwd, accountId: 'claude-3' });
+  await firstStart(s);
+  assert.equal(s.named('sync:prune').length, 1);
+  for (const c of [...s.named('sync:prune'), ...s.named('sync:sharedThreads'), ...s.named('sync:messageHeads')]) assert.equal('cursor' in c.args, false, c.fn);
+});
+
+test("a backend that turns down a cursor (the first flush before the heartbeat said which) gets the old calls", async () => {
+  const s = setup({ rejectCursor: true });
+  s.h.runner.create({ text: 'one', cwd: s.h.cfg.defaults.cwd, accountId: 'claude-3' });
+  await firstStart(s);
+  const prunes = s.named('sync:prune');
+  assert.ok(prunes.some((c) => !('cursor' in c.args)), 'pruned the old way after all');
 });

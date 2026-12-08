@@ -45,6 +45,7 @@ and "iPhone" read every thread through Convex, with the same functions (convex/p
 | The Convex panel's deployments | `panels.convexDeployments` | No: Patches run on that Mac. | No: No panels on the phone. | No: No panels on the phone. | No: No panels on the phone. |
 | The Convex panel's login | `panels.convexLogin` | No: Patches run on that Mac. | No: No panels on the phone. | No: No panels on the phone. | No: No panels on the phone. |
 | An action chip | `actions.run` | No: Patches run on that Mac. | No: No action chips on the phone. | No: No action chips on the phone. | No: No action chips on the phone. |
+| Landing a worktree outside a sandbox after approval | `threads.land` | No: Landing runs on the Mac that has the worktree. | No: Landing asks on the Mac that has the worktree. | No: Landing asks on the Mac that has the worktree. | No: Landing asks on the Mac that has the worktree. |
 | Trusting a repo's patches | `patches.trust` | No: Trust is given on that Mac. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
 | No longer trusting a repo's patches | `patches.untrust` | No: Trust is kept on that Mac. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
 | Approving a plan | `plans.approve` | No: Not sent through Convex from the Mac yet. | No: Not on the phone yet. | No: Not on the phone yet. | No: Not on the phone yet. |
@@ -90,8 +91,8 @@ pasted (`Desktop only for now.` for all three) is left out of this table.
 | What | Kind | iPhone | Android | Website |
 |---|---|---|---|---|
 | The runner's own message, as a quiet line | `origin.runner` | Yes | Yes | Yes |
+| A scheduled message, drawn as a schedule | `origin.schedule` | Yes | Yes | Yes |
 | Mark on a message sent from the phone | `origin.phone` | Yes | Yes | No: The website sends as the phone, so the mark would be on the user's own messages. |
-| A scheduled message, drawn as a schedule | `origin.schedule` | Yes | No: Android draws it as the user's own message, its schedule line and all, marked Scheduled. | Yes |
 
 ## A message's fields (TextFields, reducer/event.rs)
 
