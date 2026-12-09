@@ -26,14 +26,13 @@ import {
   withShortLivedProcess,
   type AppServerOptions,
   type AppServerTimings,
-  type OversizedLine,
 } from './appserver.ts';
 import { runsAsCodeByName } from '../../code-writes.ts';
 import { exposure } from '../../patch-exposure.ts';
 import { hookTrust, sameHome, shareCodexHome, type MainHook } from '../../codex-home-share.ts';
 import { CodexApprovals, type OpenMcpCall, type TrackedFileChange } from './approvals.ts';
 import { CodexTools, dynamicToolSpecs, toolGuidance, type ToolDefinition } from './tools.ts';
-import { CodexNormalizer, errorKind, limitsFromAccount, limitsFromRateLimits } from './normalize.ts';
+import { CodexNormalizer, errorKind, isCodexAuthError, limitsFromAccount, limitsFromRateLimits } from './normalize.ts';
 import { placePictures } from '../../pictures.ts';
 import { parseCommand, type SlashCommand } from '../../slash-commands.ts';
 import { ARCHIVE_READ_TOOL_NAMES } from '../../coordinator-policy.ts';
@@ -340,10 +339,23 @@ export class CodexAdapter implements AgentAdapter {
         const deadline = new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error('account/rateLimits/read took too long')), READ_LIMITS_TIMEOUT_MS);
         });
+        const read = () => p.request<GetAccountRateLimitsResponse>('account/rateLimits/read', null);
+        // An expired access token: this read doesn't renew it (a turn does),
+        // and a login held out of room runs no turns (THREADBEAR-3T), so ask
+        // Codex to refresh it and read once more. A refresh that fails throws
+        // its own error: a spent refresh token's says so (limit-recheck counts
+        // the login signed out, for a day), and one from being offline doesn't.
+        // Refused again after a refresh, the second read's 401 does the same.
+        const readRenewing = () =>
+          read().catch(async (e: unknown) => {
+            if (!isCodexAuthError(String(e))) throw e;
+            await p.request('account/read', { refreshToken: true });
+            return read();
+          });
         try {
           const [rateLimits, acct] = await Promise.race([
             Promise.all([
-              p.request<GetAccountRateLimitsResponse>('account/rateLimits/read', null),
+              readRenewing(),
               p.request<GetAccountResponse>('account/read', {}).catch(() => null),
             ]),
             deadline,
@@ -1953,7 +1965,6 @@ function sleep(ms: number): Promise<void> {
 }
 
 // Re-exported for the runner's wiring and the tests.
-export type { OversizedLine };
 
 // Whether a reply to an approval lets something write outside Codex's
 // sandbox: an accept of a command or file change, or more filesystem access.

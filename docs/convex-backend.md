@@ -178,6 +178,16 @@ all meet. So:
   update to main (cut to fit from a runner key, dropped from a box's), which
   the main key reads the same way and fixes on the main Mac
   (docs/dev-tools.md).
+- Since API 132 it also takes `screen`, `{ state, needs?, message?, host? }`,
+  the runner's own screen (experiment runnerScreens, runner/src/screen.ts;
+  docs/protocol/types.md, `RunnerScreen`): a state it doesn't know drops the
+  whole field, `needs` keeps only `screen` and `input`, `message` is cut to
+  200 bytes, `host` kept only as a DNS name of at most 253 bytes and (from
+  API 133) `port` only as a whole number from 1 to 65535. Never
+  refused, like the rest of a runner key's heartbeat. `sync:runnersList` and
+  `sync:otherRunnersList` return it, and `relay:queueCommand` takes the
+  `screen.set` and `screen.token` calls (docs/protocol/runners.md, "A
+  runner's screen").
 - `convex/version.ts` has `API_VERSION`, returned by `sync:heartbeat` and
   `phone:me`. Bump it when a client starts relying on something new, along
   with `BACKEND_API_VERSION` in `runner/src/sync.ts` (a unit test keeps them
@@ -346,8 +356,17 @@ Mutations, each returning a `commandId`. The owning runner takes it
 within a second or two while it's online (state `taken`, then `done` or
 `failed` with a `note`); while it's offline the command waits as
 `pending`, for up to 14 days (then `failed`, `sync:pruneFiles`). At most
-200 commands, or 8 MB of them, wait for one runner; past that the next is
-refused with `{ kind: "tooMany" }` until it takes some. A `runnerId` the
+200 commands, or 8 MB of them, wait for one runner, and at most half of
+either from one sign-in; past that the next is refused with
+`{ kind: "tooMany" }` until it takes some. And each sign-in
+may send 200 every ten minutes and 2,000 a day, every kind counting (a send
+later cancelled included, a markSeen already covered not), and the deployment
+takes 600 and 6,000 in all (`SEND_LIMITS` in `convex/phone.ts`, Daybreak 247's
+follow-up); past one it's `{ kind: "rateLimited" }`, "Too many sent for now.
+Try again in N minutes", and nothing is written. Photo upload URLs also have
+a deployment-wide ceiling (180 an hour, 900 a day) beside each sign-in's, and
+a sign-in registers at most 20 new push addresses a day (100 for the
+deployment; refreshing its own is free). A `runnerId` the
 phone names must be one that has heartbeated (or `"any"`), else
 `{ kind: "notFound" }`:
 

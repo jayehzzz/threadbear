@@ -21,7 +21,8 @@
     "parity-docs": "UPDATE_PARITY_DOCS=1 node --test --test-name-pattern=docs/parity test/unit/parity.test.ts",
     "machine-docs": "UPDATE_MACHINE_DOCS=1 node --test test/unit/machine-docs.test.ts",
     "eval:recipes": "node scripts/eval-recipes.ts",
-    "eval:memory": "node scripts/eval-memory.ts"
+    "eval:memory": "node scripts/eval-memory.ts",
+    "eval:repo-rules": "node scripts/eval-repo-rules.ts"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.3.310",

@@ -175,6 +175,7 @@ test('check.sh --part runs just the Linux steps or just the Mac ones, which toge
     put('package.json', JSON.stringify({ scripts: { 'convex:typecheck': 'true', 'web:typecheck': 'true', 'web:test': 'true', lint: 'true', 'lint:files': 'true', 'lint:mock-runner': 'true' } }));
     put('node_modules/.keep', '');
     put('mock-runner/ok.mjs', '');
+    put('scripts/unused-exports.mjs', '');
     put('mock-runner/node_modules/.keep', '');
     put('desktop/.keep', '');
     put('ios/ThreadbearKit/.keep', '');

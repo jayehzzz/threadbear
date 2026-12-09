@@ -1413,6 +1413,107 @@ for (const raised of [true, false]) test(`finding 224, third review: the runner'
   s.sched.stop();
 });
 
+// Thread 60a6fb86 (7 Dec 2026): a new-thread schedule's Auto thread, raised
+// to Full by Mike while its agent was working, lost the line two hours on;
+// the network carry-on was held at Auto, and the thread sat there under a
+// card saying it would carry on by itself. Mike's raise of a running turn
+// that Full really reached (its model went on with the CLI at Full) ends the
+// carry ceiling as the turn ends (runner/ceiling.ts, raiseEndsCarry). Not a
+// raise while idle, one the model never went on after, one the CLI didn't
+// take (a Codex turn keeps its sandbox), one lowered again before the CLI
+// took it, an agent's raise, or a turn stopped. And a held carry-on leaves
+// no network wait behind.
+type ChildCase = 'midTurn' | 'idle' | 'noAnswerAfter' | 'notTaken' | 'lowered' | 'byAgent' | 'handoff' | 'stopped';
+const childCases: Record<ChildCase, string> = {
+  midTurn: 'mid-turn, its model going on at Full, is carried on',
+  idle: 'while idle has the carry-on held',
+  noAnswerAfter: "mid-turn, its model not going on after, has the carry-on held",
+  byAgent: "mid-turn by another thread's agent has the carry-on held",
+  handoff: 'mid-turn, with another login picked before, has the carry-on held',
+  notTaken: "mid-turn, with the CLI not taking Full, has the carry-on held",
+  lowered: 'and lowered again before its CLI took it, then raised while idle, has the carry-on held',
+  stopped: 'mid-turn, then stopped, keeps the carry ceiling',
+};
+for (const when of Object.keys(childCases) as ChildCase[]) test(`thread 60a6fb86: a schedule's Auto thread raised to Full ${childCases[when]}`, async () => {
+  const s = setup('full');
+  await s.sched.create({ text: 'Watch the forks', title: 'Fork watch', at: new Date(s.h.clock.now() + 60_000).toISOString(), permissionMode: 'auto' });
+  s.h.clock.advance(60_000);
+  for (let i = 0; i < 10 && !s.h.runner.list().some((t) => t.title === 'Fork watch'); i++) await tick();
+  const child = childOf(s.h, 'Fork watch');
+  for (let i = 0; i < 5; i++) await tick();
+  const st = s.h.runner.threads.get(child.id)!;
+  assert.equal(st.rec.scheduleStartCeiling, 'auto');
+  assert.equal(st.rec.carryCeiling, 'auto');
+  const session = s.h.adapter.sessions.filter((x) => x.opts.threadId === child.id).at(-1)!;
+  // Full is in effect once the CLI took it (Session.fullNow); a CLI that
+  // doesn't take it mid-turn (Codex's sandbox) never says so.
+  // The CLI acks Full only when `taken` (lowered: not before it's lowered).
+  let taken = when !== 'notTaken' && when !== 'lowered';
+  (session as unknown as { fullNow: () => boolean }).fullNow = () => taken && session.modes.at(-1) === 'full';
+  session.text('m1', 'Looking at the forks');
+  if (when === 'handoff') st.rec.handoff = { fromCwd: st.rec.cwd, fromAccountId: st.rec.accountId };
+  if (when !== 'idle') {
+    s.h.runner.update({ threadId: child.id, permissionMode: 'full', ...(when === 'byAgent' ? { byAgent: true } : {}) });
+    await tick();
+    if (when === 'lowered') {
+      session.text('m1b', 'Output while the switch is still going');
+      s.h.runner.update({ threadId: child.id, permissionMode: 'auto' });
+      taken = true;
+    }
+    if (when !== 'noAnswerAfter') session.text('m2', 'Still on it');
+  }
+  if (when === 'stopped') {
+    s.h.runner.interrupt(child.id);
+    session.result('interrupted');
+    await tick();
+    assert.equal(st.rec.carryCeiling, 'auto', 'its agent was stopped, not carried through at Full');
+    s.sched.stop();
+    return;
+  }
+  session.result('failed', undefined, 'fetch failed', { errorKind: 'network' });
+  await tick();
+  assert.ok(st.rec.waitingForNetwork);
+  if (when === 'idle' || when === 'lowered') s.h.runner.update({ threadId: child.id, permissionMode: 'full' });
+  assert.equal(s.h.runner.get(child.id).permissionMode, 'full');
+  const held = when !== 'midTurn';
+  assert.equal(st.rec.carryCeiling, held ? 'auto' : undefined);
+  const before = toAgent(s.h, child.id).length;
+  s.h.runner.endNetWait(st);
+  for (let i = 0; i < 10; i++) await tick();
+  const carried = toAgent(s.h, child.id).slice(before);
+  assert.equal(carried.some((m) => /connection to the API dropped/.test(m.text)), !held);
+  assert.equal(s.h.events(child.id).some((e) => e.type === 'system.note' && /less access/.test(e.text)), held);
+  if (held) {
+    // No carry-on ran, so none is waited on.
+    assert.equal(st.rec.waitingForNetwork, undefined);
+    assert.equal(st.rec.netCarryOn, undefined);
+    assert.equal(st.rt.turn, undefined);
+  } else {
+    assert.equal(st.rec.netCarryOn?.tries, 1);
+  }
+  s.sched.stop();
+});
+
+// The carry-on queued (behind a CLI's lookups) and held as it leaves the
+// queue: the wait carrying it ends, rather than waiting on a turn that never
+// runs (Codex's review of the 60a6fb86 fix).
+test('thread 60a6fb86: a network carry-on held as it leaves the queue ends the wait carrying it', () => {
+  const h = makeHarness();
+  const id = h.runner.create({ text: 'Hi', accountId: 'claude-main', permissionMode: 'full' }).thread.id;
+  const st = h.runner.threads.get(id)!;
+  h.runner.netWait(st, { kind: 'carriedOn', turnId: 'carry-1', since: new Date(h.clock.now()).toISOString(), tries: 1 });
+  h.runner.withholdMessage(st, { text: 'other', origin: 'runner', turnId: 'other-1' });
+  assert.equal(st.rec.netCarryOn?.turnId, 'carry-1', 'another message held leaves it');
+  h.runner.withholdMessage(st, { text: 'carry on', origin: 'runner', turnId: 'carry-1' });
+  assert.equal(st.rec.netCarryOn, undefined);
+  // Gone some other way that ran no turn (an edit clearing the queue): the
+  // thread idle with nothing queued ends it.
+  h.runner.netWait(st, { kind: 'carriedOn', turnId: 'carry-2', since: new Date(h.clock.now()).toISOString(), tries: 1 });
+  h.adapter.sessions.filter((x) => x.opts.threadId === id).at(-1)!.result('completed');
+  assert.equal(st.rt.turn, undefined);
+  assert.equal(st.rec.netCarryOn, undefined);
+});
+
 // Finding 226 (Daybreak, 3 Dec 2026): send_message read the sender's mode
 // once, then waited on the receiver's access and any card. A sender lowered
 // meanwhile sent at the access it had. It's checked again just before it goes.

@@ -48,6 +48,9 @@ pub struct PluginEntry {
     pub enabled: bool,
     pub valid: bool,
     pub trust_state: TrustState,
+    /// What trusting it would bind, as the runner shows it; sent back with
+    /// `plugins.trust` so a folder changed since isn't trusted unseen.
+    pub digest: Option<String>,
     pub mcp_commands: Vec<String>,
     pub skills: Vec<PluginSkill>,
     pub mcp_servers: Vec<PluginMcpServer>,
@@ -86,6 +89,7 @@ impl PluginEntry {
         let enabled = v.get("enabled").and_then(Value::as_bool).unwrap_or(false);
         let valid = v.get("valid").and_then(Value::as_bool).unwrap_or(false);
         let trust_state = TrustState::decode(v.get("trustState").and_then(Value::as_str));
+        let digest = v.get("digest").and_then(Value::as_str).map(str::to_owned);
         let strings = |key: &str| -> Vec<String> {
             v.get(key)
                 .and_then(Value::as_array)
@@ -149,6 +153,7 @@ impl PluginEntry {
             enabled,
             valid,
             trust_state,
+            digest,
             mcp_commands: strings("mcpCommands"),
             skills,
             mcp_servers,
@@ -189,7 +194,7 @@ impl PluginEntry {
         }
         match self.trust_state {
             TrustState::Untrusted => "Waiting for trust",
-            TrustState::Changed => "MCP changed on disk",
+            TrustState::Changed => "Changed since you trusted it",
             TrustState::Trusted | TrustState::NotNeeded => {
                 if self.enabled {
                     "Active"
@@ -249,13 +254,14 @@ mod tests {
                 "enabled": false,
                 "valid": true,
                 "trustState": "untrusted",
-                "mcpCommands": ["convex: npx -y convex@1.46.0 mcp start"],
+                "digest": "abc123",
+                "mcpCommands": ["convex: ./node_modules/.bin/convex mcp start"],
                 "skills": [
                     { "name": "auth", "description": "Add auth" },
                     { "name": "billing", "description": "Add billing" }
                 ],
                 "mcpServers": [
-                    { "name": "convex", "type": "stdio", "detail": "npx -y convex@1.46.0 mcp start" }
+                    { "name": "convex", "type": "stdio", "detail": "./node_modules/.bin/convex mcp start" }
                 ],
                 "ignoredExtensions": ["com.openai"],
                 "warnings": [],
@@ -268,7 +274,10 @@ mod tests {
         assert_eq!(p.summary_counts(), "2 skills, 1 MCP server");
         assert_eq!(p.status_text(), "Waiting for trust");
         assert!(p.trust_state.needs_trust());
-        assert!(p.trust_tooltip().contains("npx -y convex@1.46.0 mcp start"));
+        assert!(p
+            .trust_tooltip()
+            .contains("./node_modules/.bin/convex mcp start"));
+        assert_eq!(p.digest.as_deref(), Some("abc123"));
     }
 
     #[test]

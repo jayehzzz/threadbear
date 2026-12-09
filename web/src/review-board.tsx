@@ -3,6 +3,7 @@
 // web app's top title/tools bar and bottom reply band.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { MessageText } from './messages';
+import { errorText } from './command';
 import * as Icon from './icons';
 import { useConvex } from 'convex/react';
 import { convexReviews, type ReviewBackend, type ReviewPicture } from './review-backend';
@@ -97,7 +98,7 @@ export function DesignReviews({ backend, threadId, reviewId, onClose }: { backen
           setReview(undefined);
         }
       } catch (e) {
-        if (alive.current) setProblem(e instanceof Error ? e.message : String(e));
+        if (alive.current) setProblem(errorText(e));
       } finally {
         if (alive.current) setLoading(false);
       }
@@ -162,7 +163,7 @@ export function DesignReviews({ backend, threadId, reviewId, onClose }: { backen
       setProblem(result.waiting);
     } catch (e) {
       if (!alive.current) return;
-      setProblem(`${e instanceof Error ? e.message : String(e)} Your answer is kept. Reload before sending again.`);
+      setProblem(`${errorText(e)} Your answer is kept. Reload before sending again.`);
       // Never retry a write automatically against a newer revision.
       sendingRef.current = false;
       setSending(false);

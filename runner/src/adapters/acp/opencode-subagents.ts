@@ -11,7 +11,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { openSqlite, type DatabaseSync } from '../../sqlite.ts';
 import { isEffortLevel, type EffortLevel, type EventBody, type SubagentStatus, type ToolKind } from '../../protocol.ts';
 import { firstLineSafely } from '../../safe-cut.ts';
 import { displayPath, truncateInput } from '../../tools.ts';
@@ -164,7 +164,7 @@ export function probeOpencodeSubagents(ids: string[], dbPath = defaultOpencodeDb
   let db: DatabaseSync;
   try {
     // Short timeout on background poll so a SQLite checkpoint never stalls the runner loop.
-    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 50 });
+    db = openSqlite(dbPath, { readOnly: true, timeout: 50 });
   } catch (err) {
     return { available: false, ...(isBusySqliteError(err) ? { transient: true } : {}), sessions };
   }
@@ -527,7 +527,7 @@ export function readOpencodeSubagentTranscript(
   if (!parentSessionId || !subagentId || !isRegularFile(dbPath)) return null;
   let db: DatabaseSync;
   try {
-    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 250 });
+    db = openSqlite(dbPath, { readOnly: true, timeout: 250 });
   } catch {
     return null;
   }
@@ -559,7 +559,7 @@ export class OpencodeSubagentTranscripts {
 
   read(dbPath: string, parentSessionId: string, subagentId: string, ctx: NormalizerContext): SubagentRead | null {
     if (!parentSessionId || !subagentId || !isRegularFile(dbPath)) return null;
-    const db = new DatabaseSync(dbPath, { readOnly: true, timeout: 250 });
+    const db = openSqlite(dbPath, { readOnly: true, timeout: 250 });
     try {
       db.exec('BEGIN');
       if (!hasTables(db, ['session_v2', 'session_message', 'session_part'])) return null;

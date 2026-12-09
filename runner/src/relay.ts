@@ -39,13 +39,17 @@
 // an app has it subscribed, through a 15-row tail and its one threads row;
 // older rows are read once by page and kept here, and a tail that skips past
 // what's held reads the gap once rather than leave a hole.
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
+import { extForMediaType } from './media.ts';
 import type { Notification } from './runner.ts';
 import type { RemoteThread, RemoteThreads } from './thread-index.ts';
 import type { Download, Post, Subscribe, Upload } from './sync.ts';
 import { picturesSaid, withoutCountLine } from './pictures.ts';
-import { EFFORT_LEVELS, ErrorCode, RpcError, isEffortLevel, remoteCreateMode, type Account, type AskAnswer, type LabReviewLedger } from './protocol.ts';
+import { EFFORT_LEVELS, ErrorCode, RpcError, isEffortLevel, remoteCreateMode, type Account, type AgentMark, type AskAnswer, type DesignReview, type ImageRef, type LabReviewLedger, type ReviewDraft, type ReviewShot } from './protocol.ts';
 import { PUT_AWAY, RelayOverrides, UNTIL_RESTART, type OverrideKey, type OverridePatch } from './relay-overrides.ts';
 import { seal } from './secrets.ts';
 
@@ -127,6 +131,18 @@ const EFFORT_API = 112;
 // Deleting an archived thread on a virtual runner (convex/boxes.ts
 // deleteThread, version.ts 119).
 const DELETE_BOX_THREAD_API = 119;
+// Design reviews on another runner from the desktop app (convex/relay.ts
+// designReviews, respondReview, reviewImages; version.ts 131).
+const RELAY_REVIEWS_API = 131;
+const REVIEW_IMAGES_FN = 'relay:reviewImages';
+const REVIEW_ID = /^[a-zA-Z0-9-]{1,200}$/;
+const REVIEW_SRC = /^review:[a-zA-Z0-9-]{1,200}:([a-f0-9]{64})$/;
+const REVIEW_ASSETS_WAIT_MS = 10_000;
+const REVIEW_ASSETS_POLL_MS = 250;
+const REVIEW_ASSETS_LATE_WAIT_MS = 60_000;
+const REVIEW_ASSETS_LATE_POLL_MS = 2_000;
+const REVIEW_ASSET_MAX_BYTES = 16 * 1024 * 1024;
+const SAFE_CACHE_PART = /^[A-Za-z0-9_-]{1,200}$/;
 // The pictures pasted into that runner's messages (convex/relay.ts
 // picturesAtSeqs): an older backend hasn't the query, so messages show as
 // their words alone, as before.
@@ -284,6 +300,8 @@ export type RelayThreadRow = {
   review?: LabReviewLedger;
   // The turn review and looseEnds are from (API 76): they go on its end only.
   cardTurn?: string;
+  // Pending design reviews waiting on this thread (API 15; surfaced in relay summary).
+  pendingReviews?: number;
   lastActivityAt?: string;
   // Whether it's shared (the threads row's `share`; the sidebar's table has none).
   share?: { access?: string; slug?: unknown };
@@ -325,6 +343,8 @@ type Watch = {
   endsSaid?: string;
   // The threads row's modelInUse/effort/effortInUse last told to the app (noteSettings), as JSON.
   settingsSaid?: string;
+  // Pending design reviews count last told to the app (notePendingReviews).
+  pendingReviewsSaid?: number;
   // A recheckPlans read under way.
   rechecking?: boolean;
   // Pictures pasted into its messages, by row seq, in order (readPictures).
@@ -401,6 +421,8 @@ export type RelayDeps = {
   movingOf?: (threadId: string, runnerId?: string) => RemoteThread['moving'];
   publish: (n: Notification) => void;
   readPicture?: ReadPicture;
+  // Local private cache folder for another runner's design review stills/media.
+  reviewsCacheDir?: string;
   // Whether an app connection is subscribed to the thread (rpc.ts).
   subscribed: (threadId: string) => boolean;
   // This runner's own sync runner id, so a live watch stops if a thread moves here
@@ -686,6 +708,15 @@ export class Relay {
   // Incremented on forget(threadId) so in-flight remote mutations that finish
   // after local adoption/forget never recreate overrides or publish stale summaries.
   private inFlightMutations = new Map<string, Set<symbol>>();
+  // Last fetched remote reviews, by "<threadId>/<reviewId>", so a respond can
+  // hand back the updated DesignReview without another round trip, plus
+  // whether that remote runner advertised `canReplyImages: true`, and any
+  // late-arriving asset refresh timers.
+  private remoteReviews = new Map<string, DesignReview>();
+  private remoteReplyImagesOk = new Map<string, boolean>();
+  private reviewRefreshTimers = new Map<string, TimerHandle>();
+  private reviewRefreshGen = new Map<string, number>();
+  private nextReviewRefreshGen = 0;
   private sweepTimer?: TimerHandle;
   private reads = 0;
   // What those reads brought back, as JSON bytes (about what Convex bills
@@ -700,6 +731,11 @@ export class Relay {
     this.sweepTimer?.cancel();
     this.sweepTimer = undefined;
     this.inFlightMutations.clear();
+    this.remoteReviews.clear();
+    this.remoteReplyImagesOk.clear();
+    for (const timer of this.reviewRefreshTimers.values()) timer.cancel();
+    this.reviewRefreshTimers.clear();
+    this.reviewRefreshGen.clear();
     const list = [...this.watches.values()];
     this.watches.clear();
     for (const w of list) {
@@ -714,6 +750,22 @@ export class Relay {
     this.inFlightMutations.delete(threadId);
     this.made.delete(threadId);
     this.overrides.delete(threadId);
+    const prefix = `${threadId}/`;
+    for (const key of [...this.remoteReviews.keys()]) {
+      if (key.startsWith(prefix)) this.remoteReviews.delete(key);
+    }
+    for (const key of [...this.remoteReplyImagesOk.keys()]) {
+      if (key.includes(`/${threadId}/`)) this.remoteReplyImagesOk.delete(key);
+    }
+    for (const [key, timer] of [...this.reviewRefreshTimers.entries()]) {
+      if (key.startsWith(prefix)) {
+        timer.cancel();
+        this.reviewRefreshTimers.delete(key);
+      }
+    }
+    for (const key of [...this.reviewRefreshGen.keys()]) {
+      if (key.startsWith(prefix)) this.reviewRefreshGen.delete(key);
+    }
     const w = this.watches.get(threadId);
     if (!w) return;
     const watching = w.unsub.length > 0;
@@ -846,6 +898,8 @@ export class Relay {
     const w = this.watches.get(threadId);
     const ends = w && this.looseEndsOf(w);
     if (ends) thread.looseEnds = ends;
+    const pendingReviews = pendingReviewsOf(w?.row);
+    if (pendingReviews) thread.pendingReviews = pendingReviews;
     return thread;
   }
 
@@ -913,6 +967,18 @@ export class Relay {
     this.deps.publish({ method: 'thread.updated', params: { thread: { ...thread, ...(share ? { share } : {}) } } } as unknown as Notification);
   }
 
+  /** A watched thread's pending design review count, said to the app as it changes. */
+  private notePendingReviews(w: Watch): void {
+    if (!this.active(w) || !w.row) return;
+    const count = pendingReviewsOf(w.row) ?? 0;
+    if (count === w.pendingReviewsSaid) return;
+    const first = w.pendingReviewsSaid === undefined;
+    w.pendingReviewsSaid = count;
+    if (first && count === 0) return;
+    const share = toShare(w.row.share);
+    this.deps.publish({ method: 'thread.updated', params: { thread: { ...this.summary(w.threadId), ...(share ? { share } : {}) } } } as unknown as Notification);
+  }
+
   /** The row with active pending/settling overrides from here (`overrides`). */
   private withChanges<T extends Partial<RemoteThread>>(threadId: string, row: T | undefined): T & RowSettings {
     const w = this.watches.get(threadId);
@@ -937,19 +1003,24 @@ export class Relay {
     // modelInUse), which its sidebar row doesn't have: the app makes the
     // summary from that row, so without them here the next list took them off.
     const ends = new Map<string, unknown>();
+    const pendingReviews = new Map<string, number>();
     const watchedSettings = new Set<string>();
     for (const w of this.watches.values()) {
       const e = this.looseEndsOf(w);
       if (e) ends.set(w.threadId, e);
+      const pr = pendingReviewsOf(w.row);
+      if (pr) pendingReviews.set(w.threadId, pr);
       const rs = this.rowSettingsOf(w);
       if (rs.modelInUse || rs.effort || rs.effortInUse) watchedSettings.add(w.threadId);
     }
-    if (!this.overrides.size && !ends.size && !watchedSettings.size) return remote;
+    if (!this.overrides.size && !ends.size && !pendingReviews.size && !watchedSettings.size) return remote;
     return {
       ...remote,
       threads: remote.threads.map((t) => {
-        const row = this.overrides.has(t.threadId) || watchedSettings.has(t.threadId) ? this.withChanges(t.threadId, t) : t;
-        return ends.has(t.threadId) ? ({ ...row, looseEnds: ends.get(t.threadId) } as RemoteThread) : (row as RemoteThread);
+        let row: Record<string, unknown> = this.overrides.has(t.threadId) || watchedSettings.has(t.threadId) ? this.withChanges(t.threadId, t) : t;
+        if (ends.has(t.threadId)) row = { ...row, looseEnds: ends.get(t.threadId) };
+        if (pendingReviews.has(t.threadId)) row = { ...row, pendingReviews: pendingReviews.get(t.threadId) };
+        return row as RemoteThread;
       }),
     };
   }
@@ -1155,6 +1226,7 @@ export class Relay {
     this.noteShare(w);
     this.noteLooseEnds(w);
     this.noteSettings(w);
+    this.notePendingReviews(w);
     const running = row ? RUNNING.has(row.status) : true;
     // Ends its turn once its last messages have had a moment to arrive.
     if (!running && wasRunning && live) this.settle(w);
@@ -1913,6 +1985,7 @@ export class Relay {
         const seen = relaySeen(p.relaySeen, after);
         const said = w.shareSaid;
         const settingsSaid = w.settingsSaid;
+        const pendingReviewsSaid = w.pendingReviewsSaid;
         await this.load(w);
         this.assertActive(w);
         this.retryGap(w);
@@ -1942,6 +2015,10 @@ export class Relay {
         if (w.settingsSaid === settingsSaid) {
           w.settingsSaid = undefined;
           this.noteSettings(w);
+        }
+        if (w.pendingReviewsSaid === pendingReviewsSaid) {
+          w.pendingReviewsSaid = undefined;
+          this.notePendingReviews(w);
         }
         return { events, inProgress: [] };
       }
@@ -2227,6 +2304,75 @@ export class Relay {
         const done = await this.command(w.runnerId, threadId, 'slashCommands', {}, { done: true, ms: CALL_MS });
         return { commands: Array.isArray(done.result) ? done.result : [] };
       }
+      case 'reviews.list': {
+        this.needsBackend(w, RELAY_REVIEWS_API, 'Design reviews');
+        const done = await this.command(w.runnerId, threadId, 'designReviews', {}, { done: true, ms: CALL_MS });
+        const raw = (done.result as { reviews?: unknown } | undefined)?.reviews;
+        const list: DesignReview[] = Array.isArray(raw)
+          ? raw
+              .filter((r): r is { id: string; title: string } => Boolean(r && typeof r === 'object' && typeof (r as { id?: unknown }).id === 'string' && typeof (r as { title?: unknown }).title === 'string'))
+              .map((r) => ({ id: r.id, title: r.title, options: [], status: 'pending', revision: 0, createdAt: '', updatedAt: '', draft: { notes: {} } }))
+          : [];
+        return { reviews: list };
+      }
+      case 'reviews.get': {
+        this.needsBackend(w, RELAY_REVIEWS_API, 'Design reviews');
+        const reviewId = String(p.reviewId ?? '');
+        if (!REVIEW_ID.test(reviewId)) throw new RpcError(ErrorCode.badParams, 'Invalid review id.');
+        const review = await this.fetchRemoteReview(w, reviewId);
+        return { review };
+      }
+      case 'reviews.respond': {
+        this.needsBackend(w, RELAY_REVIEWS_API, 'Design reviews');
+        const reviewId = String(p.reviewId ?? '');
+        const revision = Number(p.revision);
+        if (!REVIEW_ID.test(reviewId) || !Number.isSafeInteger(revision) || revision < 0) {
+          throw new RpcError(ErrorCode.badParams, 'Invalid review or revision.');
+        }
+        const rawDraft = (p.draft && typeof p.draft === 'object' && !Array.isArray(p.draft) ? p.draft : null) as ReviewDraft | null;
+        if (!rawDraft) throw new RpcError(ErrorCode.badParams, 'Invalid review answer.');
+        const notesObj = rawDraft.notes && typeof rawDraft.notes === 'object' && !Array.isArray(rawDraft.notes) ? rawDraft.notes : {};
+        const notes = Object.entries(notesObj)
+          .filter(([, text]) => typeof text === 'string')
+          .map(([id, text]) => ({ id, text }));
+        const wireDraft: Record<string, unknown> = { notes };
+        if (typeof rawDraft.pickedId === 'string') wireDraft.pickedId = rawDraft.pickedId;
+        if (Array.isArray(rawDraft.pickedIds)) wireDraft.pickedIds = rawDraft.pickedIds.filter((id): id is string => typeof id === 'string');
+        if (typeof rawDraft.reply === 'string') wireDraft.reply = rawDraft.reply;
+        if (rawDraft.none === true) wireDraft.none = true;
+        const started = this.deps.clock.now();
+        const to = w.runnerId;
+        const replyImages = Array.isArray(rawDraft.images) ? rawDraft.images : [];
+        const key = `${threadId}/${reviewId}`;
+        const capKey = `${to}/${threadId}/${reviewId}`;
+        if (replyImages.length > 0 && this.remoteReplyImagesOk.get(capKey) !== true) {
+          throw new RpcError(
+            ErrorCode.other,
+            `Update ${this.runnerName(to)} to send pictures with a review answer, or send your reply without pictures.`,
+          );
+        }
+        await this.withPictures(to, replyImages, started, (images) =>
+          this.command(
+            to,
+            threadId,
+            'respondReview',
+            {
+              reviewId,
+              revision,
+              draft: { ...wireDraft, ...(images.length ? { replyImages: images.map((_, i) => i) } : {}) },
+              ...(images.length ? { images } : {}),
+            },
+            images.length ? { done: true, ms: REPLY_BUDGET_MS, settleBy: started + REPLY_BUDGET_MS } : { done: true, ms: CALL_MS },
+          ),
+        );
+        const now = new Date(this.deps.clock.now()).toISOString();
+        const prev = this.remoteReviews.get(key);
+        const answered: DesignReview = prev
+          ? { ...prev, status: 'answered', revision: revision + 1, updatedAt: now, draft: rawDraft, response: rawDraft }
+          : { id: reviewId, title: '', options: [], status: 'answered', revision: revision + 1, createdAt: now, updatedAt: now, draft: rawDraft, response: rawDraft };
+        this.remoteReviews.set(key, answered);
+        return { review: structuredClone(answered) };
+      }
       case 'threads.subagent':
         return this.unsupported(w, "Reading a sub-agent's work");
       case 'threads.delete': {
@@ -2304,6 +2450,179 @@ export class Relay {
     };
   }
 
+  /**
+   * Fetches one design review from another runner (`designReviews` with its id),
+   * waits briefly for its uploaded stills/media in Convex `relay:reviewImages`,
+   * caches them locally under `reviewsCacheDir`, and returns a standard
+   * `DesignReview` whose paths point to those safe local files. If some assets
+   * are still uploading after the initial wait, a bounded background watch
+   * finishes caching them and emits `review.updated` so an open pane refreshes.
+   */
+  private async fetchRemoteReview(w: Watch, reviewId: string): Promise<DesignReview> {
+    const done = await this.command(w.runnerId, w.threadId, 'designReviews', { reviewId }, { done: true, ms: CALL_MS });
+    const raw = (done.result as { review?: unknown } | undefined)?.review as Record<string, unknown> | undefined;
+    if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string') {
+      throw new RpcError(ErrorCode.other, `${this.runnerName(w.runnerId)} didn't return that review.`);
+    }
+    const rawOptions = Array.isArray(raw.options) ? (raw.options as Record<string, unknown>[]) : [];
+    const wanted = new Set<string>();
+    for (const opt of rawOptions) {
+      const shots = Array.isArray(opt.shots) ? (opt.shots as Record<string, unknown>[]) : [];
+      for (const s of shots) {
+        if (s.preview !== false && typeof s.src === 'string' && REVIEW_SRC.test(s.src)) wanted.add(s.src);
+        if (typeof s.media === 'string' && REVIEW_SRC.test(s.media)) wanted.add(s.media);
+      }
+    }
+    const wantedList = [...wanted];
+    const assets = await this.fetchReviewAssets(w.threadId, raw.id, wantedList, REVIEW_ASSETS_WAIT_MS);
+    const now = new Date(this.deps.clock.now()).toISOString();
+    const review = buildRemoteReview(raw, assets, now);
+    const key = `${w.threadId}/${review.id}`;
+    const capKey = `${w.runnerId}/${w.threadId}/${review.id}`;
+    const gen = ++this.nextReviewRefreshGen;
+    this.reviewRefreshGen.set(key, gen);
+    this.remoteReviews.set(key, review);
+    this.remoteReplyImagesOk.set(capKey, raw.canReplyImages === true);
+    if (this.remoteReviews.size > 64) {
+      const oldest = this.remoteReviews.keys().next().value;
+      if (oldest) {
+        this.remoteReviews.delete(oldest);
+        this.reviewRefreshGen.delete(oldest);
+      }
+    }
+    if (this.remoteReplyImagesOk.size > 64) {
+      const oldest = this.remoteReplyImagesOk.keys().next().value;
+      if (oldest) this.remoteReplyImagesOk.delete(oldest);
+    }
+    if (assets.size < wantedList.length) {
+      this.scheduleReviewAssetsRefresh(w, raw, wantedList, assets, gen);
+    } else {
+      this.reviewRefreshTimers.get(key)?.cancel();
+      this.reviewRefreshTimers.delete(key);
+    }
+    return review;
+  }
+
+  private scheduleReviewAssetsRefresh(w: Watch, raw: Record<string, unknown>, wanted: string[], assets: Map<string, ImageRef>, gen: number): void {
+    const reviewId = String(raw.id);
+    const key = `${w.threadId}/${reviewId}`;
+    this.reviewRefreshTimers.get(key)?.cancel();
+    this.reviewRefreshTimers.delete(key);
+    const deadline = this.deps.clock.now() + REVIEW_ASSETS_LATE_WAIT_MS;
+    const step = () => {
+      if (!this.active(w) || this.reviewRefreshGen.get(key) !== gen || this.deps.clock.now() >= deadline) {
+        if (this.reviewRefreshGen.get(key) === gen) this.reviewRefreshTimers.delete(key);
+        return;
+      }
+      const missing = wanted.filter((s) => !assets.has(s));
+      if (!missing.length) {
+        this.reviewRefreshTimers.delete(key);
+        return;
+      }
+      void this.fetchReviewAssets(w.threadId, reviewId, missing, 0)
+        .then((more) => {
+          if (!this.active(w) || this.reviewRefreshGen.get(key) !== gen) return;
+          if (more.size > 0) {
+            for (const [k, v] of more) assets.set(k, v);
+            const current = this.remoteReviews.get(key);
+            if (current && current.revision === (typeof raw.revision === 'number' ? raw.revision : 0) && current.status === String(raw.status ?? 'pending')) {
+              const updated = buildRemoteReview(raw, assets, current.updatedAt);
+              this.remoteReviews.set(key, updated);
+              this.deps.publish({ method: 'thread.event', params: { threadId: w.threadId, event: { type: 'review.updated', review: updated } } } as unknown as Notification);
+            }
+          }
+          if (assets.size < wanted.length && this.deps.clock.now() < deadline && this.active(w) && this.reviewRefreshGen.get(key) === gen) {
+            this.reviewRefreshTimers.set(key, this.deps.clock.setTimeout(step, REVIEW_ASSETS_LATE_POLL_MS));
+          } else if (this.reviewRefreshGen.get(key) === gen) {
+            this.reviewRefreshTimers.delete(key);
+          }
+        })
+        .catch(() => {
+          if (this.reviewRefreshGen.get(key) === gen) this.reviewRefreshTimers.delete(key);
+        });
+    };
+    this.reviewRefreshTimers.set(key, this.deps.clock.setTimeout(step, REVIEW_ASSETS_LATE_POLL_MS));
+  }
+
+  private async fetchReviewAssets(threadId: string, reviewId: string, sources: string[], waitMs: number): Promise<Map<string, ImageRef>> {
+    const out = new Map<string, ImageRef>();
+    const cacheRoot = this.deps.reviewsCacheDir;
+    const src = this.deps.source();
+    if (!sources.length || !cacheRoot || !src?.download) return out;
+    const safeThread = threadId.replace(/[^A-Za-z0-9_-]/g, '_');
+    const safeReview = reviewId.replace(/[^A-Za-z0-9_-]/g, '_');
+    if (!SAFE_CACHE_PART.test(safeThread) || !SAFE_CACHE_PART.test(safeReview)) return out;
+    const deadline = this.deps.clock.now() + waitMs;
+    type Row = { src: string; url: string; mediaType: string; width?: number; height?: number };
+    const found = new Map<string, Row>();
+    for (;;) {
+      const missing = sources.filter((s) => !found.has(s));
+      if (!missing.length) break;
+      try {
+        const rows = (await this.read(REVIEW_IMAGES_FN, { threadId, sources: missing.slice(0, 80) })) as Row[] | null;
+        if (Array.isArray(rows)) {
+          for (const row of rows) {
+            if (row && typeof row.src === 'string' && typeof row.url === 'string' && typeof row.mediaType === 'string') {
+              found.set(row.src, row);
+            }
+          }
+        }
+      } catch (e) {
+        this.deps.log.debug('relay could not read review assets', { threadId, reviewId, error: String(e) });
+        break;
+      }
+      if (found.size >= sources.length || this.deps.clock.now() >= deadline) break;
+      await new Promise<void>((resolve) => {
+        this.deps.clock.setTimeout(resolve, REVIEW_ASSETS_POLL_MS);
+      });
+    }
+    if (!found.size) return out;
+    const dir = ensureReviewCacheDir(cacheRoot, safeThread, safeReview);
+    if (!dir) return out;
+    for (const [assetSrc, row] of found) {
+      const m = REVIEW_SRC.exec(assetSrc);
+      if (!m) continue;
+      const ext = reviewAssetExt(row.mediaType);
+      const file = path.join(dir, `${m[1]}.${ext}`);
+      try {
+        let ready = false;
+        try {
+          const st = fs.lstatSync(file);
+          if (st.isFile() && !st.isSymbolicLink() && st.size <= REVIEW_ASSET_MAX_BYTES) {
+            ready = true;
+          } else {
+            fs.unlinkSync(file);
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') continue;
+        }
+        if (!ready) {
+          const bytes = await src.download(row.url);
+          if (bytes.byteLength > REVIEW_ASSET_MAX_BYTES) continue;
+          // Re-verify the cache directory chain after the awaited download.
+          if (ensureReviewCacheDir(cacheRoot, safeThread, safeReview) !== dir) continue;
+          const tmp = path.join(dir, `${m[1]}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+          fs.writeFileSync(tmp, bytes, { mode: 0o600, flag: 'wx' });
+          try {
+            fs.renameSync(tmp, file);
+          } catch (renameErr) {
+            fs.rmSync(tmp, { force: true });
+            throw renameErr;
+          }
+        }
+        out.set(assetSrc, {
+          path: file,
+          mediaType: row.mediaType,
+          ...(typeof row.width === 'number' ? { width: row.width } : {}),
+          ...(typeof row.height === 'number' ? { height: row.height } : {}),
+        });
+      } catch (e) {
+        this.deps.log.debug('relay could not download review asset', { threadId, reviewId, src: assetSrc, error: String(e) });
+      }
+    }
+    return out;
+  }
+
   async confirmRequestStart(runnerId: string, threadId: string, approvalId: string, docId: string, claim: string): Promise<string> {
     const params = { approvalId, docId, claim };
     const done = await this.command(runnerId, threadId, 'call', { method: 'requests.confirmStart', params }, { done: true, ms: CALL_MS });
@@ -2372,6 +2691,22 @@ export class Relay {
     return key;
   }
 
+  /**
+   * Runner screens (screen.ts): the Runners panel's Screen switch for
+   * another runner, and its password sealed to this runner's key with
+   * where the screen is. Both are `call`s the backend lets only the owner
+   * key queue; the password never goes in the clear.
+   */
+  async screenSet(runnerId: string, on: boolean): Promise<unknown> {
+    const done = await this.command(runnerId, undefined, 'call', { method: 'screen.set', params: { on } }, { done: true, ms: CALL_MS });
+    return done.result;
+  }
+
+  async screenToken(runnerId: string, key: string): Promise<unknown> {
+    const done = await this.command(runnerId, undefined, 'call', { method: 'screen.token', params: { key } }, { done: true, ms: CALL_MS });
+    return done.result;
+  }
+
   async shareLogins(runnerId: string, logins: { email: string; box: string }[]): Promise<unknown> {
     const done = await this.command(runnerId, undefined, 'call', { method: 'logins.share', params: { logins } }, { done: true, ms: CALL_MS, anyway: true });
     return done.result;
@@ -2437,6 +2772,113 @@ function sayWhy(e: unknown): string {
 
 function num(x: unknown): number | undefined {
   return typeof x === 'number' && Number.isFinite(x) ? x : undefined;
+}
+
+function decodeRemoteDraft(raw: Record<string, unknown>): ReviewDraft {
+  const notes: Record<string, string> = {};
+  if (raw.notes && typeof raw.notes === 'object' && !Array.isArray(raw.notes)) {
+    for (const [k, v] of Object.entries(raw.notes as Record<string, unknown>)) {
+      if (typeof v === 'string') Object.defineProperty(notes, k, { value: v, enumerable: true, writable: true, configurable: true });
+    }
+  }
+  const out: ReviewDraft = { notes };
+  if (typeof raw.pickedId === 'string') out.pickedId = raw.pickedId;
+  if (Array.isArray(raw.pickedIds)) out.pickedIds = raw.pickedIds.filter((id): id is string => typeof id === 'string');
+  if (typeof raw.reply === 'string') out.reply = raw.reply;
+  if (raw.none === true) out.none = true;
+  return out;
+}
+
+function pendingReviewsOf(row: RelayThreadRow | null | undefined): number | undefined {
+  const n = row?.pendingReviews;
+  return typeof n === 'number' && Number.isSafeInteger(n) && n > 0 && n <= 100 ? n : undefined;
+}
+
+function buildRemoteReview(raw: Record<string, unknown>, assets: Map<string, ImageRef>, now: string): DesignReview {
+  const rawOptions = Array.isArray(raw.options) ? (raw.options as Record<string, unknown>[]) : [];
+  const rawDraft = (raw.draft && typeof raw.draft === 'object' && !Array.isArray(raw.draft) ? raw.draft : {}) as Record<string, unknown>;
+  const draft = decodeRemoteDraft(rawDraft);
+  const status = (typeof raw.status === 'string' ? raw.status : 'pending') as DesignReview['status'];
+  const options: DesignReview['options'] = rawOptions.map((opt) => {
+    const rawShots = Array.isArray(opt.shots) ? (opt.shots as Record<string, unknown>[]) : [];
+    const shots: ReviewShot[] = rawShots.map((s) => {
+      const still = typeof s.src === 'string' ? assets.get(s.src) : undefined;
+      const media = typeof s.media === 'string' ? assets.get(s.media) : undefined;
+      const image: ImageRef = still ?? { path: '', mediaType: 'image/png' };
+      const marks = Array.isArray(s.marks) ? (s.marks as AgentMark[]) : undefined;
+      return {
+        ...(typeof s.title === 'string' ? { title: s.title } : {}),
+        ...(typeof s.note === 'string' ? { note: s.note } : {}),
+        image,
+        ...(media ? { media } : {}),
+        ...(marks?.length ? { marks } : {}),
+      };
+    });
+    const firstImage: ImageRef = shots[0]?.image ?? { path: '', mediaType: 'image/png' };
+    return {
+      id: String(opt.id ?? ''),
+      title: String(opt.title ?? ''),
+      ...(typeof opt.note === 'string' ? { note: opt.note } : {}),
+      ...(opt.reference === true ? { reference: true } : {}),
+      image: firstImage,
+      ...(shots.length ? { shots } : {}),
+    };
+  });
+  return {
+    id: String(raw.id),
+    title: String(raw.title ?? ''),
+    ...(typeof raw.note === 'string' ? { note: raw.note } : {}),
+    ...(typeof raw.recommended === 'string' ? { recommended: raw.recommended } : {}),
+    options,
+    status,
+    revision: typeof raw.revision === 'number' && Number.isSafeInteger(raw.revision) ? raw.revision : 0,
+    createdAt: now,
+    updatedAt: now,
+    draft,
+    ...(status === 'answered' ? { response: draft } : {}),
+  };
+}
+
+/** Creates cacheRoot/<thread>/<review> only when cacheRoot's parent, cacheRoot, and every child are real directories, never symlinks. */
+function ensureReviewCacheDir(cacheRoot: string, safeThread: string, safeReview: string): string | undefined {
+  try {
+    const parent = path.dirname(cacheRoot);
+    const parts = [parent, cacheRoot, path.join(cacheRoot, safeThread), path.join(cacheRoot, safeThread, safeReview)];
+    for (const dir of parts) {
+      let st: fs.Stats | undefined;
+      try {
+        st = fs.lstatSync(dir);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') return undefined;
+      }
+      if (!st) {
+        fs.mkdirSync(dir, { mode: 0o700 });
+        st = fs.lstatSync(dir);
+      }
+      if (!st.isDirectory() || st.isSymbolicLink()) return undefined;
+    }
+    return parts[3];
+  } catch {
+    return undefined;
+  }
+}
+
+const REVIEW_MEDIA_EXT: Record<string, string> = {
+  'text/html': 'html',
+  'video/mp4': 'mp4',
+  'video/quicktime': 'mov',
+  'video/webm': 'webm',
+  'audio/mpeg': 'mp3',
+  'audio/mp4': 'm4a',
+  'audio/aac': 'aac',
+  'audio/wav': 'wav',
+  'audio/ogg': 'ogg',
+  'audio/flac': 'flac',
+};
+
+function reviewAssetExt(mediaType: string): string {
+  const clean = mediaType.split(';')[0]!.trim().toLowerCase();
+  return REVIEW_MEDIA_EXT[clean] ?? extForMediaType(clean);
 }
 
 function describe(method: string): string {

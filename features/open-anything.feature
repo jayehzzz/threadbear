@@ -47,6 +47,31 @@ Feature: Open Anything
     When I press "k" with "cmd"
     Then the Open Anything box is up
 
+  # Experiment runnerScreens: a runner with a screen address (the mock gives
+  # mac-mini one) has its screen in the box, by typing, not under Go to.
+  @nav.openanything
+  Scenario: Typing "screen" finds a runner's screen, and Return opens it in the browser
+    When I press "k" with "cmd"
+    And I type "screen" in the Open Anything box
+    Then the box's pick is "mac-mini's screen"
+    When I press Return in the Open Anything box
+    Then the app opened "https://mac-mini.example.ts.net:6901/?token=handwritten"
+    And the Open Anything box is down
+
+  # One whose own shared screen is up opens it signed in, from the address
+  # its runner answers (screen.open).
+  @nav.openanything
+  Scenario: A runner's own shared screen opens from the box
+    Given laptop's screen is on
+    When I open the Runners panel
+    And I open laptop's details in the Runners panel
+    Then the Runners panel shows "Share its screen: on" under "laptop"
+    When I press "k" with "cmd"
+    And I type "laptop's screen" in the Open Anything box
+    Then the box's pick is "laptop's screen"
+    When I press Return in the Open Anything box
+    Then the app opened "https://laptop.example.ts.net:6901/?token=mock-screen-password"
+
   @nav.openanything
   Scenario: A panel opens where it's from, with its button lit
     When I press "k" with "cmd"

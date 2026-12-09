@@ -20,7 +20,7 @@ export class ModelListsPending extends RpcError {
 
 // Claude's own ids: its aliases, and anything starting claude- (with or
 // without a [1m] suffix).
-export function isClaudeModel(id: string): boolean {
+function isClaudeModel(id: string): boolean {
   const bare = stripModelSuffix(id).toLowerCase();
   return ['opus', 'sonnet', 'haiku', 'default', 'opusplan'].includes(bare) || bare.startsWith('claude-');
 }

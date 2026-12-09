@@ -27,7 +27,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::tips::Tip as _;
-use threadbear_core::inbox::{iso_time, InboxOrder, ThreadSummary};
+use threadbear_core::inbox::{iso_time, GroupSpan, InboxGroup, InboxOrder, ThreadSummary};
 use threadbear_core::juice;
 use threadbear_core::nested;
 use threadbear_core::sidebar::{self as rows, RowAction, RowLook, RowMode, Tile, TrailingKind};
@@ -149,7 +149,11 @@ impl Threadbear {
                 total
             };
             let nesting = self.shown_nesting(cx, now);
-            for t in section.rows.iter().take(shown) {
+            let groups = (section.key == "inbox").then(|| self.shown_inbox_groups(cx, now));
+            for (i, t) in section.rows.iter().take(shown).enumerate() {
+                if groups.as_ref().is_some_and(|g| self.in_folded_group(g, i)) {
+                    continue;
+                }
                 self.with_group(&t.id, nesting.as_deref(), &mut out);
             }
         }
@@ -323,6 +327,27 @@ impl MenuRow {
             shortcut: None,
         }
     }
+    /// A line of small grey words over the lines under it ("Sort by"),
+    /// which does nothing.
+    pub(crate) fn heading(title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            symbol: None,
+            action: None,
+            checked: false,
+            enabled: false,
+            children: vec![],
+            separator: false,
+            trailing: None,
+            shortcut: None,
+        }
+    }
+    fn is_heading(&self) -> bool {
+        !self.separator
+            && self.action.is_none()
+            && self.symbol.is_none()
+            && self.children.is_empty()
+    }
     pub(crate) fn separator() -> Self {
         Self {
             title: String::new(),
@@ -448,6 +473,7 @@ pub(crate) enum MenuAction {
     Rename,
     CopyId,
     Sort(InboxOrder),
+    Group(InboxGroup),
     /// A thread in a panel of its own, and back (thread_panels.rs).
     OpenInPanel,
     MoveToMainPanel,
@@ -464,6 +490,8 @@ pub(crate) enum MenuAction {
     Detach(bool),
     /// A project's menu, or one of a thread's that acts on projects (projects.rs).
     Project(crate::projects::ProjectAction),
+    /// A project task inspector menu action (project_tasks.rs).
+    ProjectTask(crate::project_tasks::TaskMenuAction),
     /// Runs on: where the new thread starts, its default, and a folder on
     /// the chosen runner (new_thread.rs).
     Runner(Option<String>),
@@ -488,6 +516,11 @@ pub(crate) enum MenuAction {
 /// The sidebar's own state; the app holds one of these (`Threadbear::sidebar`).
 pub(crate) struct SidebarState {
     pub(crate) order: InboxOrder,
+    /// What the Inbox's rows are grouped by, and the groups opened up
+    /// (`InboxGroup`, keyed as `group_fold_key` makes them): a group starts
+    /// folded, as Mike asked on 8 Dec.
+    pub(crate) group: InboxGroup,
+    pub(crate) open_groups: HashSet<String>,
     /// Section headings' order in the Threads sidebar, persisted in settings.
     pub(crate) section_order: Vec<&'static str>,
     /// The row under the pointer.
@@ -542,6 +575,8 @@ pub(crate) struct SidebarState {
     /// Where the Inbox's sort button was last drawn, for its menu to hang
     /// from the button, as a macOS pull-down does, wherever the click was.
     sort_button: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    /// The same for the group button beside it.
+    group_button: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     /// Wakes the once-a-second tick from its sleep (`wake_tick`).
     tick_wake: futures::channel::mpsc::UnboundedSender<()>,
     /// The tick is asleep: nothing ticks and nothing waits to settle.
@@ -638,6 +673,8 @@ impl SidebarState {
         });
         SidebarState {
             order: InboxOrder::default(),
+            group: InboxGroup::default(),
+            open_groups: HashSet::new(),
             section_order: threadbear_core::section_drag::DEFAULT_SECTION_ORDER.to_vec(),
             hovered: None,
             hover_override: None,
@@ -662,6 +699,7 @@ impl SidebarState {
             gestures: Default::default(),
             section_drag: Default::default(),
             sort_button: Default::default(),
+            group_button: Default::default(),
             tick_wake: wake,
             tick_quiet: quiet,
             _tick: tick,
@@ -1494,6 +1532,12 @@ impl Threadbear {
                 cx.notify();
                 return;
             }
+            MenuAction::Group(group) => {
+                self.sidebar.group = group;
+                self.sidebar_settings_changed(cx);
+                cx.notify();
+                return;
+            }
             MenuAction::Runner(runner) => return self.choose_new_thread_runner(runner, true, cx),
             MenuAction::DefaultRunner(runner) => return self.set_default_runner(runner, cx),
             MenuAction::Service(id) => return self.choose_new_thread_service(id, true, cx),
@@ -1512,6 +1556,9 @@ impl Threadbear {
             }
             MenuAction::DeleteSchedule(id) => return self.delete_schedule(id, window, cx),
             MenuAction::Project(action) => return self.run_project_action(action, window, cx),
+            MenuAction::ProjectTask(action) => {
+                return self.run_project_task_menu(action, window, cx)
+            }
             _ => {}
         }
         let Some(id) = thread else { return };
@@ -1600,6 +1647,7 @@ impl Threadbear {
             ),
             MenuAction::CancelMove => self.cancel_move(id, cx),
             MenuAction::Sort(_)
+            | MenuAction::Group(_)
             | MenuAction::Runner(_)
             | MenuAction::DefaultRunner(_)
             | MenuAction::Service(_)
@@ -1610,7 +1658,8 @@ impl Threadbear {
             | MenuAction::RunSchedule(_)
             | MenuAction::PauseSchedule(..)
             | MenuAction::DeleteSchedule(_)
-            | MenuAction::Project(_) => {}
+            | MenuAction::Project(_)
+            | MenuAction::ProjectTask(_) => {}
         }
         cx.notify();
     }
@@ -1829,13 +1878,31 @@ impl Threadbear {
     }
 
     fn sort_menu_rows(&self) -> Vec<MenuRow> {
-        InboxOrder::ALL
-            .into_iter()
-            .map(|order| {
+        std::iter::once(MenuRow::heading("Sort by"))
+            .chain(InboxOrder::ALL.into_iter().map(|order| {
                 let mut row = MenuRow::item(order.title(), order.symbol(), MenuAction::Sort(order));
                 row.checked = order == self.sidebar.order;
                 row
-            })
+            }))
+            .collect()
+    }
+
+    /// The group button's menu. Machine only once there's more than this
+    /// Mac to tell apart.
+    fn group_menu_rows(&self) -> Vec<MenuRow> {
+        let machines = !self.remote.runners.is_empty();
+        std::iter::once(MenuRow::heading("Group by"))
+            .chain(
+                InboxGroup::ALL
+                    .into_iter()
+                    .filter(|g| *g != InboxGroup::Machine || machines || self.sidebar.group == *g)
+                    .map(|group| {
+                        let mut row =
+                            MenuRow::item(group.title(), group.symbol(), MenuAction::Group(group));
+                        row.checked = group == self.sidebar.group;
+                        row
+                    }),
+            )
             .collect()
     }
 
@@ -1999,6 +2066,10 @@ impl Threadbear {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Any menu opened by hand owns the press that opened it: without this,
+        // a right-click bubbles on to the dock panel's own `.context_menu`
+        // (Hide Title, Open in New Window, Close), stacking two menus.
+        cx.stop_propagation();
         let entity = cx.entity().downgrade();
         let (build_rows, build_thread) = (menu_rows.clone(), thread.clone());
         let view = PopupMenu::build(window, cx, move |menu, window, cx| {
@@ -2359,7 +2430,28 @@ impl Threadbear {
                     drawn.push(key);
                     body.child(glided)
                 };
-                for t in section.rows.iter().take(shown.0) {
+                let groups = (section.key == "inbox").then(|| self.shown_inbox_groups(cx, now));
+                for (i, t) in section.rows.iter().take(shown.0).enumerate() {
+                    if let Some(span) = groups
+                        .as_ref()
+                        .and_then(|g| g.iter().find(|s| s.start == i))
+                    {
+                        let key = format!("group:{}", self.group_fold_key(span));
+                        let heading = self.render_inbox_group_heading(span, &section.rows, &p, cx);
+                        body = place(key, heading, body);
+                    }
+                    if groups.as_ref().is_some_and(|g| self.in_folded_group(g, i)) {
+                        continue;
+                    }
+                    // Under its project's heading, a row leaves that project
+                    // out, as the Projects view's rows do.
+                    let stripped = groups
+                        .as_ref()
+                        .filter(|_| self.sidebar.group == InboxGroup::Project)
+                        .and_then(|g| g.iter().find(|s| s.contains(i)))
+                        .filter(|s| !s.key.is_empty())
+                        .map(|s| crate::projects_list::under(t, &s.key));
+                    let t = stripped.as_ref().unwrap_or(&**t);
                     let wake = (section.key == "hibernating")
                         .then(|| wakes.get(&t.id))
                         .flatten();
@@ -2765,8 +2857,15 @@ impl Threadbear {
             "hibernating" => "moon.zzz",
             _ => "archivebox",
         };
-        let trailing = (key == "inbox" && !drag_active)
-            .then(|| self.render_sort_button(p, cx).into_any_element());
+        let trailing = (key == "inbox" && !drag_active).then(|| {
+            h_flex()
+                .flex_none()
+                .items_start()
+                .gap(px(6.))
+                .child(self.render_group_button(p, cx))
+                .child(self.render_sort_button(p, cx))
+                .into_any_element()
+        });
         let drag = draggable.then_some((key, title, symbol, count));
         self.section_heading_inner(
             key,
@@ -3028,16 +3127,61 @@ impl Threadbear {
     }
 
     /// `InboxOrderMenu`: the sort button at the end of the Inbox heading.
-    fn render_sort_button(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sort_button(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let order = self.sidebar.order;
-        let color = if order == InboxOrder::NeedsYou {
-            p.faint
-        } else {
-            p.secondary
+        self.render_inbox_menu_button(
+            "sort-inbox",
+            "arrow.up.arrow.down",
+            format!("Sort: {}", order.title()),
+            order != InboxOrder::NeedsYou,
+            self.sidebar.sort_button.clone(),
+            |this| this.sort_menu_rows(),
+            p,
+            cx,
+        )
+    }
+
+    /// The group button, left of the sort button: what the Inbox's rows are
+    /// gathered under.
+    fn render_group_button(&mut self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let group = self.sidebar.group;
+        let tip = match group {
+            InboxGroup::None => "Group".to_owned(),
+            g => format!("Group by {}", g.title().to_lowercase()),
         };
+        self.render_inbox_menu_button(
+            "group-inbox",
+            "rectangle.3.group",
+            tip,
+            group != InboxGroup::None,
+            self.sidebar.group_button.clone(),
+            |this| this.group_menu_rows(),
+            p,
+            cx,
+        )
+    }
+
+    /// A small icon at the end of the Inbox heading that opens a menu hung
+    /// from it, faint at its default and brighter when it's changed.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the sort and group buttons differ in every one of these"
+    )]
+    fn render_inbox_menu_button(
+        &mut self,
+        id: &'static str,
+        symbol: &'static str,
+        tip: String,
+        changed: bool,
+        placed: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+        rows: fn(&Self) -> Vec<MenuRow>,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let color = if changed { p.secondary } else { p.faint };
         let fg = p.fg;
-        let placed = self.sidebar.sort_button.clone();
-        // A hover brightens the arrows and draws no square behind them, as
+        let anchor = placed.clone();
+        // A hover brightens the icon and draws no square behind it, as
         // `InboxOrderMenu`'s `hovering` does.
         tipped!(
             div()
@@ -3049,15 +3193,15 @@ impl Threadbear {
                 .justify_center()
                 .text_color(color)
                 .hover(move |s| s.text_color(fg)),
-            "sort-inbox",
-            format!("Sort: {}", order.title())
+            id,
+            tip
         )
-        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-            let menu_rows = this.sort_menu_rows();
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            let menu_rows = rows(this);
             // As the Swift app's pull-down (a SwiftUI Menu) hung: its
             // edge a point left of the button's and 9 below it, measured
             // off macOS 26's screen (menu-shot.ts, gone with the Swift app).
-            let button = this.sidebar.sort_button.get();
+            let button = anchor.get();
             let at = point(button.left() - px(1.), button.bottom() + px(9.));
             this.open_menu(None, menu_rows, at, false, window, cx);
         }))
@@ -3069,7 +3213,164 @@ impl Threadbear {
                 .size_full(),
         )
         // In the button's colour, so the hover above brightens it.
-        .child(icons::symbol("arrow.up.arrow.down").with_size(px(10.)))
+        .child(icons::symbol(symbol).with_size(px(10.)))
+        .into_any_element()
+    }
+
+    /// What a group's fold is saved under: the grouping and its key.
+    pub(crate) fn group_fold_key(&self, span: &GroupSpan) -> String {
+        format!("{}:{}", self.sidebar.group.name(), span.key)
+    }
+
+    /// Opens or folds an Inbox group, or with `all` every group the way
+    /// this one goes.
+    fn toggle_inbox_group(&mut self, fold_key: &str, all: bool, cx: &mut Context<Self>) {
+        let open = !self.sidebar.open_groups.contains(fold_key);
+        let keys: Vec<String> = if all {
+            self.shown_inbox_groups(cx, now_ms())
+                .iter()
+                .map(|s| self.group_fold_key(s))
+                .collect()
+        } else {
+            vec![fold_key.to_owned()]
+        };
+        for key in keys {
+            if open {
+                self.sidebar.open_groups.insert(key);
+            } else {
+                self.sidebar.open_groups.remove(&key);
+            }
+        }
+        self.sidebar_settings_changed(cx);
+        cx.notify();
+    }
+
+    /// Whether the Inbox row at `index` is in a group folded away.
+    fn in_folded_group(&self, groups: &[GroupSpan], index: usize) -> bool {
+        groups
+            .iter()
+            .find(|s| s.contains(index))
+            .is_some_and(|s| !self.sidebar.open_groups.contains(&self.group_fold_key(s)))
+    }
+
+    /// A group's heading inside the Inbox: a chevron, its project's icon (or
+    /// a folder or the machine's), its name, and folded, how many threads
+    /// it holds and a blue dot if any of them needs Mike.
+    fn render_inbox_group_heading(
+        &mut self,
+        span: &GroupSpan,
+        rows: &[std::sync::Arc<ThreadSummary>],
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let fold_key = self.group_fold_key(span);
+        let folded = !self.sidebar.open_groups.contains(&fold_key);
+        let size = 16.;
+        let icon_el = match self.sidebar.group {
+            InboxGroup::Project if !span.key.is_empty() => {
+                crate::projects::project_icon(self.project(&span.key), &span.title, size, cx)
+            }
+            InboxGroup::Machine => icon(
+                if span.key == "self" {
+                    self.self_runner_symbol()
+                } else {
+                    self.runner_icon_symbol(Some(&span.key))
+                },
+                12.,
+                p.secondary,
+            )
+            .into_any_element(),
+            _ => icon("folder", 12., p.secondary).into_any_element(),
+        };
+        let needs_you = folded
+            && rows
+                .iter()
+                .skip(span.start)
+                .take(span.len)
+                .any(|t| t.wants_you());
+        let name = match self.sidebar.group {
+            InboxGroup::Folder if !span.key.is_empty() => span.key.clone(),
+            _ => span.title.clone(),
+        };
+        let tip = format!(
+            "{} {name}. Shift-click for every group",
+            if folded { "Show" } else { "Fold" }
+        );
+        let (fg, secondary, faint) = (p.fg, p.secondary, p.faint);
+        let dot = style::needs_you(cx);
+        tipped!(
+            h_flex()
+                .gap(px(7.))
+                .pl(px(LEADING - 14.))
+                .pr(px(TRAILING))
+                .pt(px(8.))
+                .pb(px(4.))
+                .items_center()
+                .text_color(secondary)
+                .hover(move |s| s.text_color(fg)),
+            ElementId::Name(format!("inbox-group-{fold_key}").into()),
+            tip
+        )
+        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+            // Shift, ⌘ or ⌥ opens or folds every group the same way.
+            let mods = ev.modifiers();
+            let all = mods.shift || mods.alt || mods.secondary(cx);
+            this.toggle_inbox_group(&fold_key, all, cx);
+        }))
+        .child(
+            div()
+                .w(px(14.))
+                .flex_none()
+                .flex()
+                .justify_center()
+                .child(icon(
+                    if folded {
+                        "chevron.right"
+                    } else {
+                        "chevron.down"
+                    },
+                    12.,
+                    faint,
+                )),
+        )
+        .child(
+            div()
+                .relative()
+                .flex_none()
+                .size(px(size))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon_el)
+                .when(needs_you, |s| {
+                    s.child(
+                        div()
+                            .absolute()
+                            .top(px(-2.))
+                            .right(px(-2.))
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(dot),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(style::size::SIDEBAR_META + 1.))
+                .font_semibold()
+                .child(span.title.clone()),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(style::size::SIDEBAR_META))
+                .text_color(faint)
+                .child(span.len.to_string()),
+        )
+        .into_any_element()
     }
 
     fn render_show_more(
@@ -4055,7 +4356,12 @@ impl Threadbear {
             .iter()
             .find(|s| s.key == "archived")
             .map_or(0, |s| s.rows.len());
-        json!({ "mode": "inbox", "sections": sections, "snoozed": snoozed, "archived": archived, "sort": self.sidebar.order.name(), "loading": !self.sidebar.loaded, "nested": nesting.is_some(), "dragging": self.sidebar.section_drag.dragged_key() })
+        let groups: Vec<Value> = self
+            .shown_inbox_groups(cx, now)
+            .iter()
+            .map(|g| json!({ "title": g.title, "count": g.len, "folded": !self.sidebar.open_groups.contains(&self.group_fold_key(g)) }))
+            .collect();
+        json!({ "mode": "inbox", "sections": sections, "snoozed": snoozed, "archived": archived, "sort": self.sidebar.order.name(), "group": self.sidebar.group.name(), "groups": groups, "loading": !self.sidebar.loaded, "nested": nesting.is_some(), "dragging": self.sidebar.section_drag.dragged_key() })
     }
 
     /// `row` as `dump` shows the open thread (`selection`).
@@ -4765,6 +5071,10 @@ fn fill_menu(
             menu = menu.separator();
             continue;
         }
+        if row.is_heading() {
+            menu = menu.label(row.title.clone());
+            continue;
+        }
         let symbol = row.symbol.map(icons::symbol);
         if !row.children.is_empty() {
             let (children, entity2, thread2) =
@@ -4865,6 +5175,37 @@ pub(crate) fn automation(
         "archive-more" => {
             app.update(cx, |t, cx| {
                 t.sidebar.archive_limit += rows::ARCHIVE_STEP;
+                cx.notify();
+            });
+            Ok(json!("ok"))
+        }
+        // `toggle`: a group's title, clicked open or shut; `all` as a
+        // shift-click, for every group.
+        "inbox-group" if cmd["toggle"].is_string() => {
+            let title = cmd["toggle"].as_str().unwrap_or_default();
+            let all = cmd["all"].as_bool() == Some(true);
+            app.update(cx, |t, cx| {
+                let key = t
+                    .shown_inbox_groups(cx, now_ms())
+                    .iter()
+                    .find(|s| s.title == title)
+                    .map(|s| t.group_fold_key(s))
+                    .ok_or_else(|| format!("no Inbox group called {title:?}"))?;
+                t.toggle_inbox_group(&key, all, cx);
+                Ok::<_, String>(())
+            })?;
+            Ok(json!("ok"))
+        }
+        "inbox-group" => {
+            let Some(group) = cmd["group"].as_str().and_then(InboxGroup::from_name) else {
+                return Err(format!(
+                    "group must be one of {:?}",
+                    InboxGroup::ALL.map(InboxGroup::name)
+                ));
+            };
+            app.update(cx, |t, cx| {
+                t.sidebar.group = group;
+                t.sidebar_settings_changed(cx);
                 cx.notify();
             });
             Ok(json!("ok"))

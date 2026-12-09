@@ -234,7 +234,7 @@ probes 5 s to 1 min apart;
   waiting --> none: up (idle: carry on), turnStarted, turnEnded (reached or stopped), up (moved on), tick or lost past the limit (note)
   none --> carrying: carriedOn
   carrying --> waiting: lost (its turn)
-  carrying --> none: turnEnded (its turn), turnStarted (another), reset
+  carrying --> none: turnEnded (its turn), turnStarted (another), withheld (its message), reset
 ```
 
 ## Moving them onto @convex-dev/state-machines

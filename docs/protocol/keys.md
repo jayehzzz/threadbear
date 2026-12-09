@@ -502,6 +502,7 @@ anyone's); "any runner" is any good key. Anything not sorted is owner only.
 | `remotePools` | owner only | another runner's effective pool membership, from API 101 |
 | `remoteBody` | owner only | one tool's output on another runner's thread (full sync) |
 | `picturesAtSeqs` | owner only | the pictures pasted into the messages at up to 50 seqs of another runner's thread (`replyImages` with `src` `picture:N`), each with its file's URL (API 87) |
+| `reviewImages` | owner only | another runner's design review stills, clips, sounds and HTML files (`replyImages` by `src`), each with its file's URL and media type (API 131) |
 | `fileRequest` | its own | a request for a thread on another runner, from one of its own threads (Asking another runner); never changed after; at most 5 waiting (one over two hours old doesn't count) and 50 kept, oldest going first, for a week at most |
 | `runnerRequest` | its own | a request its runner filed; the owner reads any |
 | `decideRequest` | owner only | claims a pending request, marks a claimed one allowed (with where it started) or hands it back, or denies a pending one |

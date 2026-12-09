@@ -30,11 +30,6 @@ export function gitProgram(): string {
 // these (docs/protocol/trust.md, "Trusting a repo's patches").
 export const UNTRUSTED_GIT_CONFIG: readonly string[] = ['-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false'];
 
-// The arguments for `git -C <dir> ...args` with those settings first.
-export function untrustedGitArgs(dir: string, args: readonly string[]): string[] {
-  return [...UNTRUSTED_GIT_CONFIG, '-C', dir, ...args];
-}
-
 // Keep Git's commit identities and its non-executable discovery ceiling.
 // Other GIT_ variables set when the runner was started from inside a git hook (or by hand) could point git
 // at another repo, or add config (GIT_CONFIG_COUNT, GIT_CONFIG_PARAMETERS)

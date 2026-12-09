@@ -11,6 +11,8 @@
 // its own file up once, keeps a live copy of the whole table (and a copy on
 // disk for when the backend can't be reached), and sends only its own,
 // each run taken with a claim first so it's sent once.
+import { screensOn, withScreens } from './runner-screens.ts';
+import type { ScreenInfo } from './screen.ts';
 import { CheckRefused, type CheckCard } from './patch-trust.ts';
 import { type KeptCheck, CHECK_TIMEOUT_MS, checkLimitMs, checkOutcome, checkRunningElsewhere, checksRunningElsewhere, clearCheckRunning, dropKeptCheck, HELD_EXTRA, HELD_SKIP, heldToldAbout, keepCheck, markCheckRunning, MAX_CHECK_CHARS, MAX_CHECK_TIMEOUT_SECS, noteHeldTold, readKeptCheck, runCheck, type CheckResult } from './schedule-check.ts';
 import { forbiddenText } from './sync.ts';
@@ -56,7 +58,7 @@ export type StoredSchedule = ScheduleRecord & { runnerId: string; whenText: stri
 // answers with (docs/protocol.md, RunnerInfo).
 // version, release, startedAt and draining are what each runner's heartbeat
 // last said (sync.ts), for the app's Runners panel.
-export type BackendRunner = { id: string; name: string; lastSeenAt?: number; icon?: string; version?: string; release?: string; startedAt?: string; draining?: boolean };
+export type BackendRunner = { id: string; name: string; lastSeenAt?: number; icon?: string; version?: string; release?: string; startedAt?: string; draining?: boolean; screen?: ScreenInfo };
 export type RunnerInfo = {
   id: string;
   name: string;
@@ -68,6 +70,10 @@ export type RunnerInfo = {
   release?: string;
   startedAt?: string;
   draining?: boolean;
+  // Its screen's web address, from this runner's runner.json (runner-screens.ts).
+  screenUrl?: string;
+  // The screen Threadbear sets up on it (screen.ts), with runnerScreens on.
+  screen?: ScreenInfo;
 };
 // This runner, as runners.list has it first.
 type SelfRunner = { id: string; name: string; icon?: string; version?: string; release?: string; startedAt?: string };
@@ -237,6 +243,9 @@ export type UpdateScheduleParams = {
 const TICK_MS = 30_000;
 // A one-off that has run stays in the list this long, then goes.
 const KEEP_FINISHED_MS = 7 * 86_400_000;
+// What a new-thread schedule's runs are told, where, when and on what: a
+// change to any of these (a re-armed one-off too) steers its runs.
+const STEERING = ['text', 'title', 'at', 'cron', 'timezone', 'cwd', 'accountId', 'poolId', 'provider', 'model', 'modelFallback', 'effort', 'check', 'finishedAt'] as const;
 // How soon a save that failed is tried again.
 export const SAVE_RETRY_MS = 5000;
 
@@ -263,6 +272,7 @@ export class Scheduler {
   private unlisten?: () => void;
   // This runner, as the backend knows it (sync.runnerId and its name).
   private self: SelfRunner;
+  private screens?: { self(): ScreenInfo | undefined; other(runnerId: string, sent: ScreenInfo | undefined, lastSeenAt?: number): ScreenInfo | undefined };
   // Whether this runner has a backend to attach to at all (sync is on).
   // Without one a backend copy on disk is taken back as the runner's own.
   private syncOn: boolean;
@@ -365,7 +375,11 @@ export class Scheduler {
     refuse?: string;
     // Where a move of the thread has got to (moves.ts MoveState), while it's moving from here.
     moving?: (threadId: string) => string | undefined;
+    // Runner screens (screen.ts): this Mac's, and another's as its
+    // heartbeat said it (or fresher), for runners.list.
+    screens?: { self(): ScreenInfo | undefined; other(runnerId: string, sent: ScreenInfo | undefined, lastSeenAt?: number): ScreenInfo | undefined };
   }) {
+    this.screens = deps.screens;
     this.refuse = deps.refuse;
     this.runner = deps.runner;
     this.home = deps.home;
@@ -580,7 +594,7 @@ export class Scheduler {
     const rec = this.items.get(scheduleId);
     if (!rec) return 'ask';
     // A new-thread schedule's: the mode it starts its thread at (new-threads.ts, startCeiling).
-    return rec.threadId ? this.ceilingOf(rec) : ceilingMode(rec.permissionMode ?? this.runner.cfg?.defaults?.permissionMode ?? 'full');
+    return rec.threadId ? this.ceilingOf(rec) : ceilingMode(rec.permissionMode ?? this.inheritedMode(rec));
   }
 
   // A schedule's ceiling as kept here, or one from before bound now.
@@ -634,6 +648,72 @@ export class Scheduler {
       const k = rec.threadId ? kept[rec.id] : undefined;
       if (rec.threadId && !rec.finishedAt && !(k && k.createdAt === rec.createdAt && k.threadId === rec.threadId)) this.bindOld(rec);
     }
+  }
+
+  // ------------------------------------------------- inherited modes
+  //
+  // A new-thread schedule with no mode of its own starts its threads at the
+  // runner's default as it runs. One an Ask or Auto thread changes is set
+  // to that default as it is then (updateNow, Daybreak finding 245), so
+  // Mike raising the default later doesn't carry the thread's words up with
+  // it. Those changed before that fix aren't set, so the first time this
+  // runner starts with it, it notes when and the default then; each of its
+  // own made before that, that a thread made or changed (its maker or
+  // authors, "authors" above) any of which isn't on Full here (gone, or on
+  // another runner, counts as not), is listed, at start and as the
+  // backend's rows come (one only there, or the copy lost), and its runs go
+  // no higher than that default until Mike sets its mode. Not his new words:
+  // a title or folder the thread set would stay (Gemini's third review).
+  // Kept on this Mac beside schedules.json.
+  private modesLegacy?: { at: string; mode: PermissionMode; ids: Record<string, string> };
+  private get modesFile(): string {
+    return path.join(this.home, 'schedule-modes-since.json');
+  }
+
+  private bindLegacyModes(): void {
+    if (!this.modesLegacy) {
+      const saved = readJsonSync<{ at?: unknown; mode?: unknown; ids?: unknown }>(this.modesFile);
+      const ids: Record<string, string> = {};
+      if (saved && typeof saved.at === 'string' && !Number.isNaN(Date.parse(saved.at))) {
+        if (saved.ids && typeof saved.ids === 'object' && !Array.isArray(saved.ids)) {
+          for (const [id, at] of Object.entries(saved.ids as Record<string, unknown>)) if (typeof at === 'string') ids[id] = at;
+        }
+        this.modesLegacy = { at: saved.at, mode: ceilingMode(saved.mode), ids };
+      } else {
+        this.modesLegacy = { at: this.iso(), mode: this.runner.cfg?.defaults?.permissionMode ?? 'full', ids };
+        this.saveLegacyModes();
+      }
+    }
+    const legacy = this.modesLegacy;
+    const since = Date.parse(legacy.at);
+    let added = 0;
+    for (const rec of this.items.values()) {
+      if (rec.threadId || rec.permissionMode || legacy.ids[rec.id] === rec.createdAt || !this.mine(rec) || !(Date.parse(rec.createdAt) < since)) continue;
+      const by = [rec.createdBy, ...this.authorsOf(rec)].filter((t): t is string => Boolean(t));
+      if (!by.some((t) => this.savedMode(t) !== 'full')) continue;
+      legacy.ids[rec.id] = rec.createdAt;
+      added++;
+    }
+    if (!added) return;
+    this.saveLegacyModes();
+    this.log.info('held schedules a thread changed before to the default mode then', { count: added, mode: legacy.mode });
+  }
+
+  private saveLegacyModes(): void {
+    try {
+      atomicWriteFileSync(this.modesFile, JSON.stringify(this.modesLegacy));
+    } catch (e) {
+      // Kept in memory meanwhile.
+      this.log.warn("couldn't save schedule-modes-since.json", { error: String((e as Error)?.message ?? e) });
+    }
+  }
+
+  // The mode a new-thread schedule with none of its own starts threads at.
+  private inheritedMode(rec: ScheduleRecord): PermissionMode {
+    const now = this.runner.cfg?.defaults?.permissionMode ?? 'full';
+    const legacy = this.modesLegacy;
+    const held = legacy && !rec.threadId && legacy.ids[rec.id] === rec.createdAt ? legacy.mode : undefined;
+    return held ? lowerMode(now, held) : now;
   }
 
   // A thread's saved mode (Plan first as Ask); Ask for one that isn't
@@ -804,6 +884,7 @@ export class Scheduler {
     // When ceilings started here, so only schedules from before are ever
     // bound at what their maker has (bindOld).
     this.boundSince();
+    this.bindLegacyModes();
     if (this.mode === 'local') this.bindAllOld();
     this.log.info('schedules loaded', { count: this.items.size, mode: this.mode, ...(this.unrecorded.size ? { unrecordedRuns: this.unrecorded.size } : {}) });
     this.tick();
@@ -973,6 +1054,7 @@ export class Scheduler {
     }
     this.shown = new Set(rows.map((r) => r.id));
     this.bindAllOld();
+    this.bindLegacyModes();
     this.overlayUnrecorded();
     if (this.namesDue) void this.refreshNames();
     this.changed();
@@ -999,8 +1081,11 @@ export class Scheduler {
   /** runners.list: this runner first, then the backend's others by name. */
   async runners(): Promise<RunnerInfo[]> {
     const { id, name, icon, version, release, startedAt } = this.self;
-    const me: RunnerInfo = { id, name, ...(icon ? { icon } : {}), online: true, self: true, ...(version ? { version } : {}), ...(release ? { release } : {}), ...(startedAt ? { startedAt } : {}) };
-    if (!this.backend) return [me];
+    // A runner's screen only with the experiment on here (runner-screens.ts).
+    const screens = this.screens && screensOn(this.home) ? this.screens : undefined;
+    const myScreen = screens?.self();
+    const me: RunnerInfo = { id, name, ...(icon ? { icon } : {}), online: true, self: true, ...(version ? { version } : {}), ...(release ? { release } : {}), ...(startedAt ? { startedAt } : {}), ...(myScreen ? { screen: myScreen } : {}) };
+    if (!this.backend) return withScreens(this.home, [me]);
     const now = this.clock.now();
     // Only the main key lists every runner (docs/protocol/keys.md, "Runner keys"):
     // on a runner key, this runner is the only one there is.
@@ -1008,26 +1093,30 @@ export class Scheduler {
     try {
       all = await this.backend.runners();
     } catch (e) {
-      if (forbiddenText(e)) return [me];
+      if (forbiddenText(e)) return withScreens(this.home, [me]);
       throw e;
     }
     for (const r of all) this.learn(r);
     const others = all
       .filter((r) => r.id !== this.self.id && r.lastSeenAt !== undefined && now - r.lastSeenAt < FORGET_MS)
-      .map((r) => ({
-        id: r.id,
-        name: r.name,
-        ...(r.icon ? { icon: r.icon } : {}),
-        online: r.lastSeenAt !== undefined && now - r.lastSeenAt < ONLINE_MS,
-        ...(r.lastSeenAt !== undefined ? { lastSeenAt: new Date(r.lastSeenAt).toISOString() } : {}),
-        self: false,
-        ...(r.version ? { version: r.version } : {}),
-        ...(r.release ? { release: r.release } : {}),
-        ...(r.startedAt ? { startedAt: r.startedAt } : {}),
-        ...(r.draining ? { draining: true } : {}),
-      }))
+      .map((r) => {
+        const screen = screens?.other(r.id, r.screen, r.lastSeenAt);
+        return {
+          id: r.id,
+          name: r.name,
+          ...(r.icon ? { icon: r.icon } : {}),
+          online: r.lastSeenAt !== undefined && now - r.lastSeenAt < ONLINE_MS,
+          ...(r.lastSeenAt !== undefined ? { lastSeenAt: new Date(r.lastSeenAt).toISOString() } : {}),
+          self: false,
+          ...(r.version ? { version: r.version } : {}),
+          ...(r.release ? { release: r.release } : {}),
+          ...(r.startedAt ? { startedAt: r.startedAt } : {}),
+          ...(r.draining ? { draining: true } : {}),
+          ...(screen ? { screen } : {}),
+        };
+      })
       .sort((a, b) => a.name.localeCompare(b.name));
-    return [me, ...others];
+    return withScreens(this.home, [me, ...others]);
   }
 
   // An id or a name from runners.list, as an id.
@@ -1347,6 +1436,12 @@ export class Scheduler {
   }
 
   private async updateNow(p: UpdateScheduleParams): Promise<Schedule> {
+    // A thread lowered while its change waited (behind another save, a
+    // folder, a card) changes nothing, as for a schedule it makes
+    // (checkCreator; Gemini's review of finding 245). Checked with no await
+    // before the write starts.
+    // One gone, or on a draining runner that doesn't say, counts as Ask.
+    if (p.ceiling !== undefined && p.by && raises(ceilingMode(p.ceiling), this.savedMode(p.by) ?? 'ask')) throw new RpcError(ErrorCode.notAllowed, LOWERED_SINCE);
     // A copy, so a write the backend turns down changes nothing here.
     const rec: ScheduleRecord = structuredClone(this.mustGet(p.scheduleId));
     this.checkAuthority(rec, p.expectedAuthority);
@@ -1427,6 +1522,22 @@ export class Scheduler {
       if (p.permissionMode !== undefined) rec.permissionMode = p.permissionMode;
       if (p.starThreads === true) rec.starThreads = true;
       else if (p.starThreads === false) delete rec.starThreads;
+      // One that takes the runner's default, changed by a thread with less
+      // than Mike's access (what it sends, where, when, on what, or that it
+      // runs again): set to the mode it has now, as one that thread made
+      // would be (rpc-gate.ts, scheduleCreate), so Mike raising the default
+      // later doesn't carry that thread's words up to Full with it (Daybreak
+      // finding 245). Kept in the row, so a handover or the backend keeps it.
+      // Mike setting its mode is what lifts it. Another runner's isn't
+      // changed: its default isn't known here, so the change counted as one
+      // to Full and asked on a card (threadbear-mcp.ts scheduleModes).
+      // Only a real change counts: taking off a check it hasn't got, or
+      // giving it the words it has, changes nothing, and would otherwise
+      // pin one that inherits Full to Full with no card (Codex's review).
+      const restricted = p.ceiling !== undefined && p.ceiling !== 'full';
+      const before = this.items.get(rec.id);
+      const steers = STEERING.some((k) => rec[k] !== before?.[k]) || (rec.paused === false && before?.paused === true);
+      if (restricted && steers && !away && rec.permissionMode === undefined) rec.permissionMode = this.inheritedMode(before ?? rec);
     } else if (p.starThreads) {
       throw bad("starThreads is for a schedule that starts a new thread each time; star the thread itself instead.");
     } else if ([p.cwd, p.accountId, p.poolId, p.provider, p.model, p.modelFallback, p.effort, p.permissionMode].some((x) => x !== undefined)) {
@@ -2028,7 +2139,7 @@ export class Scheduler {
       this.notMidCheck(rec);
       const binding = rec.runRequestedAuthority;
       const by = rec.runRequestedBy;
-      const will = rec.threadId ? this.accessNow(rec.threadId) : rec.permissionMode ?? this.runner.cfg?.defaults?.permissionMode ?? 'full';
+      const will = rec.threadId ? this.accessNow(rec.threadId) : rec.permissionMode ?? this.inheritedMode(rec);
       if (!binding || !by || crypto.createHash('sha256').update(storedScheduleAuthority(rec)).digest('hex') !== binding || (by !== 'full' && (Boolean(rec.check) || raises(will ?? 'full', by)))) {
         rec.lastRun = { at: this.iso(), outcome: 'skipped', note: 'The schedule or its execution authority changed before this request arrived. Read it and run it again.' };
         delete rec.runRequestedAt;
@@ -2379,7 +2490,8 @@ export class Scheduler {
         model: rec.model,
         modelFallback: rec.modelFallback,
         effort: rec.effort,
-        permissionMode: by && by !== 'full' ? lowerMode(rec.permissionMode ?? this.runner.cfg?.defaults?.permissionMode ?? 'full', by) : rec.permissionMode,
+        // One with none of its own: the default, or less (inheritedMode).
+        permissionMode: by && by !== 'full' ? lowerMode(rec.permissionMode ?? this.inheritedMode(rec), by) : (rec.permissionMode ?? this.inheritedMode(rec)),
         ...(rec.starThreads ? { starred: true } : {}),
         origin: 'schedule',
         scheduleId: rec.id,
@@ -2520,7 +2632,7 @@ export class Scheduler {
     // full (Daybreak, 10 Nov: on an Ask-default runner, an Ask thread set
     // one to Auto as if lowering it). Only this runner's default is known.
     const defaults = this.runner.cfg?.defaults;
-    if (!rec.threadId && !rec.permissionMode && this.mine(rec) && defaults) v.defaultMode = defaults.permissionMode ?? 'full';
+    if (!rec.threadId && !rec.permissionMode && this.mine(rec) && defaults) v.defaultMode = this.inheritedMode(rec);
     else delete v.defaultMode;
     if (rec.runnerId) {
       const own = rec.runnerId === this.self.id;

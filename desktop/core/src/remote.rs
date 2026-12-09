@@ -312,6 +312,10 @@ fn summary(row: &Value) -> Option<ThreadSummary> {
         // of a thread it's watching (relay.ts `overlay`): the sidebar's own
         // rows don't carry them, and this summary replaces the last one.
         loose_ends: row.get("looseEnds").filter(|v| v.is_object()).cloned(),
+        // Pending design reviews waiting on this thread, overlaid while watched (relay.ts).
+        pending_reviews: row["pendingReviews"]
+            .as_u64()
+            .filter(|&n| n > 0 && n <= 100),
         // What it's waiting on, as its runner worked it out (API 99).
         wait_state: row["waitState"]
             .as_str()
@@ -463,6 +467,77 @@ pub struct RunnerInfo {
     pub started_ms: Option<i64>,
     /// An old release finishing its threads in a handover.
     pub draining: bool,
+    /// Its screen's web address, from the answering runner's runner.json
+    /// (experiment runnerScreens): the Runners panel's screen icon opens it.
+    pub screen_url: Option<String>,
+    /// Its shared screen as its runner last said (experiment runnerScreens):
+    /// only from a runner with the experiment on, about a Mac that can have
+    /// one. None for an unknown state, as if it said nothing.
+    pub screen: Option<RunnerScreen>,
+}
+
+/// Where a runner's shared screen has got to (`RunnerInfo.screen`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenState {
+    Off,
+    Starting,
+    NeedsPermission,
+    On,
+    Failed,
+}
+
+/// `RunnerInfo.screen` (docs/protocol/types.md).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunnerScreen {
+    pub state: ScreenState,
+    /// What macOS hasn't allowed yet: "screen", "input" (others dropped).
+    pub needs: Vec<String>,
+    /// Why it failed, one short sentence.
+    pub message: Option<String>,
+    /// Its tailnet name, once known.
+    pub host: Option<String>,
+}
+
+impl RunnerScreen {
+    pub fn decode(value: &Value) -> Option<RunnerScreen> {
+        let state = match value["state"].as_str()? {
+            "off" => ScreenState::Off,
+            "starting" => ScreenState::Starting,
+            "needs-permission" => ScreenState::NeedsPermission,
+            "on" => ScreenState::On,
+            "failed" => ScreenState::Failed,
+            _ => return None,
+        };
+        let text = |key: &str| {
+            value[key]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        Some(RunnerScreen {
+            state,
+            needs: value["needs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|n| matches!(*n, "screen" | "input"))
+                .map(str::to_owned)
+                .collect(),
+            message: text("message"),
+            host: text("host"),
+        })
+    }
+
+    /// It's up: the screen icon can open it.
+    pub fn is_on(&self) -> bool {
+        self.state == ScreenState::On
+    }
+
+    /// macOS hasn't let it take clicks and keys yet.
+    pub fn view_only(&self) -> bool {
+        self.is_on() && self.needs.iter().any(|n| n == "input")
+    }
 }
 
 /// `runners.list`'s answer, this runner first and then the rest by name.
@@ -486,6 +561,8 @@ pub fn decode_runners(value: &Value) -> Vec<RunnerInfo> {
                 release: text("release"),
                 started_ms: r["startedAt"].as_str().and_then(parse_ms),
                 draining: r["draining"].as_bool().unwrap_or(false),
+                screen_url: text("screenUrl"),
+                screen: RunnerScreen::decode(&r["screen"]),
                 id,
             })
         })
@@ -1007,10 +1084,12 @@ mod tests {
     fn runners_list_decodes_itself_and_the_others() {
         let list = decode_runners(&json!({ "runners": [
             { "id": "m", "name": "laptop", "icon": "laptopcomputer", "self": true, "version": "0.1.0+20261105T064853Z-c4d90ca", "release": "20261105T064853Z-c4d90ca", "startedAt": "2026-11-11T01:00:00.000Z" },
-            { "id": "b", "name": "mac-mini", "online": false, "lastSeenAt": "2026-11-09T01:00:00.000Z", "draining": true },
-            { "id": "c", "name": "" },
+            { "id": "b", "name": "mac-mini", "online": false, "lastSeenAt": "2026-11-09T01:00:00.000Z", "draining": true, "screenUrl": "https://mac-mini.example.ts.net:6901/" },
+            { "id": "c", "name": "", "screen": { "state": "on", "needs": ["input", "keys"], "host": "c.example.ts.net", "extra": 1 } },
+            { "id": "d", "screen": { "state": "sleeping" } },
+            { "id": "e", "screen": { "state": "failed", "message": "Tailscale isn't running on this Mac" } },
         ] }));
-        assert_eq!(list.len(), 3);
+        assert_eq!(list.len(), 5);
         assert!(list[0].is_self);
         assert!(
             list[0].online,
@@ -1020,9 +1099,28 @@ mod tests {
         assert_eq!(list[0].started_ms, parse_ms("2026-11-11T01:00:00.000Z"));
         assert!(!list[1].online);
         assert!(list[1].draining);
+        assert_eq!(
+            list[1].screen_url.as_deref(),
+            Some("https://mac-mini.example.ts.net:6901/")
+        );
+        assert_eq!(list[0].screen_url, None);
         assert_eq!(list[1].last_seen_ms, parse_ms("2026-11-09T01:00:00.000Z"));
         assert_eq!(list[2].name, "c", "no name is its id");
         assert!(!list[2].online);
+        assert_eq!(list[0].screen, None, "no screen said, none");
+        let screen = list[2].screen.as_ref().expect("c's screen");
+        assert_eq!(screen.state, ScreenState::On);
+        assert_eq!(screen.needs, ["input"], "unknown needs are dropped");
+        assert_eq!(screen.host.as_deref(), Some("c.example.ts.net"));
+        assert!(screen.view_only());
+        assert_eq!(list[3].screen, None, "an unknown state is no screen");
+        let failed = list[4].screen.as_ref().expect("e's screen");
+        assert_eq!(failed.state, ScreenState::Failed);
+        assert_eq!(
+            failed.message.as_deref(),
+            Some("Tailscale isn't running on this Mac")
+        );
+        assert!(!failed.is_on());
     }
 
     #[test]

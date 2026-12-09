@@ -4,7 +4,7 @@
 // search over what each is about. A card opens the project's page; the
 // sidebar's Projects view lists the threads.
 use crate::app::Threadbear;
-use crate::projects::project_icon;
+use crate::projects::{project_icon, ProjectsHomeMode};
 use crate::projects_list::{group_look, COORDINATED, OTHER};
 use crate::spinner::Spinner;
 use crate::style::{self, px};
@@ -121,6 +121,11 @@ impl Threadbear {
         let faint = style::faint_text(cx);
         let secondary = style::secondary_text(cx);
         let busy = self.projects.busy.contains("new");
+        let show_watch_tower =
+            self.project_tasks_on() && self.projects.home_mode == ProjectsHomeMode::WatchTower;
+        let mode_toggle = self
+            .project_tasks_on()
+            .then(|| self.render_projects_home_toggle(cx));
         // On the title's baseline, as the Swift row lines them up
         // (`firstTextBaseline`): the summary, the search box and the button
         // sit lower than the title's top by what their text is smaller.
@@ -134,7 +139,11 @@ impl Threadbear {
                     .text_size(px(24.))
                     .line_height(px(29.))
                     .font_semibold()
-                    .child("Projects"),
+                    .child(if show_watch_tower {
+                        "Watch Tower"
+                    } else {
+                        "Projects"
+                    }),
             )
             // In a narrow window the summary is what gives way: one line cut
             // short, rather than the search's width jumping with each key.
@@ -149,6 +158,9 @@ impl Threadbear {
                     .text_color(faint)
                     .child(summary),
             )
+            .when_some(mode_toggle, |el, toggle| {
+                el.child(div().mt(px(5.)).child(toggle))
+            })
             .child(
                 div()
                     .mt(px(4.))
@@ -163,7 +175,9 @@ impl Threadbear {
                 cx,
                 cx.listener(|this, _: &ClickEvent, window, cx| this.new_project(None, window, cx)),
             )));
-        let body: AnyElement = if total == 0 {
+        let body: AnyElement = if show_watch_tower {
+            self.render_watch_tower(query.as_deref(), cx)
+        } else if total == 0 {
             div().text_size(px(style::size::LABEL)).line_height(px(16.)).text_color(secondary).child("No projects yet. The librarian makes them as threads run, or you can make one.").into_any_element()
         } else if all.is_empty() {
             div()
@@ -207,6 +221,82 @@ impl Threadbear {
                         .child(header)
                         .child(body),
                 ),
+            )
+            .into_any_element()
+    }
+
+    fn render_projects_home_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mode = self.projects.home_mode;
+        let fg = cx.theme().foreground;
+        let secondary = style::secondary_text(cx);
+        let selected_bg = style::primary_opacity(cx, 0.14);
+        h_flex()
+            .h(px(26.))
+            .p(px(2.))
+            .gap(px(2.))
+            .rounded(px(6.))
+            .bg(style::primary_opacity(cx, 0.055))
+            .border_1()
+            .border_color(style::hairline(cx))
+            .child(
+                crate::highlights::tipped(
+                    div()
+                        .id("projects-home-watchtower")
+                        .role(Role::Button)
+                        .h_full()
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .text_size(px(style::size::SMALL))
+                        .text_color(if mode == ProjectsHomeMode::WatchTower {
+                            fg
+                        } else {
+                            secondary
+                        })
+                        .when(mode == ProjectsHomeMode::WatchTower, |el| {
+                            el.bg(selected_bg)
+                        })
+                        .child("Watch Tower"),
+                    "Show active runs across all projects",
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if this.projects.home_mode != ProjectsHomeMode::WatchTower {
+                        this.projects.home_mode = ProjectsHomeMode::WatchTower;
+                        this.note_navigation();
+                        cx.notify();
+                    }
+                })),
+            )
+            .child(
+                crate::highlights::tipped(
+                    div()
+                        .id("projects-home-cards")
+                        .role(Role::Button)
+                        .h_full()
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .text_size(px(style::size::SMALL))
+                        .text_color(if mode == ProjectsHomeMode::Cards {
+                            fg
+                        } else {
+                            secondary
+                        })
+                        .when(mode == ProjectsHomeMode::Cards, |el| el.bg(selected_bg))
+                        .child("Cards"),
+                    "Show the grid of project cards",
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if this.projects.home_mode != ProjectsHomeMode::Cards {
+                        this.projects.home_mode = ProjectsHomeMode::Cards;
+                        this.note_navigation();
+                        cx.notify();
+                    }
+                })),
             )
             .into_any_element()
     }

@@ -38,6 +38,7 @@ function checkout(webTest = 'true') {
   put('package.json', JSON.stringify({ scripts: { 'convex:typecheck': 'true', 'web:typecheck': 'true', 'web:test': webTest, lint: 'true', 'lint:files': 'true', 'lint:mock-runner': 'true' } }));
   put('node_modules/.keep', '');
   put('mock-runner/ok.mjs', '');
+  put('scripts/unused-exports.mjs', '');
   put('mock-runner/node_modules/.keep', '');
   put('desktop/.keep', '');
   // swift and cargo that pass at once.

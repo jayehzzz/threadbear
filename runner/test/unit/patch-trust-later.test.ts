@@ -13,7 +13,8 @@ import { execFileSync } from 'node:child_process';
 import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { loadPatchSet } from '../../src/patches.ts';
 import { cardHash, CHECK_PREFIX, checkCardProblem, checkDigest, checkReach, commandFiles, folderKeyOfDir, followOptions, PatchTrust, patchHash, type PatchGate } from '../../src/patch-trust.ts';
-import { dirKey, reachOfCommand, writeProblem } from '../../src/script-trust.ts';
+import { dirKey, programMemo, reachOfCommand, trustedProgramDirs, writeProblem } from '../../src/script-trust.ts';
+import { followOptions as scanOptions } from '../../src/module-scan.ts';
 import { claudeCommands } from '../../src/claude-trust.ts';
 import { Scheduler, scheduleMethods } from '../../src/schedules.ts';
 import { nullLogger } from '../../src/log.ts';
@@ -77,6 +78,20 @@ async function loaded(dir: string) {
 }
 
 // ---- a hook must not run when the scanner failed
+
+// The program folders are worked out once a scan (FollowOptions.programs),
+// never kept from one scan for the next, which reads them afresh.
+test('program folders are remembered for one scan, never from one scan to the next', () => {
+  const top = fs.realpathSync(tmpDir());
+  const first = scanOptions(top);
+  const next = scanOptions(top);
+  assert.ok(first.programs && next.programs && first.programs !== next.programs);
+  const dirs = trustedProgramDirs(os.homedir(), top, '/usr/bin', first.programs);
+  assert.equal(trustedProgramDirs(os.homedir(), top, '/usr/bin', first.programs), dirs);
+  assert.notEqual(trustedProgramDirs(os.homedir(), top, '/usr/bin', next.programs), dirs);
+  assert.notEqual(trustedProgramDirs(os.homedir(), top, '/usr/bin', programMemo()), dirs);
+  assert.deepEqual([...trustedProgramDirs(os.homedir(), top, '/usr/bin')], [...dirs]);
+});
 
 const hookWith = (run: string) => `export default { hooks: [{ title: 'Check', on: 'turn.end', run: ${JSON.stringify(run)} }] };\n`;
 

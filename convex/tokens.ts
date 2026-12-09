@@ -179,7 +179,11 @@ export const dropDevices = internalMutation({
       }
     }
     if (n >= DROP_BATCH) await ctx.scheduler.runAfter(0, internal.tokens.dropDevices, { tokenId, name });
-    else await ctx.scheduler.runAfter(0, internal.sync.dropSenderCommands, { tokenId });
+    else {
+      await ctx.scheduler.runAfter(0, internal.sync.dropSenderCommands, { tokenId });
+      // Its hosted pages' tickets and owner tokens (artifacts.ts, Daybreak 247).
+      await ctx.scheduler.runAfter(0, internal.artifacts.dropSignInViews, { tokenId });
+    }
     return null;
   },
 });

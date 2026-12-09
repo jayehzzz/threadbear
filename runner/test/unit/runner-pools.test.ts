@@ -46,6 +46,7 @@ function poolHarness(o: { accounts?: Account[]; pools?: Pool[]; copy?: boolean; 
     noteRefused: (id) => {
       signInLog.push(`refused ${id}`);
       if (o.recordRefusal !== false) fake.base = fake.base.map((a) => (a.id === id ? { ...a, signedOut: true } : a));
+      return true;
     },
     noteWorked: (id) => void signInLog.push(`worked ${id}`),
     onChange: () => () => {},

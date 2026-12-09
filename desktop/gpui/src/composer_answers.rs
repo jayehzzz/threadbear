@@ -1,13 +1,11 @@
-// The picks when the open card of asks is scrolled out of view: while the card
-// sits below the viewport behind the sticky jump bar, the answers picked on it
-// would go with the next message with no sign of them, so each shows as a chip
-// over the box: its ask's number on a card of several, a pencil for an answer
-// in Mike's own words, the answer, and × to take it back. A chip's tip is its
-// ask.
+// The picks when the open card (asks or Done follow-ups) is scrolled out of
+// view: while the card sits below the viewport behind the sticky jump bar, the
+// answers or follow-ups picked on it would go with the next message with no
+// sign of them, so each shows as a chip over the box with × to take it back.
 use crate::composer::Composer;
 use crate::style::{self, size};
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::{h_flex, Sizable as _};
+use gpui_kit::component::{h_flex, Icon, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 // The zoom-aware px (style.rs), in place of GPUI's.
@@ -15,22 +13,72 @@ use crate::style::px;
 use crate::tips::Tip as _;
 use threadbear_core::composer::{picked_answer_label, OWN_ANSWER};
 
-/// What the × on a chip says, and is called.
+/// What the × on an answer chip says, and is called.
 const TAKE_BACK: &str = "Take this answer back";
+/// What the × on a follow-up chip says, and is called.
+const REMOVE_FOLLOW_UP: &str = "Remove this follow-up";
+/// What the × on a "what does this mean" chip says, and is called.
+const REMOVE_EXPLAIN: &str = "Don't ask about this follow-up";
+
+enum PickChip {
+    Ask {
+        index: usize,
+        label: String,
+        pick: i64,
+        action: String,
+        numbered: bool,
+    },
+    FollowUp {
+        index: usize,
+        label: String,
+    },
+    Explain {
+        index: usize,
+        label: String,
+    },
+}
 
 impl Composer {
-    /// Each pick's ask, its answer as the chip reads, and the pick; None
-    /// when the card is visible in the transcript (its buttons show the picks),
-    /// or a message is being edited.
-    fn answer_chips(&self, cx: &App) -> Option<(usize, Vec<(usize, String, i64, String)>)> {
-        if self.editing.is_some() || self.card.picks.is_empty() {
+    /// Each picked answer or follow-up as a chip over the box; None when the
+    /// card is visible in the transcript (its controls show the picks), or a
+    /// message is being edited.
+    fn pick_chips(&self, cx: &App) -> Option<Vec<PickChip>> {
+        if self.editing.is_some() || !self.card.offscreen {
             return None;
         }
-        let card = self.open_card(cx).filter(|c| !c.is_done())?;
-        if !self.card.offscreen {
+        let card = self.open_card(cx)?;
+        if card.is_done() {
+            if self.card.next_picks.is_empty() && self.card.explain.is_empty() {
+                return None;
+            }
+            let mut chips = Vec::new();
+            for &i in &self.card.next_picks {
+                if let Ok(index) = usize::try_from(i) {
+                    if let Some(label) = card.next.get(index) {
+                        chips.push(PickChip::FollowUp {
+                            index,
+                            label: label.clone(),
+                        });
+                    }
+                }
+            }
+            for &i in &self.card.explain {
+                if let Ok(index) = usize::try_from(i) {
+                    if let Some(label) = card.next.get(index) {
+                        chips.push(PickChip::Explain {
+                            index,
+                            label: label.clone(),
+                        });
+                    }
+                }
+            }
+            return (!chips.is_empty()).then_some(chips);
+        }
+        if self.card.picks.is_empty() {
             return None;
         }
-        let chips: Vec<(usize, String, i64, String)> = self
+        let numbered = card.asks.len() > 1;
+        let chips: Vec<PickChip> = self
             .card
             .picks
             .iter()
@@ -41,20 +89,21 @@ impl Composer {
                 }
                 let the_ask = card.asks.get(index)?;
                 let label = picked_answer_label(the_ask, pick, self.card.notes.get(&ask))?;
-                Some((
+                Some(PickChip::Ask {
                     index,
                     label,
                     pick,
-                    threadbear_core::sidebar::preview_plain(&the_ask.action),
-                ))
+                    action: threadbear_core::sidebar::preview_plain(&the_ask.action),
+                    numbered,
+                })
             })
             .collect();
-        (!chips.is_empty()).then_some((card.asks.len(), chips))
+        (!chips.is_empty()).then_some(chips)
     }
 
     /// The chips' row over the box, scrolling sideways when they don't fit.
     pub(crate) fn render_answer_chips(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (asks, chips) = self.answer_chips(cx)?;
+        let chips = self.pick_chips(cx)?;
         let accent = style::accent(cx);
         let secondary = style::secondary_label(cx);
         let mut row = h_flex()
@@ -62,70 +111,175 @@ impl Composer {
             .w_full()
             .gap(px(6.))
             .overflow_x_scroll();
-        for (index, label, pick, action) in chips {
-            let take_back = cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.pick_answer(index, pick, window, cx)
-            });
-            row = row.child(
-                h_flex()
-                    .id(("answer-chip", index))
-                    .flex_none()
-                    .gap(px(6.))
-                    .px(px(9.))
-                    .py(px(4.))
-                    .rounded_full()
-                    .bg(accent.opacity(0.14))
-                    .border(gpui_kit::px(0.5))
-                    .border_color(accent.opacity(0.45))
-                    .text_size(px(size::CHIP))
-                    .line_height(px(style::natural_line(size::CHIP)))
-                    .tip(action.clone())
-                    .when(asks > 1, |s| {
-                        s.child(div().text_color(secondary).child((index + 1).to_string()))
-                    })
-                    .when(pick == OWN_ANSWER, |s| {
-                        s.child(
-                            crate::icons::symbol("pencil")
-                                .with_size(px(10.))
-                                .text_color(secondary),
-                        )
-                    })
-                    .child(
-                        div()
-                            .max_w(px(260.))
-                            .truncate()
-                            .text_color(style::label_text(cx))
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .id(("answer-chip-remove", index))
-                            .test_support()
-                            .role(Role::Button)
-                            .aria_label(TAKE_BACK)
-                            .cursor_pointer()
-                            .child(
-                                gpui_kit::component::Icon::from(gpui_kit::assets::IconName::X)
+        for chip in chips {
+            let item = match chip {
+                PickChip::Ask {
+                    index,
+                    label,
+                    pick,
+                    action,
+                    numbered,
+                } => {
+                    let take_back = cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.pick_answer(index, pick, window, cx)
+                    });
+                    h_flex()
+                        .id(("answer-chip", index))
+                        .flex_none()
+                        .gap(px(6.))
+                        .px(px(9.))
+                        .py(px(4.))
+                        .rounded_full()
+                        .bg(accent.opacity(0.14))
+                        .border(gpui_kit::px(0.5))
+                        .border_color(accent.opacity(0.45))
+                        .text_size(px(size::CHIP))
+                        .line_height(px(style::natural_line(size::CHIP)))
+                        .tip(action)
+                        .when(numbered, |s| {
+                            s.child(div().text_color(secondary).child((index + 1).to_string()))
+                        })
+                        .when(pick == OWN_ANSWER, |s| {
+                            s.child(
+                                crate::icons::symbol("pencil")
                                     .with_size(px(10.))
                                     .text_color(secondary),
                             )
-                            .tip(TAKE_BACK)
-                            .on_click(take_back),
-                    ),
-            );
+                        })
+                        .child(
+                            div()
+                                .max_w(px(260.))
+                                .truncate()
+                                .text_color(style::label_text(cx))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .id(("answer-chip-remove", index))
+                                .test_support()
+                                .role(Role::Button)
+                                .aria_label(TAKE_BACK)
+                                .cursor_pointer()
+                                .child(
+                                    Icon::from(gpui_kit::assets::IconName::X)
+                                        .with_size(px(10.))
+                                        .text_color(secondary),
+                                )
+                                .tip(TAKE_BACK)
+                                .on_click(take_back),
+                        )
+                }
+                PickChip::FollowUp { index, label } => {
+                    let remove = cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.toggle_follow_up(index, window, cx)
+                    });
+                    h_flex()
+                        .id(("follow-up-chip", index))
+                        .flex_none()
+                        .items_center()
+                        .gap(px(5.))
+                        .px(px(9.))
+                        .py(px(4.))
+                        .rounded_full()
+                        .bg(accent.opacity(0.14))
+                        .border(gpui_kit::px(0.5))
+                        .border_color(accent.opacity(0.45))
+                        .text_size(px(size::CHIP))
+                        .line_height(px(style::natural_line(size::CHIP)))
+                        .tip(label.clone())
+                        .child(
+                            crate::icons::tall_checkmark()
+                                .with_size(px(11.))
+                                .text_color(accent),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(260.))
+                                .truncate()
+                                .text_color(style::label_text(cx))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .id(("follow-up-chip-remove", index))
+                                .test_support()
+                                .role(Role::Button)
+                                .aria_label(REMOVE_FOLLOW_UP)
+                                .cursor_pointer()
+                                .child(
+                                    Icon::from(gpui_kit::assets::IconName::X)
+                                        .with_size(px(10.))
+                                        .text_color(secondary),
+                                )
+                                .tip(REMOVE_FOLLOW_UP)
+                                .on_click(remove),
+                        )
+                }
+                PickChip::Explain { index, label } => {
+                    let remove = cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.toggle_explain(index, window, cx)
+                    });
+                    h_flex()
+                        .id(("explain-chip", index))
+                        .flex_none()
+                        .items_center()
+                        .gap(px(5.))
+                        .px(px(9.))
+                        .py(px(4.))
+                        .rounded_full()
+                        .bg(accent.opacity(0.14))
+                        .border(gpui_kit::px(0.5))
+                        .border_color(accent.opacity(0.45))
+                        .text_size(px(size::CHIP))
+                        .line_height(px(style::natural_line(size::CHIP)))
+                        .tip(format!("Ask what this means: {label}"))
+                        .child(
+                            Icon::from(gpui_kit::assets::IconName::CircleQuestionMark)
+                                .with_size(px(11.))
+                                .text_color(accent),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(260.))
+                                .truncate()
+                                .text_color(style::label_text(cx))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .id(("explain-chip-remove", index))
+                                .test_support()
+                                .role(Role::Button)
+                                .aria_label(REMOVE_EXPLAIN)
+                                .cursor_pointer()
+                                .child(
+                                    Icon::from(gpui_kit::assets::IconName::X)
+                                        .with_size(px(10.))
+                                        .text_color(secondary),
+                                )
+                                .tip(REMOVE_EXPLAIN)
+                                .on_click(remove),
+                        )
+                }
+            };
+            row = row.child(item);
         }
         Some(row.into_any_element())
     }
 
     /// The chips as the dump's `composer.answers` (both apps): "1: done",
-    /// "2: Just the internal testers".
+    /// "2: Just the internal testers", or "✓ <follow-up>" / "? <follow-up>".
     #[cfg(feature = "automation")]
     pub(crate) fn answer_chip_lines(&self, cx: &App) -> Option<Vec<String>> {
-        let (_, chips) = self.answer_chips(cx)?;
+        let chips = self.pick_chips(cx)?;
         Some(
             chips
                 .into_iter()
-                .map(|(index, label, _, _)| format!("{}: {label}", index + 1))
+                .map(|chip| match chip {
+                    PickChip::Ask { index, label, .. } => format!("{}: {label}", index + 1),
+                    PickChip::FollowUp { label, .. } => format!("✓ {label}"),
+                    PickChip::Explain { label, .. } => format!("? {label}"),
+                })
                 .collect(),
         )
     }

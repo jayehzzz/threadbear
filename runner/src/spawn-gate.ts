@@ -89,10 +89,6 @@ export function openSpawns(): void {
   closed = undefined;
 }
 
-export function spawnsClosed(): boolean {
-  return closed !== undefined;
-}
-
 // The save's own git and packing: let by while the gate is closed, through
 // every await inside `fn` (and nothing started outside it).
 export function asSave<T>(fn: () => Promise<T>): Promise<T> {

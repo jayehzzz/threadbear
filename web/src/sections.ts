@@ -151,11 +151,6 @@ function legacySection(r: ThreadRow, now: number, wakes: Map<string, number>): '
 // Legacy: whether it counts in the Needs you filter, before the live check.
 const legacyCounts = (r: ThreadRow) => legacyUrgency(r) === 0 || r.needsYou || legacyWaitingOnMike(r);
 
-// Missing or malformed metadata keeps an ordinary thread in its usual section.
-export function isCoordinator(r: ThreadRow): boolean {
-  return typeof r.coordinatorProjectId === 'string' && r.coordinatorProjectId.trim().length > 0;
-}
-
 // ------------------------------------------------------------ headings
 
 // The sub line of a hibernating row that waits for more than a time:

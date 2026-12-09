@@ -603,6 +603,14 @@ impl Threadbear {
 
         let mut sidebar = crate::sidebar::SidebarState::new(cx);
         sidebar.order = settings.inbox_order();
+        sidebar.group = settings.inbox_group();
+        sidebar.open_groups = settings
+            .saved
+            .expanded_inbox_groups
+            .iter()
+            .flatten()
+            .cloned()
+            .collect();
         sidebar.section_order = settings.section_order();
         let scheduled = crate::scheduled::ScheduledState::new(
             settings.saved.collapsed_schedule_sections.as_deref(),
@@ -1295,6 +1303,7 @@ impl Threadbear {
                         self.kept.forget(id, cx);
                         // Its panel of its own goes with it (`forget`).
                         self.close_thread_panel(id, cx);
+                        self.close_review_pane(id, cx);
                         self.threads.remove(id);
                         self.failed_on_account.remove(id);
                         self.remote.recent.forget(id);
@@ -1433,10 +1442,8 @@ impl Threadbear {
                 "runner.updates" => self.runner_updates_changed(&params),
                 "connectors.updated" => self.connectors_updated(&params),
                 "thread.event" => {
-                    // An open review window hears its review change whichever
-                    // thread is open here (review_window.rs).
-                    crate::review_window::receive_event(&params, cx);
-                    // And its tab beside its thread (review_window/pane.rs).
+                    // A review tab beside its thread hears its review change
+                    // whichever thread is open here (review_window/pane.rs).
                     crate::review_window::review_pane_event(&params, cx);
                     // Each pane takes its own thread's events only: the open
                     // ones, and those kept loaded, which stay subscribed.
@@ -2676,8 +2683,6 @@ impl Threadbear {
             "scheduleEditor": self.schedule_editor.as_ref().map_or(Value::Null, |e| e.read(cx).dump(cx)),
             // The Settings window while it's open, and what it shows.
             "settingsWindow": self.settings_window.as_ref().map_or(Value::Null, |(_, view)| view.read(cx).dump(cx)),
-            // The review windows open, and where each has got to.
-            "reviewWindows": crate::review_window::dump(cx),
             // The page in the main panel in place of a thread (`showsHomePage`).
             "homePage": match self.home_page() {
                 Some(SidebarMode::Scheduled) => self.scheduled_home_dump(),
@@ -2696,6 +2701,7 @@ impl Threadbear {
             "project": self.project_page_dump(),
             "coordinator": self.coordinator_dump(cx),
             "projectCards": self.project_cards_dump(),
+            "watchTower": self.watch_tower_dump(),
             "banner": self.banner_dump(),
             "limit": self.limit_dump(cx),
             "error": self.error_message.clone(),
@@ -2963,6 +2969,7 @@ impl Threadbear {
                 && c.outbox == outbox
                 && c.query == query
                 && c.order == self.sidebar.order
+                && c.group == self.sidebar.group
                 && c.section_order == self.sidebar.section_order
                 && c.wakes == wakes
                 && c.nested == nested
@@ -2998,10 +3005,40 @@ impl Threadbear {
             None => inbox::sections_ordered(shown, now, self.sidebar.order, &wakes),
         };
         let _ = coordinators_on;
-        let sections = Rc::new(threadbear_core::section_drag::reorder_sections(
-            sections,
-            &self.sidebar.section_order,
-        ));
+        let mut sections =
+            threadbear_core::section_drag::reorder_sections(sections, &self.sidebar.section_order);
+        // The Inbox's rows gathered into groups (not while searching: a search
+        // lists what it found), so the arrow keys walk them as drawn.
+        let mut groups = Vec::new();
+        if query.is_empty() && self.sidebar.group != inbox::InboxGroup::None {
+            if let Some(section) = sections.iter_mut().find(|s| s.key == "inbox") {
+                let urgent =
+                    |t: &Arc<ThreadSummary>| match nesting.as_ref().and_then(|n| n.group(&t.id)) {
+                        Some(g) => g.needs_you > 0 || g.card,
+                        None => t.wants_you(),
+                    };
+                let (rows, spans) = match self.sidebar.group {
+                    inbox::InboxGroup::Project => inbox::group_rows(
+                        std::mem::take(&mut section.rows),
+                        inbox::project_group,
+                        urgent,
+                    ),
+                    inbox::InboxGroup::Folder => inbox::group_rows(
+                        std::mem::take(&mut section.rows),
+                        inbox::folder_group,
+                        urgent,
+                    ),
+                    _ => inbox::group_rows(
+                        std::mem::take(&mut section.rows),
+                        |t| self.machine_group(t),
+                        urgent,
+                    ),
+                };
+                section.rows = rows;
+                groups = spans;
+            }
+        }
+        let sections = Rc::new(sections);
         // Until the next snooze runs out, when a thread moves out of
         // Hibernating; nothing else in the sorting goes by the clock.
         let until = self
@@ -3017,6 +3054,8 @@ impl Threadbear {
             outbox,
             query,
             order: self.sidebar.order,
+            group: self.sidebar.group,
+            groups: Rc::new(groups),
             section_order: self.sidebar.section_order.clone(),
             wakes,
             nested,
@@ -3027,6 +3066,28 @@ impl Threadbear {
             nesting,
         });
         sections
+    }
+
+    /// The Inbox's groups, as the sections were last worked out: none while
+    /// it isn't grouped or a search is showing.
+    pub(crate) fn shown_inbox_groups(&self, cx: &App, now: i64) -> Rc<Vec<inbox::GroupSpan>> {
+        self.shown_sections(cx, now);
+        self.sections_cache
+            .borrow()
+            .as_ref()
+            .map(|c| c.groups.clone())
+            .unwrap_or_default()
+    }
+
+    /// A thread's machine group: the runner it's on, this Mac's by name.
+    fn machine_group(&self, t: &ThreadSummary) -> (String, String) {
+        let title = self
+            .runner_label(t)
+            .unwrap_or_else(|| "This Mac".to_owned());
+        (
+            t.runner_id.clone().unwrap_or_else(|| "self".to_owned()),
+            title,
+        )
     }
 
     /// Which threads nest under which, as the sections were last worked out:
@@ -3201,12 +3262,6 @@ impl Render for Threadbear {
                 s.set_placeholder(search_placeholder, window, cx)
             });
         }
-        // Whether a review opens beside its thread (review_window/pane.rs):
-        // said here, as the message box can't ask the app mid-draw.
-        crate::review_window::set_review_pane_on(
-            self.experiment_on(crate::review_window::REVIEW_PANE),
-            cx,
-        );
         let open_menu = self.render_open_menu();
         #[cfg(feature = "frame-stats")]
         let open_menu = open_menu
@@ -3416,6 +3471,9 @@ struct SectionsCache {
     outbox: u64,
     query: String,
     order: inbox::InboxOrder,
+    group: inbox::InboxGroup,
+    /// The Inbox's groups over its rows, in `sections`.
+    groups: Rc<Vec<inbox::GroupSpan>>,
     section_order: Vec<&'static str>,
     wakes: HashMap<String, inbox::Wake>,
     /// The clock it was worked out at, and when it next needs to be again.

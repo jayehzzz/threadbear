@@ -2,7 +2,7 @@
 // it (convex/relayInstallMachine.ts, docs/push-relay.md, docs/lifecycles.md):
 // one member per state, each with only its own data. One row per relay
 // address (relayRegistrations).
-import { v, type Infer } from 'convex/values';
+import { v } from 'convex/values';
 
 // How long one registration may take before another send may start its own:
 // the relay's /register calls this deployment back (/relay/verify) before it
@@ -47,4 +47,3 @@ export const installStateV = v.union(
   // by every send, using up its 20 a day. `at`: since when.
   v.object({ kind: v.literal('unregistered'), at: v.number(), retryAt: v.number() }),
 );
-export type InstallState = Infer<typeof installStateV>;

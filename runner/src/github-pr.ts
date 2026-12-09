@@ -10,6 +10,7 @@
 // clicked: a merge, a close, a review, or the comment they typed.
 import os from 'node:os';
 import { gh as realGh, type Gh } from './land-gate.ts';
+import { untrustedGitRunSync } from './safe-git.ts';
 import { parseHunks } from './adapters/codex/normalize.ts';
 import type { Hunk } from './protocol.ts';
 
@@ -334,8 +335,11 @@ export async function prStates(urls: string[], gh: Gh = realGh, now = Date.now()
 
 /** After a merge or close, the next read of that repo's states asks again. */
 export function forgetStates(ref: PrRef): void {
-  stateCache.delete(repoArg(ref).toLowerCase());
-  statusCache.delete(`${repoArg(ref).toLowerCase()}#${ref.number}`);
+  const key = repoArg(ref).toLowerCase();
+  stateCache.delete(key);
+  statusCache.delete(`${key}#${ref.number}`);
+  repoPrsCache.delete(`${key}:open`);
+  repoPrsCache.delete(`${key}:all`);
 }
 
 // ---- Status for Highlights' Pull requests ----
@@ -444,4 +448,141 @@ export async function prStatus(urls: string[], gh: Gh = realGh, now = Date.now()
     if (hit) out[u] = hit.status;
   }
   return out;
+}
+
+// ---- Project Pull Requests (`github.repoPrs`) ----
+
+export type RepoPr = {
+  url: string;
+  owner: string;
+  repo: string;
+  number: number;
+  title: string;
+  author: string;
+  state: PrState;
+  head: string;
+  base: string;
+  additions: number;
+  deletions: number;
+  review: '' | 'approved' | 'changes' | 'required';
+  ci: PrCi;
+  updatedAt: string;
+};
+
+const REPO_PRS_TTL_MS = 45_000;
+const REPO_PRS_MAX_REPOS = 10;
+const repoPrsCache = new Map<string, { at: number; prs: RepoPr[] }>();
+
+/** Parses a GitHub owner/repo from an origin remote URL (https, ssh, git@). */
+export function parseGithubRepoUrl(remote: string): { owner: string; repo: string } | undefined {
+  const s = remote.trim();
+  const m =
+    /^(?:https?:\/\/(?:[^@\s/]+@)?(?:www\.)?github\.com\/|ssh:\/\/git@github\.com\/|git@github\.com:)([^/\s?#]+)\/([^/\s?#]+?)(?:\.git)?\/?$/i.exec(
+      s,
+    );
+  if (!m || !NAME.test(m[1]) || !NAME.test(m[2])) return undefined;
+  return { owner: m[1], repo: m[2] };
+}
+
+/** Resolves a local folder's origin remote to its GitHub owner/repo safely. */
+function repoFromFolder(folder: string): { owner: string; repo: string } | undefined {
+  const r = untrustedGitRunSync(folder, ['remote', 'get-url', 'origin']);
+  if (!r.ok || !r.stdout.trim()) return undefined;
+  return parseGithubRepoUrl(r.stdout.trim());
+}
+
+function rollupCi(rollup: unknown): PrCi {
+  if (!Array.isArray(rollup) || !rollup.length) return '';
+  const list = checks(rollup);
+  if (list.some((c) => c.state === 'failed')) return 'failed';
+  if (list.some((c) => c.state === 'running' || c.state === 'pending')) return 'pending';
+  if (list.some((c) => c.state === 'passed')) return 'passed';
+  return '';
+}
+
+const REVIEW_MAP: Record<string, RepoPr['review']> = {
+  APPROVED: 'approved',
+  CHANGES_REQUESTED: 'changes',
+  REVIEW_REQUIRED: 'required',
+};
+
+/** Lists open (or all) PRs across the GitHub repos resolved from `folders`. */
+export async function listRepoPrs(
+  folders: string[],
+  opts: { state?: 'open' | 'all'; force?: boolean; resolveRepo?: (folder: string) => { owner: string; repo: string } | undefined } = {},
+  gh: Gh = realGh,
+  now = Date.now(),
+): Promise<{ prs: RepoPr[]; repos: string[]; error?: string }> {
+  const state: 'open' | 'all' = opts.state === 'all' ? 'all' : 'open';
+  const resolve = opts.resolveRepo ?? repoFromFolder;
+  const uniqueRepos = new Map<string, { owner: string; repo: string }>();
+  for (const f of folders) {
+    if (typeof f !== 'string' || !f.trim()) continue;
+    const found = resolve(f);
+    if (!found) continue;
+    const key = repoArg(found).toLowerCase();
+    if (!uniqueRepos.has(key) && uniqueRepos.size < REPO_PRS_MAX_REPOS) uniqueRepos.set(key, found);
+  }
+  const repos = [...uniqueRepos.values()].map(repoArg);
+  if (!uniqueRepos.size) return { prs: [], repos };
+
+  const allPrs: RepoPr[] = [];
+  let firstError: string | undefined;
+  await Promise.all(
+    [...uniqueRepos.entries()].map(async ([key, repo]) => {
+      const cacheKey = `${key}:${state}`;
+      const hit = !opts.force ? repoPrsCache.get(cacheKey) : undefined;
+      if (hit && now - hit.at < REPO_PRS_TTL_MS) {
+        allPrs.push(...hit.prs);
+        return;
+      }
+      const r = await run(gh, [
+        'pr',
+        'list',
+        '-R',
+        repoArg(repo),
+        '--state',
+        state,
+        '--limit',
+        '30',
+        '--json',
+        'number,title,url,state,isDraft,headRefName,baseRefName,author,additions,deletions,reviewDecision,statusCheckRollup,updatedAt',
+      ]);
+      if (!r.ok) {
+        firstError ??= failed(r.stderr);
+        return;
+      }
+      try {
+        const raw = JSON.parse(r.stdout) as Record<string, unknown>[];
+        const parsed: RepoPr[] = [];
+        for (const item of Array.isArray(raw) ? raw : []) {
+          const num = Number(item.number);
+          if (!Number.isSafeInteger(num) || num <= 0) continue;
+          const url = typeof item.url === 'string' && parsePrUrl(item.url) ? item.url : `https://github.com/${repoArg(repo)}/pull/${num}`;
+          parsed.push({
+            url,
+            owner: repo.owner,
+            repo: repo.repo,
+            number: num,
+            title: String(item.title ?? ''),
+            author: String((item.author as { login?: unknown } | null)?.login ?? 'ghost'),
+            state: prState(item as { state?: string; isDraft?: boolean }),
+            head: String(item.headRefName ?? ''),
+            base: String(item.baseRefName ?? ''),
+            additions: Number(item.additions) || 0,
+            deletions: Number(item.deletions) || 0,
+            review: REVIEW_MAP[String(item.reviewDecision ?? '')] ?? '',
+            ci: rollupCi(item.statusCheckRollup),
+            updatedAt: String(item.updatedAt ?? ''),
+          });
+        }
+        repoPrsCache.set(cacheKey, { at: now, prs: parsed });
+        allPrs.push(...parsed);
+      } catch {
+        firstError ??= 'Could not parse gh pr list output';
+      }
+    }),
+  );
+  allPrs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.number - a.number);
+  return { prs: allPrs, repos, ...(firstError && !allPrs.length ? { error: firstError } : {}) };
 }

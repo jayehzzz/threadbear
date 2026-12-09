@@ -21,7 +21,7 @@
 //      checking -> waiting_hosts / isolating / committing -> landed / failed)
 //      with explicit timeouts and round caps on every non-terminal state.
 
-export type QueueResult = {
+type QueueResult = {
   // The entry's own commits as they landed on main (its rebased tip), and
   // their `git log --oneline`, for the owner to print.
   landed: string;

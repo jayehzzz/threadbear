@@ -404,7 +404,18 @@ nudge) carry the lowest such ceiling (`carryCeiling`; a coordinator's
 helper goes by its run's instead), and a message a Stop saved for Mike's
 next one keeps its own (`interruptedCeilings`), which the combined message
 carries when it's merged in, so a raise meanwhile has them withheld with a
-`system.note` rather than sent at the raised mode.
+`system.note` rather than sent at the raised mode. Raised to Full by Mike
+(not an agent) while a turn runs, and its model goes on after the CLI has
+taken Full (a Claude CLI once it acks the mode with its sandbox off, an ACP
+agent once it's in its Full session mode with no switch going; never a
+Codex turn, whose sandbox stays as it started; not a compaction), that
+turn ends `carryCeiling` as it ends, unless it was stopped or the thread is
+below Full by then: his raise of the running turn is his say for it to go on
+at Full on what it holds, so a carry-on resuming it gives them nothing he
+didn't (thread 60a6fb86, 7 Dec 2026). A raise while idle never does. A
+network carry-on held back or dropped, as it's sent or as it leaves the
+queue, ends the wait for the network rather than leaving it carrying a turn
+that never runs.
 
 The row marks such a thread with the kind's symbol (the tool's `icon`) before
 its project or folder, which every row names, and the symbol's tooltip says

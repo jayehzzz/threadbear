@@ -62,12 +62,14 @@ pub(crate) struct CardState {
     subs: Vec<Subscription>,
 }
 
-/// Pane-owned info handed into `Composer::render_transcript_asks_card` so the
+/// Pane-owned info handed into `Composer::render_transcript_open_card` so the
 /// card never calls `pane.read(cx)` while `ThreadPane::render_item` holds a
 /// mutable borrow of the pane.
 struct TranscriptCardRenderCtx {
     origin: crate::open_gate::Origin,
     cwd: String,
+    is_coordinator: bool,
+    is_archived: bool,
     link_cards: std::cell::RefCell<HashMap<(String, String), AnyElement>>,
 }
 
@@ -454,7 +456,12 @@ impl Composer {
         self.set_note(ask, draft, images, cx);
     }
 
-    fn toggle_follow_up(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_follow_up(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let key = index as i64;
         let pick_one = self.open_card(cx).is_some_and(|c| c.next_pick_one());
         if !self.card.next_picks.remove(&key) {
@@ -468,17 +475,24 @@ impl Composer {
             }
         }
         self.push_card_state(cx);
+        self.notify_transcript_card(cx);
         cx.notify();
         self.focus(window, cx);
         crate::web_panels::keyboard_to_app(window);
     }
 
-    fn toggle_explain(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_explain(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let key = index as i64;
         if !self.card.explain.remove(&key) {
             self.card.explain.insert(key);
         }
         self.push_card_state(cx);
+        self.notify_transcript_card(cx);
         cx.notify();
         self.focus(window, cx);
         crate::web_panels::keyboard_to_app(window);
@@ -777,13 +791,13 @@ impl Composer {
 
     // ---- Drawing ----
 
-    /// What sits over a line at the top of the composer box: the Done card
-    /// (usually one line with Archive), or, when an open Needs you / Decision
-    /// card in the transcript has scrolled out of view, a slim sticky bar that
-    /// jumps back down to it.
+    /// What sits over a line at the top of the composer box: when the open
+    /// card (Needs you / Decision or Done) in the transcript has scrolled out
+    /// of view, a slim sticky bar that jumps back down to it (and keeps
+    /// Archive one click away for Done cards).
     pub(crate) fn render_card(
         &mut self,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let Some(card) = self.open_card(cx) else {
@@ -792,54 +806,42 @@ impl Composer {
             return None;
         };
         self.sync_card(&card, cx);
-        if !card.is_done() {
-            return self
-                .card
-                .offscreen
-                .then(|| self.render_sticky_decision_bar(&card, cx));
+        if self.done_card_empty(&card, cx) {
+            return None;
         }
-        let settle = self.card_arrival.saw(
+        if !self.card.offscreen {
+            return None;
+        }
+        // Keep arrival state aligned even when opening a thread scrolled up
+        // above an existing card, so scrolling down later doesn't replay its
+        // arrival animation.
+        self.card_arrival.saw(
             self.thread_id.as_deref(),
             Some(card.seq),
             cx.reduce_motion(),
         );
-        if self.done_card_empty(&card, cx) {
-            return None;
+        if card.is_done() {
+            Some(self.render_sticky_done_bar(&card, cx))
+        } else {
+            Some(self.render_sticky_decision_bar(&card, cx))
         }
-        let body = self.render_done_card(&card, settle.filter(|_| !cx.reduce_motion()), window, cx);
-        let body = apply_card_settle(body, settle, window, cx);
-        // Under half the window (ComposerCardHost.maxHeight), for the card
-        // itself: its padding comes on top, as the Swift box adds it outside.
-        let max_height = gpui_kit::px(
-            (f32::from(window.viewport_size().height) * 0.45).max(style::zoomed(200.)),
-        ) + px(18.);
-        let column = div()
-            .id("composer-card")
-            .w_full()
-            .px(px(style::COMPOSER_PADDING))
-            .pt(px(8.))
-            .pb(px(10.))
-            .max_h(max_height)
-            .overflow_y_scroll()
-            .child(body);
-        // The separator under it, half a point as the Swift box's is.
-        Some(
-            v_flex()
-                .w_full()
-                .child(column)
-                .child(div().w_full().h(px(0.5)).bg(style::hairline(cx)))
-                .into_any_element(),
-        )
     }
 
-    /// The open Needs you / Decision card drawn inside the transcript at the
-    /// bottom of the conversation, so it scrolls naturally out of the way on
-    /// smaller screens with no nested scrollbar.
-    pub(crate) fn render_transcript_asks_card(
+    /// The open card (Needs you / Decision or Done) drawn inside the
+    /// transcript at the bottom of the conversation, so tall cards and
+    /// follow-up lists scroll naturally out of the way on smaller screens with
+    /// no nested scrollbar.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "pre-extracted ThreadPane fields avoid re-entrant pane borrows during list item render"
+    )]
+    pub(crate) fn render_transcript_open_card(
         &mut self,
         card: &AsksCard,
         origin: crate::open_gate::Origin,
         cwd: String,
+        is_coordinator: bool,
+        is_archived: bool,
         link_cards: HashMap<(String, String), AnyElement>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -853,9 +855,15 @@ impl Composer {
         self.card.render_ctx = Some(TranscriptCardRenderCtx {
             origin,
             cwd,
+            is_coordinator,
+            is_archived,
             link_cards: std::cell::RefCell::new(link_cards),
         });
-        let body = self.render_asks_card(card, window, cx);
+        let body = if card.is_done() {
+            self.render_done_card(card, settle.filter(|_| !cx.reduce_motion()), window, cx)
+        } else {
+            self.render_asks_card(card, window, cx)
+        };
         self.card.render_ctx = None;
         let body = apply_card_settle(body, settle, window, cx);
         // Capture HEIC-only pastes in Something else boxes here too, now that
@@ -888,6 +896,178 @@ impl Composer {
                 .into_any_element(),
             None => body,
         }
+    }
+
+    /// Slim bar at the top of the composer once the open Done card scrolls out
+    /// of the transcript viewport: shows its status, follow-up/still-open
+    /// count, a Jump ↓ pill back to the card, and the Archive button.
+    fn render_sticky_done_bar(&self, card: &AsksCard, cx: &mut Context<Self>) -> AnyElement {
+        let subtitle = sticky_done_subtitle(card);
+        let accent = style::accent(cx);
+        let pane = self.pane.clone();
+        let archive = (!card.still_running() && !self.done_heading_dropped(cx))
+            .then(|| self.render_done_archive("sticky-done-archive", cx))
+            .flatten();
+        let left = if card.still_running() {
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    crate::icons::symbol("hourglass")
+                        .with_size(px(14.))
+                        .text_color(style::secondary_text(cx)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_size(px(style::size::LABEL))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(style::label_text(cx))
+                        .child("Still running"),
+                )
+                .when_some(subtitle, |row, sub| {
+                    row.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(style::size::SMALL))
+                            .text_color(style::secondary_label(cx))
+                            .child(sub),
+                    )
+                })
+        } else if let Some((words, _)) = self.waiting_on_work(cx) {
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap(px(6.))
+                .child(self.waiting_spinner(cx))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(style::size::LABEL))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(style::label_text(cx))
+                        .child(words),
+                )
+                .when_some(subtitle, |row, sub| {
+                    row.child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_size(px(style::size::SMALL))
+                            .text_color(style::secondary_label(cx))
+                            .child(sub),
+                    )
+                })
+        } else if !self.done_heading_dropped(cx) {
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    crate::icons::tall_checkmark()
+                        .with_size(px(15.))
+                        .text_color(style::tick_green(cx)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_size(px(style::size::LABEL))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(style::label_text(cx))
+                        .child("Done"),
+                )
+                .when_some(subtitle, |row, sub| {
+                    row.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(style::size::SMALL))
+                            .text_color(style::secondary_label(cx))
+                            .child(sub),
+                    )
+                })
+        } else {
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap(px(6.))
+                .when_some(subtitle, |row, sub| {
+                    row.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(style::size::LABEL))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(style::label_text(cx))
+                            .child(sub),
+                    )
+                })
+        };
+        let bar = h_flex()
+            .id("sticky-done-bar")
+            .test_support()
+            .role(Role::Button)
+            .aria_label("Jump to done card")
+            .w_full()
+            .px(px(style::COMPOSER_PADDING))
+            .py(px(if archive.is_some() { 5. } else { 7. }))
+            .gap(px(8.))
+            .items_center()
+            .justify_between()
+            .rounded_t(px(style::COMPOSER_RADIUS))
+            .cursor_pointer()
+            .hover(|s| s.bg(style::hover_fill(cx)))
+            .tip("Jump to done card")
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                cx.stop_propagation();
+                window.prevent_default();
+            })
+            .on_click(move |_, window, cx| {
+                let pane = pane.clone();
+                window.defer(cx, move |_, cx| {
+                    pane.update(cx, |p, cx| p.scroll_to_open_card(cx)).ok();
+                });
+            })
+            .child(left)
+            .child(
+                h_flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(7.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .px(px(8.))
+                            .py(px(2.))
+                            .rounded_full()
+                            .bg(accent.opacity(0.14))
+                            .border(gpui_kit::px(0.5))
+                            .border_color(accent.opacity(0.35))
+                            .text_size(px(style::size::SMALL))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(accent)
+                            .child("Jump ↓"),
+                    )
+                    .when_some(archive, |row, button| row.child(button)),
+            );
+        v_flex()
+            .w_full()
+            .child(bar)
+            .child(div().w_full().h(px(0.5)).bg(style::hairline(cx)))
+            .into_any_element()
     }
 
     /// Slim bar at the top of the composer once the open Decision / Needs you
@@ -993,14 +1173,24 @@ impl Composer {
         (!plain.is_empty()).then_some(plain)
     }
 
+    /// Pre-extracted thread flags when drawing inside `ThreadPane::render_item`,
+    /// falling back to reading the pane directly outside transcript rendering.
+    fn thread_flags(&self, cx: &App) -> Option<(bool, bool)> {
+        if let Some(ctx) = &self.card.render_ctx {
+            return Some((ctx.is_coordinator, ctx.is_archived));
+        }
+        let pane = self.pane.upgrade()?;
+        let summary = &pane.read(cx).summary;
+        Some((summary.is_coordinator(), summary.is_archived()))
+    }
+
     /// A coordinator is never archived, so its done card has no Done
     /// heading (26 Nov: Mike saw a lone "Done" on one), and with no
     /// follow-ups or loose ends it has nothing to show at all. Waiting on
     /// its own work, it still says what for.
     fn done_heading_dropped(&self, cx: &App) -> bool {
-        self.pane
-            .upgrade()
-            .is_some_and(|pane| pane.read(cx).summary.is_coordinator())
+        self.thread_flags(cx)
+            .is_some_and(|(is_coordinator, _)| is_coordinator)
             && self.waiting_on_work(cx).is_none()
     }
 
@@ -1022,15 +1212,14 @@ impl Composer {
         card.is_done() && !card.still_running() && !self.done_heading_dropped(cx)
     }
 
-    fn render_done_archive(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let pane = self.pane.upgrade()?;
-        let summary = &pane.read(cx).summary;
-        if summary.is_coordinator() {
+    fn render_done_archive(&self, id: &'static str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (is_coordinator, is_archived) = self.thread_flags(cx)?;
+        if is_coordinator {
             return None;
         }
         // Already archived, it offers the way back instead (26 Nov: an
         // archived thread's card still said Archive).
-        let (label, tip) = done_archive_words(summary.is_archived());
+        let (label, tip) = done_archive_words(is_archived);
         let archive_key = self.app.upgrade().and_then(|a| {
             a.read(cx)
                 .shortcut_display(threadbear_core::shortcuts::ShortcutCommand::Archive)
@@ -1041,27 +1230,26 @@ impl Composer {
         };
         let this = cx.entity().downgrade();
         Some(
-            card_button(
-                ("done-archive", 0usize),
-                label,
-                ButtonLook::Plain,
-                full_tip,
-                cx,
-            )
-            .relative()
-            .test_support()
-            .role(Role::Button)
-            .aria_label(tip)
-            .on_click(move |_event, window, cx| {
-                if let Some(this) = this.upgrade() {
-                    this.update(cx, |this, cx| this.archive_thread(window, cx));
-                }
-            })
-            .children(crate::key_hints::hint(
-                archive_key,
-                crate::key_hints::Placement::Before,
-            ))
-            .into_any_element(),
+            card_button((id, 0usize), label, ButtonLook::Plain, full_tip, cx)
+                .relative()
+                .test_support()
+                .role(Role::Button)
+                .aria_label(tip)
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                })
+                .on_click(move |_event, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(this) = this.upgrade() {
+                        this.update(cx, |this, cx| this.archive_thread(window, cx));
+                    }
+                })
+                .children(crate::key_hints::hint(
+                    archive_key,
+                    crate::key_hints::Placement::Before,
+                ))
+                .into_any_element(),
         )
     }
 
@@ -1106,9 +1294,10 @@ impl Composer {
                     .justify_between()
                     .gap(px(8.))
                     .child(heading)
-                    .when_some(self.render_done_archive(cx), |row, button| {
-                        row.child(button)
-                    }),
+                    .when_some(
+                        self.render_done_archive("done-archive", cx),
+                        |row, button| row.child(button),
+                    ),
             );
         }
         // What's still open (doneText): a booked check-in alone goes under
@@ -2730,20 +2919,89 @@ impl Composer {
         Some(lines)
     }
 
-    /// The sticky jump bar over the composer when the open asks card has
-    /// scrolled out of view, for the dump (`composer.stickyCard`).
+    /// The sticky jump bar over the composer when the open card (Needs you /
+    /// Decision or Done) has scrolled out of view, for the dump
+    /// (`composer.stickyCard`).
     #[cfg(feature = "automation")]
     pub(crate) fn sticky_bar_line(&self, cx: &App) -> Option<String> {
         if self.editing.is_some() || !self.card.offscreen {
             return None;
         }
-        let card = self.open_card(cx).filter(|c| !c.is_done())?;
+        let card = self.open_card(cx)?;
+        if self.done_card_empty(&card, cx) {
+            return None;
+        }
+        if card.is_done() {
+            let title = if card.still_running() {
+                Some("Still running".to_owned())
+            } else if let Some((words, _)) = self.waiting_on_work(cx) {
+                Some(words)
+            } else if !self.done_heading_dropped(cx) {
+                Some("Done".to_owned())
+            } else {
+                None
+            };
+            let sub = sticky_done_subtitle(&card);
+            return match (title, sub) {
+                (Some(title), Some(sub)) => Some(format!("{title}: {sub}")),
+                (Some(title), None) => Some(title),
+                (None, Some(sub)) => Some(sub),
+                (None, None) => None,
+            };
+        }
         let title = asks_card_title(&card);
         Some(match self.sticky_card_preview(&card) {
             Some(preview) => format!("{title}: {preview}"),
             None => title.to_owned(),
         })
     }
+}
+
+/// Summary-based check matching `Composer::done_heading_dropped`, safe to call
+/// from `ThreadPane` without borrowing `Composer`.
+pub(crate) fn done_heading_dropped_for(summary: &threadbear_core::inbox::ThreadSummary) -> bool {
+    summary.is_coordinator()
+        && (!summary.waiting_on_work()
+            || threadbear_core::sidebar::work_wait_row(
+                summary,
+                &threadbear_core::chrono::Local::now(),
+            )
+            .is_none())
+}
+
+/// Summary-based check matching `Composer::done_card_empty`, safe to call from
+/// `ThreadPane` without borrowing `Composer`.
+pub(crate) fn done_card_empty_for(
+    summary: &threadbear_core::inbox::ThreadSummary,
+    card: &AsksCard,
+) -> bool {
+    card.is_done()
+        && !card.still_running()
+        && card.next.is_empty()
+        && card.loose_ends.as_ref().is_none_or(|ends| ends.is_empty())
+        && done_heading_dropped_for(summary)
+}
+
+/// Short count subtitle for the sticky Done bar when the card is scrolled out
+/// of view (e.g. "3 follow-ups", "2 still open · 3 follow-ups").
+fn sticky_done_subtitle(card: &AsksCard) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(ends) = &card.loose_ends {
+        if !ends.is_empty() {
+            let open = ends.iter().filter(|e| !e.is_booked()).count();
+            if open > 0 {
+                parts.push(format!("{open} still open"));
+            } else {
+                parts.push("Coming back".to_owned());
+            }
+        }
+    }
+    match card.next.len() {
+        0 => {}
+        1 => parts.push("1 follow-up".to_owned()),
+        n => parts.push(format!("{n} follow-ups")),
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// The heading for an open Needs you / Decision card, shared between the

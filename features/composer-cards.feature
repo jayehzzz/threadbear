@@ -77,6 +77,31 @@ Feature: The open card in the composer
     Then the open decision card is on screen with no sticky bar
 
   @card.done
+  Scenario: Scrolling past the open done card shows a sticky bar with Jump, Archive and picked follow-ups
+    When I open the thread "Morning brief"
+    And the agent there finishes a long reply that is done with follow-ups
+    Then the open decision card is on screen with no sticky bar
+    When I tick follow-up 1 on the card
+    Then the box shows no picked answers
+    When I scroll to the top of the transcript
+    Then the composer shows the sticky decision bar "Done: 3 follow-ups"
+    And the box shows the picked answers "✓ Switch the Weather app from Busselton to San Francisco"
+    And the done card's button is "Archive this thread"
+    When I remove the picked follow-up
+    Then the box shows no picked answers
+    When I click the sticky done bar
+    Then the open decision card is on screen with no sticky bar
+
+  @card.done
+  Scenario: Archive on the sticky done bar archives while scrolled up
+    When I open the thread "Morning brief"
+    And the agent there finishes a long reply that is done with follow-ups
+    When I scroll to the top of the transcript
+    Then the composer shows the sticky decision bar "Done: 3 follow-ups"
+    When I click Archive on the sticky done bar
+    Then the "Archived" section lists "Morning brief"
+
+  @card.done
   Scenario: A done card offers the agent's follow-ups
     When I open the thread "Tidy the imports in the uploader"
     Then the card in the composer says "Done"

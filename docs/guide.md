@@ -36,7 +36,13 @@ instead, so it isn't counted). The arrows at the end of its heading
 sort it newest first or oldest first instead, which is handy for working
 through a long inbox from the bottom up. Whatever the order, a thread that's
 stopped mid-turn on a card for you (a password, a question, a permission)
-stays at the top, as the card closes if nobody answers it. ⌥⌘↓ (Go > Next Inbox Thread)
+stays at the top, as the card closes if nobody answers it. The icon left
+of the arrows groups the Inbox by project, folder or machine (machine once
+you have more than one): each group sits where its first thread would, so
+the group with the most urgent thread still leads. Groups start folded,
+with a blue dot on one holding a thread that needs you; click one to open
+it, or shift-click (or ⌘- or ⌥-click) to open or fold them all. A thread in two projects goes under its first. Threads in no
+project go last, unless one of them needs you. ⌥⌘↓ (Go > Next Inbox Thread)
 opens the thread below the open one in the Inbox, or the Inbox's first if
 the open one is somewhere else; past the last one, a note says you're
 caught up. Once you've clicked the list, the up and down arrows move through
@@ -267,8 +273,13 @@ shows the same chip under your words in place of that line, and Show
 opens the draft you sent; the website and the phone show it that way
 too. The change is kept on your Mac, in the desktop app.
 
-A reply that needs nothing from you ends with a Done card at the top of
-the message box, with an Archive button to put the thread away. While a
+A reply that needs nothing from you ends with a Done card at the bottom
+of the transcript, with an Archive button to put the thread away. Like a
+Needs you card, it scrolls naturally with the transcript so follow-ups
+and loose ends don't crowd the reply above it; once it scrolls out of
+view, a slim sticky bar appears over the message box with a Jump ↓ button
+and Archive (and any follow-ups you've ticked show as chips over the box
+so nothing goes unseen). While a
 job or sub-agent it started is still going in the background, the card
 says Still running instead, with no Archive, and turns into Done when the
 work is over. When something it talked about is
@@ -328,7 +339,7 @@ message box does the same with your picks. To send with some left
 unanswered, press ⌘Return.
 
 When an ask is about pictures the agent put up to compare, its button can
-open that comparison window straight from the card.
+open the review pane straight from the card.
 
 A reply can have buttons partway through it, beside the line they're
 about, so you can set jobs off as you read without typing: one starts a
@@ -372,68 +383,36 @@ sends. Your answer stays while the board is closed, until you reload the
 page.
 
 In the thread, a review's card shows the agent's lead and each option's
-small picture and name. Click one to open the comparison window on that
-option, or the card's button to start at the beginning. A review from a
-thread on another Mac opens on that Mac.
+small picture and name. Click one to open the review pane on that
+option, or the card's button to start at the beginning. Reviews from threads on
+other runners (API 131+) load and answer in the same pane through Convex.
 
-With the **Reviews beside the thread** [experiment](#experiments) on, the
-desktop app on a Mac opens a review in the pane beside the thread instead,
-which goes wide enough for it and back when you close it. You see one option
-at a time: its pictures, pages, clips and sounds one under the other, with the
-agent's notes under each (a note about one picture is under that picture; in
-the comparison window and on the phone it follows the option's note, with the
-picture's name). A page is live, a clip plays where it is, and a
-sound has a play bar; once you've clicked in the pane, Space plays or pauses
-the clip or sound you're on. A note with a small coloured ring points at part of the
-picture, circled there in the same colour; the pen on the pane's bar hides
-those marks, and then one shows only while you point at its note. Along the
-bottom is a small picture of every option: click one to see it, and tick the
-ones you want. Ticks show as chips over the message box, each with × to take
-it back, and your next message (or Return with nothing typed) sends them as
-the review's answer with whatever you wrote or pasted. Another chip names the
-option you're looking at, the picture, and how far into a clip: your next
-message tells the agent, so it knows which one you mean, and × leaves it out.
-The bar's other button opens the comparison window, for putting options side
-by side or marking a picture. A message sent with nothing ticked is an
-ordinary message, as before.
-
-On the desktop, the window is a board you drag around and zoom into. Each
-option's pages form a column under its name, on a faint glow with its big
-letter behind. Ticking an option turns its glow green and rings its pictures.
-The agent can draw circles, underlines, highlights and arrows on any page,
-with handwritten notes beside it: yellow points something out, green shows
-what solves it, and rose shows a cost. The notes switch hides them when
-you want the pictures clean.
-
-Next and Back take a tour through every picture, then show everything.
-The mouse wheel or a pinch zooms at the pointer; drag the background to
-move around. Over a scrollable live HTML option the mouse wheel scrolls that page
-instead, if the page can scroll the way the wheel turns (otherwise it zooms the board); hold ⌘ or Ctrl, or pinch, to zoom there. A clip or sound plays where it sits: press Play or double-click
-it. Sounds show a waveform with a play bar.
-
-HTML options run live on the board once they're near the view, offline and
-sealed off, in the same runtime as live pages. Click one with the move tool
-to try its buttons, tabs and toggles, or pick a marking tool to mark it. On
-a Mac older than macOS 14 they start as static snapshots instead: click
-**Interact** in the card's header to try one, one card at a time, and
-**Stop**, a marking tool or Esc puts its snapshot back.
-The website keeps HTML static because its browser cannot enforce the native
-runtime's WebRTC block.
-
-Your own tools circle, highlight or pin a part of any picture. Each adds
-a numbered chip to the reply, so you can say "[Mark 1] is too tight"; the
-agent gets a cut-out of that part with your answer. You can also paste
-pictures into the reply. Tick as many options as you like, or None of them,
-write what you think, and Send takes it back to the thread. Pasting with
-the keyboard outside the reply box puts the words in it and moves the
-cursor there, so you can dictate just after ticking an option.
+On the desktop, a review opens in the pane beside the thread, which widens to
+fit a page and restores the widths when you send a reply or close it. You see
+one option at a time: its pictures, pages, clips and sounds one under the other,
+with the agent's notes under each. On macOS 14+, HTML pages run live (sealed
+offline), clips play in place and sounds have a play bar; once you've clicked in
+the pane, Space plays or pauses the clip or sound you're on. On Windows and
+Linux, pictures, marks and notes render natively in the pane and clips, sounds
+and pages open in their own apps. A note with a small coloured ring points at
+part of the picture, circled there in the same colour; the pen on the pane's bar
+hides those marks, and then one shows only while you point at its note. Along
+the bottom is a small picture of every option, with a star and Recommended on
+the agent's pick: click one to see it, and tick the ones you want. Ticks show as
+chips over the message box, each with × to take it back, and your next message
+(or Return with nothing typed) sends them as the review's answer with whatever
+you wrote or pasted. Another chip names the option you're looking at, the
+picture, and how far into a clip: your next message tells the agent, so it knows
+which one you mean, and × leaves it out. A message sent with nothing ticked is
+an ordinary message, as before.
 
 Short tables in replies stay aligned with the prose and as wide as their words
 need. Wide tables, wide Mermaid diagrams, and wide or expanded HTML pages grow
 symmetrically past the reading column when the window has room, and wide tables
 scroll sideways inside the reply on narrower panes (with a visible horizontal
-scrollbar, edge fades, two-finger trackpad swipes, and Shift-scroll) so words
-don't snap mid-word. List items have space between their lines.
+scrollbar, edge fades, two-finger trackpad swipes, Shift-scroll, and dragging
+with the middle mouse button held) so words don't snap mid-word. List items
+have space between their lines.
 
 Inside a thread, rest the pointer on a link for a moment, in a reply or on a
 Needs you card's buttons, to see where it goes: a picture of the file, or
@@ -533,8 +512,13 @@ and the back arrow takes you back to where you were. Press the space bar to open
 picked file in the pane, or use the path along the bottom to go up. ⌘↑ goes up too, and ⌘⇧.
 shows hidden files. The button in the bar, or Show as in the right-click menu, swaps the list for
 icons, with thumbnails of pictures, and the list sorts by whichever column
-you click. It works for folders on your other Macs too, though only this
+you click. Right-click the empty space under the list to open the folder in
+Finder or copy its path. It works for folders on your other Macs too, though only this
 Mac's pictures have thumbnails.
+
+A file open in the pane has the same path along its bottom, ending with the file's
+folder. Click a folder in it and the tab shows that folder with the file picked; the back
+arrow takes you back to the file. If that folder already has a tab, it comes to the front instead.
 
 On a Mac, Office and iWork documents in the pane show a read-only Quick Look
 thumbnail. Videos and sound files (WAV, MP3, M4A, AIFF, CAF, FLAC, AAC) have
@@ -1406,7 +1390,7 @@ and it stays folded everywhere. A project's heading folds for that project.
 Click a file and it opens in the panel, with Back to return to the list
 (code and text open there ready to type in). A link opens in your browser,
 unless you change Default in its right-click menu to open pages in the
-panel. A Tandem project opens in Tandem, here and in a reply. Right-click any of them for more,
+panel. A Tandem project opens in Tandem and an app launches, here and in a reply. Right-click any of them for more,
 such as Reveal in Finder, or Remove to take it off the list. You can drag
 files out of Highlights into other apps.
 
@@ -1505,20 +1489,30 @@ it out for good.
 When a project update needs your approval, its details show the current
 project name and ID alongside the proposed changes.
 
-With the Project tasks experiment on, every project keeps its own list of
-tasks and open questions. Its page lists them under Tasks, grouped by where
-they're up to (Needs you, In progress, Waiting, To do, then Done folded
-away), each with its number, a short title, the thread working on it and who
-it's on; subtasks sit under their task. Type in New task and press Return to
-add one, click a task's circle to tick it off (or back on), and click a row to
-open its live Needs you thread or unfold its details inline to resolve with a
-note, start a linked discussion thread, or drop it. Agents add and move them as they work, and open
-questions about where a project goes next fill in by themselves as you talk
-them through in its threads, then tick themselves off once you've answered.
-They're kept in your Convex deployment, so the phone and the website have
-the same list; on a project's page on the website you can add one in New task
-and tick them off too. (They replaced the Notion task boards projects could show
-until December 2026.)
+With the Project tasks experiment on, the Projects sidebar puts **Watch Tower**
+at the top (a live Board or List view across every project showing Running,
+Needs you and Waiting items, with a toggle back to the project Cards grid), and
+expanding any project reveals its **Threads**, **Pull Requests** (read from its
+GitHub repos via `gh`, clicking one opens the normal PR tab), its task **Lists**
+(such as Backlog, Milestone 1, Ideas) and **Brief** when coordinated. Clicking
+the project row itself opens its coordinator chat (or its Brief when it doesn't
+have a coordinator yet). Every project keeps its own list of tasks and open
+questions. Its Tasks view shows a Linear-style **List** table and **Board**
+columns, list filter pills and search. Each row shows its status circle, kind,
+title, number, list, status, live thread run pill, priority and owner, with
+subtasks nested under their parent. Type in New task and press Return to add
+one (into the active list filter if one is selected), click a task's circle to
+tick it off (or back on), click its run pill to jump straight to its thread, or
+click any row to open the slide-over detail drawer on the right to edit its
+title, list, type, status, priority, owner, due date, links, description,
+resolution note or subtasks, or start a linked thread. Use Up/Down to step
+between tasks and Escape to close the drawer. Agents add and move them as they
+work, and open questions about where a project goes next fill in by themselves
+as you talk them through in its threads, then tick themselves off once you've
+answered. They're kept in your Convex deployment, so the phone and the website
+have the same list; on a project's page on the website you can add one in New
+task and tick them off too. (They replaced the Notion task boards projects
+could show until December 2026.)
 
 A Notion card mentioned in a message shows as a chip with its title; click
 it to open the card.
@@ -2637,7 +2631,9 @@ my-plugin/
 1. Open **Settings > Plugins** (⌘,) and click **Add folder…** to pick a local plugin directory.
 2. Expand the plugin's row to inspect its skills, MCP servers, ignored client extensions and any validation warnings.
 3. Skills-only plugins turn on straight away. A plugin that declares MCP servers starts off until you click **Trust & turn on**, which shows the exact commands or URLs you are approving.
-4. Click **Reload** after editing `plugin.json`, `mcp.json` or a skill on disk. If `mcp.json` or a bundled local script changes after you trusted it, Threadbear stops injecting its MCP servers until you review and click **Trust changes**.
+4. Click **Reload** after editing `plugin.json`, `mcp.json` or a skill on disk. Trusting covers every file in the plugin folder, not just the ones `mcp.json` names, and the program each command finds on PATH (so after upgrading node or Python with Homebrew, trust the plugin again). If any of them changes after you trusted it, Threadbear stops injecting its MCP servers until you review and click **Trust changes**.
+
+MCP servers run from a read-only copy of the folder Threadbear makes when you trust it, so put anything a server writes in `${PLUGIN_DATA}`. A server started through a package runner that downloads code as it starts (`npx`, `pnpm dlx`, `bunx`, `uvx` and the like) is skipped, even with a pinned version: install the package into the plugin folder and run it from there (for example `./node_modules/.bin/<tool>`). A folder bigger than 10,000 files or 100 MB, or with a link pointing outside it (a Python venv made without `--copies`, say), can't be trusted to run servers, and a server whose arguments or environment name a file outside the folder (other than in `${PLUGIN_DATA}`) is skipped.
 
 ### How plugins bridge across harnesses
 

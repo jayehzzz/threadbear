@@ -313,7 +313,8 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
   useEffect(() => {
     if (!t || seen.current) return;
     seen.current = true;
-    if (t.unread || t.needsYou) void update({ token, threadId, change: { markSeen: true } });
+    // Best effort: a refused one (too many sent for now) leaves it unread, which is all it does.
+    if (t.unread || t.needsYou) update({ token, threadId, change: { markSeen: true } }).catch(() => undefined);
   }, [t, token, threadId, update]);
 
   useEffect(() => {

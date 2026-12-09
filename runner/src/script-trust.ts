@@ -285,7 +285,22 @@ export type FollowOptions = {
   // fail closed as an unknown file read; executing, sourcing, or mutating it
   // still fails closed everywhere.
   checkState?: boolean;
+  // The program folders (trustedProgramDirs, programHomes) worked out once
+  // for a whole scan: each follow read all of them again, some 60 times a
+  // folder for one hook, and a Claude project's scan took 6 s on GitHub's
+  // Macs (8 Dec 2026). followOptions makes one per scan, so nothing is
+  // carried from one scan to the next.
+  programs?: ProgramMemo;
 };
+
+export type ProgramMemo = { dirs: Map<string, Set<string>>; homes: Map<string, string[]> };
+export const programMemo = (): ProgramMemo => ({ dirs: new Map(), homes: new Map() });
+function remembered<T>(memo: Map<string, T> | undefined, key: string, make: () => T): T {
+  if (!memo) return make();
+  let v = memo.get(key);
+  if (v === undefined) memo.set(key, (v = make()));
+  return v;
+}
 
 // A package manager's own entry script, run by path through node.
 const PACKAGE_MANAGER_ENTRY = /\/node_modules\/(?:npm|pnpm|yarn|corepack|bun|@yarnpkg\/[^/]+)\/|\/(?:npm|npx|pnpm|pnpx|yarn|yarnpkg|corepack)(?:-cli)?\.[cm]?js$/i;
@@ -414,10 +429,13 @@ export function dirKey(d: string): string {
 // one its links lead to, and for a `bin` or `sbin` the folder above
 // (/opt/homebrew, whose Cellar holds what /opt/homebrew/bin/jq links to;
 // /usr/local), but never your home folder or `/`.
-export function programHomes(home: string, top: string, runnerPath: string = process.env.PATH ?? ''): string[] {
+export function programHomes(home: string, top: string, runnerPath: string = process.env.PATH ?? '', memo?: ProgramMemo): string[] {
+  return remembered(memo?.homes, `${home}\0${top}\0${runnerPath}`, () => findProgramHomes(home, top, runnerPath, memo));
+}
+function findProgramHomes(home: string, top: string, runnerPath: string, memo?: ProgramMemo): string[] {
   const out = new Set<string>();
   const homeKey = dirKey(home);
-  for (const d of trustedProgramDirs(home, top, runnerPath)) {
+  for (const d of trustedProgramDirs(home, top, runnerPath, memo)) {
     for (const k of [d, dirKey(realOrNearest(d))]) {
       out.add(k);
       const up = path.dirname(k);
@@ -924,7 +942,10 @@ export function trustBoundEnv(
   return sanitizeExecutionEnv({ ...base, ...extra(runnerPath) }, opts);
 }
 
-export function trustedProgramDirs(home: string, top: string, runnerPath: string = process.env.PATH ?? ''): Set<string> {
+export function trustedProgramDirs(home: string, top: string, runnerPath: string = process.env.PATH ?? '', memo?: ProgramMemo): Set<string> {
+  return remembered(memo?.dirs, `${home}\0${top}\0${runnerPath}`, () => findTrustedProgramDirs(home, top, runnerPath));
+}
+function findTrustedProgramDirs(home: string, top: string, runnerPath: string): Set<string> {
   const nvm = path.join(home, '.nvm', 'versions', 'node');
   const fromPath = runnerPath.split(path.delimiter).filter((e) => path.isAbsolute(e));
   const all = new Set([...SYSTEM_PROGRAM_DIRS, ...HOME_PROGRAM_DIRS.map((d) => path.join(home, d)), ...fromPath, ...listDir(nvm).map((v) => path.join(nvm, v, 'bin'))]);
@@ -1627,7 +1648,7 @@ class Reach {
   private programDirSet?: Set<string>;
   // Whether a program in folder `d` is one a check followed all the way may run (trustedProgramDirs).
   private programDir(d: string): boolean {
-    this.programDirSet ??= trustedProgramDirs(this.home, this.o.top, this.searchPath);
+    this.programDirSet ??= trustedProgramDirs(this.home, this.o.top, this.searchPath, this.o.programs);
     return path.isAbsolute(d) && this.programDirSet.has(dirKey(d));
   }
   // The package folders whose node_modules/.bin a package script has first
@@ -3787,7 +3808,7 @@ class Reach {
       exported: [...this.exported],
       cleared: [...this.cleared],
       ...(this.assignsAny ? { assignsAny: true } : {}),
-      ...(this.o.strict ? { programDirs: programHomes(this.home, this.o.top) } : {}),
+      ...(this.o.strict ? { programDirs: programHomes(this.home, this.o.top, undefined, this.o.programs) } : {}),
       ...(this.o.checkState && !this.checkStateTainted ? { checkState: true } : {}),
     };
   }

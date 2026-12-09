@@ -21,8 +21,6 @@ import type { ThreadRecord } from './store.ts';
 import type { ThreadGist } from './librarian.ts';
 import { userLine } from './user-name.ts';
 
-export const CROSS_THREAD_EXPERIMENT = 'crossThreadSharing';
-
 export type SiblingStatus = 'running' | 'inbox' | 'snoozed' | 'archived';
 
 export type RelayAction = 'steer_running' | 'passive_note' | 'active_message' | 'settled_elsewhere';

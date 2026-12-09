@@ -56,7 +56,7 @@ Feature: Projects: the list, the page of cards and a project's own page
     Then the sidebar's project "Threadbear" is collapsed
     When I press the control "Open Threadbear"
     Then the project page "Threadbear" is open
-    And the sidebar's project "Threadbear" is collapsed
+    And the sidebar's project "Threadbear" is expanded
     When I press the control "Show Not in a project"
     Then the sidebar's project "Not in a project" is expanded
 

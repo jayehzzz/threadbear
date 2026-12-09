@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parsePrUrl, fetchPr, fetchPrFiles, prAct, splitPatch, prStates, prStatus, forgetStates } from '../../src/github-pr.ts';
+import { parsePrUrl, parseGithubRepoUrl, listRepoPrs, fetchPr, fetchPrFiles, prAct, splitPatch, prStates, prStatus, forgetStates } from '../../src/github-pr.ts';
 import type { Gh } from '../../src/land-gate.ts';
 
 const view = {
@@ -241,4 +241,52 @@ test('prStatus fails when gh answers nothing', async () => {
 test('without gh installed, a read says to install it rather than spawn ENOENT', async () => {
   const gh = fakeGh([], { 'pr view': { ok: false, stdout: '', stderr: 'spawn gh ENOENT' } });
   await assert.rejects(fetchPr({ owner: 'acme', repo: 'app', number: 72 }, gh), /needs the gh command line tool/);
+});
+
+test('parseGithubRepoUrl reads https, ssh and git@ GitHub remotes and rejects bad names', () => {
+  assert.deepEqual(parseGithubRepoUrl('https://github.com/mikecann/threadbear.git'), { owner: 'mikecann', repo: 'threadbear' });
+  assert.deepEqual(parseGithubRepoUrl('git@github.com:mikecann/threadbear.git'), { owner: 'mikecann', repo: 'threadbear' });
+  assert.deepEqual(parseGithubRepoUrl('ssh://git@github.com/acme/web-app'), { owner: 'acme', repo: 'web-app' });
+  assert.equal(parseGithubRepoUrl('https://gitlab.com/acme/app.git'), undefined);
+  assert.equal(parseGithubRepoUrl('https://github.com/-bad/app'), undefined);
+});
+
+test('listRepoPrs deduplicates folders, caches per repo/state, and clears on forgetStates', async () => {
+  const calls: string[][] = [];
+  const gh = fakeGh(calls, {
+    'pr list -R acme/repo-list': {
+      ok: true,
+      stdout: JSON.stringify([
+        {
+          number: 18,
+          title: 'Add Watch Tower',
+          url: 'https://github.com/acme/repo-list/pull/18',
+          state: 'OPEN',
+          isDraft: false,
+          headRefName: 'feat/wt',
+          baseRefName: 'main',
+          author: { login: 'mike' },
+          additions: 120,
+          deletions: 14,
+          reviewDecision: 'APPROVED',
+          statusCheckRollup: [{ name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+          updatedAt: '2026-12-08T04:00:00Z',
+        },
+      ]),
+    },
+  });
+  const resolveRepo = (f: string) => (f.includes('a') ? { owner: 'acme', repo: 'repo-list' } : undefined);
+  const first = await listRepoPrs(['/tmp/a1', '/tmp/a2', '/tmp/none'], { state: 'open', resolveRepo }, gh, 1000);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(first.repos, ['acme/repo-list']);
+  assert.equal(first.prs.length, 1);
+  assert.equal(first.prs[0]?.ci, 'passed');
+  assert.equal(first.prs[0]?.review, 'approved');
+  // Cached within 45s
+  await listRepoPrs(['/tmp/a1'], { state: 'open', resolveRepo }, gh, 10_000);
+  assert.equal(calls.length, 1);
+  // forgetStates invalidates
+  forgetStates({ owner: 'acme', repo: 'repo-list', number: 18 });
+  await listRepoPrs(['/tmp/a1'], { state: 'open', resolveRepo }, gh, 10_000);
+  assert.equal(calls.length, 2);
 });

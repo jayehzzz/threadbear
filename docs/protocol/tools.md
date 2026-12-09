@@ -203,16 +203,61 @@ the `agentPlugins` experiment until 5 Dec 2026.
   (`enabled` is always `true` now, kept for tolerance).
   Each entry carries `id`, `dir`, `name`, optional `version` and
   `description`, `enabled`, `valid`, `trustState` (`"not-needed"`,
-  `"untrusted"`, `"changed"`, `"trusted"`), `mcpCommands`, `skills`,
+  `"untrusted"`, `"changed"`, `"trusted"`), optional `digest` (what trusting
+  it now would bind), `mcpCommands` (each with what really starts, as
+  `(runs <program> <args>)`), `skills`,
   `mcpServers`, `ignoredExtensions`, `warnings` and `errors`.
 - **`plugins.add`** `{ dir }` -> `{ plugin, list }`. Validates `plugin.json`,
   `skills/` and `mcp.json` under v1.0.0. Skills-only plugins start enabled;
   plugins declaring MCP servers start disabled until trusted.
-- **`plugins.trust`** `{ id, enable? }` -> `PluginsListResponse`. Records a
-  SHA-256 digest over `mcp.json` and referenced local plugin files, and turns
-  the plugin on unless `enable` is `false`. Editing `mcp.json` or a bundled
-  script moves `trustState` to `"changed"` and stops MCP injection until
-  trusted again.
+- **`plugins.trust`** `{ id, enable?, digest? }` -> `PluginsListResponse`.
+  With `digest` (the `digest` the app showed), refuses if the folder changed
+  since, so nothing is trusted unseen (Settings > Plugins sends it). Records a
+  SHA-256 digest over every file in the plugin folder (path, kind, exec bit,
+  size, contents, and each link's target, which must stay inside it; `.git`
+  and `.DS_Store` left out) plus each program outside it a server starts: a
+  bare command where PATH finds it, and a script's `#!` interpreter (an
+  `#!/usr/bin/env NAME` looked up on PATH by Threadbear), each by path and
+  where its links lead, and unless only root can change it (root owns it and
+  its folder, neither writable by others: `/bin/sh`, `/usr/bin/python3`), by
+  its bytes too (`programIdentity`), so a Homebrew or nvm upgrade of node
+  asks for trust again. A program that can be run but not read, or whose
+  real name is a package runner, isn't started. It
+  copies the folder into a read-only snapshot under
+  `<home>/agent-plugins-snapshots/<digest>/` and turns the plugin on unless
+  `enable` is `false`. MCP servers start only from that snapshot
+  (`PLUGIN_ROOT` is the snapshot, read-only; `PYTHONDONTWRITEBYTECODE=1`,
+  `PYTHONNOUSERSITE=1` and an empty `NODE_PATH` unless `mcp.json` sets them),
+  and Threadbear starts a script's interpreter itself by absolute path, so
+  nothing is looked up on PATH as a server starts. Each session's start
+  checks the folder, the programs and the snapshot again: any change moves
+  `trustState` to `"changed"` and stops MCP injection until trusted again
+  (Daybreak 246). Refused, so the plugin can't be trusted to run servers: a
+  folder over 10,000 entries or 100 MB, a link out of it (a Python venv made
+  without `--copies`), a special file. Skipped servers: a command or `#!`
+  interpreter that is a package runner fetching code as it starts (`npx`,
+  `pnpm`, `bunx`, `uvx`, `pip`, `docker` and the like, pinned or not: a pin
+  doesn't fix its dependencies) or a wrapper that looks a program up again
+  (`env`, `nice`, `timeout` and the like), a `#!` line with quotes or a
+  relative name, an argument (or a `#!` line's) or a code-path `env` var
+  (`PATH`, `NODE_OPTIONS`, `PYTHONPATH`, `LD_*`, `DYLD_*` and the like, each
+  part of it, no URLs) naming a path outside the folder and `PLUGIN_DATA`,
+  read as written (`namesOutside`: only a plain relative path without `..`,
+  a `${PLUGIN_ROOT}` or `${PLUGIN_DATA}` path or a non-`file` URL may carry a
+  `/`; so not `node /elsewhere/x.js`, `NODE_OPTIONS=--require /x`, `~/x` or a
+  drive letter; other env values are data and aren't checked), a program named by its full path inside the plugin folder
+  (a venv script's `#!/…/plugin/.venv/bin/python3`, which would run from the
+  folder, not the snapshot: start `./.venv/bin/python3` instead), a command
+  in `.git`, and bare commands not on PATH (on
+  Windows only an `.exe` or `.com`). What a trusted program itself loads or
+  runs from outside the folder by itself (Node's global or parent
+  `node_modules`, Python's site-packages, a program a trusted script runs by
+  name, inline code such as `node -e`, what it writes to `PLUGIN_DATA`)
+  isn't bound, nor is a root-only program rewritten by root, nor a program
+  outside the folder swapped in the moment between the check at a session's
+  start and the harness starting it: bundle dependencies in the folder. The package-runner and wrapper lists are
+  lists, not a sandbox. On Windows a folder link in a plugin needs Developer
+  Mode to be copied.
 - **`plugins.setEnabled`** `{ id, enabled }` -> `PluginsListResponse`. Refuses
   enabling an invalid, untrusted or changed plugin.
 - **`plugins.remove`** `{ id }` -> `PluginsListResponse`. Unlinks managed

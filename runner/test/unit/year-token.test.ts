@@ -138,7 +138,7 @@ test("a token login isn't asked the CLI; its end is a year from when it was made
 test('a new token lets go of the login\'s sessions, so the next turn starts on it, and takes a refusal back', async () => {
   const fake = new FakeAccounts();
   const notes: string[] = [];
-  const h = makeHarness(undefined, {}, { accounts: fake, signIn: { noteRefused: () => {}, noteWorked: (id: string) => void notes.push(id), onChange: () => () => {} } });
+  const h = makeHarness(undefined, {}, { accounts: fake, signIn: { noteRefused: () => true, noteWorked: (id: string) => void notes.push(id), onChange: () => () => {} } });
   h.runner.sendAccounts();
   const { thread } = h.runner.create({ text: 'x', accountId: 'claude-3' });
   const first = h.adapter.last;

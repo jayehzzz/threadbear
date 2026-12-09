@@ -26,6 +26,48 @@ use std::collections::{HashMap, HashSet};
 use threadbear_core::inbox::ThreadSummary;
 use threadbear_core::projects::{self as rules, Project, TextField, Update};
 
+/// Which sub-view of an open project is active in the main panel.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ProjectSubView {
+    /// Top-level project click: Coordinator chat when coordinated, else Brief.
+    #[default]
+    Home,
+    Threads,
+    PullRequests,
+    /// Full-width Linear Tasks workspace, optionally filtered to a List.
+    Tasks(Option<String>),
+    /// Project Brief (Goals, State, Notes, Folders, Patches) even when coordinated.
+    Brief,
+}
+
+impl ProjectSubView {
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Self::Home => "home",
+            Self::Threads => "threads",
+            Self::PullRequests => "pullRequests",
+            Self::Tasks(_) => "tasks",
+            Self::Brief => "brief",
+        }
+    }
+}
+
+/// Which mode Projects Home shows in the main panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ProjectsHomeMode {
+    #[default]
+    WatchTower,
+    Cards,
+}
+
+/// Board vs List inside Watch Tower.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WatchTowerView {
+    #[default]
+    Board,
+    List,
+}
+
 /// The projects' state in the app (`Threadbear::projects`).
 #[derive(Default)]
 pub(crate) struct ProjectsState {
@@ -35,6 +77,21 @@ pub(crate) struct ProjectsState {
     /// The project whose page is in the main panel in place of the thread
     /// (`openProjectId`). Picking a thread or another page closes it.
     pub(crate) open: Option<String>,
+    /// Which view of the open project is showing.
+    pub(crate) subview: ProjectSubView,
+    /// Watch Tower vs Project Cards on Projects Home.
+    pub(crate) home_mode: ProjectsHomeMode,
+    /// Board vs List inside Watch Tower.
+    pub(crate) watch_tower_view: WatchTowerView,
+    /// Cached `github.repoPrs` results by project id.
+    pub(crate) prs: HashMap<String, crate::project_prs::ProjectPrsLoad>,
+    /// Projects showing All PRs (including merged/closed) instead of Open only.
+    pub(crate) prs_all: HashSet<String>,
+    pub(crate) prs_scroll: ScrollHandle,
+    pub(crate) prs_generation: u64,
+    pub(crate) threads_scroll: ScrollHandle,
+    /// How many archived threads are shown on a project's Threads view (0 = folded).
+    pub(crate) threads_archived_shown: HashMap<String, usize>,
     /// The Projects page's search box, made the first time the page draws
     /// (it needs the window), and kept so backing out of a project finds the
     /// same results (`projectSearchQuery`).
@@ -202,18 +259,91 @@ impl Threadbear {
         }
     }
 
-    /// The project's page in the main panel (`openProjectPage`). The sidebar
-    /// stays where it is.
+    /// The project's page in the main panel (`openProjectPage`). With the
+    /// workspace sidebar on (`projectTasks`), opening a project also expands
+    /// its sub-tree (and collapses the previously open project so long lists
+    /// stay tidy).
     pub(crate) fn open_project_page(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.project(id).is_none() {
             return;
         }
-        if self.projects.open.as_deref() != Some(id) {
+        let prev = self.projects.open.clone();
+        if prev.as_deref() != Some(id) {
             self.projects.editing = None;
             self.refresh_task_board(id, cx);
+            if self.project_tasks_on() {
+                if let Some(old_id) = prev {
+                    self.projects.expanded.remove(&old_id);
+                }
+            }
+        }
+        if self.project_tasks_on() {
+            self.projects.expanded.insert(id.to_owned());
         }
         self.projects.open = Some(id.to_owned());
+        self.projects.subview = ProjectSubView::Home;
+        self.coordinators.tab = crate::coordinators::Tab::Conversation;
         self.shows_home = false;
+        self.note_navigation();
+        cx.notify();
+    }
+
+    /// Opens a specific sub-view of a project from the Projects sidebar tree.
+    pub(crate) fn open_project_subview(
+        &mut self,
+        id: &str,
+        subview: ProjectSubView,
+        cx: &mut Context<Self>,
+    ) {
+        if self.project(id).is_none() {
+            return;
+        }
+        let prev = self.projects.open.clone();
+        if prev.as_deref() != Some(id) {
+            self.projects.editing = None;
+            self.refresh_task_board(id, cx);
+            if self.project_tasks_on() {
+                if let Some(old_id) = prev {
+                    self.projects.expanded.remove(&old_id);
+                }
+            }
+        }
+        if self.project_tasks_on() {
+            self.projects.expanded.insert(id.to_owned());
+        }
+        match &subview {
+            ProjectSubView::Tasks(Some(list)) => {
+                self.tasks.list_filter.insert(id.to_owned(), list.clone());
+                self.coordinators.tab = crate::coordinators::Tab::Tasks;
+            }
+            ProjectSubView::Tasks(None) => {
+                self.tasks.list_filter.remove(id);
+                self.coordinators.tab = crate::coordinators::Tab::Tasks;
+            }
+            ProjectSubView::PullRequests => {
+                self.load_project_prs(id, false, cx);
+            }
+            ProjectSubView::Threads => {
+                self.coordinators.tab = crate::coordinators::Tab::Threads;
+            }
+            ProjectSubView::Home => {
+                self.coordinators.tab = crate::coordinators::Tab::Conversation;
+            }
+            ProjectSubView::Brief => {}
+        }
+        self.projects.open = Some(id.to_owned());
+        self.projects.subview = subview;
+        self.shows_home = false;
+        self.note_navigation();
+        cx.notify();
+    }
+
+    /// Returns to Watch Tower at the top of Projects Home.
+    pub(crate) fn open_watch_tower(&mut self, cx: &mut Context<Self>) {
+        self.projects.open = None;
+        self.projects.home_mode = ProjectsHomeMode::WatchTower;
+        self.mode = crate::shell::SidebarMode::Projects;
+        self.shows_home = true;
         self.note_navigation();
         cx.notify();
     }
@@ -1322,11 +1452,16 @@ impl Threadbear {
         json!({
             "id": project.id,
             "title": project.title,
+            "subview": self.projects.subview.name(),
             "folders": project.folders,
             "threads": threads.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
             "patches": rules::patches_across(project, &threads).iter().map(|(p, _)| p.id.clone()).collect::<Vec<_>>(),
             "archived": project.archived,
             "tasks": self.project_tasks_dump(&project.id),
+            "prs": match self.projects.prs.get(&project.id) {
+                Some(crate::project_prs::ProjectPrsLoad::Ready { prs, .. }) => json!(prs.iter().map(|p| p.title.clone()).collect::<Vec<_>>()),
+                _ => Value::Null,
+            },
         })
     }
 }

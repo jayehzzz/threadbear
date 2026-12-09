@@ -189,12 +189,9 @@ Before(async function (this: ThreadbearWorld, { pickle }) {
   }
   if (pickle.tags.some((t) => t.name === '@coordinators')) process.env.TB_MOCK_COORDINATORS = '1';
   else delete process.env.TB_MOCK_COORDINATORS;
-  // Example annotations only; the review board itself is always on.
-  if (pickle.tags.some((t) => t.name === '@review.canvas' || t.name === '@review.pane')) process.env.TB_MOCK_REVIEW_NOTES = '1';
+  // Example annotations on the demo review.
+  if (pickle.tags.some((t) => t.name === '@review.pane')) process.env.TB_MOCK_REVIEW_NOTES = '1';
   else delete process.env.TB_MOCK_REVIEW_NOTES;
-  // A review opens beside its thread, not in its window (the reviewPane experiment).
-  if (pickle.tags.some((t) => t.name === '@review.pane')) process.env.TB_MOCK_REVIEW_PANE = '1';
-  else delete process.env.TB_MOCK_REVIEW_PANE;
   // Agent Archive in the sidebar's search: the archive experiment on, with
   // the mock's made-up sessions, and its answers slow with @slow-archive.
   if (pickle.tags.some((t) => t.name === '@archive')) process.env.TB_MOCK_ARCHIVE = '1';

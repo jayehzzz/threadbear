@@ -365,6 +365,24 @@ test('Codex refusals are tracked as signedOut, clear when auth.json mtime update
   fs.rmSync(root, { recursive: true, force: true });
 });
 
+// THREADBEAR-3T: a limits read's 401 counts a Codex login signed out, but not
+// when `codex login` wrote auth.json while that read was out.
+test('a Codex refusal from a request that started before the latest sign-in is ignored', () => {
+  const clock = new FakeClock(NOW);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tb-codex-since-'));
+  const authFile = path.join(root, 'auth.json');
+  fs.writeFileSync(authFile, '{}');
+  fs.utimesSync(authFile, new Date(NOW - 10_000), new Date(NOW - 10_000));
+  const codexMain: Account = { id: 'codex-main', provider: 'codex', title: 'Codex · main', configDir: root };
+  const state = new SignInState({ claudePath: '/bin/claude', accounts: () => [codexMain], env: () => ({}), clock, log: nullLogger, exec: async () => '{}' });
+  assert.equal(state.noteRefused('codex-main', undefined, NOW - 20_000), false);
+  assert.equal(state.view(codexMain).signedOut, undefined, 'signed in after the read started');
+  assert.equal(state.noteRefused('codex-main', undefined, NOW - 5_000), true);
+  assert.equal(state.view(codexMain).signedOut, true, 'the sign-in is older than the read');
+  state.stop();
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
 test('stop cancels recurring check timer and blocks later queued checks', async () => {
   const clock = new FakeClock(NOW);
   const accounts = [account('claude-1')];

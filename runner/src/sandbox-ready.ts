@@ -17,8 +17,6 @@ export function nativeSandboxProblem(platform: NodeJS.Platform = process.platfor
   return linux.ok ? undefined : linux.why;
 }
 
-export function resetSandboxProbe(): void { linux = undefined; }
-
 function probeLinux(): { ok: true } | { ok: false; why: string } {
   const bwrap = find('bwrap');
   if (!bwrap) return { ok: false, why: 'bubblewrap (bwrap) is not installed' };

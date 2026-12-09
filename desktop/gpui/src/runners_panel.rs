@@ -78,6 +78,14 @@ pub(crate) struct RunnersPanelState {
     /// A click on its way, and which way: the switch shows it at once and
     /// takes no more clicks until it lands.
     pub(crate) share_going: HashMap<String, bool>,
+    /// Share its screen (experiment runnerScreens): a click on its way, and
+    /// which way, by runner id. Shown at once, rolled back if refused.
+    pub(crate) screen_going: HashMap<String, bool>,
+    /// Turn on permission on its way, by runner id.
+    screen_approving: HashSet<String>,
+    /// A screen's address being asked for (`screen.open`), by runner id:
+    /// its icon spins and takes no more clicks.
+    screen_opening: HashSet<String>,
 }
 
 /// A runner's card being dragged, and what it's called on the way.
@@ -347,6 +355,124 @@ impl Threadbear {
         .detach();
     }
 
+    // Share its screen (experiment runnerScreens, docs/protocol/types.md
+    // `RunnerInfo.screen`).
+
+    /// The switch: flipped at once, nothing more taken until the runner
+    /// answers with the new state; refused, it flips back and says why.
+    pub(crate) fn set_runner_screen(&mut self, runner: String, on: bool, cx: &mut Context<Self>) {
+        if self.runners_panel.screen_going.contains_key(&runner) {
+            return;
+        }
+        self.runners_panel.screen_going.insert(runner.clone(), on);
+        cx.notify();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = call(
+                client,
+                "screen.set",
+                json!({ "runnerId": runner, "on": on }),
+            )
+            .await;
+            this.update(cx, |t, cx| {
+                t.runners_panel.screen_going.remove(&runner);
+                match res {
+                    Ok(v) => {
+                        let screen = remote::RunnerScreen::decode(&v["screen"]);
+                        if let Some(r) = t.remote.all_runners.iter_mut().find(|r| r.id == runner) {
+                            if screen.is_some() {
+                                r.screen = screen;
+                            }
+                        }
+                    }
+                    Err(e) => t.show_error(e.message, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Turn on permission: on this Mac the runner opens System Settings;
+    /// for another, it starts a thread that turns it on, which opens here.
+    pub(crate) fn approve_runner_screen(&mut self, runner: String, cx: &mut Context<Self>) {
+        if !self.runners_panel.screen_approving.insert(runner.clone()) {
+            return;
+        }
+        cx.notify();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let res = call(client, "screen.approve", json!({ "runnerId": runner })).await;
+            this.update(cx, |t, cx| {
+                t.runners_panel.screen_approving.remove(&runner);
+                match res {
+                    Ok(v) => {
+                        if let Some(id) = v["threadId"].as_str().filter(|s| !s.is_empty()) {
+                            t.open_started_thread(id.to_owned(), cx);
+                        }
+                    }
+                    Err(e) => t.show_error(e.message, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// A thread the runner just started for a click here, opened in the
+    /// main window once this update is done (opening needs the window).
+    fn open_started_thread(&mut self, id: String, cx: &mut Context<Self>) {
+        let (me, window) = (cx.entity().downgrade(), self.main_window);
+        cx.defer(move |cx| {
+            window
+                .update(cx, |_, window, cx| {
+                    me.update(cx, |t, cx| {
+                        t.reveal_thread(&id, cx);
+                        t.open(id, window, cx);
+                    })
+                    .ok();
+                })
+                .ok();
+        });
+    }
+
+    /// A runner's screen in the browser, from its icon or ⌘K, signed in,
+    /// from `screen.open`: a hand-written address too, as `runners.list`
+    /// gives it without its sign-in. One ask at a time.
+    pub(crate) fn open_runner_screen(&mut self, runner: &str, cx: &mut Context<Self>) {
+        if !self.remote.all_runners.iter().any(|r| r.id == runner) {
+            return;
+        }
+        if !self.runners_panel.screen_opening.insert(runner.to_owned()) {
+            return;
+        }
+        cx.notify();
+        let client = self.client.clone();
+        let runner = runner.to_owned();
+        cx.spawn(async move |this, cx| {
+            let res = call(client, "screen.open", json!({ "runnerId": runner })).await;
+            this.update(cx, |t, cx| {
+                t.runners_panel.screen_opening.remove(&runner);
+                match res {
+                    Ok(v) => match v["url"].as_str().filter(|s| !s.is_empty()) {
+                        Some(url) => {
+                            crate::open_gate::open_web(url, cx);
+                        }
+                        None => {
+                            t.show_error("The runner didn't say where the screen is.".into(), cx)
+                        }
+                    },
+                    Err(e) => t.show_error(e.message, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// The runners whose details are open, kept across launches
     /// (`runnersPanelOpen`).
     fn runners_open(&self) -> HashSet<String> {
@@ -594,6 +720,9 @@ impl Threadbear {
                     .pb(px(2.))
                     .child(self.render_runner_details(r, now, cx)),
             );
+            if r.screen.is_some() {
+                column = column.child(self.render_runner_screen(r, cx));
+            }
             if !r.is_self {
                 column = column.child(self.render_runner_logins(r, now, cx));
             }
@@ -702,7 +831,7 @@ impl Threadbear {
         state: State,
         open: bool,
         now: i64,
-        cx: &App,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (fg, secondary, tertiary) = (
             style::label_text(cx),
@@ -728,6 +857,9 @@ impl Threadbear {
             );
         }
         name_line = name_line.child(div().flex_1().min_w(px(6.)));
+        if rules::has_screen(r) {
+            name_line = name_line.child(self.render_screen_button(r, cx));
+        }
         if let Some(build) = rules::build(r) {
             name_line = name_line.child(
                 text_line(build, 10., tertiary)
@@ -765,6 +897,153 @@ impl Threadbear {
             .child(dot(dot_color).mt(px(1.)))
             .child(text_line(rules::state_line(r, now), 11., secondary).truncate());
         v_flex().gap(px(3.)).child(name_line).child(state_line)
+    }
+
+    /// The screen icon (experiment runnerScreens): the runner's screen in
+    /// the browser. Its own click, not the header's, so it doesn't open or
+    /// close the details too. A spinner while its address is asked for.
+    fn render_screen_button(&self, r: &RunnerInfo, cx: &mut Context<Self>) -> AnyElement {
+        let (tertiary, fg) = (style::tertiary_label(cx), style::label_text(cx));
+        let opening = self.runners_panel.screen_opening.contains(&r.id);
+        let runner = r.id.clone();
+        let el = tipped(
+            div()
+                .id(SharedString::from(format!("runner-screen-{}", r.id)))
+                .flex_none()
+                .px(px(2.))
+                .rounded(px(4.))
+                .text_color(tertiary),
+            format!("Open {}'s screen in your browser", r.name),
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        if opening {
+            return el
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div().size(px(12.)).child(
+                        Spinner::new()
+                            .icon(gpui_kit::assets::IconName::LoaderCircle)
+                            .color(tertiary)
+                            .with_size(px(11.)),
+                    ),
+                )
+                .a11y_disabled(true)
+                .into_any_element();
+        }
+        el.cursor_pointer()
+            .hover(move |s| s.text_color(fg))
+            .on_click(cx.listener(move |t, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                t.open_runner_screen(&runner, cx);
+            }))
+            .child(icons::symbol("display").with_size(px(12.)))
+            .into_any_element()
+    }
+
+    /// Screen: Share its screen, then where it's got to, and Turn on
+    /// permission while macOS holds something back.
+    fn render_runner_screen(&self, r: &RunnerInfo, cx: &mut Context<Self>) -> AnyElement {
+        let Some(screen) = r.screen.as_ref() else {
+            return div().into_any_element();
+        };
+        let (fg, tertiary) = (style::label_text(cx), style::tertiary_label(cx));
+        let going = self.runners_panel.screen_going.get(&r.id).copied();
+        let on = rules::screen_shown_on(screen, going);
+        let busy = going.is_some();
+        let tip = rules::screen_switch_tip(on, r);
+        let runner = r.id.clone();
+        let switch = div()
+            .id(SharedString::from(format!("runner-screen-share-{}", r.id)))
+            .test_support()
+            .a11y_role(Role::GenericContainer)
+            .aria_label(tip.clone())
+            .tip(tip)
+            .child(
+                MacSwitch::new(
+                    SharedString::from(format!("runner-screen-switch-{}", r.id)),
+                    on,
+                )
+                .disabled(busy)
+                .on_change({
+                    let me = cx.entity().downgrade();
+                    move |next, _, cx| {
+                        let runner = runner.clone();
+                        me.update(cx, |t, cx| t.set_runner_screen(runner, next, cx))
+                            .ok();
+                    }
+                }),
+            )
+            .a11y_disabled(busy);
+        let mut head = h_flex().gap(px(8.)).items_center().child(
+            text_line(rules::SCREEN_SWITCH, 11., fg)
+                .flex_1()
+                .min_w_0()
+                .truncate(),
+        );
+        if busy {
+            head = head.child(
+                div().flex_none().size(px(11.)).child(
+                    Spinner::new()
+                        .icon(gpui_kit::assets::IconName::LoaderCircle)
+                        .color(tertiary)
+                        .with_size(px(11.)),
+                ),
+            );
+        }
+        head = head.child(switch);
+        let mut section = v_flex()
+            .pt(px(8.))
+            .gap(px(6.))
+            .child(small_heading(rules::SCREEN_HEADING, cx))
+            .child(head);
+        if let Some(line) = rules::screen_line(screen, going) {
+            let color = if screen.state == remote::ScreenState::Failed && going.is_none() {
+                system_orange(cx)
+            } else {
+                tertiary
+            };
+            section = section.child(text_line(line, 10.5, color).line_clamp(3));
+        }
+        if rules::screen_can_approve(screen, going) {
+            let runner = r.id.clone();
+            section = section.child(button_row(
+                vec![push_button(
+                    SharedString::from(format!("runner-screen-approve-{}", r.id)),
+                    rules::SCREEN_APPROVE,
+                    rules::screen_approve_tip(r),
+                    true,
+                    self.runners_panel.screen_approving.contains(&r.id),
+                    cx,
+                    move |t, _, cx| t.approve_runner_screen(runner.clone(), cx),
+                )],
+                false,
+                cx,
+            ));
+        }
+        section.into_any_element()
+    }
+
+    /// The Screen section's lines for the dump.
+    fn runner_screen_lines(&self, r: &RunnerInfo) -> Vec<String> {
+        let Some(screen) = r.screen.as_ref() else {
+            return Vec::new();
+        };
+        let going = self.runners_panel.screen_going.get(&r.id).copied();
+        let mut lines = vec![format!(
+            "{}: {}{}",
+            rules::SCREEN_SWITCH,
+            if rules::screen_shown_on(screen, going) {
+                "on"
+            } else {
+                "off"
+            },
+            if going.is_some() { " (busy)" } else { "" }
+        )];
+        lines.extend(rules::screen_line(screen, going).map(|l| format!("  {l}")));
+        if rules::screen_can_approve(screen, going) {
+            lines.push(format!("  [{}]", rules::SCREEN_APPROVE));
+        }
+        lines
     }
 
     /// `RunnerDetails`: CPU, memory and disk as bars, then what the machine
@@ -1237,6 +1516,11 @@ impl Threadbear {
                         rules::empty_line(&r, self.runners_panel.stats_asked)
                     )),
                 }
+                lines.extend(
+                    self.runner_screen_lines(&r)
+                        .into_iter()
+                        .map(|l| format!("  {l}")),
+                );
                 if !r.is_self {
                     lines.extend(
                         self.runner_login_lines(&r, now)

@@ -2289,7 +2289,6 @@ function offReason(reason: ModelFailure, message: string): string {
 const KEYWORDS_ASK = '8 to 15 lowercase words, space-separated, the user might type to find this thread later that its title does not have: what kind of thing it is, everyday words for it, places, people, products and tools (a wisdom tooth appointment: dentist dental oral surgeon appointment clinic)';
 
 // The keyword sweep's batch of threads (keywordSweep).
-export { DREAM_SYSTEM };
 
 export const KEYWORDS_SYSTEM = `You help the user find old threads in Threadbear, an app where they run AI coding agents in threads. Their search matches a thread's title, its last reply and its search words. For each thread below, give its search words: ${KEYWORDS_ASK}.
 
@@ -2540,4 +2539,3 @@ export function librarianMethods(l: Librarian): Record<string, (p: Record<string
   };
 }
 
-export type { ProjectRecord };

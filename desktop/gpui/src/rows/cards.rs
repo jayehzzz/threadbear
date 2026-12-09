@@ -1766,7 +1766,7 @@ impl ThreadPane {
             "Open review".to_owned()
         };
         let open_tip = if review.is_pending() {
-            format!("Open the {plural} side by side to pick and reply")
+            format!("Open the {plural} beside the thread to pick and reply")
         } else {
             format!("Open the review to look at the {plural} and what was sent")
         };
@@ -1881,6 +1881,7 @@ impl ThreadPane {
                         ("review-lead", ix),
                         &note,
                         label,
+                        threadbear_core::open_policy::Origin::ThisMac,
                         &self.summary.cwd,
                         cx,
                     ))

@@ -1253,6 +1253,10 @@ impl ThreadPane {
             return;
         }
         if t.id == self.summary.id {
+            let card_summary_changed = self.summary.is_archived() != t.is_archived()
+                || self.summary.waiting_on_work() != t.waiting_on_work()
+                || self.summary.waiting_on != t.waiting_on
+                || self.summary.is_coordinator() != t.is_coordinator();
             self.summary = t.clone();
             if self.load.is_shown() {
                 self.mark_seen();
@@ -1262,6 +1266,10 @@ impl ThreadPane {
                 // finishing) or none (a turn starting): AppModel+Connection.
                 let change = self.feed.set_loose_ends(self.summary.loose_ends_check());
                 self.apply(change, cx);
+                if card_summary_changed {
+                    self.remeasure_open_asks_row(cx);
+                    self.sync_asks_card_offscreen(cx);
+                }
             }
             self.check_queued(cx);
             cx.notify();
@@ -1878,9 +1886,9 @@ impl ThreadPane {
         }
     }
 
-    /// Whether the open Needs you / Decision card at the bottom of the
-    /// transcript is currently scrolled out of the viewport, so the composer
-    /// shows its slim sticky jump bar and picked-answer chips.
+    /// Whether the open card (Needs you / Decision or Done) at the bottom of
+    /// the transcript is currently scrolled out of the viewport, so the
+    /// composer shows its slim sticky jump bar and picked chips.
     pub(crate) fn asks_card_offscreen(&self, cx: &App) -> bool {
         if !self.load.is_shown() {
             return false;
@@ -1891,7 +1899,7 @@ impl ThreadPane {
         let RowContent::Asks(card) = &row.content else {
             return false;
         };
-        if card.is_done() {
+        if card.is_done() && crate::composer_card::done_card_empty_for(&self.summary, card) {
             return false;
         }
         let Some(ix) = self.feed.model().index_of(&row.id) else {
@@ -1944,8 +1952,9 @@ impl ThreadPane {
         cx.notify();
     }
 
-    /// Remeasures the open asks row in the transcript after card-owned state
-    /// changes (paging, Something else box growth, picture strip, pending send).
+    /// Remeasures the open card row in the transcript after card-owned state
+    /// changes (paging, Something else box growth, picture strip, follow-up
+    /// ticks, archive toggle, pending send).
     pub(crate) fn remeasure_open_asks_row(&mut self, cx: &mut Context<Self>) {
         let id = self
             .feed
@@ -1954,8 +1963,7 @@ impl ThreadPane {
             .map(|r| r.id.clone())
             .or_else(|| {
                 self.feed.model().rows().iter().rev().find_map(|r| {
-                    matches!(&r.content, RowContent::Asks(a) if a.is_open && !a.is_done())
-                        .then(|| r.id.clone())
+                    matches!(&r.content, RowContent::Asks(a) if a.is_open).then(|| r.id.clone())
                 })
             });
         if let Some(i) = id.and_then(|id| self.feed.model().index_of(&id)) {
@@ -1967,12 +1975,12 @@ impl ThreadPane {
     }
 
     /// Zero-size post-list watch so a window resize or first paint updates the
-    /// composer's sticky bar if the open asks row crossed in or out of view.
+    /// composer's sticky bar if the open card row crossed in or out of view.
     fn asks_card_visibility_watch(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let open_asks = self.feed.model().open_card().is_some_and(
-            |r| matches!(&r.content, RowContent::Asks(a) if a.is_open && !a.is_done()),
-        );
-        if !open_asks {
+        let open_card = self.feed.model().open_card().is_some_and(|r| {
+            matches!(&r.content, RowContent::Asks(a) if a.is_open && !crate::composer_card::done_card_empty_for(&self.summary, a))
+        });
+        if !open_card {
             return None;
         }
         let pane = cx.weak_entity();

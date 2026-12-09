@@ -72,7 +72,9 @@ night. An all-green run says nothing.
 ## Known limits
 
 - Rule answers are plans, not actions: an agent can promise a rule and
-  break it while working (Neon, 2 Dec 2026).
+  break it while working (Neon, 2 Dec 2026). The repo rules eval beside
+  this one (`../repo-rules/README.md`) grades what an agent ran, for the
+  repo's `AGENTS.md`.
 - The made-up vault is small and tidy; the real one has hundreds of
   topics. Recall on the real vault can be worse than here.
 - A model that changes behind the same name (the `opus` alias moving, a

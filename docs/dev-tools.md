@@ -323,7 +323,16 @@ rest, and `tb <command> --help` explains one.
   (`eslint.config.mjs`): fix the cause the message names; old problems are
   exempt in `eslint-suppressions.json`, and a disable comment needs a reason
   after `--`. GitHub runs the same lint, all of it, on pull requests and
-  main (`.github/workflows/lint.yml`). It skips the deploy tests unless something they
+  main (`.github/workflows/lint.yml`). Its "unused exports" step
+  (`scripts/unused-exports.mjs`, whenever code changed, and in that workflow)
+  fails on an export nothing imports any more, in runner/src, runner/evals,
+  relay/, convex/, web/src or features/: delete it, or drop `export` if its
+  own file still uses it. It reads every code file each time (a second or
+  two), as the export that lost its last importer is in a file the landing
+  didn't touch. One only tests import passes, as do Convex functions and the
+  findings from the day it came in (`scripts/unused-exports-allow.txt`); one
+  that must stay is added with `node scripts/unused-exports.mjs --update` and
+  its reason after a `#` on its line. `--list` shows everything it found. It skips the deploy tests unless something they
   cover changed from main (`--all` runs them anyway). Nothing in it touches
   the live runner. In `--quick` (tb land's check) the runner's unit tests
   stop at the first test file that fails, rather than finishing the rest,
@@ -419,6 +428,83 @@ Keep the unit suite fast and cache-friendly (`scripts/check-cache.mjs`):
 - **Keep `git` reads scoped when checking specific paths:** pass explicit literal
   pathspecs after `--` (and `-e <pattern>` for dynamic `git grep` patterns) so
   `check-cache.mjs` hashes only those paths instead of the entire checkout.
+
+#### Mutation testing
+
+`runner/scripts/mutate.ts` answers "would the tests catch a planted bug?" (Mike
+asked on 8 Dec 2026). It plants one small bug (a mutant) in a module of
+`runner/src`, runs the test files that reach that module, puts the module back
+and goes on to the next. A mutant some test fails on is killed; one every test
+passes with has survived, so a real bug of that shape would have gone unnoticed.
+The mutants: a comparison or arithmetic operator swapped, `&&` for `||`, an `if`
+or ternary condition negated, `true` for `false`, a guarded `return`, `continue`
+or `throw` taken out, a small number moved by one, and a string that decides
+something emptied. Types, imports, and what's said to a log or put in an error
+are left alone, and so are regular expressions: a module that is all pattern
+(`terminal-text.ts`) has no mutants, and says nothing about its tests. It only
+ever edits a scratch copy of the checkout. Its own tests
+are `runner/test/unit/mutate.test.ts`.
+
+- **On one file:** from `runner/`, `node scripts/mutate.ts --list src/secure-url.ts`
+  prints the module's mutants and the tests that would run, and runs nothing.
+  `taskpolicy -b node scripts/mutate.ts src/secure-url.ts --cap 5` runs five of
+  them, which is as much as belongs on Mike's Mac. A whole module, as it is on
+  main, runs on Tinker Desk from the evening job's own copy, with results in a
+  folder of your own:
+  `ssh tinker-desk 'cd ~/.cache/threadbear-check/mutation/src && ~/.local/bin/heavy scripts/nightly-mutation.sh try /Volumes/TinkerSSD/agent-work/<name> src/cron.ts --cap 0'`.
+  For a module as your branch has it, copy the checkout there first, as for any
+  heavy job. The top of `mutate.ts` lists the options.
+- **Which tests run:** every test file that reaches the module through imports
+  that run, read from the syntax, nearest first (a test that imports the module
+  itself, then one that imports something that does), then quickest. Not the
+  test file of the same name: most tests here live in shared area files. Most
+  modules are reached by over a hundred test files through `runner.ts`, so only
+  the nearest are run, until their own times add up to `--budget` (60 s), and never one slower than
+  `--slowest` (30 s). The tests that import the module themselves get five
+  times the budget and may be three times as slow: they are often its slowest,
+  and the ones that matter. The line
+  for each module says how many that was ("34 of 234 test files"), and names
+  any of its own tests that were still too slow to run. A module only a started process
+  reaches (`bin/tb`, a script run by name) reads as reached by fewer tests than
+  it is.
+- **Reading a survivor:** `survived  src/secure-url.ts:48:32  early-exit  throw
+  new Error(…) -> ;` says that with that `throw` taken out, every test that ran
+  still passed. Open the line and ask what a user would see if the code really
+  said that. One of three things is true. (1) Something would go wrong: it's a
+  gap, so write the test that fails with the mutant in (make the edit by hand,
+  see the test fail, put it back), in the module's own area file. (2) Nothing
+  could: the mutant means the same as the original (the next line throws
+  anyway, the two ends never meet), so mark it and it isn't planted again. (3)
+  A test further away would have caught it: before writing anything, try that
+  line alone against more of the tests, `--line 48 --budget 240` (with
+  `--results` a folder of its own, or through the `try` above).
+- **The skip comment:** `// mutate: skip <why>` at the end of a line leaves out
+  that line's mutants; on a line of its own, the statement under it.
+  `// mutate: skip(comparison, number) <why>` leaves out only those kinds (the
+  kinds are the first word of each `--list` line). The reason is required, and
+  a skip without one is reported and ignored: a skip nobody can check is a hole
+  in the net.
+- **The score** is killed out of killed plus survived. Read the survivors, not
+  the score: a kill can be a test that fails on a busy machine, a survivor
+  never is. A mutant that only made a test hang is counted beside the score
+  (timed out), as are the mutants of a module no test reaches, and of one whose
+  tests fail with nothing changed ("could not be tested").
+- **Each evening on Tinker Desk** (Mike's setup only): `scripts/nightly-mutation.sh`
+  runs it from 20:30 to 22:30, the priority modules first (the list at the top
+  of the order in `mutate.ts`: path, URL, quoting and parsing code, gates and
+  trust, cron and schedule maths, state machines), then the rest of
+  `runner/src` by name. A module is only redone when it, the tests run for it,
+  or the test files nearest to it change, so each evening carries on where the
+  last stopped. Everything is in `~/.cache/threadbear-check/mutation` there:
+  `src/` (its copy of main), `state.json` (every module's results),
+  `nights/<date>/mutation.json` (what ran, the score, the new survivors) and
+  `night.log`, kept two weeks.
+  `ssh tinker-desk '~/.cache/threadbear-check/mutation/src/scripts/nightly-mutation.sh --report'`
+  prints the latest night in a few lines: the score, the weakest modules and
+  the new survivors. Survivors are gaps in the tests, not bugs, so they don't go
+  to the morning bug-hunt job: they wait to be read. The top of the script says
+  why 20:30, and why it's started by launchd directly rather than through Desk
+  Runner.
 
 ### 5. Docs
 

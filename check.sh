@@ -20,13 +20,16 @@
 #   --quick       runner typecheck and unit tests, macOS runner deploy tests
 #                 when deploy/launcher files changed, plus
 #                 the desktop app's core and client tests when
-#                 desktop/ changed, the public site's build (site/)
+#                 desktop/ changed, the unused exports check
+#                 (scripts/unused-exports.mjs) when any code changed,
+#                 the public site's build (site/)
 #                 when it or the guide changed, and the GPUI specs'
 #                 pairing check (features/verify-pairing.mjs) when a
 #                 spec, its steps or docs/gpui-port/features.md changed,
 #                 and their steps' typecheck when features/ changed
 #   --runner      only the runner's typecheck and unit tests, nothing else
-#                 that --quick adds (Convex, web, mock runner, iPhone kit), on
+#                 that --quick adds (Convex, web, mock runner, lint, unused
+#                 exports, iPhone kit), on
 #                 main too: the runner's self-update runs this (deploy.mjs),
 #                 so a website test can't hold the runner back, and a Linux
 #                 check host can take it
@@ -867,6 +870,17 @@ if [ "$RUNNER_ONLY" = 0 ]; then
   # dozens (Ville, 22 Nov). The log says so.
   if [ "$FAILED" != "$lint_before" ] && [ -f "$LOGS/lint.log" ]; then
     printf '\nA file over its count in eslint-suppressions.json shows every old problem of that rule in it, not just the new one.\nFix the one this change added (git diff shows which); the rest were there before. Never hand-edit the file: npx eslint <file> --suppress-rule <rule> records one that must stay.\n' >>"$LOGS/lint.log"
+  fi
+  # An export nothing imports any more: dead code, or an old API left for the
+  # next agent to copy (Mike, 8 Dec 2026). scripts/unused-exports.mjs reads
+  # every code file each time, a second or two, as the export that lost its
+  # last importer is in a file the landing didn't touch, which the lint above
+  # never sees. What was there that day passes (unused-exports-allow.txt
+  # beside it); the script's header says what counts as a use.
+  if needed '\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|html)$|(^|/)package\.json$|^scripts/unused-exports-allow\.txt$'; then
+    step "unused exports" "$ROOT" node scripts/unused-exports.mjs
+  else
+    skip "unused exports" "no code changed"
   fi
   # The public site (site/) makes its docs pages from docs/guide.md (and the
   # experiments list from docs/experiments.md), and its build refuses some

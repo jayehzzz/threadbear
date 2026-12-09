@@ -13,7 +13,7 @@ use crate::app::Threadbear;
 use crate::call;
 use crate::file_watch::FolderWatch;
 use crate::highlights::{
-    icon, palette, tipped, MenuItem, Palette, PanePreview, SidePane, Target, FILES,
+    icon, palette, tipped, MenuAction, MenuItem, Palette, PanePreview, SidePane, Target, FILES,
 };
 use crate::style;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
@@ -58,6 +58,92 @@ const PATH_ARROW: f32 = 14.;
 const PATH_INSET: f32 = 8.;
 /// A crumb's words are a borderless button's: its title and a little either side.
 const CRUMB_PAD: f32 = 3.;
+
+/// What a path bar's folders do when clicked: move the folder view there,
+/// or turn a file panel into its folder's panel.
+#[derive(Clone)]
+pub(crate) enum CrumbPick {
+    Folder {
+        key: String,
+        thread: ThreadSummary,
+        preview: PanePreview,
+    },
+    File {
+        panel: String,
+    },
+}
+
+impl CrumbPick {
+    /// The "…" menu's item for a folder it tucks away.
+    fn menu_action(&self, path: String, selecting: Option<String>) -> MenuAction {
+        match self {
+            CrumbPick::Folder { key, .. } => MenuAction::FolderCrumb {
+                key: key.clone(),
+                path,
+                selecting,
+            },
+            CrumbPick::File { panel } => MenuAction::FileCrumb {
+                panel: panel.clone(),
+                path,
+                selecting,
+            },
+        }
+    }
+}
+
+/// A path bar's own width, kept beside the sections' in `SidePane.widths`.
+fn bar_width_key(owner: &str) -> String {
+    format!("path-bar:{owner}")
+}
+
+/// A folder's name in the path bar, as wide as it's drawn, its padding in.
+fn crumb_width(name: &str, window: &mut Window) -> f32 {
+    let run = TextRun {
+        len: name.len(),
+        font: window.text_style().font(),
+        color: gpui_kit::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    f32::from(
+        window
+            .text_system()
+            .shape_line(name.to_owned().into(), px(style::size::SMALL), &[run], None)
+            .width,
+    ) / style::zoomed(1.)
+        + CRUMB_PAD * 2.
+}
+
+/// A path bar's words, "… > " first when some are tucked away, and the
+/// tucked ones nearest first, as the Swift automation reads them.
+#[cfg(feature = "automation")]
+pub(crate) fn path_bar_words(
+    list: &[Crumb],
+    bar_width: f32,
+    window: &mut Window,
+) -> (String, Vec<String>) {
+    let widths: Vec<f32> = list.iter().map(|c| crumb_width(&c.name, window)).collect();
+    let more = crumb_width("…", window);
+    let tucked = rules::tucked_count(
+        &widths,
+        PATH_ARROW,
+        more + PATH_ARROW,
+        bar_width - PATH_INSET * 2.,
+    );
+    let shown: Vec<String> = list[tucked..].iter().map(|c| c.name.clone()).collect();
+    let words = if tucked > 0 {
+        format!("… > {}", shown.join(" > "))
+    } else {
+        shown.join(" > ")
+    };
+    let hidden = list[..tucked]
+        .iter()
+        .rev()
+        .map(|c| c.name.clone())
+        .collect();
+    (words, hidden)
+}
 /// The gap between rows of tiles (`minimumLineSpacing`).
 const TILE_GAP: f32 = 4.;
 /// The key context of the folder browser, for its keys.
@@ -761,8 +847,13 @@ impl SidePane {
         };
         let (note, mode, sort) = (view.note(), view.mode, view.sort);
         let crumb_list = crumbs(path, &self.folder_home(view.away.is_some(), path));
+        let pick = CrumbPick::Folder {
+            key: key.clone(),
+            thread: thread.clone(),
+            preview: preview.clone(),
+        };
         let path_bar = self
-            .path_bar(&key, &crumb_list, thread, preview, p, window, cx)
+            .path_bar(&preview.from, &crumb_list, pick, p, window, cx)
             .into_any_element();
         let body = match (&note, mode) {
             (Some(note), _) => div()
@@ -795,7 +886,7 @@ impl SidePane {
     }
 
     /// Another Mac's home, for its path bar: its folders under /Users say.
-    fn folder_home(&self, away: bool, path: &str) -> String {
+    pub(crate) fn folder_home(&self, away: bool, path: &str) -> String {
         if !away {
             return crate::files::home_dir();
         }
@@ -879,9 +970,10 @@ impl SidePane {
     ) -> AnyElement {
         let (empty_key, click_key) = (key.to_owned(), key.to_owned());
         let from = from.to_owned();
-        let _ = thread;
+        let menu_thread = thread.clone();
         div()
             .id("folder-surface")
+            .test_support()
             .a11y_role(Role::GenericContainer)
             .flex_1()
             .min_h_0()
@@ -897,10 +989,9 @@ impl SidePane {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                    if let Some(thread) = this.thread(cx) {
-                        let items = this.folder_menu_items(&empty_key, None, &thread);
-                        this.open_folder_menu(&from, items, ev.position, window, cx);
-                    }
+                    cx.stop_propagation();
+                    let items = this.folder_menu_items(&empty_key, None, &menu_thread);
+                    this.open_folder_menu(&from, items, ev.position, window, cx);
                 }),
             )
             .child(content)
@@ -964,67 +1055,55 @@ impl SidePane {
 
     /// The bar under the rows: each folder up to this one, to click. A deep
     /// path keeps the nearest folders' names and puts the rest behind a "…"
-    /// menu at the start, as many as it takes to fit (`FolderPathBar`).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "baselined when the lint was turned on (20 Nov 2026); take it off when this is next split up"
-    )]
-    fn path_bar(
+    /// menu at the start, as many as it takes to fit (`FolderPathBar`). A
+    /// file panel's ends with the file's folder, which can be clicked too
+    /// (the tab already names the file).
+    pub(crate) fn path_bar(
         &mut self,
-        key: &str,
+        owner: &str,
         crumb_list: &[Crumb],
-        thread: &ThreadSummary,
-        preview: &PanePreview,
+        pick: CrumbPick,
         p: Palette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let here_is_last = matches!(pick, CrumbPick::Folder { .. });
         let size = px(style::size::SMALL);
-        let font = window.text_style().font();
         let widths: Vec<f32> = crumb_list
             .iter()
-            .map(|c| {
-                let run = TextRun {
-                    len: c.name.len(),
-                    font: font.clone(),
-                    color: p.fg,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                f32::from(
-                    window
-                        .text_system()
-                        .shape_line(c.name.clone().into(), size, &[run], None)
-                        .width,
-                ) / style::zoomed(1.)
-                    + CRUMB_PAD * 2.
-            })
+            .map(|c| crumb_width(&c.name, window))
             .collect();
-        let more = {
-            let run = TextRun {
-                len: "…".len(),
-                font,
-                color: p.fg,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            f32::from(
-                window
-                    .text_system()
-                    .shape_line("…".into(), size, &[run], None)
-                    .width,
-            ) / style::zoomed(1.)
-                + CRUMB_PAD * 2.
-        };
+        let more = crumb_width("…", window);
         let tucked = rules::tucked_count(
             &widths,
             PATH_ARROW,
             more + PATH_ARROW,
-            self.width - PATH_INSET * 2.,
+            self.bar_width(owner) - PATH_INSET * 2.,
         );
+        // The bar's own width, as a panel in a split of its own is narrower
+        // than the pane's sections.
+        let measure = {
+            let (entity, owner) = (cx.entity().downgrade(), owner.to_owned());
+            canvas(
+                move |bounds, _, cx| {
+                    let width = f32::from(bounds.size.width);
+                    entity
+                        .update(cx, |this, cx| {
+                            let key = bar_width_key(&owner);
+                            let last = this.widths.insert(key, width);
+                            if last.is_none_or(|w| (w - width).abs() >= 1.) {
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full()
+        };
         let mut row = h_flex()
+            .relative()
             .flex_none()
             .h(px(PATH_BAR_HEIGHT))
             .px(px(PATH_INSET))
@@ -1033,7 +1112,8 @@ impl SidePane {
             .border_color(p.hairline)
             .text_size(size)
             .text_color(p.secondary)
-            .overflow_x_hidden();
+            .overflow_x_hidden()
+            .child(measure);
         let arrow = || {
             div()
                 .flex_none()
@@ -1047,9 +1127,7 @@ impl SidePane {
             // Nearest first, as it reads going up from where the menu is.
             let hidden: Vec<Crumb> = crumb_list[..tucked].iter().rev().cloned().collect();
             let below = crumb_list.get(tucked).map(|c| c.path.clone());
-            let menu_key = key.to_owned();
-            let _ = below;
-            let preview_from = preview.from.clone();
+            let (menu_owner, menu_pick) = (owner.to_owned(), pick.clone());
             row = row.child(
                 crate::highlights::tipped(
                     div()
@@ -1067,35 +1145,32 @@ impl SidePane {
                         .iter()
                         .enumerate()
                         .map(|(i, c)| {
-                            // Going up, the folder below it on the way here is picked.
+                            // Going up, the folder below it on the way here is
+                            // picked: for the nearest, the first one showing.
                             let selecting = if i == 0 {
-                                None
+                                below.clone()
                             } else {
                                 Some(hidden[i - 1].path.clone())
                             };
                             MenuItem::action(
                                 c.name.clone(),
                                 "folder",
-                                crate::highlights::MenuAction::FolderCrumb {
-                                    key: menu_key.clone(),
-                                    path: c.path.clone(),
-                                    selecting,
-                                },
+                                menu_pick.menu_action(c.path.clone(), selecting),
                             )
                         })
                         .collect();
-                    this.open_folder_menu(&preview_from, items, ev.position(), window, cx);
+                    this.open_folder_menu(&menu_owner, items, ev.position(), window, cx);
                 })),
             );
             row = row.child(arrow());
         }
-        let shown_count = crumb_list.len() - tucked;
         for (i, crumb) in crumb_list.iter().enumerate().skip(tucked) {
             let last = i + 1 == crumb_list.len();
+            let here = last && here_is_last;
             let (path, name) = (crumb.path.clone(), crumb.name.clone());
             let selecting = crumb_list.get(i + 1).map(|c| c.path.clone());
-            let (key2, thread2, preview2) = (key.to_owned(), thread.clone(), preview.clone());
-            let tip = if last {
+            let pick = pick.clone();
+            let tip = if here {
                 crumb.path.clone()
             } else {
                 format!("Go to {}", crumb.path)
@@ -1106,28 +1181,59 @@ impl SidePane {
                 .px(px(CRUMB_PAD))
                 .rounded(px(4.))
                 // Only the last can still be too long, on its own: it truncates.
-                .when(last, |s| s.min_w_0().truncate().text_color(p.fg))
-                .when(!last, |s| {
-                    s.flex_none().cursor_pointer().hover(|h| h.text_color(p.fg))
+                .when(last, |s| s.min_w_0().truncate())
+                .when(here, |s| s.text_color(p.fg))
+                .when(!last, |s| s.flex_none())
+                .when(!here, |s| {
+                    s.cursor_pointer()
+                        .hover(|h| h.text_color(p.fg))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.pick_crumb(&pick, path.clone(), selecting.clone(), cx)
+                        }))
                 })
-                .child(name)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.go_to_crumb(
-                        &key2.clone(),
-                        path.clone(),
-                        selecting.clone(),
-                        &thread2,
-                        &preview2,
-                        cx,
-                    )
-                }));
+                .child(name);
             row = row.child(crate::highlights::tipped(words, tip));
             if !last {
                 row = row.child(arrow());
             }
         }
-        let _ = shown_count;
         row
+    }
+
+    /// The width the path bar `owner` was last drawn at, or the pane's.
+    pub(crate) fn bar_width(&self, owner: &str) -> f32 {
+        self.widths
+            .get(&bar_width_key(owner))
+            .copied()
+            .unwrap_or(self.width)
+    }
+
+    /// A folder in a path bar, or its "…" menu, clicked.
+    pub(crate) fn pick_crumb(
+        &mut self,
+        pick: &CrumbPick,
+        path: String,
+        selecting: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        match pick {
+            CrumbPick::Folder {
+                key,
+                thread,
+                preview,
+            } => self.go_to_crumb(key, path, selecting, thread, preview, cx),
+            CrumbPick::File { panel } => {
+                let Some(app) = self.app.upgrade() else {
+                    return;
+                };
+                let panel = panel.clone();
+                cx.defer(move |cx| {
+                    app.update(cx, |app, cx| {
+                        app.file_panel_to_folder(&panel, &path, selecting, cx)
+                    });
+                });
+            }
+        }
     }
 
     fn folder_header(
@@ -1582,7 +1688,7 @@ impl SidePane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if core::folder_panel_path(from).is_some() {
+        if core::folder_panel_path(from).is_some() || core::file_panel_path(from).is_some() {
             self.open_panel_menu(from, items, position, window, cx);
         } else {
             self.open_menu(items, position, window, cx);
@@ -2268,8 +2374,7 @@ impl SidePane {
         (section == FILES).then(|| view_key(&thread.id, &thread.cwd))
     }
 
-    /// What the path bar shows and has behind its "…", as the Swift
-    /// automation reads them: the tucked folders nearest first.
+    /// What the path bar shows and has behind its "…".
     #[cfg(feature = "automation")]
     fn path_bar_words(&self, key: &str, window: &mut Window) -> (String, Vec<String>) {
         let Some(view) = self.folders.views.get(key) else {
@@ -2279,47 +2384,15 @@ impl SidePane {
             &view.root,
             &self.folder_home(view.away.is_some(), &view.root),
         );
-        let size = px(style::size::SMALL);
-        let font = window.text_style().font();
-        let width = |text: &str, window: &mut Window| {
-            let run = TextRun {
-                len: text.len(),
-                font: font.clone(),
-                color: gpui_kit::black(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            f32::from(
-                window
-                    .text_system()
-                    .shape_line(text.to_owned().into(), size, &[run], None)
-                    .width,
-            ) / style::zoomed(1.)
-                + CRUMB_PAD * 2.
-        };
-        let widths: Vec<f32> = list.iter().map(|c| width(&c.name, window)).collect();
-        let more = width("…", window);
-        let tucked = rules::tucked_count(
-            &widths,
-            PATH_ARROW,
-            more + PATH_ARROW,
-            self.width - PATH_INSET * 2.,
-        );
-        let shown: Vec<String> = list[tucked..].iter().map(|c| c.name.clone()).collect();
-        let words = if tucked > 0 {
-            format!("… > {}", shown.join(" > "))
-        } else {
-            shown.join(" > ")
-        };
-        (
-            words,
-            list[..tucked]
-                .iter()
-                .rev()
-                .map(|c| c.name.clone())
-                .collect(),
-        )
+        // Its bar is the folder panel's that's browsing it, or Files'.
+        let owner = self
+            .folder_panels
+            .iter()
+            .find(|(_, m)| {
+                matches!(&m.current.target, Target::Folder(p) if view_key(&m.thread_id, p) == key)
+            })
+            .map_or(FILES, |(id, _)| id.as_str());
+        path_bar_words(&list, self.bar_width(owner), window)
     }
 }
 
@@ -2516,6 +2589,20 @@ pub(crate) fn folder_command(
             });
         }
     }
+    if cmd["backgroundPoint"].as_bool() == Some(true) {
+        use gpui_kit::test::TestWindowExt as _;
+        window.render_frame(cx);
+        let bounds = window
+            .find_all("folder-surface")
+            .into_iter()
+            .filter(|e| e.visible())
+            .next_back()
+            .map(|e| e.visible_bounds())
+            .ok_or("no folder background on screen")?;
+        let x = f32::from(bounds.center().x).round() as i32;
+        let y = f32::from((bounds.bottom() - px(16.)).max(bounds.center().y)).round() as i32;
+        return Ok(json!(format!("ok {x} {y}")));
+    }
     if let Some(name) = cmd["menu"].as_str() {
         let pane = side.read(cx);
         let entry = if name.is_empty() {
@@ -2649,6 +2736,16 @@ impl SidePane {
         let Some((last, rest)) = current.back.split_last() else {
             return;
         };
+        if matches!(last.target, Target::File(_)) {
+            // It was a file's panel, made this from its path bar.
+            if let Some(app) = self.app.upgrade() {
+                let (panel, file) = (panel_id.to_owned(), last.clone());
+                cx.defer(move |cx| {
+                    app.update(cx, |app, cx| app.folder_panel_to_file(&panel, file, cx));
+                });
+            }
+            return;
+        }
         let mut previous = last.clone();
         previous.back = rest.to_vec();
         self.preview_opened += 1;
@@ -2659,6 +2756,65 @@ impl SidePane {
         self.load_folder_panel(panel_id, cx);
         cx.refresh_windows();
         cx.notify();
+    }
+
+    /// An open folder panel taken to `folder` (Back to where it was), with
+    /// `picked` picked: a file panel's path bar, there already.
+    pub(crate) fn browse_folder_panel(
+        &mut self,
+        panel_id: &str,
+        folder: &str,
+        picked: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(meta) = self.folder_panels.get(panel_id).cloned() else {
+            return;
+        };
+        let mut current = meta.current;
+        let there = matches!(&current.target, Target::Folder(p) if p == folder);
+        if !there {
+            if let Target::Folder(was) = &current.target {
+                if let Some(view) = self.folders.views.get(&view_key(&meta.thread_id, was)) {
+                    current.memory = view.memory();
+                }
+            }
+            let mut back = std::mem::take(&mut current.back);
+            back.push(current);
+            current = PanePreview::new(
+                Target::Folder(folder.to_owned()),
+                core_folders_name(folder).to_owned(),
+                panel_id.to_owned(),
+            );
+            current.back = back;
+            self.preview_opened += 1;
+            current.opened = self.preview_opened;
+        }
+        if let Some(m) = self.folder_panels.get_mut(panel_id) {
+            m.current = current;
+        }
+        self.pick_in_folder_panel(panel_id, picked);
+        self.load_folder_panel(panel_id, cx);
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    /// `picked` picked in the folder a panel is showing: in its view if
+    /// it's drawn already, else in what its view starts from.
+    pub(crate) fn pick_in_folder_panel(&mut self, panel_id: &str, picked: String) {
+        let Some(meta) = self.folder_panels.get_mut(panel_id) else {
+            return;
+        };
+        let Target::Folder(folder) = &meta.current.target else {
+            return;
+        };
+        match self
+            .folders
+            .views
+            .get_mut(&view_key(&meta.thread_id, folder))
+        {
+            Some(view) => view.selection = Selection::of(vec![picked]),
+            None => meta.current.memory.selected = vec![picked],
+        }
     }
 
     pub(crate) fn drop_folder_panel(&mut self, panel_id: &str) {

@@ -92,6 +92,12 @@ export type LimitRecheckDeps = {
   record: (accountId: string, reading: UsageReading) => void;
   // Whether the runner holds a login out after a turn ran it dry.
   dry?: (accountId: string) => boolean;
+  // A read failed: true when the error says the login's sign-in was refused,
+  // and the runner has counted it signed out as for a refused turn. A login
+  // held out of room runs no turns, so this is how its ended sign-in shows
+  // (THREADBEAR-3T, 8 Dec 2026). since: when the read started, so a sign-in
+  // made while it was out isn't held out by its answer.
+  refused?: (account: Account, error: string, since: number) => boolean;
 };
 
 export class LimitRecheck {
@@ -239,12 +245,24 @@ export class LimitRecheck {
         if (polled) this.deps.log.debug("read a login's plan usage", { accountId: account.id, windows: l.windows.length });
         else this.deps.log.info(before === undefined ? "read a login's limits for the first time" : 'read a login that was out of room again', { accountId: account.id, blocked: l.blocked ?? null });
       } catch (e) {
+        const error = String(e);
+        // A turn's reading landed while this read was out, so the login
+        // worked since: this refusal is old news.
+        const current = this.deps.accounts().find((a) => a.id === account.id);
+        const stale = !current || current.usage?.readAt !== before;
+        // Signed out now, so the next pass passes it by: no retry, no warning.
+        if (!this.stopped && !stale && this.deps.refused?.(account, error, now)) {
+          this.failures.delete(account.id);
+          this.retryAt.delete(account.id);
+          this.deps.log.info("a login's limits read was refused: counted as signed out", { accountId: account.id, error });
+          return;
+        }
         const n = (this.failures.get(account.id) ?? 0) + 1;
         this.failures.set(account.id, n);
         if (n === 1 && !this.stopped) {
           this.retryAt.set(account.id, this.deps.clock.now() + FAILED_RETRY_MS);
         }
-        this.deps.log.warn("couldn't read a login's limits again", { accountId: account.id, error: String(e) });
+        this.deps.log.warn("couldn't read a login's limits again", { accountId: account.id, error });
       } finally {
         this.inFlight.delete(account.id);
       }

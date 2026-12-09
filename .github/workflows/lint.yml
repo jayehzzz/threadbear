@@ -6,6 +6,12 @@
 # test: only check.sh linted, so the next tb land failed lint on main and held
 # ten landings until it was fixed by hand.
 #
+# The same job then runs check.sh's "unused exports" step
+# (scripts/unused-exports.mjs, 8 Dec 2026): an export nothing imports any
+# more fails, so dead code doesn't sit around for agents to copy. It reads
+# scripts/ and mock-runner/ too, which import the runner's code, so a change
+# there that drops the last importer of an export runs this as well.
+#
 # Its own workflow rather than a job in runner.yml, as it covers more than
 # that one's paths (features/'s steps, shared/'s JavaScript, the lint setup)
 # and a spec change shouldn't run the runner's tests on four machines.
@@ -21,7 +27,8 @@ on:
   push:
     branches: [main]
     # What eslint.config.mjs lints (everything its ignores leave), the lint
-    # setup and the packages its rules and types come from.
+    # setup and the packages its rules and types come from, and the other
+    # folders whose imports the unused exports step reads.
     paths:
       - 'runner/**'
       - 'convex/**'
@@ -29,6 +36,8 @@ on:
       - 'relay/**'
       - 'features/**'
       - 'shared/**'
+      - 'scripts/**'
+      - 'mock-runner/**'
       - 'eslint.config.mjs'
       - 'eslint-suppressions.json'
       - 'package.json'
@@ -43,6 +52,8 @@ on:
       - 'relay/**'
       - 'features/**'
       - 'shared/**'
+      - 'scripts/**'
+      - 'mock-runner/**'
       - 'eslint.config.mjs'
       - 'eslint-suppressions.json'
       - 'package.json'
@@ -90,5 +101,15 @@ jobs:
         run: |
           NODE_OPTIONS="--max-old-space-size=4096" npm run lint:files -- . || {
             echo "::error::ESLint found problems (eslint.config.mjs, with the counts in eslint-suppressions.json). To see them: npm run lint:files -- <the files you changed>, or ./check.sh --quick. A file over its suppressed count lists every old problem of that rule in it: fix the one your change added (git diff shows which). Never hand-edit eslint-suppressions.json: npx eslint <file> --suppress-rule <rule> records one that must stay."
+            exit 1
+          }
+
+      - name: Unused exports
+        # check.sh's "unused exports" step, word for word. Runs when ESLint
+        # failed too, so one push hears about both.
+        if: ${{ !cancelled() }}
+        run: |
+          node scripts/unused-exports.mjs || {
+            echo "::error::An export nothing imports (scripts/unused-exports.mjs). To see them: node scripts/unused-exports.mjs. Delete it, or drop \`export\` if its own file still uses it. One that must stay: node scripts/unused-exports.mjs --update, with why after a # on its line in scripts/unused-exports-allow.txt."
             exit 1
           }

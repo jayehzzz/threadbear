@@ -33,7 +33,6 @@ export type LegacyTaskState = typeof taskStates[number];
 export const loopKinds = ['user_question', 'waiting_on_user'] as const;
 const loopStates = ['open', 'answered', 'closed'] as const;
 export type LoopKind = typeof loopKinds[number];
-export type LoopState = typeof loopStates[number];
 
 const nonblank = z.string().trim().min(1);
 const idSchema = z.string().refine((id) => id.trim().length > 0, 'Missing identity');

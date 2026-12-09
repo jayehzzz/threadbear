@@ -207,7 +207,7 @@ jobs:
             runner/package-lock.json
 
       - name: Image tools
-        timeout-minutes: 15
+        timeout-minutes: 25
         run: scripts/ci-apt-install.sh imagemagick librsvg2-bin
 
       - name: Packages

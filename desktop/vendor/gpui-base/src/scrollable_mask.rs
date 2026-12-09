@@ -135,6 +135,117 @@ fn record_horizontal_mask(
 /// an edge does not read as room to scroll.
 const CLAIM_EPSILON: Pixels = px(0.5);
 
+/// How far a middle-button press moves before it pans, so a plain middle
+/// click (opening a link in the background) stays a click.
+const MIDDLE_PAN_SLOP: Pixels = px(3.);
+
+/// A middle-button press over a horizontal [`ScrollableMask`] that has room
+/// to scroll: dragging it pans the content sideways, which follows the
+/// pointer like a hand pushing the page.
+#[derive(Clone, Copy, Default)]
+struct MiddlePan {
+    start_x: Pixels,
+    start_offset: Pixels,
+    /// Past [`MIDDLE_PAN_SLOP`]: the release is a pan, not a click.
+    moved: bool,
+}
+
+fn horizontal_max(scroll_handle: &impl ScrollbarHandle) -> Pixels {
+    (scroll_handle.content_size().width - scroll_handle.viewport_bounds().size.width).max(px(0.))
+}
+
+/// Middle-button drag panning for a horizontal mask (Mike, 8 Dec 2026: hold
+/// the middle button anywhere in a wide table and drag to scroll it sideways).
+/// Listened for in the capture phase so the move and the release are this
+/// mask's once a pan has started, wherever the pointer goes.
+fn paint_middle_drag_pan<H: ScrollbarHandle + Clone>(
+    global_id: &GlobalElementId,
+    hitbox: &Hitbox,
+    scroll_handle: &H,
+    window: &mut Window,
+) {
+    use gpui::{CursorStyle, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent};
+
+    let pan = window.with_element_state::<Rc<Cell<Option<MiddlePan>>>, _>(global_id, |state, _| {
+        let state = state.unwrap_or_default();
+        (state.clone(), state)
+    });
+    if pan.get().is_some_and(|pan| pan.moved) {
+        window.set_window_cursor_style(CursorStyle::ClosedHand);
+    }
+    let view_id = window.current_view();
+
+    window.on_mouse_event({
+        let pan = pan.clone();
+        let hitbox = hitbox.clone();
+        let scroll_handle = scroll_handle.clone();
+        move |event: &MouseDownEvent, phase, window, _| {
+            if !phase.capture()
+                || event.button != MouseButton::Middle
+                || !hitbox.bounds.contains(&event.position)
+                || !hitbox.should_handle_scroll(window)
+                || horizontal_max(&scroll_handle) <= CLAIM_EPSILON
+            {
+                return;
+            }
+            // Not consumed: a middle click on a link still opens it.
+            pan.set(Some(MiddlePan {
+                start_x: event.position.x,
+                start_offset: scroll_handle.offset().x,
+                moved: false,
+            }));
+        }
+    });
+
+    window.on_mouse_event({
+        let pan = pan.clone();
+        let scroll_handle = scroll_handle.clone();
+        move |event: &MouseMoveEvent, phase, _, cx| {
+            if !phase.capture() {
+                return;
+            }
+            let Some(mut state) = pan.get() else { return };
+            if event.pressed_button != Some(MouseButton::Middle) {
+                // The release went somewhere this never heard.
+                pan.set(None);
+                if state.moved {
+                    cx.notify(view_id);
+                }
+                return;
+            }
+            let dx = event.position.x - state.start_x;
+            if !state.moved && dx.abs() < MIDDLE_PAN_SLOP {
+                return;
+            }
+            if !state.moved {
+                state.moved = true;
+                pan.set(Some(state));
+            }
+            let axis_max = horizontal_max(&scroll_handle);
+            let mut offset = scroll_handle.offset();
+            let next = (state.start_offset + dx).clamp(-axis_max, px(0.));
+            if next != offset.x {
+                offset.x = next;
+                scroll_handle.set_offset(offset);
+            }
+            cx.notify(view_id);
+            cx.stop_propagation();
+        }
+    });
+
+    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+        if !phase.capture() || event.button != MouseButton::Middle {
+            return;
+        }
+        let Some(state) = pan.take() else { return };
+        if state.moved {
+            // A pan that ends over a link isn't a middle click on it.
+            cx.notify(view_id);
+            cx.stop_propagation();
+        }
+    });
+}
+
 /// A scroll step that a horizontal [`ScrollableMask`] used to move its content.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HorizontalScrollClaim {
@@ -613,6 +724,11 @@ impl<H: ScrollbarHandle + Clone> Element for ScrollableMask<H> {
                     hitbox.id,
                     Rc::new(self.scroll_handle.clone()),
                 );
+            }
+        }
+        if is_horizontal && !vertical_wheel {
+            if let Some(global_id) = global_id {
+                paint_middle_drag_pan(global_id, hitbox, &self.scroll_handle, window);
             }
         }
         let line_height = window.line_height();
@@ -1691,5 +1807,78 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(scroll_handle.offset().x, px(-60.));
+    }
+
+    fn middle_drag(cx: &mut VisualTestContext, button: gpui::MouseButton, xs: &[f32]) -> bool {
+        let none = gpui::Modifiers::default();
+        cx.simulate_mouse_move(point(px(xs[0]), px(10.)), None, none);
+        cx.simulate_mouse_down(point(px(xs[0]), px(10.)), button, none);
+        for &x in &xs[1..] {
+            cx.simulate_mouse_move(point(px(x), px(10.)), button, none);
+        }
+        let released = Rc::new(Cell::new(false));
+        cx.update(|window, _| {
+            let released = released.clone();
+            // Bubble phase: what a link's middle click listens on.
+            window.on_mouse_event(move |_: &gpui::MouseUpEvent, phase, _, _| {
+                if phase.bubble() {
+                    released.set(true);
+                }
+            });
+        });
+        let last = *xs.last().expect("a drag has points");
+        cx.simulate_mouse_up(point(px(last), px(10.)), button, none);
+        released.get()
+    }
+
+    #[gpui::test]
+    fn horizontal_scroll_area_pans_with_middle_drag(cx: &mut TestAppContext) {
+        let scroll_handle = ScrollHandle::new();
+        let list_state = ListState::new(10, ListAlignment::Top, px(0.));
+        let cx = setup_list_test(cx, &scroll_handle, &list_state, false);
+
+        // Dragging left pushes the content left, as a hand would.
+        middle_drag(cx, gpui::MouseButton::Middle, &[60., 40., 20.]);
+        assert_eq!(scroll_handle.offset().x, px(-40.));
+        let scroll_top = list_state.logical_scroll_top();
+        assert_eq!((scroll_top.item_ix, scroll_top.offset_in_item), (0, px(0.)));
+
+        // Far past the end stops at the last column (300 wide in 100).
+        middle_drag(cx, gpui::MouseButton::Middle, &[90., -400.]);
+        assert_eq!(scroll_handle.offset().x, px(-200.));
+
+        // Back right, from where it was left.
+        middle_drag(cx, gpui::MouseButton::Middle, &[10., 60.]);
+        assert_eq!(scroll_handle.offset().x, px(-150.));
+
+        // A left-button drag is selecting text, not panning.
+        middle_drag(cx, gpui::MouseButton::Left, &[60., 20.]);
+        assert_eq!(scroll_handle.offset().x, px(-150.));
+    }
+
+    #[gpui::test]
+    fn middle_click_without_a_drag_stays_a_click(cx: &mut TestAppContext) {
+        let scroll_handle = ScrollHandle::new();
+        let list_state = ListState::new(10, ListAlignment::Top, px(0.));
+        let cx = setup_list_test(cx, &scroll_handle, &list_state, false);
+
+        // A point or two of slip: no pan, and the release still reaches a
+        // link listening for its middle click.
+        assert!(middle_drag(cx, gpui::MouseButton::Middle, &[50., 48.]));
+        assert_eq!(scroll_handle.offset().x, px(0.));
+
+        // A real pan's release is the pan's.
+        assert!(!middle_drag(cx, gpui::MouseButton::Middle, &[50., 20.]));
+        assert_eq!(scroll_handle.offset().x, px(-30.));
+    }
+
+    #[gpui::test]
+    fn middle_drag_leaves_an_occluded_area_alone(cx: &mut TestAppContext) {
+        let scroll_handle = ScrollHandle::new();
+        let list_state = ListState::new(10, ListAlignment::Top, px(0.));
+        let cx = setup_list_test(cx, &scroll_handle, &list_state, true);
+
+        middle_drag(cx, gpui::MouseButton::Middle, &[60., 20.]);
+        assert_eq!(scroll_handle.offset().x, px(0.));
     }
 }

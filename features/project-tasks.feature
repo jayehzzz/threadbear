@@ -71,3 +71,70 @@ Feature: A project's own tasks and open questions
     When I open the project "Threadbear"
     Then the project page "Threadbear" is open
     And the project page has no Tasks
+
+  @projects.tasks
+  Scenario: Filtering tasks by list pill narrows the table and switching to Board shows columns
+    When I open the project "Threadbear"
+    And I press the control "Filter to list Backlog"
+    Then the project's Tasks say 2 open
+    And the Tasks group "Waiting" lists "Relay keys"
+    And there's no Tasks group "Needs you"
+    When I press the control "Show tasks from every list"
+    Then the project's Tasks say 5 open
+    When I press the control "Show tasks as columns"
+    Then the project's Tasks view mode is "board"
+    When I press the control "Show tasks as a table"
+    Then the project's Tasks view mode is "list"
+
+  @projects.tasks
+  Scenario: Clicking a task opens the slide-over detail drawer to inspect and add a subtask
+    When I open the project "Threadbear"
+    And I open the task drawer for "Relay keys"
+    Then the selected task in Tasks is "Relay keys"
+    When I add the subtask "Rotate backup key" in the task drawer
+    Then the project's Tasks say 6 open
+    When I press the control "Close task details (Esc)"
+    Then no task is selected in Tasks
+
+  @projects.tasks
+  Scenario: Expanding a project in the sidebar opens Threads, Pull Requests and task lists, and Watch Tower tracks active work
+    When I show the Projects page
+    Then Watch Tower is in "watchTower" mode
+    And Watch Tower shows "Make uploads resume after a crash" under "needsYou"
+    When I press the control "Show Watch Tower as a list"
+    Then Watch Tower view is "list"
+    When I press the control "Show Watch Tower as columns"
+    Then Watch Tower view is "board"
+    When I press the control "Show Threadbear's threads"
+    And I press the control "Open Threadbear's Milestone 1 tasks"
+    Then the project page "Threadbear" is open
+    And the project's subview is "tasks"
+    And the project's Tasks say 3 open
+    When I press the control "Open Threadbear's Pull Requests"
+    Then the project's subview is "pullRequests"
+    And the project's Pull Requests list "Fewer approvals when a fork brings in a release"
+    When I press the control "Open Watch Tower across all projects"
+    Then no project page is open
+    And Watch Tower is in "watchTower" mode
+
+  @nav.history @projects.tasks
+  Scenario: Back steps cleanly through project subviews, Watch Tower and back out to the previous thread
+    When I open the thread "Make uploads resume after a crash"
+    And I show the Projects page
+    And I press the control "Open Threadbear"
+    Then the project page "Threadbear" is open
+    And the project's subview is "home"
+    When I press the control "Open Threadbear's Milestone 1 tasks"
+    Then the project's subview is "tasks"
+    When I press the control "Open Threadbear's Pull Requests"
+    Then the project's subview is "pullRequests"
+    When I press the mouse's "back" button
+    Then the project's subview is "tasks"
+    When I press the mouse's "back" button
+    Then the project's subview is "home"
+    When I press the mouse's "back" button
+    Then no project page is open
+    And Watch Tower is in "watchTower" mode
+    When I press the mouse's "back" button
+    Then no project page is open
+    And the open thread is "Make uploads resume after a crash"

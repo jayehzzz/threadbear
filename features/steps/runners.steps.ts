@@ -32,6 +32,10 @@ When("I open mac-mini's details in the Runners panel", async function (this: Thr
   await this.app.do({ cmd: 'click', tipPrefix: "Show mac-mini's CPU, memory and disk" });
 });
 
+When("I open laptop's details in the Runners panel", async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', tipPrefix: "Show laptop's CPU, memory and disk" });
+});
+
 When("I close mac-mini's details in the Runners panel", async function (this: ThreadbearWorld) {
   await this.app.do({ cmd: 'click', tipPrefix: "Hide mac-mini's details" });
 });
@@ -82,6 +86,16 @@ Then('the app opened the claude.ai page for that token', async function (this: T
   assert.ok(opened.some((u) => u.startsWith('https://claude.com/cai/oauth/authorize?')), `opened: ${opened.join(' | ')}`);
 });
 
+// A while for an address the runner is asked for first (screen.open).
+Then('the app opened {string}', async function (this: ThreadbearWorld, url: string) {
+  let opened: string[] = [];
+  for (const until = Date.now() + 5000; ; await new Promise((done) => setTimeout(done, 100))) {
+    opened = JSON.parse(okValue(await this.app.do({ cmd: 'opened' }))) as string[];
+    if (opened.includes(url) || Date.now() > until) break;
+  }
+  assert.ok(opened.includes(url), `opened: ${opened.join(' | ')}`);
+});
+
 // Use this Mac's Claude logins: the mock holds the send until let through,
 // so the switch's in-progress state can be looked at.
 Given('the runner holds shared logins', async function (this: ThreadbearWorld) {
@@ -90,4 +104,10 @@ Given('the runner holds shared logins', async function (this: ThreadbearWorld) {
 
 When('the runner lets the shared logins through', async function (this: ThreadbearWorld) {
   await this.app.do({ cmd: 'mock', method: 'releaseShares', params: {} });
+});
+
+// Experiment runnerScreens: this Mac's screen up, as its next heartbeat would
+// say (the mock's runners.list carries it from then on).
+Given("laptop's screen is on", async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'mock', method: 'screen', params: { runnerId: 'runner_mock', state: 'on' } });
 });

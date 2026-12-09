@@ -55,6 +55,10 @@ const cases: [string, NetWait, NetWaitEvent, NetWait, string[]][] = [
   ['a probe round in time', WAITING, { kind: 'tick', now: T0 + 1 }, WAITING, []],
   ['a probe round too late', WAITING, { kind: 'tick', now: T0 + NET_WAIT_MAX_MS + 1 }, NONE, ['note:gaveUp']],
   ['reset', CARRYING, { kind: 'reset' }, NONE, []],
+  // withheld: the carry-on held back as it left the queue (thread 60a6fb86)
+  ['the carry-on held back as it leaves the queue', CARRYING, { kind: 'withheld', turnId: 'c' }, NONE, []],
+  ['another message held back', CARRYING, { kind: 'withheld', turnId: 'x' }, CARRYING, []],
+  ['a message held back during a wait', WAITING, { kind: 'withheld', turnId: 'c' }, WAITING, []],
 ];
 
 for (const [name, from, event, to, effects] of cases) {

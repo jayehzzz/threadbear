@@ -54,7 +54,10 @@ http.route({
     if (body === 'tooBig') return deny(413);
     const slug = typeof body?.slug === 'string' && ARTIFACT_SLUG.test(body.slug) ? body.slug : null;
     if (!slug) return deny(400);
-    const issued = await ctx.runMutation(internal.sync.issueArtifactView, { token, slug });
+    const issued = await ctx.runMutation(internal.sync.issueArtifactView, { token, slug, source: requestSource(request) });
+    if (!issued.ok && issued.status === 429) {
+      return new Response(null, { status: 429, headers: { 'Cache-Control': 'no-store', 'Retry-After': String(Math.max(1, Math.ceil(issued.retryAfterMs / 1000))) } });
+    }
     if (!issued.ok) return deny(issued.status);
     const url = new URL(request.url);
     return new Response(null, {

@@ -5,7 +5,7 @@
 // state and notes with Edit, in a box with Save and Cancel. Archive, parts,
 // merge and delete are in the bar's ... menu.
 use crate::app::Threadbear;
-use crate::projects::{project_icon, ProjectAction};
+use crate::projects::{project_icon, ProjectAction, ProjectSubView};
 use crate::sidebar::{MenuAction, MenuRow};
 use crate::spinner::Spinner;
 use crate::style::{self, px};
@@ -33,8 +33,25 @@ impl Threadbear {
         let Some(project) = self.open_project().cloned() else {
             return div().into_any_element();
         };
-        if let Some(coordinator) = self.coordinator_for_project(&project.id).cloned() {
-            return self.render_coordinator_home(&project, &coordinator, window, cx);
+        match self.projects.subview {
+            ProjectSubView::PullRequests => return self.render_project_prs_view(&project, cx),
+            ProjectSubView::Tasks(_) if self.project_tasks_on() => {
+                return self.render_project_tasks_workspace(&project.id, window, cx);
+            }
+            ProjectSubView::Threads => {
+                let threads: Vec<ThreadSummary> =
+                    rules::threads_in(&project.id, self.threads.values().map(|t| &**t))
+                        .into_iter()
+                        .cloned()
+                        .collect();
+                return self.render_project_threads_view(&project, &threads, cx);
+            }
+            ProjectSubView::Home => {
+                if let Some(coordinator) = self.coordinator_for_project(&project.id).cloned() {
+                    return self.render_coordinator_home(&project, &coordinator, window, cx);
+                }
+            }
+            ProjectSubView::Brief | ProjectSubView::Tasks(_) => {}
         }
         let threads: Vec<ThreadSummary> =
             rules::threads_in(&project.id, self.threads.values().map(|t| &**t))
@@ -57,11 +74,403 @@ impl Threadbear {
             .child(self.render_folders_section(&project, cx))
             .child(self.render_threads_section(&project, &threads, cx))
             .child(self.render_patches_section(&project, &threads, cx));
-        self.project_page_scroller(&project, column)
+        let scroller = self.project_page_scroller(&project, column);
+        if !self.project_tasks_on() {
+            return scroller;
+        }
+        let key_pid = project.id.clone();
+        div()
+            .id(SharedString::from(format!("project-stage-{}", project.id)))
+            .size_full()
+            .overflow_hidden()
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                this.handle_project_task_key(&key_pid, ev, cx);
+            }))
+            .child(scroller)
+            .into_any_element()
+    }
+
+    /// Categorized full-width Threads view opened from a project's sidebar tree:
+    /// Needs you, Running, Inbox, Hibernating, and folded Archived (25 at a time).
+    fn render_project_threads_view(
+        &mut self,
+        project: &Project,
+        threads: &[ThreadSummary],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let now = now_ms();
+        let clock = local_now();
+        let faint = style::faint_text(cx);
+        let secondary = style::secondary_text(cx);
+        let mut needs_you: Vec<&ThreadSummary> = Vec::new();
+        let mut running: Vec<&ThreadSummary> = Vec::new();
+        let mut inbox: Vec<&ThreadSummary> = Vec::new();
+        let mut hibernating: Vec<&ThreadSummary> = Vec::new();
+        let mut archived: Vec<&ThreadSummary> = Vec::new();
+
+        for t in threads {
+            if t.is_archived() {
+                archived.push(t);
+            } else if t.on_card() || t.waiting_on_mike() || t.review_waiting() {
+                needs_you.push(t);
+            } else if t.busy() || t.working_in_background() {
+                running.push(t);
+            } else if t.snoozed(now) {
+                hibernating.push(t);
+            } else {
+                inbox.push(t);
+            }
+        }
+        let open_count = threads.len().saturating_sub(archived.len());
+        let new_id = project.id.clone();
+        let header = h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(10.))
+            .pb(px(10.))
+            .border_b_1()
+            .border_color(style::hairline(cx))
+            .child(project_icon(Some(project), "", 22., cx))
+            .child(
+                div()
+                    .text_size(px(18.))
+                    .font_semibold()
+                    .child(format!("{} · Threads", project.title)),
+            )
+            .child(
+                div()
+                    .text_size(px(style::size::SMALL))
+                    .text_color(faint)
+                    .child(format!("{open_count} open")),
+            )
+            .child(div().flex_1())
+            .child(quiet_button(
+                "project-threads-new",
+                "New thread…",
+                "Start a thread in this project",
+                true,
+                cx,
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.new_thread_in_project(&new_id, cx)
+                }),
+            ));
+
+        let mut body = v_flex().w_full().gap(px(18.));
+        let open_groups: [(&'static str, Hsla, &[&ThreadSummary]); 4] = [
+            ("Needs you", style::needs_you(cx), &needs_you),
+            ("Running", style::status_progress(cx), &running),
+            ("Inbox", secondary, &inbox),
+            ("Hibernating", faint, &hibernating),
+        ];
+        for (heading, dot, list) in open_groups {
+            if list.is_empty() {
+                continue;
+            }
+            let mut section = v_flex().w_full().child(
+                h_flex()
+                    .gap(px(7.))
+                    .items_center()
+                    .pb(px(6.))
+                    .border_b_1()
+                    .border_color(style::hairline(cx))
+                    .child(div().size(px(7.)).rounded_full().bg(dot))
+                    .child(
+                        div()
+                            .text_size(px(style::size::SMALL))
+                            .font_semibold()
+                            .text_color(secondary)
+                            .child(heading),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(style::size::SMALL))
+                            .text_color(faint)
+                            .child(list.len().to_string()),
+                    ),
+            );
+            for t in list {
+                section = section.child(self.render_project_thread_row(project, t, &clock, cx));
+            }
+            body = body.child(section);
+        }
+
+        if open_count == 0 && archived.is_empty() {
+            body = body.child(
+                div()
+                    .py(px(14.))
+                    .text_size(px(style::size::LABEL))
+                    .text_color(faint)
+                    .child("No threads in this project yet."),
+            );
+        }
+
+        if !archived.is_empty() {
+            body = body.child(self.render_project_threads_archived(project, &archived, &clock, cx));
+        }
+
+        div()
+            .id(SharedString::from(format!(
+                "project-threads-{}",
+                project.id
+            )))
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.projects.threads_scroll)
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(960.))
+                    .mx_auto()
+                    .px(px(28.))
+                    .py(px(22.))
+                    .gap(px(16.))
+                    .child(header)
+                    .child(body),
+            )
+            .into_any_element()
+    }
+
+    fn render_project_threads_archived(
+        &self,
+        project: &Project,
+        archived: &[&ThreadSummary],
+        clock: &threadbear_core::chrono::DateTime<threadbear_core::chrono::Local>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let faint = style::faint_text(cx);
+        let secondary = style::secondary_text(cx);
+        let hover = style::hover_fill(cx);
+        let shown = self
+            .projects
+            .threads_archived_shown
+            .get(&project.id)
+            .copied()
+            .unwrap_or(0);
+        let pid_toggle = project.id.clone();
+        let pid_more = project.id.clone();
+        let archived_len = archived.len();
+        let mut arch_sec = v_flex().w_full().child(
+            crate::highlights::tipped(
+                h_flex()
+                    .id(SharedString::from(format!(
+                        "project-threads-archived-{}",
+                        project.id
+                    )))
+                    .role(Role::Button)
+                    .gap(px(7.))
+                    .items_center()
+                    .pb(px(6.))
+                    .border_b_1()
+                    .border_color(style::hairline(cx))
+                    .cursor_pointer()
+                    .child(
+                        icons::symbol("archivebox")
+                            .with_size(px(11.))
+                            .text_color(faint),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(style::size::SMALL))
+                            .font_semibold()
+                            .text_color(secondary)
+                            .child("Archived"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(style::size::SMALL))
+                            .text_color(faint)
+                            .child(archived_len.to_string()),
+                    )
+                    .child(
+                        icons::symbol(if shown > 0 {
+                            "chevron.down"
+                        } else {
+                            "chevron.right"
+                        })
+                        .with_size(px(10.))
+                        .text_color(faint),
+                    ),
+                if shown > 0 {
+                    "Hide archived threads"
+                } else {
+                    "Show archived threads"
+                },
+            )
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                let cur = this
+                    .projects
+                    .threads_archived_shown
+                    .get(&pid_toggle)
+                    .copied()
+                    .unwrap_or(0);
+                if cur > 0 {
+                    this.projects.threads_archived_shown.remove(&pid_toggle);
+                } else {
+                    this.projects
+                        .threads_archived_shown
+                        .insert(pid_toggle.clone(), 25);
+                }
+                cx.notify();
+            })),
+        );
+        for t in archived.iter().take(shown) {
+            arch_sec = arch_sec.child(self.render_project_thread_row(project, t, clock, cx));
+        }
+        if shown > 0 && archived_len > shown {
+            let more = 25usize.min(archived_len - shown);
+            arch_sec = arch_sec.child(
+                crate::highlights::tipped(
+                    div()
+                        .id(SharedString::from(format!(
+                            "project-threads-more-{}",
+                            project.id
+                        )))
+                        .role(Role::Button)
+                        .mt(px(4.))
+                        .px(px(8.))
+                        .py(px(5.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .text_size(px(style::size::SMALL))
+                        .text_color(secondary)
+                        .child(format!("Show {more} more")),
+                    "Show more archived threads",
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let entry = this
+                        .projects
+                        .threads_archived_shown
+                        .entry(pid_more.clone())
+                        .or_insert(25);
+                    *entry += 25;
+                    cx.notify();
+                })),
+            );
+        }
+        arch_sec.into_any_element()
+    }
+
+    fn render_project_thread_row(
+        &self,
+        project: &Project,
+        t: &ThreadSummary,
+        clock: &threadbear_core::chrono::DateTime<threadbear_core::chrono::Local>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (faint, secondary) = (style::faint_text(cx), style::secondary_text(cx));
+        let key = format!("thread:{}", t.id);
+        let hovering = self.projects.hovered.as_deref() == Some(key.as_str());
+        let membership = t
+            .projects
+            .iter()
+            .flatten()
+            .find(|m| m.id == project.id)
+            .cloned();
+        let tip = membership.as_ref().map(rules::put_here_by).unwrap_or("");
+        let (open_id, menu_thread) = (t.id.clone(), t.id.clone());
+        let (project_id, project_title, pinned) = (
+            project.id.clone(),
+            project.title.clone(),
+            membership.as_ref().is_some_and(|m| m.pinned),
+        );
+        crate::highlights::tipped(
+            h_flex()
+                .id(SharedString::from(format!("project-thread-{}", t.id)))
+                .w_full()
+                .items_baseline()
+                .gap(px(8.))
+                .px(px(8.))
+                .mx(px(-8.))
+                .py(px(6.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .when(hovering, |s| s.bg(style::sidebar_hover(cx))),
+            tip,
+        )
+        .on_hover(self.page_hover(key, cx))
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            this.open_thread_from_page(open_id.clone(), window, cx)
+        }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                let thread = menu_thread.clone();
+                let mut rows = vec![MenuRow::item(
+                    "Open",
+                    "arrow.right.circle",
+                    MenuAction::Project(ProjectAction::OpenThread(thread.clone())),
+                )];
+                if !pinned {
+                    rows.push(MenuRow::item(
+                        format!("Keep it in {project_title}"),
+                        "pin",
+                        MenuAction::ThreadProject {
+                            thread: thread.clone(),
+                            add: Some(project_id.clone()),
+                            remove: None,
+                        },
+                    ));
+                }
+                rows.push(MenuRow::item(
+                    format!("Take it out of {project_title}"),
+                    "minus.circle",
+                    MenuAction::ThreadProject {
+                        thread: thread.clone(),
+                        add: None,
+                        remove: Some(project_id.clone()),
+                    },
+                ));
+                this.open_menu(Some(thread), rows, ev.position, false, window, cx);
+            }),
+        )
+        .child(
+            div()
+                .flex_shrink(1.)
+                .min_w_0()
+                .truncate()
+                .text_size(px(style::size::LABEL))
+                .line_height(px(16.))
+                .text_color(if t.is_archived() {
+                    secondary
+                } else {
+                    cx.theme().foreground
+                })
+                .child(if t.title.is_empty() {
+                    "Untitled".to_owned()
+                } else {
+                    t.title.clone()
+                }),
+        )
+        .child(
+            div()
+                .flex_shrink(1.)
+                .min_w_0()
+                .truncate()
+                .text_size(px(style::size::DETAIL))
+                .line_height(px(15.))
+                .text_color(faint)
+                .child(threadbear_core::inbox::folder_name(&t.cwd)),
+        )
+        .child(div().flex_1())
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(style::size::DETAIL))
+                .line_height(px(15.))
+                .text_color(faint)
+                .child(rules::thread_meta(t, clock)),
+        )
+        .into_any_element()
     }
 
     /// The page's column in its scroll view, centred.
     fn project_page_scroller(&self, project: &Project, column: Div) -> AnyElement {
+        let col_width = if self.project_tasks_on() {
+            920.
+        } else {
+            PAGE_WIDTH
+        };
         div()
             .id(SharedString::from(format!("project-page-{}", project.id)))
             .size_full()
@@ -71,7 +480,7 @@ impl Threadbear {
                 h_flex().w_full().justify_center().child(
                     v_flex()
                         .w_full()
-                        .max_w(px(PAGE_WIDTH + 64.))
+                        .max_w(px(col_width + 64.))
                         .px(px(32.))
                         .pt(px(28.))
                         .pb(px(48.))

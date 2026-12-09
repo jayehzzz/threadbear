@@ -193,6 +193,17 @@ test('tb refuses flags its command does not read, explains one command with --he
   }
 });
 
+test('tb never loads node:sqlite, so no ExperimentalWarning lands in its output', async () => {
+  const { h, server, url } = await serve();
+  try {
+    const t = tb(h, url, ['list'], { NODE_OPTIONS: '' });
+    assert.equal(await t.exited, 0);
+    assert.doesNotMatch(t.out(), /ExperimentalWarning|SQLite/);
+  } finally {
+    await server.close();
+  }
+});
+
 test('tb list says what a thread is still running in the background', () => {
   assert.equal(backgroundFlag(undefined), '');
   assert.equal(backgroundFlag([]), '');

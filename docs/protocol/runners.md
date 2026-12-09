@@ -403,6 +403,27 @@ another runner's accounts or shared pools.
   methods on the allow-list (`convex/relay.ts` `CALLS`, checked again by
   the runner) can be called, and none that answers with file contents or
   tool output.
+- **A runner's screen** (experiment runnerScreens, backend API 132). Two
+  `call`s, both the owner key's alone (`relay:queueCommand` adds
+  `from: "mac"`, which that runner checks again, and it refuses one queued
+  over 5 minutes ago):
+  - `screen.set` `{ on: boolean }` (nothing else is kept) answers
+    `{ screen: RunnerScreen }`, that runner's state once the switch is
+    saved (`starting` while it sets up). One queued before the newest it
+    has applied (by `createdAt`, kept in its `screen/state.json`) changes
+    nothing and answers how it is.
+  - `screen.token` `{ key }`, `key` this runner's public sealing key (a
+    raw X25519 key in base64, 44 characters, checked by shape and length;
+    nothing else is kept), answers `{ box, host, port }`: the screen's
+    password sealed to that key (`sealBytes`, info `threadbear screen v1
+    <that runner's id>`) in base64, and where the screen is. The password
+    is never in the clear in an answer, a log line or an error. Refused
+    unless that runner's screen is `on`. The main Mac uses the answer only
+    when its host and port are the ones that runner's heartbeat gave, and
+    that host is a peer on its own tailnet.
+  Each runner's heartbeat carries its screen's state (`sync:heartbeat`'s
+  `screen`, from API 132): the main Mac's `runners.list` reads it from the
+  backend's runners row.
 - `threads.delete` (backend API 119), for a virtual runner's thread only (its box is gone once
   it's archived, so the backend deletes its save, any kept box and its
   rows).

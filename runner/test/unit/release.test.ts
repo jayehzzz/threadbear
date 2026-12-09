@@ -107,12 +107,29 @@ async function connect(home: string, port: number) {
   const token = fs.readFileSync(path.join(home, 'secrets', 'runner-token'), 'utf8').trim();
   // The runner under test runs at background priority with the rest of the
   // check, and can take longer than the usual 5 s to prove itself.
-  const c = await RunnerClient.connect(`ws://127.0.0.1:${port}/rpc`, token, { authTimeoutMs: PATIENCE_MS });
-  const notices: string[] = [];
-  c.onNotification((m, p) => m === 'runner.notice' && notices.push(p.message));
-  const hello = await c.call('hello', { client: 'test', version: '1' });
-  await new Promise((r) => setTimeout(r, 50));
-  return { c, hello, notices };
+  // Under heavy load the runner's peer-process lookup can time out and close
+  // with 4503 ("try again"); retry just as tb-connect.ts does.
+  const end = Date.now() + 2 * PATIENCE_MS;
+  for (;;) {
+    let c: RunnerClient | undefined;
+    try {
+      c = await RunnerClient.connect(`ws://127.0.0.1:${port}/rpc`, token, { authTimeoutMs: PATIENCE_MS });
+      const notices: string[] = [];
+      c.onNotification((m, p) => m === 'runner.notice' && notices.push(p.message));
+      const hello = await c.call('hello', { client: 'test', version: '1' });
+      await new Promise((r) => setTimeout(r, 50));
+      return { c, hello, notices };
+    } catch (e) {
+      let code = c?.closeInfo?.code;
+      if (code === undefined && c && e instanceof Error && /^connection not open \(state [23]\)/.test(e.message)) {
+        const closed = await Promise.race([c.waitClosed(), new Promise<undefined>((r) => setTimeout(() => r(undefined), 500))]);
+        code = closed?.code;
+      }
+      c?.close();
+      const is4503 = code === 4503 || (e instanceof Error && /\b4503\b/.test(e.message));
+      if (Date.now() > end || !is4503) throw e;
+    }
+  }
 }
 
 // A release laid out the way deploy-runner.sh builds one, from this

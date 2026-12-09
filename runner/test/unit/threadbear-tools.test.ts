@@ -2149,6 +2149,29 @@ test('end_turn asks once for a card with answers to be read as the user will, in
   }
 });
 
+// The two-checks note (needs.ts, picksFromSeveral): the plain-card note's
+// place, for a card with three or more answers.
+test('end_turn asks a card with three answers for worked examples first, then plain words', async () => {
+  const h = makeHarness();
+  const { thread, s } = start(h);
+  s.text('m1', 'Three ways it could go.');
+  const t = buildThreadbearTools(h.runner, thread.id, Date.now, undefined, undefined, undefined, { oneReply: () => true, sleep: async () => undefined }).find((x) => x.name === 'end_turn')!;
+  const endTurn = async (args: Record<string, unknown>) => {
+    const r = (await t.handler(args as never, {})) as { content: { text: string }[]; isError?: boolean };
+    return { text: r.content.map((c) => c.text).join('\n'), error: Boolean(r.isError) };
+  };
+  const card = { asks: [{ question: 'When an email arrives for an open thread, how should its agent handle it?', options: [{ label: 'Start, careful mode' }, { label: 'Wait for my tap' }, { label: 'Start, full access' }] }] };
+  toolCall(s, 'e1', END_TURN, card);
+  const refused = await endTurn(card);
+  assert.equal(refused.error, true);
+  assert.ok(refused.text.startsWith(PLAIN_CARD_NUDGE), refused.text);
+  assert.match(refused.text, /worked example/);
+  s.out({ kind: 'event', event: { type: 'tool.result', itemId: 'e1', ok: false, text: refused.text, truncated: false, images: [] } });
+  toolCall(s, 'e2', END_TURN, card);
+  const taken = await endTurn(card);
+  assert.equal(taken.error, false, taken.text);
+});
+
 // The sketch-first note (needs.ts, defersPicture): the same once-a-turn card
 // note, in other words, for a card that offers the picture after the pick.
 test('end_turn asks once for the picture before the pick, and that is the turn\'s one card note', async () => {

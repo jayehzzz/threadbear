@@ -1,39 +1,34 @@
-// A design review beside its thread (the reviewPane experiment,
-// runner/src/experiments/reviewPane.md): the review's card opens it as a tab
-// in the pane on the right, in place of the comparison window. One option at
-// a time, its pictures, pages, clips and sounds one under the other with the
-// agent's notes under each; along the bottom, in line with the message box, a
-// small picture of every option to flick between and tick. Mike, 4 Dec 2026,
-// after four rounds of sketches: "like what we're doing with Storybook,
-// having a more deep integration with the main chat panel so it knows what
-// we are looking at".
+// A design review beside its thread: the review's card, a `review:` link, or
+// the pending reviews bar opens it as a tab in the pane on the right. One
+// option at a time, its pictures, pages, clips and sounds one under the other
+// with the agent's notes under each; along the bottom, in line with the
+// message box, a small picture of every option to flick between and tick.
 //
-// The option's page is the sealed web view the comparison board uses
-// (html_canvas.rs) showing another document (web/src/review-pane-host.tsx):
-// GPUI can't draw over a native view, so the marks on a live page and the
-// notes that point at them have to be in the page. The bar's pen and the
-// strip of options are GPUI's.
+// On macOS 14+ the option's page runs in the sealed WKWebView
+// (`html_canvas.rs`, `web/src/review-pane-host.tsx`) so live HTML pages,
+// clips, sounds and SVG marks render inline. On Windows and Linux (and older
+// macOS), `pane/native_body.rs` renders the same stacked shots, hand-drawn agent
+// marks, hover-linked notes and visible-shot tracking directly in GPUI.
 //
 // What ties it to the thread is in the message box (composer.rs): the ticks
 // show over it as chips and Send sends them with its words as the review's
-// answer (`reviews.respond`, as the window's Send), and a chip says which
-// option and shot is on show, which the next message carries a line about,
-// as the Storybook chip does (story_chip.rs).
-//
-// It keeps a `ReviewSession`, as the window does, so the draft, its saves and
-// their conflicts follow the same rules (core/src/review.rs), and a window
-// open on the same review stays in step through the runner.
+// answer (`reviews.respond`), and a chip says which option and shot is on
+// show, which the next message carries a line about, as the Storybook chip
+// does (story_chip.rs).
+mod native_body;
 use super::{queued_answer, reviews, riding_out, write_drafts};
 use crate::app::Threadbear;
 use crate::call;
 use crate::composer::{Composer, RestoreDraft};
 use crate::highlights::{icon, palette, tipped};
+use crate::spinner::Spinner;
 use crate::style::{self, px, size};
 use crate::tips::Tip as _;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use native_body::NativeBodyState;
 use serde_json::{json, Value};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -41,10 +36,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 use threadbear_client::runner::Client;
-use threadbear_core::reducer::{DesignReview, ImageRef, ReviewOption};
+use threadbear_core::reducer::{DesignReview, ImageRef, ReviewDraft, ReviewOption};
 use threadbear_core::review::{self as rules, ReviewSession};
-
-pub(crate) const EXPERIMENT: &str = "reviewPane";
 
 /// The panel's id in the dock: one for each thread, showing its review.
 const PANEL_PREFIX: &str = "threadbear.review:";
@@ -74,8 +67,6 @@ const THUMB: (f32, f32) = (112., 80.);
 pub(crate) const MARKS_ON_TIP: &str =
     "Hide the agent's marks. One still shows while you point at its note";
 pub(crate) const MARKS_OFF_TIP: &str = "Show the agent's marks on the pictures";
-pub(crate) const WINDOW_TIP: &str =
-    "Open in the comparison window, to see them side by side or mark them up";
 pub(crate) const AT_TIP: &str =
     "Goes with your next message, so the agent knows which one you're looking at";
 pub(crate) const AT_REMOVE_TIP: &str = "Don't tell the agent which one you're looking at";
@@ -155,6 +146,15 @@ mod page {
     impl Page {
         pub(super) fn mark_ready(&mut self) {}
         pub(super) fn place(&self, _x: f32, _y: f32, _w: f32, _h: f32, _hidden: bool) {}
+        pub(super) fn hidden(&self) -> bool {
+            true
+        }
+        pub(super) fn has_keyboard(&self) -> bool {
+            false
+        }
+        pub(super) fn edit(&self, _command: &str) -> bool {
+            false
+        }
         pub(super) fn command(&mut self, _cmd: Value) {}
         pub(super) fn sync_pane(
             &mut self,
@@ -182,12 +182,10 @@ mod page {
 
 // ---------------------------------------------------------------- the open ones
 
-/// Whether the experiment's on, and each thread's review open beside it. A
-/// global: the message box asks from inside its own draw, where it can't
-/// read the app.
+/// Each thread's review open beside it. A global: the message box asks from
+/// inside its own draw, where it can't read the app.
 #[derive(Default)]
 struct Panes {
-    on: bool,
     open: HashMap<String, Entity<ReviewPane>>,
 }
 
@@ -200,18 +198,24 @@ fn panes(cx: &mut App) -> &mut Panes {
     cx.global_mut::<Panes>()
 }
 
-pub(crate) fn set_on(on: bool, cx: &mut App) {
-    if cx.try_global::<Panes>().map(|p| p.on) != Some(on) {
-        panes(cx).on = on;
-    }
-}
-
-fn is_on(cx: &App) -> bool {
-    cx.try_global::<Panes>().is_some_and(|p| p.on)
-}
-
 fn open_for(thread_id: &str, cx: &App) -> Option<Entity<ReviewPane>> {
     cx.try_global::<Panes>()?.open.get(thread_id).cloned()
+}
+
+/// A visible review pane's web view owns its Edit commands while it has
+/// keyboard focus (web_panels.rs).
+pub(crate) fn edit_page_command(command: &str, cx: &App) -> bool {
+    let Some(panes) = cx.try_global::<Panes>() else {
+        return false;
+    };
+    panes.open.values().any(|pane| {
+        pane.read(cx).page.as_ref().is_some_and(|p| {
+            if p.hidden() || !p.has_keyboard() {
+                return false;
+            }
+            p.edit(command)
+        })
+    })
 }
 
 /// Whether a thread has a review open beside it (a panel left in a saved
@@ -361,15 +365,22 @@ pub(crate) struct ReviewPane {
     app: WeakEntity<Threadbear>,
     client: Arc<Client>,
     thread_id: String,
+    pub(super) is_remote: bool,
+    loading: bool,
+    loading_review_id: Option<String>,
+    loading_note: Option<String>,
+    load_error: Option<String>,
+    load_seq: u64,
+    load_task: Option<Task<()>>,
     session: ReviewSession,
     /// The option on show.
     option: usize,
     /// The agent's marks drawn on the pictures all the time (the bar's
     /// pen); off, one shows only while its note is pointed at.
-    marks_on: bool,
+    pub(super) marks_on: bool,
     /// The shot in view, and how far into its clip or sound it is, as the
     /// page last said.
-    shot: usize,
+    pub(super) shot: usize,
     time: Option<u64>,
     /// The option and shot already told with a message, or taken off the
     /// box with ×: no chip for it until something else is on show.
@@ -377,6 +388,8 @@ pub(crate) struct ReviewPane {
     page: Option<page::Page>,
     page_failed: bool,
     _events: Option<Task<()>>,
+    /// Pure-GPUI body state (Windows, Linux, or macOS fallback).
+    native: NativeBodyState,
     /// The frame the page's place was last drawn in, and where.
     drawn: Rc<Cell<(u64, Bounds<Pixels>)>>,
     /// The page is in sight (`sweep`).
@@ -391,22 +404,45 @@ pub(crate) struct ReviewPane {
     call_task: Option<Task<()>>,
 }
 
+struct PaneInit {
+    thread_id: String,
+    is_remote: bool,
+    review: DesignReview,
+    option: usize,
+    placeholder: bool,
+}
+
 impl ReviewPane {
     fn new(
         app: WeakEntity<Threadbear>,
         client: Arc<Client>,
-        thread_id: &str,
-        review: DesignReview,
-        option: usize,
+        init: PaneInit,
         cx: &mut Context<Self>,
     ) -> Self {
-        let cache = reviews(cx).drafts.clone();
+        // Never bind a revision-0 placeholder stub to the real draft cache,
+        // or an existing local pick on a higher revision would be marked
+        // conflicted before the real review loads.
+        let cache = if init.placeholder {
+            std::rc::Rc::new(std::cell::RefCell::new(
+                threadbear_core::review::DraftCache::default(),
+            ))
+        } else {
+            reviews(cx).drafts.clone()
+        };
+        let option = init.option.min(init.review.options.len().saturating_sub(1));
         ReviewPane {
             app,
             client,
-            thread_id: thread_id.to_owned(),
-            option: option.min(review.options.len().saturating_sub(1)),
-            session: ReviewSession::new(thread_id, review, cache),
+            thread_id: init.thread_id.clone(),
+            is_remote: init.is_remote,
+            loading: false,
+            loading_review_id: None,
+            loading_note: None,
+            load_error: None,
+            load_seq: 0,
+            load_task: None,
+            option,
+            session: ReviewSession::new(&init.thread_id, init.review, cache),
             marks_on: true,
             shot: 0,
             time: None,
@@ -414,6 +450,7 @@ impl ReviewPane {
             page: None,
             page_failed: false,
             _events: None,
+            native: NativeBodyState::default(),
             drawn: Rc::new(Cell::new((0, Bounds::default()))),
             showing: false,
             widened: None,
@@ -424,12 +461,82 @@ impl ReviewPane {
         }
     }
 
+    fn uses_native_body(&self) -> bool {
+        !page::supported() || self.page_failed
+    }
+
     fn review(&self) -> &DesignReview {
         self.session.review()
     }
 
+    /// Starts fetching the full review (and, for a remote runner, caching its
+    /// stills and media locally) while showing a spinner immediately.
+    fn begin_load(
+        &mut self,
+        review_id: String,
+        option: Option<usize>,
+        note: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_seq = self.load_seq.wrapping_add(1);
+        let seq = self.load_seq;
+        self.loading = true;
+        self.loading_review_id = Some(review_id.clone());
+        self.loading_note = Some(note);
+        self.load_error = None;
+        self.page = None;
+        self._events = None;
+        self.showing = false;
+        self.tell_box(cx);
+        let (client, thread_id) = (self.client.clone(), self.thread_id.clone());
+        self.load_task = Some(cx.spawn(async move |this, cx| {
+            let found = call(
+                client,
+                "reviews.get",
+                json!({ "threadId": thread_id, "reviewId": review_id }),
+            )
+            .await;
+            let loaded = match &found {
+                Ok(v) => DesignReview::decode(&v["review"])
+                    .ok_or_else(|| "The runner didn't return that review.".to_owned()),
+                Err(e) => Err(e.message.clone()),
+            };
+            this.update(cx, |this, cx| {
+                if this.load_seq != seq {
+                    return;
+                }
+                this.loading = false;
+                this.loading_review_id = None;
+                this.loading_note = None;
+                match loaded {
+                    Ok(review) => {
+                        this.load_error = None;
+                        this.take(review, cx);
+                        if let Some(opt) = option {
+                            this.option = opt.min(this.review().options.len().saturating_sub(1));
+                        }
+                        this.tell_box(cx);
+                    }
+                    Err(why) => {
+                        this.load_error = Some(why);
+                        this.tell_box(cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
     /// The card pressed again, or another review's: this one, on `option`.
     fn show(&mut self, review: DesignReview, option: Option<usize>, cx: &mut Context<Self>) {
+        self.load_seq = self.load_seq.wrapping_add(1);
+        self.loading = false;
+        self.loading_review_id = None;
+        self.loading_note = None;
+        self.load_error = None;
+        self.load_task = None;
         if review.id != self.review().id {
             self.take(review, cx);
         } else if review.revision != self.review().revision || review.status != self.review().status
@@ -439,6 +546,7 @@ impl ReviewPane {
         if let Some(option) = option {
             self.go(option, cx);
         }
+        self.tell_box(cx);
         cx.notify();
     }
 
@@ -448,26 +556,50 @@ impl ReviewPane {
         self.option = self.option.min(review.options.len().saturating_sub(1));
         self.session = ReviewSession::new(&self.thread_id, review, cache);
         (self.shot, self.time) = (0, None);
+        self.native.reset_option();
         (self.save_timer, self.save_task, self.call_task) = (None, None, None);
     }
 
     fn receive(&mut self, review: DesignReview, cx: &mut Context<Self>) {
+        // While explicitly loading review B, never let a late event for old
+        // review A cancel B's load or re-expose A's picks.
+        if self.loading {
+            if self.loading_review_id.as_deref() == Some(review.id.as_str()) {
+                self.load_seq = self.load_seq.wrapping_add(1);
+                self.loading = false;
+                self.loading_review_id = None;
+                self.loading_note = None;
+                self.load_error = None;
+                self.load_task = None;
+                self.take(review, cx);
+                self.tell_box(cx);
+                cx.notify();
+            }
+            return;
+        }
         let has = self.review();
         let became_answered =
             review.id == has.id && has.is_pending() && review.status == "answered";
+        let assets_changed = review.id == has.id
+            && (review.options.len() != has.options.len()
+                || review
+                    .options
+                    .iter()
+                    .zip(has.options.iter())
+                    .any(|(a, b)| a.all_shots() != b.all_shots()));
         if review.id == has.id {
-            if review.revision == has.revision && review.status == has.status {
+            if review.revision == has.revision && review.status == has.status && !assets_changed {
                 return;
             }
             self.session.receive(review);
-        } else if review.is_pending() && review.created_at > has.created_at {
+        } else if !self.is_remote && review.is_pending() && review.created_at > has.created_at {
             // The agent's next one (the same options changed as asked, say).
             self.take(review, cx);
         } else {
             return;
         }
         self.tell_box(cx);
-        if became_answered {
+        if became_answered && !self.session.submitting() {
             self.close_self(cx);
         }
         cx.notify();
@@ -489,6 +621,7 @@ impl ReviewPane {
         }
         self.option = option;
         (self.shot, self.time) = (0, None);
+        self.native.reset_option();
         self.strip.scroll_to_item(option);
         self.tell_box(cx);
         cx.notify();
@@ -501,7 +634,7 @@ impl ReviewPane {
 
     /// The message box draws its chips from here: it follows, once this
     /// update is over (a chip's own × gets here from inside the box's).
-    fn tell_box(&self, cx: &mut Context<Self>) {
+    pub(super) fn tell_box(&self, cx: &mut Context<Self>) {
         let (app, thread) = (self.app.clone(), self.thread_id.clone());
         cx.defer(move |cx| {
             let Some(app) = app.upgrade() else { return };
@@ -516,8 +649,8 @@ impl ReviewPane {
     /// sight or went.
     fn place(&mut self, b: Bounds<Pixels>, show: bool) -> bool {
         let was = self.showing;
-        self.showing = show && self.page.is_some();
         if let Some(page) = self.page.as_mut() {
+            self.showing = show;
             page.place(
                 f32::from(b.origin.x),
                 f32::from(b.origin.y),
@@ -529,6 +662,13 @@ impl ReviewPane {
             if was && !show {
                 page.command(json!({ "kind": "pause" }));
             }
+        } else if self.uses_native_body() {
+            self.showing = show
+                && !self.loading
+                && self.load_error.is_none()
+                && !self.review().options.is_empty();
+        } else {
+            self.showing = false;
         }
         was != self.showing
     }
@@ -575,8 +715,6 @@ impl ReviewPane {
                 (self.shot, self.time) = (shot, time);
                 self.tell_box(cx);
             }
-            #[cfg(target_os = "macos")]
-            _ => {}
         }
     }
 
@@ -585,7 +723,9 @@ impl ReviewPane {
     /// The ticks waiting to go with the next message.
     pub(crate) fn picks(&self) -> Option<Picks> {
         let draft = self.session.draft();
-        if !self.review().is_pending()
+        if self.loading
+            || self.load_error.is_some()
+            || !self.review().is_pending()
             || self.session.submitting()
             || (draft.picked_ids.is_empty() && !draft.none)
         {
@@ -606,7 +746,7 @@ impl ReviewPane {
 
     /// What's on show, while it's in sight and hasn't been told or taken off.
     pub(crate) fn at(&self) -> Option<At> {
-        if !self.showing {
+        if !self.showing || self.loading || self.load_error.is_some() {
             return None;
         }
         let review = self.review();
@@ -643,11 +783,12 @@ impl ReviewPane {
         }
     }
 
-    /// The draft changed: kept here at once, saved to the runner a moment
-    /// after the last change (the window's `edited`).
+    /// The draft changed: kept here at once, and for a local thread saved to
+    /// the runner a moment after the last change. Remote threads keep drafts
+    /// locally until Send (`reviews.respond`).
     fn edited(&mut self, cx: &mut Context<Self>) {
         write_drafts(cx);
-        if self.session.autosaves() {
+        if !self.is_remote && self.session.autosaves() {
             self.save_timer = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(Duration::from_millis(rules::SAVE_AFTER_MS))
@@ -785,54 +926,69 @@ impl ReviewPane {
                 return;
             };
             let params = json!({ "threadId": thread_id, "reviewId": review_id, "revision": sent.revision, "draft": sent.draft.to_json() });
-            let answered = match riding_out(client.clone(), "reviews.respond", params, cx).await {
-                Ok(v) => {
-                    let answered = DesignReview::decode(&v["review"]);
-                    // Behind the running turn: shown in the thread now.
-                    if let Some(queued) = answered.as_ref().and_then(|_| queued_answer(&v)) {
-                        cx.update(|cx| crate::thread::review_answer_queued(&thread_id, queued, cx));
+            let (answered, mine_landed) =
+                match riding_out(client.clone(), "reviews.respond", params, cx).await {
+                    Ok(v) => {
+                        let answered = DesignReview::decode(&v["review"]);
+                        // Behind the running turn: shown in the thread now.
+                        if let Some(queued) = answered.as_ref().and_then(|_| queued_answer(&v)) {
+                            cx.update(|cx| {
+                                crate::thread::review_answer_queued(&thread_id, queued, cx)
+                            });
+                        }
+                        this.update(cx, |this, _| {
+                            if !still(this) {
+                                return (false, false);
+                            }
+                            match answered {
+                                Some(answered) => {
+                                    this.session.submit_done(answered);
+                                    let is_answered = this.review().status == "answered";
+                                    (is_answered, is_answered)
+                                }
+                                None => {
+                                    this.session.submit_failed_then_loaded(&sent, None);
+                                    (false, false)
+                                }
+                            }
+                        })
+                        .unwrap_or((false, false))
                     }
-                    this.update(cx, |this, _| {
-                        if !still(this) {
-                            return false;
-                        }
-                        match answered {
-                            Some(answered) => this.session.submit_done(answered),
-                            None => this.session.submit_failed_then_loaded(&sent, None),
-                        }
-                        this.review().status == "answered"
-                    })
-                    .unwrap_or(false)
-                }
-                Err(e) => {
-                    this.update(cx, |this, _| {
-                        if still(this) {
-                            this.session.submit_failed(&e.message);
-                        }
-                    })
-                    .ok();
-                    let latest = call(
-                        client,
-                        "reviews.get",
-                        json!({ "threadId": thread_id, "reviewId": review_id }),
-                    )
-                    .await
-                    .ok()
-                    .and_then(|v| DesignReview::decode(&v["review"]));
-                    this.update(cx, |this, _| {
-                        if !still(this) {
-                            return false;
-                        }
-                        this.session.submit_failed_then_loaded(&sent, latest);
-                        this.review().status == "answered"
-                    })
-                    .unwrap_or(false)
-                }
-            };
+                    Err(e) => {
+                        this.update(cx, |this, _| {
+                            if still(this) {
+                                this.session.submit_failed(&e.message);
+                            }
+                        })
+                        .ok();
+                        let latest = call(
+                            client,
+                            "reviews.get",
+                            json!({ "threadId": thread_id, "reviewId": review_id }),
+                        )
+                        .await
+                        .ok()
+                        .and_then(|v| DesignReview::decode(&v["review"]));
+                        this.update(cx, |this, _| {
+                            if !still(this) {
+                                return (false, false);
+                            }
+                            this.session.submit_failed_then_loaded(&sent, latest);
+                            let is_answered = this.review().status == "answered";
+                            let mine = is_answered
+                                && this.review().response.as_ref().is_some_and(|r| {
+                                    r.normalized()
+                                        .same_but_picture_copies(&sent.draft.normalized())
+                                });
+                            (is_answered, mine)
+                        })
+                        .unwrap_or((false, false))
+                    }
+                };
             this.update(cx, |this, cx| {
-                // The words go back in the box, where they can be seen and
-                // changed; the ticks stay.
-                if !answered && typed {
+                // If our answer didn't land (failed, or answered elsewhere with
+                // a different reply), restore the typed draft back to the box.
+                if !mine_landed && typed {
                     if still(this) {
                         this.session.set_reply_with_pictures("", Vec::new());
                     }
@@ -897,11 +1053,13 @@ impl ReviewPane {
                 .rounded(px(7.))
                 .overflow_hidden()
                 .bg(style::primary_opacity(cx, 0.08))
-                .child(
-                    img(crate::rows::markdown::file_picture(&shots[0].image.path))
-                        .size_full()
-                        .object_fit(ObjectFit::Cover),
-                )
+                .when(!shots[0].image.path.is_empty(), |s| {
+                    s.child(
+                        img(crate::rows::markdown::file_picture(&shots[0].image.path))
+                            .size_full()
+                            .object_fit(ObjectFit::Cover),
+                    )
+                })
                 // The edge over the picture, so the one on show's thicker
                 // edge moves nothing.
                 .child(
@@ -1041,6 +1199,11 @@ impl ReviewPane {
     #[cfg(feature = "automation")]
     fn dump(&self) -> Value {
         let review = self.review();
+        let has_body = self.page.is_some()
+            || (self.uses_native_body()
+                && !self.loading
+                && self.load_error.is_none()
+                && !review.options.is_empty());
         json!({
             "review": review.id,
             "status": review.status,
@@ -1051,8 +1214,9 @@ impl ReviewPane {
             "marks": self.marks_on,
             "picked": self.session.shown_draft().picked_ids,
             "showing": self.showing,
-            "page": self.page.is_some(),
-            "error": self.session.error,
+            "page": has_body,
+            "loading": self.loading,
+            "error": self.load_error.as_ref().or(self.session.error.as_ref()),
             "wide": self.widened.is_some(),
         })
     }
@@ -1062,70 +1226,180 @@ impl Render for ReviewPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
         let note = |text: &str| crate::files::pane_note(text, p).into_any_element();
-        let main = self
+        let (main, cwd, is_remote) = self
             .app
             .upgrade()
-            .is_some_and(|app| app.read(cx).main_window == window.window_handle());
+            .map(|app| {
+                let app = app.read(cx);
+                let main = app.main_window == window.window_handle();
+                let (cwd, is_remote) = app
+                    .threads
+                    .get(&self.thread_id)
+                    .map(|t| (t.cwd.clone(), t.runner_id.is_some()))
+                    .unwrap_or((String::new(), self.is_remote));
+                (main, cwd, is_remote)
+            })
+            .unwrap_or((false, String::new(), self.is_remote));
+        self.is_remote = is_remote;
+        let drawn = self.drawn.clone();
+        let track_drawn = move || {
+            let drawn = drawn.clone();
+            canvas(
+                move |bounds, window, _| {
+                    // A drag's dimmed copy of the panel places nothing.
+                    if window.element_opacity() >= 0.999 {
+                        drawn.set((crate::web_panels::frame_now(), bounds));
+                    }
+                },
+                |_, _, _, _| {},
+            )
+        };
         let body = if !main {
             // Its view is one, kept in the main window (as a url panel's).
             note("This shows when it's in the main window.")
+        } else if self.loading {
+            let text = self
+                .loading_note
+                .clone()
+                .unwrap_or_else(|| "Loading review…".to_owned());
+            h_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .text_size(px(size::WORK))
+                .text_color(p.secondary)
+                .child(Spinner::new().color(p.secondary).with_size(px(14.)))
+                .child(text)
+                .into_any_element()
+        } else if let Some(why) = self.load_error.clone() {
+            note(&why)
         } else if self.review().options.is_empty() {
             note("This review has nothing to show.")
         } else {
-            if self.page.is_none() && !self.page_failed {
+            if page::supported() && self.page.is_none() && !self.page_failed {
                 self.open_page(window, cx);
             }
-            let dark = cx.theme().is_dark();
-            let colors = Self::colors(cx);
-            let (option, marks) = (self.option, self.marks_on);
-            match self.page.as_mut() {
-                None => note("This Mac can't show a review here. Its button on the bar opens it in a window."),
-                Some(page) => {
+            if !self.uses_native_body() {
+                let dark = cx.theme().is_dark();
+                let colors = Self::colors(cx);
+                let (option, marks) = (self.option, self.marks_on);
+                if let Some(page) = self.page.as_mut() {
                     page.sync_pane(self.session.review(), option, marks, dark, &colors);
-                    let drawn = self.drawn.clone();
-                    canvas(
-                        move |bounds, window, _| {
-                            // A drag's dimmed copy of the panel places nothing.
-                            if window.element_opacity() >= 0.999 {
-                                drawn.set((crate::web_panels::frame_now(), bounds));
-                            }
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .size_full()
-                    .into_any_element()
+                }
+                track_drawn().size_full().into_any_element()
+            } else {
+                let option_idx = self.option;
+                let option = self.review().options.get(option_idx).cloned();
+                match option {
+                    Some(option) => div()
+                        .relative()
+                        .size_full()
+                        .child(self.render_native_body(option_idx, &option, &cwd, cx))
+                        .child(track_drawn().absolute().inset_0())
+                        .into_any_element(),
+                    None => note("This review has nothing to show."),
                 }
             }
         };
-        // Why a tick wasn't saved or the answer didn't go.
+        // Why a tick wasn't saved or the answer didn't go, with recovery
+        // actions when the review changed elsewhere so the pane never wedges.
+        let conflict = self.session.conflict();
         let error = self.session.error.clone().map(|why| {
-            div()
+            let mut bar = h_flex()
                 .flex_none()
                 .w_full()
+                .items_center()
+                .gap(px(8.))
                 .px(px(style::COMPOSER_PADDING + 6.))
                 .pt(px(6.))
                 .text_size(px(size::DETAIL))
                 .line_height(px(style::natural_line(size::DETAIL)))
-                .text_color(p.failed)
-                .child(why)
+                .child(div().flex_1().min_w_0().text_color(p.failed).child(why));
+            if conflict {
+                bar = bar
+                    .child(
+                        div()
+                            .id("review-pane-keep-mine")
+                            .role(Role::Button)
+                            .aria_label("Keep my picks")
+                            .flex_none()
+                            .px(px(8.))
+                            .py(px(2.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(p.hairline)
+                            .hover(move |s| s.bg(p.hover))
+                            .text_color(p.fg)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                if this.session.keep_my_draft() {
+                                    this.edited(cx);
+                                }
+                            }))
+                            .child("Keep mine"),
+                    )
+                    .child(
+                        div()
+                            .id("review-pane-use-latest")
+                            .role(Role::Button)
+                            .aria_label("Use latest review draft")
+                            .flex_none()
+                            .px(px(8.))
+                            .py(px(2.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(p.hairline)
+                            .hover(move |s| s.bg(p.hover))
+                            .text_color(p.secondary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.session.use_latest();
+                                write_drafts(cx);
+                                this.tell_box(cx);
+                                cx.notify();
+                            }))
+                            .child("Use latest"),
+                    );
+            }
+            bar
         });
+        let show_strip =
+            !self.loading && self.load_error.is_none() && !self.review().options.is_empty();
         v_flex()
             .id("review-pane")
             .size_full()
             .bg(cx.theme().background)
             .child(div().flex_1().min_h_0().w_full().child(body))
             .children(error)
-            .child(self.render_strip(cx))
+            .when(show_strip, |s| s.child(self.render_strip(cx)))
     }
 }
 
 // ---------------------------------------------------------------- the app's side
 
+fn placeholder_review(id: &str, title: Option<&str>) -> DesignReview {
+    DesignReview {
+        id: id.to_owned(),
+        title: title.unwrap_or("Review").to_owned(),
+        note: None,
+        recommended: None,
+        options: Vec::new(),
+        status: "pending".to_owned(),
+        revision: 0,
+        created_at: String::new(),
+        updated_at: String::new(),
+        draft: ReviewDraft::default(),
+        response: None,
+        reply_turn_id: None,
+    }
+}
+
 impl Threadbear {
-    /// Opens `review` beside its thread, on `option`. False when it can't be
-    /// (the experiment's off, another Mac's review, a thread that isn't the
-    /// one in the main panel, no web view on this machine): the caller opens
-    /// the window, as before.
+    /// Opens `review` beside its thread, on `option`. Works on every desktop
+    /// OS and for threads on other runners: when a review is a stub (from
+    /// `reviews.list` on another runner) or needs its assets fetched locally,
+    /// the pane opens immediately with a spinner and loads via `reviews.get`.
     pub(crate) fn open_review_pane(
         &mut self,
         thread_id: &str,
@@ -1133,39 +1407,91 @@ impl Threadbear {
         option: Option<usize>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let here = self
-            .threads
-            .get(thread_id)
-            .is_some_and(|t| t.runner_id.is_none());
-        if !is_on(cx)
-            || !page::supported()
-            || !here
-            || self.selected.as_deref() != Some(thread_id)
-            || review.options.is_empty()
-        {
+        let in_main = self.selected.as_deref() == Some(thread_id);
+        let in_panel = !in_main && self.has_thread_panel(thread_id, cx);
+        if !in_main && !in_panel {
             return false;
         }
-        match open_for(thread_id, cx) {
-            Some(pane) => pane.update(cx, |p, cx| p.show(review.clone(), option, cx)),
+        let remote_runner = self
+            .threads
+            .get(thread_id)
+            .and_then(|t| t.runner_id.clone());
+        let is_remote = remote_runner.is_some();
+        let needs_fetch = review.options.is_empty()
+            || (is_remote
+                && review.options.iter().any(|o| {
+                    let p = &o.image.path;
+                    !p.is_empty() && !std::path::Path::new(p).exists()
+                }));
+        let pane = match open_for(thread_id, cx) {
+            Some(pane) => {
+                pane.update(cx, |p, cx| {
+                    p.is_remote = is_remote;
+                    if !needs_fetch {
+                        p.show(review.clone(), option, cx);
+                    }
+                });
+                pane
+            }
             None => {
                 let (app, client) = (cx.entity().downgrade(), self.client.clone());
-                let (id, review) = (thread_id.to_owned(), review.clone());
-                let pane =
-                    cx.new(|cx| ReviewPane::new(app, client, &id, review, option.unwrap_or(0), cx));
-                panes(cx).open.insert(thread_id.to_owned(), pane);
+                let init = PaneInit {
+                    thread_id: thread_id.to_owned(),
+                    is_remote,
+                    review: review.clone(),
+                    option: option.unwrap_or(0),
+                    placeholder: needs_fetch,
+                };
+                let pane = cx.new(|cx| ReviewPane::new(app, client, init, cx));
+                panes(cx).open.insert(thread_id.to_owned(), pane.clone());
+                pane
             }
+        };
+        if needs_fetch {
+            let note = match remote_runner {
+                Some(ref runner) => format!("Loading review from {}…", self.runner_name_of(runner)),
+                None => "Loading review…".to_owned(),
+            };
+            let review_id = review.id.clone();
+            pane.update(cx, |p, cx| p.begin_load(review_id, option, note, cx));
         }
         self.dock_review_panel(&panel(thread_id), cx);
         cx.notify();
         true
     }
 
+    /// Opens a review by id beside its thread: shows a spinner immediately
+    /// while fetching the review (and caching remote assets) via `reviews.get`.
+    pub(crate) fn open_review_pane_by_id(
+        &mut self,
+        thread_id: &str,
+        review_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let stub = placeholder_review(review_id, None);
+        self.open_review_pane(thread_id, &stub, None, cx);
+    }
+
     /// The panel as a tab of the thread's, wide enough for a page.
     fn dock_review_panel(&mut self, panel: &str, cx: &mut Context<Self>) {
-        let Some(pane) = panel_thread(panel).and_then(|thread| open_for(thread, cx)) else {
+        let Some(thread) = panel_thread(panel) else {
             return;
         };
-        self.dock_thread_tab(panel, None, cx);
+        let Some(pane) = open_for(thread, cx) else {
+            return;
+        };
+        if self.selected.as_deref() == Some(thread) {
+            self.dock_thread_tab(panel, None, cx);
+        } else {
+            self.dock.update(cx, |m, cx| {
+                m.show(
+                    panel,
+                    &[],
+                    threadbear_dock::DockDrop::window(threadbear_dock::DockEdge::Right),
+                    cx,
+                )
+            });
+        }
         // Worked out here and handed over, where the dock's view would ask
         // its content: that reads this app, which is in the middle of this
         // update.
@@ -1303,7 +1629,9 @@ impl Threadbear {
                     self.dock.update(cx, |m, cx| m.restore_width(&widened, cx));
                 }
             }
-            if self.selected.as_deref() == Some(thread.as_str()) {
+            if self.selected.as_deref() == Some(thread.as_str())
+                || self.has_thread_panel(&thread, cx)
+            {
                 panes(cx).open.remove(&thread);
                 if let Some(composer) = self.composers.get(&thread) {
                     composer.update(cx, |_, cx| cx.notify());
@@ -1330,8 +1658,7 @@ impl Threadbear {
         )
     }
 
-    /// The bar's buttons: the pen, for the agent's marks, and the way into
-    /// the comparison window.
+    /// The bar's button: the pen, for the agent's marks.
     pub(crate) fn review_panel_buttons(
         &mut self,
         panel: &str,
@@ -1342,64 +1669,37 @@ impl Threadbear {
         let p = palette(cx);
         let (hover, fg) = (p.hover, p.fg);
         let marks_on = pane.read(cx).marks_on;
-        let button = |id: &'static str, symbol: &str, lit: bool| {
+        let marks = tipped(
             div()
-                .id(id)
+                .id("review-pane-marks")
                 .size(px(26.))
                 .flex()
                 .flex_none()
                 .items_center()
                 .justify_center()
                 .rounded(px(6.))
-                .when(lit, |s| s.bg(hover))
+                .when(marks_on, |s| s.bg(hover))
                 .hover(move |s| s.bg(hover).text_color(fg))
                 .cursor_pointer()
                 .child(icon(
-                    symbol,
+                    "pencil",
                     size::LABEL,
-                    if lit { p.fg } else { p.secondary },
-                ))
-        };
-        let marks = {
-            let pane = pane.clone();
-            tipped(
-                button("review-pane-marks", "pencil", marks_on),
-                if marks_on {
-                    MARKS_ON_TIP
-                } else {
-                    MARKS_OFF_TIP
-                },
-            )
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(move |_, _, cx| pane.update(cx, |p, cx| p.toggle_marks(cx)))
-        };
-        let app = cx.entity().downgrade();
-        let window = tipped(
-            button(
-                "review-pane-window",
-                "arrow.up.left.and.arrow.down.right",
-                false,
-            ),
-            WINDOW_TIP,
+                    if marks_on { p.fg } else { p.secondary },
+                )),
+            if marks_on {
+                MARKS_ON_TIP
+            } else {
+                MARKS_OFF_TIP
+            },
         )
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, window, cx| {
-            let (review, at) = {
-                let p = pane.read(cx);
-                (p.review().clone(), (p.option, p.shot))
-            };
-            app.update(cx, |t, cx| {
-                t.open_review_window(&thread, review, Some(at), window, cx)
-            })
-            .ok();
-        });
+        .on_click(move |_, _, cx| pane.update(cx, |p, cx| p.toggle_marks(cx)));
         Some(
             h_flex()
                 .flex_none()
                 .items_center()
                 .pr(px(4.))
                 .child(marks)
-                .child(window)
                 .into_any_element(),
         )
     }

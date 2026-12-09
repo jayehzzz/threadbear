@@ -78,6 +78,15 @@ Then('the path bar ends with {string}', async function (this: ThreadbearWorld, w
   assert.ok(answer.endsWith(words), `path bar reads: ${answer}`);
 });
 
+Then('the file\'s path bar ends with {string}', async function (this: ThreadbearWorld, words: string) {
+  const answer = await this.app.do({ cmd: 'preview', pathBar: true });
+  assert.ok(answer.endsWith(words), `the file's path bar reads: ${answer}`);
+});
+
+When('I click {string} in the file\'s path bar', async function (this: ThreadbearWorld, name: string) {
+  await this.app.do({ cmd: 'preview', crumb: name });
+});
+
 When('I right-click the folder row {string}', async function (this: ThreadbearWorld, name: string) {
   const answer = await this.app.do({ cmd: 'folder', menu: name });
   this.menuTitles = answer.replace(/^(\w+ )?ok /, '').split(' | ');
@@ -86,6 +95,14 @@ When('I right-click the folder row {string}', async function (this: ThreadbearWo
 When('I right-click the folder\'s empty space', async function (this: ThreadbearWorld) {
   const answer = await this.app.do({ cmd: 'folder', menu: '' });
   this.menuTitles = answer.replace(/^(\w+ )?ok /, '').split(' | ');
+});
+
+When('I right-click the visible folder background', async function (this: ThreadbearWorld) {
+  const point = okValue(await this.app.do({ cmd: 'folder', backgroundPoint: true }))
+    .split(/\s+/)
+    .map(Number);
+  assert.ok(point.length === 2 && point.every(Number.isFinite), `folder background point: ${point}`);
+  await this.app.do({ cmd: 'click-at', x: point[0], y: point[1], right: true });
 });
 
 Then('the folder menu offers {string}', function (this: ThreadbearWorld, list: string) {

@@ -638,7 +638,7 @@ test('reads through the data URL are limited per source, per page and in all, a 
     await withRandom(0.5, async () => {
       for (let i = 0; i < 50; i++) assert.equal((await route(slug, list, { from: '203.0.113.7' })).ok, true);
     });
-    assert.deepEqual(b.componentRows('writeLimits'), []);
+    assert.deepEqual(b.componentRows('writeLimits').filter((r) => !String(r.key).startsWith('view:')), [], 'the owner token\'s sign-in counted, no read');
     // The one in ten that's counted stands for ten.
     await withRandom(0, async () => {
       const perSource = READ_LIMITS.source.max / READ_SAMPLE;
@@ -656,7 +656,7 @@ test('reads through the data URL are limited per source, per page and in all, a 
     await withRandom(0, async () => {
       for (let i = 0; i < 20; i++) assert.equal((await route('f'.repeat(32), list, { from: '192.0.2.9' })).status, 404);
     });
-    assert.equal(b.componentRows('writeLimits').filter((r) => !String(r.key).startsWith('read:')).length, 0);
+    assert.equal(b.componentRows('writeLimits').filter((r) => !String(r.key).startsWith('read:') && !String(r.key).startsWith('view:')).length, 0);
     assert.ok(b.componentRows('writeLimits').every((r) => r.slug === undefined || r.slug === slug));
 
     // The page's own limit, however many sources share it.
@@ -779,4 +779,329 @@ test('the owner\'s writes through a page have a budget of their own; the app\'s 
     assert.equal(day.status, 429);
     assert.match(day.error!, /Try again in \d+ hours/);
   });
+});
+
+// Signing in to a hosted page (Daybreak 247): a phone or browser token, a
+// stale or stolen one included, trades for tickets and owner tokens on every
+// load, so their rate and how many are live are both bounded.
+const tokens = load('tokens');
+
+async function signIn(b: ReturnType<typeof memoryBackend>, token: string) {
+  const now = Date.now();
+  return b.ctx.db.insert('tokens', { hash: await sha256(token), name: token, kind: 'browser', expiresAt: now + 30 * DAY, createdAt: now });
+}
+async function tokenIdOf(b: ReturnType<typeof memoryBackend>, token: string): Promise<string> {
+  const hash = await sha256(token);
+  return b.rows('tokens').find((t) => t.hash === hash)!._id;
+}
+const issue = (b: ReturnType<typeof memoryBackend>, slug: string, token = TOKEN, source = 'browser-ip') =>
+  call(b.ctx, sync.issueArtifactView, { token, slug, source });
+async function reload(b: ReturnType<typeof memoryBackend>, slug: string, token = TOKEN): Promise<string> {
+  const issued = await issue(b, slug, token);
+  assert.equal(issued.ok, true);
+  const out = await call(b.ctx, sync.consumeArtifactViewWithData, { ticket: issued.ticket, slug, mintDataToken: true });
+  assert.equal(out.allowed, true);
+  return out.dataToken;
+}
+async function ownerReads(b: ReturnType<typeof memoryBackend>, slug: string, token: string): Promise<boolean> {
+  const res = await visitor(b, slug, { op: 'list', table: 'notes' }, token);
+  if (res.ok) return true;
+  assert.equal(res.status, 401, 'refused only as an expired owner session');
+  return false;
+}
+const rowsOf = (b: ReturnType<typeof memoryBackend>, table: string, tokenId: string) => b.rows(table).filter((r) => r.tokenId === tokenId);
+
+test('reloading a page again and again keeps one sign-in\'s live tickets and owner tokens under fixed caps, and the newest token always works', async () => {
+  const b = await setup();
+  const { slug } = await publish(b, decl({ notes: {} }));
+  const me = await tokenIdOf(b, TOKEN);
+  const { LIVE_TICKETS, LIVE_TOKENS_PER_PAGE, VIEW_LIMITS } = artifacts;
+  const got: string[] = [];
+  for (let i = 0; i < 12; i++) {
+    got.push(await reload(b, slug));
+    // Each reload gets an owner token that works.
+    assert.equal(await ownerReads(b, slug, got.at(-1)!), true, `reload ${i}`);
+    assert.ok(rowsOf(b, 'artifactDataTokens', me).length <= LIVE_TOKENS_PER_PAGE);
+  }
+  assert.equal(rowsOf(b, 'artifactDataTokens', me).length, LIVE_TOKENS_PER_PAGE);
+  // The last few still work (tabs left open); older ones made room.
+  for (const t of got.slice(-LIVE_TOKENS_PER_PAGE)) assert.equal(await ownerReads(b, slug, t), true);
+  assert.equal(await ownerReads(b, slug, got[0]!), false);
+
+  // Tickets asked for and never used: at most LIVE_TICKETS live.
+  let accepted = 12;
+  for (let i = 0; i < 40; i++) {
+    const res = await issue(b, slug);
+    if (!res.ok) {
+      assert.equal(res.status, 429);
+      assert.ok(res.retryAfterMs > 0);
+      continue;
+    }
+    accepted++;
+    assert.ok(rowsOf(b, 'artifactViews', me).length <= LIVE_TICKETS);
+  }
+  // And only so many a sign-in may ask for one page in ten minutes.
+  assert.equal(accepted, VIEW_LIMITS.signInPage[0].max);
+  assert.equal(rowsOf(b, 'artifactViews', me).length, LIVE_TICKETS);
+  assert.equal(rowsOf(b, 'artifactDataTokens', me).length, LIVE_TOKENS_PER_PAGE);
+
+});
+
+test('a page whose tables changed drops a sign-in\'s tokens from before on its next sign-in', async () => {
+  const b = await setup();
+  const { slug } = await publish(b, decl({ notes: {} }));
+  const me = await tokenIdOf(b, TOKEN);
+  for (let i = 0; i < 3; i++) await reload(b, slug);
+  await b.ctx.db.patch(b.rows('artifacts').find((a) => a.slug === slug)!._id, { dataEpoch: 7 });
+  const now = await reload(b, slug);
+  assert.equal(rowsOf(b, 'artifactDataTokens', me).length, 1);
+  assert.equal(await ownerReads(b, slug, now), true);
+});
+
+test('a sign-in holds at most LIVE_TOKENS owner tokens across all its pages', async () => {
+  const b = await setup();
+  const me = await tokenIdOf(b, TOKEN);
+  const { LIVE_TOKENS } = artifacts;
+  const slugs: string[] = [];
+  for (let i = 0; i < LIVE_TOKENS + 6; i++) {
+    const res = await call(b.ctx, sync.manageArtifact, { key: OWNER, source: i.toString(16).padStart(64, '0'), change: { action: 'sync', title: `P${i}`, html: decl({ notes: {} }), visibility: 'private' } });
+    slugs.push(slugFromUrl(res.url)!);
+  }
+  const got: string[] = [];
+  for (const slug of slugs) got.push(await reload(b, slug));
+  assert.equal(rowsOf(b, 'artifactDataTokens', me).length, LIVE_TOKENS);
+  assert.equal(await ownerReads(b, slugs.at(-1)!, got.at(-1)!), true);
+  assert.equal(await ownerReads(b, slugs[0]!, got[0]!), false);
+});
+
+test('sign-in limits are per sign-in, per sign-in and page, per source and per page, with a deployment-wide ceiling', async () => {
+  const b = await setup();
+  const { VIEW_LIMITS } = artifacts;
+  const pages: string[] = [];
+  for (let i = 0; i < 8; i++) {
+    const res = await call(b.ctx, sync.manageArtifact, { key: OWNER, source: (100 + i).toString(16).padStart(64, '0'), change: { action: 'sync', title: `P${i}`, html: decl({ notes: {} }), visibility: 'private' } });
+    pages.push(slugFromUrl(res.url)!);
+  }
+  // One sign-in that's used up one page can still open another, and another sign-in that page.
+  for (let i = 0; i < VIEW_LIMITS.signInPage[0].max; i++) assert.equal((await issue(b, pages[0]!)).ok, true);
+  assert.equal((await issue(b, pages[0]!)).status, 429);
+  assert.equal((await issue(b, pages[1]!)).ok, true);
+  await signIn(b, 'other-browser');
+  assert.equal((await issue(b, pages[0]!, 'other-browser', 'other-ip')).ok, true);
+  // Across pages, a sign-in has a limit of its own.
+  let mine = VIEW_LIMITS.signInPage[0].max + 1;
+  for (let p = 1; mine < VIEW_LIMITS.signIn[0].max; mine++) {
+    const res = await issue(b, pages[p]!);
+    if (!res.ok) p++, mine--;
+  }
+  assert.equal((await issue(b, pages[5]!)).status, 429, 'this sign-in is used up everywhere');
+  assert.equal((await issue(b, pages[5]!, 'other-browser', 'other-ip')).ok, true, 'but not another');
+});
+
+test('one source has a limit across sign-ins, a page across everyone, and the deployment a ceiling', async () => {
+  const b = await setup();
+  const { VIEW_LIMITS } = artifacts;
+  const pages: string[] = [];
+  for (let i = 0; i < 6; i++) {
+    const res = await call(b.ctx, sync.manageArtifact, { key: OWNER, source: (200 + i).toString(16).padStart(64, '0'), change: { action: 'sync', title: `P${i}`, html: decl({ notes: {} }), visibility: 'private' } });
+    pages.push(slugFromUrl(res.url)!);
+  }
+  const devices: string[] = [];
+  for (let i = 0; i < 14; i++) {
+    devices.push(`device-${i}`);
+    await signIn(b, `device-${i}`);
+  }
+  // Five sign-ins from one place, each on a page of its own: the source's limit.
+  let fromOne = 0;
+  for (let d = 0; d < 5; d++) {
+    for (let i = 0; i < VIEW_LIMITS.signInPage[0].max; i++) if ((await issue(b, pages[d]!, devices[d], 'one-place')).ok) fromOne++;
+  }
+  assert.equal(fromOne, VIEW_LIMITS.source[0].max);
+  assert.equal((await issue(b, pages[5]!, devices[5], 'one-place')).status, 429);
+  // Many sign-ins from many places on one page: the page's limit.
+  let onPage = 0;
+  for (let d = 5; d < 14; d++) {
+    for (let i = 0; i < VIEW_LIMITS.signInPage[0].max; i++) if ((await issue(b, pages[5]!, devices[d], `place-${d}`)).ok) onPage++;
+  }
+  assert.equal(onPage, VIEW_LIMITS.page[0].max);
+
+  // The ceiling: a fresh sign-in, place and page are refused once the deployment's had its share.
+  const b2 = await setup();
+  const fresh: string[] = [];
+  for (let i = 0; i < 4; i++) {
+    const res = await call(b2.ctx, sync.manageArtifact, { key: OWNER, source: (300 + i).toString(16).padStart(64, '0'), change: { action: 'sync', title: `P${i}`, html: decl({ notes: {} }), visibility: 'private' } });
+    fresh.push(slugFromUrl(res.url)!);
+  }
+  let all = 0;
+  for (let n = 0; n < 12 * VIEW_LIMITS.signInPage[0].max; n++) {
+    const d = n % 12;
+    await (n < 12 ? signIn(b2, `d-${d}`) : null);
+    if ((await issue(b2, fresh[d % 4]!, `d-${d}`, `src-${d}`)).ok) all++;
+  }
+  assert.equal(all, VIEW_LIMITS.everyone[0].max);
+  await signIn(b2, 'newcomer');
+  // A refused sign-in writes nothing, its first time included: no ticket, no counter.
+  const before = JSON.stringify([b2.rows('artifactViews'), b2.componentRows('writeLimits')]);
+  assert.equal((await issue(b2, fresh[3]!, 'newcomer', 'elsewhere')).status, 429);
+  assert.equal((await issue(b2, fresh[2]!, 'newcomer', 'elsewhere-too')).status, 429);
+  assert.equal(JSON.stringify([b2.rows('artifactViews'), b2.componentRows('writeLimits')]), before);
+});
+
+test('the daily limits: a sign-in gets 300 a day, the deployment 2000, over many ten-minute windows', async () => {
+  const b = await setup();
+  const { VIEW_LIMITS } = artifacts;
+  const pages: string[] = [];
+  for (let i = 0; i < 5; i++) {
+    const res = await call(b.ctx, sync.manageArtifact, { key: OWNER, source: (400 + i).toString(16).padStart(64, '0'), change: { action: 'sync', title: `P${i}`, html: decl({ notes: {} }), visibility: 'private' } });
+    pages.push(slugFromUrl(res.url)!);
+  }
+  await withClock(async (advance) => {
+    // One sign-in, 60 every ten minutes over two pages, until its day is used up.
+    let mine = 0;
+    for (let w = 0; w < 7; w++) {
+      for (let i = 0; i < 60; i++) if ((await issue(b, pages[i % 2]!)).ok) mine++;
+      advance(11 * 60_000);
+    }
+    assert.equal(mine, VIEW_LIMITS.signIn[1].max);
+    const refused = await issue(b, pages[2]!);
+    assert.equal(refused.status, 429);
+    assert.ok(refused.retryAfterMs > 10 * 60_000, 'a day\'s wait, not ten minutes');
+  });
+
+  const b2 = await setup();
+  const fresh: string[] = [];
+  for (let i = 0; i < 5; i++) {
+    const res = await call(b2.ctx, sync.manageArtifact, { key: OWNER, source: (500 + i).toString(16).padStart(64, '0'), change: { action: 'sync', title: `P${i}`, html: decl({ notes: {} }), visibility: 'private' } });
+    fresh.push(slugFromUrl(res.url)!);
+  }
+  for (let d = 0; d < 10; d++) await signIn(b2, `d-${d}`);
+  await withClock(async (advance) => {
+    let all = 0;
+    for (let w = 0; w < 8; w++) {
+      for (let d = 0; d < 10; d++) {
+        for (let i = 0; i < 30; i++) if ((await issue(b2, fresh[d % 5]!, `d-${d}`, `src-${d}`)).ok) all++;
+      }
+      advance(11 * 60_000);
+    }
+    assert.equal(all, VIEW_LIMITS.everyone[1].max);
+  });
+});
+
+test('a sign-in with owner tokens from before the caps comes down to them in a few loads, and never grows', async () => {
+  const b = await setup();
+  const { slug } = await publish(b, decl({ notes: {} }));
+  const me = await tokenIdOf(b, TOKEN);
+  const { LIVE_TOKENS_PER_PAGE } = artifacts;
+  const now = Date.now();
+  for (let i = 0; i < 150; i++) await b.ctx.db.insert('artifactDataTokens', { tokenHash: `old${i}`, slug, tokenId: me, epoch: 0, expiresAt: now + 60 * 60_000 + i });
+  for (let i = 0; i < 100; i++) await b.ctx.db.insert('artifactViews', { ticketHash: `oldt${i}`, slug, tokenId: me, expiresAt: now + 20_000 + i });
+  let rows = rowsOf(b, 'artifactDataTokens', me).length;
+  let loads = 0;
+  while (rows > LIVE_TOKENS_PER_PAGE) {
+    const t = await reload(b, slug);
+    assert.equal(await ownerReads(b, slug, t), true);
+    const after = rowsOf(b, 'artifactDataTokens', me).length;
+    assert.ok(after < rows, `${after} after ${rows}`);
+    rows = after;
+    loads++;
+  }
+  assert.ok(loads <= 4, `took ${loads} loads`);
+  assert.ok(rowsOf(b, 'artifactViews', me).length <= artifacts.LIVE_TICKETS);
+});
+
+test('revoking a sign-in drops its tickets and owner tokens in bounded batches, and leaves others\'', async () => {
+  const b = await setup();
+  const { slug } = await publish(b, decl({ notes: {} }));
+  const me = await tokenIdOf(b, TOKEN);
+  await signIn(b, 'other-browser');
+  const other = await tokenIdOf(b, 'other-browser');
+  for (let i = 0; i < 3; i++) await reload(b, slug);
+  for (let i = 0; i < 3; i++) await issue(b, slug);
+  const kept = await reload(b, slug, 'other-browser');
+  // And plenty from before the caps.
+  const now = Date.now();
+  for (let i = 0; i < 230; i++) await b.ctx.db.insert('artifactDataTokens', { tokenHash: `h${i}`, slug, tokenId: me, epoch: 0, expiresAt: now + 60_000 + i });
+  for (let i = 0; i < 30; i++) await b.ctx.db.insert('artifactViews', { ticketHash: `t${i}`, slug, tokenId: me, expiresAt: now + 20_000 });
+
+  // A sweep for a live sign-in does nothing.
+  await call(b.ctx, artifacts.dropSignInViews, { tokenId: me });
+  assert.ok(rowsOf(b, 'artifactDataTokens', me).length > 200);
+
+  b.scheduled.splice(0);
+  assert.equal(await call(b.ctx, sync.revokeToken, { key: OWNER, id: me }), true);
+  let runs = 0;
+  while (b.scheduled.length && runs < 50) {
+    const next = b.scheduled.shift() as { fn: string; args: Record<string, unknown> };
+    if (next.fn.endsWith('dropDevices')) await call(b.ctx, tokens.dropDevices, next.args);
+    else if (next.fn.endsWith('dropSenderCommands')) await call(b.ctx, sync.dropSenderCommands, next.args);
+    else if (next.fn.endsWith('dropSignInViews')) {
+      const before = rowsOf(b, 'artifactDataTokens', me).length + rowsOf(b, 'artifactViews', me).length;
+      await call(b.ctx, artifacts.dropSignInViews, next.args);
+      const after = rowsOf(b, 'artifactDataTokens', me).length + rowsOf(b, 'artifactViews', me).length;
+      assert.ok(before - after <= 100, `one batch dropped ${before - after}`);
+      runs++;
+    }
+  }
+  assert.ok(runs >= 3, `took ${runs} batches`);
+  assert.equal(rowsOf(b, 'artifactDataTokens', me).length, 0);
+  assert.equal(rowsOf(b, 'artifactViews', me).length, 0);
+  assert.equal(rowsOf(b, 'artifactDataTokens', other).length, 1);
+  assert.equal(await ownerReads(b, slug, kept), true);
+});
+
+test('a sign-in that ran out has its tickets and owner tokens dropped by the hourly sweep', async () => {
+  const b = await setup();
+  const { slug } = await publish(b, decl({ notes: {} }));
+  const me = await tokenIdOf(b, TOKEN);
+  await reload(b, slug);
+  await issue(b, slug);
+  await b.ctx.db.patch(me, { expiresAt: Date.now() - 1000 });
+  b.scheduled.splice(0);
+  await call(b.ctx, sync.dropExpiredSenders, {});
+  const job = (b.scheduled as { fn: string; args: Record<string, unknown> }[]).find((j) => j.fn.endsWith('dropSignInViews'));
+  assert.ok(job, 'scheduled');
+  await call(b.ctx, artifacts.dropSignInViews, job.args);
+  assert.equal(rowsOf(b, 'artifactDataTokens', me).length, 0);
+  assert.equal(rowsOf(b, 'artifactViews', me).length, 0);
+});
+
+test('POST /a/auth counts by the forwarded address and answers 429 with Retry-After once a limit is reached', async () => {
+  const b = await setup();
+  const { slug } = await publish(b, decl({ notes: {} }));
+  const { VIEW_LIMITS } = artifacts;
+  type Route = { path?: string; method: string; handler: (ctx: unknown, req: Request) => Promise<Response> };
+  const authRoute = (load('http').__default as { routes: Route[] }).routes.find((r) => r.path === '/a/auth' && r.method === 'POST')!;
+  const run = (fn: unknown, args: Record<string, unknown>) => call(b.ctx, sync[String(fn).split('.').at(-1)!], args);
+  const post = (token: string, from: string, page = slug) =>
+    authRoute.handler({ runQuery: run, runMutation: run }, new Request('https://site.example/a/auth', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, 'x-forwarded-for': from },
+      body: JSON.stringify({ slug: page }),
+    }));
+  // Each sign-in on a page of its own, so only the place they share can stop them.
+  const pages = [slug];
+  for (let i = 1; i < 5; i++) {
+    const res = await call(b.ctx, sync.manageArtifact, { key: OWNER, source: (600 + i).toString(16).padStart(64, '0'), change: { action: 'sync', title: `P${i}`, html: decl({ notes: {} }), visibility: 'private' } });
+    pages.push(slugFromUrl(res.url)!);
+  }
+  for (let d = 0; d < 5; d++) await signIn(b, `dev-${d}`);
+  let ok = 0;
+  let last: Response | undefined;
+  for (let d = 0; d < 5; d++) {
+    for (let i = 0; i < VIEW_LIMITS.signInPage[0].max; i++) {
+      last = await post(`dev-${d}`, '203.0.113.9', pages[d]);
+      if (last.status === 204) {
+        ok++;
+        assert.match(last.headers.get('set-cookie') ?? '', /HttpOnly/i);
+      }
+    }
+  }
+  // Five pages, five sign-ins: only the place they share stops them.
+  assert.equal(ok, VIEW_LIMITS.source[0].max);
+  assert.equal(last!.status, 429);
+  const after = Number(last!.headers.get('retry-after'));
+  assert.ok(after > 0 && after <= 600, `Retry-After ${after}`);
+  assert.equal(last!.headers.get('set-cookie'), null);
+  // The same sign-in from somewhere else still gets in.
+  assert.equal((await post('dev-4', '198.51.100.20', pages[4])).status, 204);
 });

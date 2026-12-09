@@ -202,6 +202,42 @@ export const picturesAtSeqs = query({
   },
 });
 
+// A review id and its opaque still/media source (runner/src/phone-reviews.ts).
+const REVIEW_ID = /^[a-zA-Z0-9-]{1,200}$/;
+const REVIEW_SRC = /^review:[a-zA-Z0-9-]{1,200}:[a-f0-9]{64}$/;
+
+/**
+ * Another runner's design review stills, clips, sounds and HTML files (API 131),
+ * uploaded to replyImages when that runner answered a `designReviews` command.
+ */
+export const reviewImages = query({
+  args: { key: v.string(), threadId: v.string(), sources: v.array(v.string()) },
+  returns: v.array(
+    v.object({
+      seq: v.number(),
+      src: v.string(),
+      url: v.string(),
+      mediaType: v.string(),
+      width: v.optional(v.number()),
+      height: v.optional(v.number()),
+    }),
+  ),
+  handler: async (ctx, { key, threadId, sources }) => {
+    await runnerAuth(ctx, key, 'reviewImages');
+    if (sources.length > 80 || sources.some((src) => !REVIEW_SRC.test(src))) {
+      throw new ConvexError({ kind: 'badArgs', message: 'Invalid review pictures.' });
+    }
+    const out = [];
+    for (const src of new Set(sources)) {
+      const img = await ctx.db.query('replyImages').withIndex('by_thread_src', (q) => q.eq('threadId', threadId).eq('src', src)).order('desc').first();
+      if (!img) continue;
+      const url = await ctx.storage.getUrl(img.storageId);
+      if (url) out.push({ seq: img.seq, src, url, mediaType: img.mediaType, ...(img.width ? { width: img.width } : {}), ...(img.height ? { height: img.height } : {}) });
+    }
+    return out;
+  },
+});
+
 /** One thread's row (its state, open approval and card), live while it's open. Null once it's gone. */
 export const remoteThread = query({
   args: { key: v.string(), threadId: v.string() },
@@ -225,7 +261,9 @@ const PERMISSION_MODES = ['full', 'ask', 'auto', 'plan'] as const;
 const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
 // press and slashCommands (API 68): a reply button and the slash command
 // list, as the phone sends them (phone.ts press, slashCommands).
-const KINDS = ['send', 'respond', 'update', 'create', 'interrupt', 'call', 'share', 'press', 'slashCommands'] as const;
+// designReviews and respondReview (API 131): design reviews on another runner
+// from the desktop app, in the same shape as phone.ts.
+const KINDS = ['send', 'respond', 'update', 'create', 'interrupt', 'call', 'share', 'press', 'slashCommands', 'designReviews', 'respondReview'] as const;
 type Kind = (typeof KINDS)[number];
 // Methods a `call` may run on the other runner, and nothing else: answers
 // with no file contents or tool output in them (step 4 brings those, scrubbed).
@@ -242,7 +280,13 @@ type Kind = (typeof KINDS)[number];
 // this Mac's Claude logins (docs/protocol/settings.md, "This Mac's logins
 // on another runner"): that runner's public sealing key, then each login
 // sealed to it. Only ciphertext is held, and only until it's finished.
-export const CALLS = new Set(['files.list', 'moves.describe', 'moves.preview', 'requests.confirmStart', 'accounts.yearToken', 'accounts.useReset', 'logins.sealKey', 'logins.share']);
+// screen.set and screen.token (API 132) are the Runners panel's Screen
+// switch and its open button for another runner (experiment runnerScreens,
+// docs/protocol/runners.md "A runner's screen"): a switch, and the caller's
+// public sealing key, which the screen's password comes back sealed to.
+export const CALLS = new Set(['files.list', 'moves.describe', 'moves.preview', 'requests.confirmStart', 'accounts.yearToken', 'accounts.useReset', 'logins.sealKey', 'logins.share', 'screen.set', 'screen.token']);
+// A raw X25519 public key in base64: 32 bytes.
+const SEAL_KEY = /^[A-Za-z0-9+/]{43}=$/;
 // A logins.share's shape: an email and a sealed box (base64) each.
 const SHARED_LOGINS_MAX = 20;
 const SHARED_BOX_MAX = 2800;
@@ -371,6 +415,14 @@ export function commandArgs(kind: Kind, raw: unknown): Record<string, unknown> {
         out = { method: a.method, params: { accountId: p.accountId } };
       } else if (a.method === 'logins.sealKey') {
         out = { method: a.method, params: {} };
+      } else if (a.method === 'screen.set') {
+        const p = (a.params && typeof a.params === 'object' ? a.params : {}) as Record<string, unknown>;
+        if (typeof p.on !== 'boolean') throw bad('screen.set needs on: true or false');
+        out = { method: a.method, params: { on: p.on } };
+      } else if (a.method === 'screen.token') {
+        const p = (a.params && typeof a.params === 'object' ? a.params : {}) as Record<string, unknown>;
+        if (typeof p.key !== 'string' || !SEAL_KEY.test(p.key)) throw bad('screen.token needs a raw X25519 key in base64');
+        out = { method: a.method, params: { key: p.key } };
       } else if (a.method === 'logins.share') {
         const p = (a.params && typeof a.params === 'object' ? a.params : {}) as Record<string, unknown>;
         if (!Array.isArray(p.logins) || p.logins.length > SHARED_LOGINS_MAX) throw bad(`logins.share takes a list of at most ${SHARED_LOGINS_MAX} logins`);
@@ -401,6 +453,51 @@ export function commandArgs(kind: Kind, raw: unknown): Record<string, unknown> {
     case 'slashCommands':
       out = {};
       break;
+    case 'designReviews':
+      if (a.reviewId !== undefined && (typeof a.reviewId !== 'string' || !REVIEW_ID.test(a.reviewId))) throw bad('invalid review id');
+      out = typeof a.reviewId === 'string' ? { reviewId: a.reviewId } : {};
+      break;
+    case 'respondReview': {
+      if (typeof a.reviewId !== 'string' || !REVIEW_ID.test(a.reviewId) || typeof a.revision !== 'number' || !Number.isSafeInteger(a.revision) || a.revision < 0) {
+        throw bad('invalid review or revision');
+      }
+      const d = a.draft && typeof a.draft === 'object' && !Array.isArray(a.draft) ? (a.draft as Record<string, unknown>) : null;
+      if (!d || !Array.isArray(d.notes) || d.notes.length > 12) throw bad('invalid review draft');
+      const notes = d.notes.map((n: unknown) => {
+        const row = n && typeof n === 'object' && !Array.isArray(n) ? (n as Record<string, unknown>) : null;
+        if (!row || typeof row.id !== 'string' || row.id.length > 200 || typeof row.text !== 'string' || row.text.length > 4000) {
+          throw bad('invalid review note');
+        }
+        return { id: row.id, text: row.text };
+      });
+      const draft: Record<string, unknown> = { notes };
+      if (d.pickedId !== undefined) {
+        if (typeof d.pickedId !== 'string' || d.pickedId.length > 200) throw bad('invalid review pick');
+        draft.pickedId = d.pickedId;
+      }
+      if (d.pickedIds !== undefined) {
+        if (!Array.isArray(d.pickedIds) || d.pickedIds.length > 12 || d.pickedIds.some((id) => typeof id !== 'string' || id.length > 200)) {
+          throw bad('invalid review picks');
+        }
+        draft.pickedIds = d.pickedIds;
+      }
+      if (d.reply !== undefined) {
+        if (typeof d.reply !== 'string' || d.reply.length > 8000) throw bad('review reply is too long');
+        draft.reply = d.reply;
+      }
+      if (d.none !== undefined) {
+        if (typeof d.none !== 'boolean') throw bad('invalid review none');
+        if (d.none) draft.none = true;
+      }
+      if (d.replyImages !== undefined) {
+        if (!Array.isArray(d.replyImages) || d.replyImages.length > MAX_COMMAND_FILES || d.replyImages.some((i) => typeof i !== 'number' || !Number.isSafeInteger(i) || i < 0 || i >= MAX_COMMAND_FILES)) {
+          throw bad('invalid review reply images');
+        }
+        if (d.replyImages.length) draft.replyImages = d.replyImages;
+      }
+      out = { reviewId: a.reviewId, revision: a.revision, draft };
+      break;
+    }
   }
   if (docBytes(out) > ARGS_MAX_BYTES) throw bad('too long');
   return out;
@@ -433,8 +530,15 @@ export const queueCommand = mutation({
       // A box runs its one thread: a new one on a virtual runner is boxes:startThread's.
       throw new ConvexError({ kind: 'badArgs', message: "That runner is one thread's box on a virtual runner: it takes no new threads." });
     }
-    const images = kind === 'send' || kind === 'create' ? await commandPictures(ctx, (args as { images?: unknown } | null)?.images) : [];
-    const commandId = await queued(ctx, { runnerId, ...(threadId !== undefined ? { threadId } : {}), kind, args: { ...commandArgs(kind, args), ...(images.length ? { images } : {}), from: 'mac' }, createdAt: Date.now() });
+    const images = kind === 'send' || kind === 'create' || kind === 'respondReview' ? await commandPictures(ctx, (args as { images?: unknown } | null)?.images) : [];
+    const checkedArgs = commandArgs(kind, args);
+    if (kind === 'respondReview') {
+      const replyImages = (checkedArgs.draft as { replyImages?: number[] } | undefined)?.replyImages;
+      if (replyImages?.some((idx) => idx >= images.length)) {
+        throw new ConvexError({ kind: 'badArgs', message: 'invalid review reply images' });
+      }
+    }
+    const commandId = await queued(ctx, { runnerId, ...(threadId !== undefined ? { threadId } : {}), kind, args: { ...checkedArgs, ...(images.length ? { images } : {}), from: 'mac' }, createdAt: Date.now() });
     // On their way, so nothing deletes them before that runner has fetched
     // them; sync:finishCommand deletes them once it has (as a phone's photos).
     for (const image of images) await ctx.db.insert('commandFiles', { storageId: image.storageId, commandId });

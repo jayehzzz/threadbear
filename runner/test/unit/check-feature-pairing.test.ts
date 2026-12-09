@@ -37,6 +37,7 @@ function checkout(feature: string, typecheck = 'true') {
   put('package.json', JSON.stringify({ scripts: { 'convex:typecheck': 'true', 'web:typecheck': 'true', 'web:test': 'true', lint: 'true', 'lint:files': 'true', 'lint:mock-runner': 'true' } }));
   put('node_modules/.keep', '');
   put('mock-runner/ok.mjs', '');
+  put('scripts/unused-exports.mjs', '');
   put('docs/gpui-port/features.md', '| `highlights.board` | The board |\n');
   put('features/board.feature', feature);
   put('features/steps/board.steps.ts', '');

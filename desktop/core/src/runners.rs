@@ -6,7 +6,7 @@
 // on the Mac: which machines are up, what they're on and what they're
 // running, without going to Settings.
 use crate::inbox::{parse_ms, ThreadSummary};
-use crate::remote::RunnerInfo;
+use crate::remote::{RunnerInfo, RunnerScreen, ScreenState};
 use serde_json::Value;
 
 /// `RunnersText.State`.
@@ -578,6 +578,81 @@ pub fn settings_line(row: &SettingsRow) -> String {
     )
 }
 
+// Experiment runnerScreens: the Screen section in a runner's details, its
+// switch, what it's got to, and the button that gets macOS's permission.
+
+pub const SCREEN_HEADING: &str = "Screen";
+pub const SCREEN_SWITCH: &str = "Share its screen";
+pub const SCREEN_APPROVE: &str = "Turn on permission";
+
+/// The header's screen icon: a hand-written address, or its own screen up.
+pub fn has_screen(r: &RunnerInfo) -> bool {
+    r.screen_url.is_some() || r.screen.as_ref().is_some_and(RunnerScreen::is_on)
+}
+
+/// "this Mac's" or "mac-mini's".
+fn whose(r: &RunnerInfo) -> String {
+    if r.is_self {
+        "this Mac's".to_owned()
+    } else {
+        format!("{}'s", r.name)
+    }
+}
+
+/// The switch as shown: a click on its way shows at once.
+pub fn screen_shown_on(screen: &RunnerScreen, going: Option<bool>) -> bool {
+    going.unwrap_or(screen.state != ScreenState::Off)
+}
+
+pub fn screen_switch_tip(on: bool, r: &RunnerInfo) -> String {
+    if on {
+        format!("Stop sharing {} screen", whose(r))
+    } else {
+        format!("Lets you see and use {} screen in your browser", whose(r))
+    }
+}
+
+/// The line under the switch, if any. `going` is a click still on its way.
+pub fn screen_line(screen: &RunnerScreen, going: Option<bool>) -> Option<String> {
+    match going {
+        Some(true) => return Some("Setting up".to_owned()),
+        Some(false) => return Some("Turning it off".to_owned()),
+        None => {}
+    }
+    match screen.state {
+        ScreenState::Off => None,
+        ScreenState::Starting => Some("Setting up".to_owned()),
+        ScreenState::NeedsPermission => Some("macOS hasn't let it see the screen yet".to_owned()),
+        ScreenState::On if screen.view_only() => {
+            Some("View only: macOS hasn't let it click or type yet".to_owned())
+        }
+        ScreenState::On => None,
+        ScreenState::Failed => Some(
+            screen
+                .message
+                .clone()
+                .unwrap_or_else(|| "It couldn't be set up.".to_owned()),
+        ),
+    }
+}
+
+/// Turn on permission is offered: macOS is holding back the screen, or
+/// clicks and keys.
+pub fn screen_can_approve(screen: &RunnerScreen, going: Option<bool>) -> bool {
+    going.is_none() && (screen.state == ScreenState::NeedsPermission || screen.view_only())
+}
+
+pub fn screen_approve_tip(r: &RunnerInfo) -> String {
+    if r.is_self {
+        "Opens System Settings to turn it on".to_owned()
+    } else {
+        format!(
+            "Starts a thread that turns it on for {} over Screen Sharing",
+            r.name
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -847,6 +922,69 @@ mod tests {
                 None
             ),
             ["c", "b", "m"]
+        );
+    }
+
+    #[test]
+    fn the_screen_row_says_where_its_screen_has_got_to() {
+        let screen = |state, needs: &[&str]| RunnerScreen {
+            state,
+            needs: needs.iter().map(|n| n.to_string()).collect(),
+            message: None,
+            host: None,
+        };
+        let off = screen(ScreenState::Off, &[]);
+        assert!(!screen_shown_on(&off, None));
+        assert!(screen_shown_on(&off, Some(true)), "a click shows at once");
+        assert_eq!(screen_line(&off, None), None);
+        assert_eq!(screen_line(&off, Some(true)).as_deref(), Some("Setting up"));
+        let asking = screen(ScreenState::NeedsPermission, &["screen", "input"]);
+        assert_eq!(
+            screen_line(&asking, None).as_deref(),
+            Some("macOS hasn't let it see the screen yet")
+        );
+        assert!(screen_can_approve(&asking, None));
+        assert!(!screen_can_approve(&asking, Some(false)));
+        let view_only = screen(ScreenState::On, &["input"]);
+        assert_eq!(
+            screen_line(&view_only, None).as_deref(),
+            Some("View only: macOS hasn't let it click or type yet")
+        );
+        assert!(screen_can_approve(&view_only, None));
+        let on = screen(ScreenState::On, &[]);
+        assert_eq!(screen_line(&on, None), None);
+        assert!(!screen_can_approve(&on, None));
+        let failed = RunnerScreen {
+            message: Some("Tailscale isn't running on this Mac".into()),
+            ..screen(ScreenState::Failed, &[])
+        };
+        assert_eq!(
+            screen_line(&failed, None).as_deref(),
+            Some("Tailscale isn't running on this Mac")
+        );
+        let mut mini = runner("b", "mac-mini");
+        assert!(!has_screen(&mini));
+        mini.screen = Some(on);
+        assert!(has_screen(&mini), "its own screen, up");
+        mini.screen = Some(asking);
+        assert!(!has_screen(&mini));
+        mini.screen_url = Some("https://mac-mini.example.ts.net:6901/".into());
+        assert!(has_screen(&mini), "the hand-written address wins");
+        assert_eq!(
+            screen_approve_tip(&mini),
+            "Starts a thread that turns it on for mac-mini over Screen Sharing"
+        );
+        let me = RunnerInfo {
+            is_self: true,
+            ..runner("m", "laptop")
+        };
+        assert_eq!(
+            screen_switch_tip(false, &me),
+            "Lets you see and use this Mac's screen in your browser"
+        );
+        assert_eq!(
+            screen_switch_tip(true, &mini),
+            "Stop sharing mac-mini's screen"
         );
     }
 }

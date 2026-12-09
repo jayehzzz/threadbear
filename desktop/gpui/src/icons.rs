@@ -161,6 +161,7 @@ pub fn try_symbol(name: &str) -> Option<Icon> {
         "pencil" => IconName::Pencil,
         "rectangle.split.2x1" => IconName::Columns2,
         "square.stack" => IconName::Layers,
+        "rectangle.3.group" => IconName::Group,
         // The project menu's Merge into, and a task
         // card's thread chip (projects.rs, project_page.rs).
         "square.on.square" => IconName::Copy,
@@ -172,6 +173,7 @@ pub fn try_symbol(name: &str) -> Option<Icon> {
         "arrow.turn.down.right" => IconName::CornerDownRight,
         "plus" => IconName::Plus,
         "desktopcomputer" => IconName::Monitor,
+        "display" => IconName::ScreenShare,
         "macmini" => IconName::Server,
         // The symbols a runner can name for itself (`RunnerInfo.icon`).
         "laptopcomputer" => IconName::Laptop,

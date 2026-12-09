@@ -41,6 +41,32 @@ Feature: A folder in the side pane
     When I double-click the folder row "logs"
     Then the path bar ends with "site > logs"
 
+  # Mike, 8 Dec 2026: a file open in the pane had no way to its folders. Its
+  # path bar ends with the file's folder, as the tab already names the file.
+  @folder.pathbar
+  Scenario: A file's path bar opens its folder in the same tab, and Back comes back to the file
+    When I open the thread "Rebuild the three landing pages"
+    And I click the highlight "copy-review.md"
+    Then the pane is showing the file "docs/copy-review.md"
+    And the file's path bar ends with "> docs"
+    When I click "docs" in the file's path bar
+    Then the folder "docs" is open as a normal panel beside Highlights
+    And the folder has "copy-review.md" picked
+    When I press Back in the pane
+    Then the file "docs/copy-review.md" is open as a normal panel beside Highlights
+
+  # Code opens ready to type in, drawn apart from read-only files, and the
+  # path bar first shipped on the read-only ones only (Mike, 8 Dec 2026).
+  @folder.pathbar
+  Scenario: A code file open to be worked on has the path bar too
+    When I open the thread "Rebuild the three landing pages"
+    And I open "src/hero.ts" in the thread's folder in the pane
+    Then the file "src/hero.ts" is open as a normal panel beside Highlights
+    And the file's path bar ends with "> src"
+    When I click "src" in the file's path bar
+    Then the folder "src" is open as a normal panel beside Highlights
+    And the folder has "hero.ts" picked
+
   @folder.menu
   Scenario: A row's right-click menu offers what can be done with it
     Given the thread's folder is showing in the pane for "Rebuild the three landing pages"
@@ -52,6 +78,12 @@ Feature: A folder in the side pane
     Given the thread's folder is showing in the pane for "Rebuild the three landing pages"
     When I right-click the folder's empty space
     Then the folder menu offers "Open in Finder | Copy path | --- | Show as icons | Sort by | Show hidden files"
+
+  @folder.menu
+  Scenario: Right-clicking the folder's empty space opens only its menu, not the panel menu
+    Given the thread's folder is showing in the pane for "Rebuild the three landing pages"
+    When I right-click the visible folder background
+    Then exactly one context menu offers "Copy path | Show hidden files"
 
   @folder.list @foundation.filewatch
   Scenario: A file made in the open folder shows up, and one taken away goes

@@ -167,7 +167,7 @@ export function codeOfUnhashedPatch(file: string, from: string, now: number, max
 // A command's words roughly as a shell splits them, quotes taken off, so a
 // quoted path with a space is one word (Codex's review). Only for finding
 // paths in it: the follower is what reads it properly.
-export function shellWords(command: string): string[] {
+function shellWords(command: string): string[] {
   const words: string[] = [];
   let word = '';
   let quote: string | undefined;

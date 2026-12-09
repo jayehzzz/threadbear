@@ -36,7 +36,7 @@ import { CLAIMED, git, listCheckouts, MAIN, MAX_SPARES, readPlainFile, realpath,
 import { readSlots, type SlotClaim } from './slot.ts';
 import { BORROW_FILE, BORROW_PREFIX, parseBorrower, type Borrower } from './borrow-marks.ts';
 import { evaluateBorrowEligibility, initBorrowReclaim, moveBorrowReclaim, rollbackPlanOf, workingBranchMatchesBorrow, type BorrowReclaimState } from './borrow-machine.ts';
-export { BORROW_FILE, BORROW_PREFIX, parseBorrower, type Borrower };
+export { BORROW_FILE };
 
 // How long a borrow nobody's said is still theirs sits unused before it
 // goes back. A day: a thread that borrowed and is still working commits,

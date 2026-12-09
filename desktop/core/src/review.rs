@@ -1085,7 +1085,21 @@ impl ReviewSession {
         self.conflict = false;
         self.error = None;
         self.dirty = true;
+        self.cache_draft(false);
         true
+    }
+
+    /// Replace the local draft with the latest copy from the runner.
+    pub fn use_latest(&mut self) {
+        self.draft = self
+            .review
+            .response
+            .clone()
+            .unwrap_or_else(|| self.review.draft.clone());
+        self.dirty = false;
+        self.conflict = false;
+        self.error = None;
+        self.clear_cache();
     }
 
     // The latest copy.

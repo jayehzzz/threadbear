@@ -14,7 +14,6 @@ const box = (d: Dump) => d.composer as { reviewPicks?: string[]; reviewAt?: stri
 // The bar's tooltips (review_window/pane.rs).
 const MARKS_ON = "Hide the agent's marks. One still shows while you point at its note";
 const MARKS_OFF = "Show the agent's marks on the pictures";
-const WINDOW = 'Open in the comparison window, to see them side by side or mark them up';
 
 Then('the review is beside the thread on option {string}', async function (this: ThreadbearWorld, id: string) {
   await this.until(`the review beside the thread on ${id}, its page in sight`, (d) => pane(d)?.option === id && pane(d)?.showing === true, 20_000);
@@ -75,10 +74,6 @@ Then('the agent\'s marks are hidden in the review beside the thread', async func
 When('I press the pen on the review\'s bar', async function (this: ThreadbearWorld) {
   const on = pane(await this.app.dump())?.marks;
   await this.app.do({ cmd: 'click', tip: on ? MARKS_ON : MARKS_OFF });
-});
-
-When('I open the comparison window from the review\'s bar', async function (this: ThreadbearWorld) {
-  await this.app.do({ cmd: 'click', tip: WINDOW });
 });
 
 Then('{string} is marked recommended in the review beside the thread', async function (this: ThreadbearWorld, id: string) {

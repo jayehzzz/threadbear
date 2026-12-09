@@ -31,6 +31,54 @@ Feature: The Runners panel
     When I press "Open Render the shed walkthrough" in the Runners panel
     Then the open thread is "Render the shed walkthrough"
 
+  # Experiment runnerScreens: a runner given a screen address in runner.json
+  # (the mock gives mac-mini one) has a screen icon that opens it in the
+  # browser, without opening or closing the runner's details. The address
+  # comes whole, sign-in and all, from screen.open: runners.list leaves the
+  # sign-in out, as threads can read it.
+  @runners.panel
+  Scenario: A runner's screen icon opens its screen in the browser
+    When I open the Runners panel
+    And I press "Open mac-mini's screen in your browser" in the Runners panel
+    Then the app opened "https://mac-mini.example.ts.net:6901/?token=handwritten"
+    And the Runners panel shows no figures under "mac-mini"
+
+  # Experiment runnerScreens: a runner shares its own screen from its card.
+  # The switch shows at once, and the runner answers Setting up while it
+  # fetches and starts Voxl. The mock has this Mac's off and mac-mini's
+  # waiting for macOS's permission.
+  @runners.panel
+  Scenario: Sharing this Mac's screen from its card
+    When I open the Runners panel
+    And I open laptop's details in the Runners panel
+    Then the Runners panel shows "Share its screen: off" under "laptop"
+    When I press "Lets you see and use this Mac's screen in your browser" in the Runners panel
+    Then the Runners panel shows "Share its screen: on" under "laptop"
+    And the Runners panel shows "  Setting up" under "laptop"
+
+  # macOS asks a person to let it see the screen. For another runner, Turn on
+  # permission starts a thread here that turns it on over Screen Sharing, and
+  # that thread opens.
+  @runners.panel
+  Scenario: Turn on permission starts a thread for another runner's screen
+    When I open the Runners panel
+    And I open mac-mini's details in the Runners panel
+    Then the Runners panel shows "  macOS hasn't let it see the screen yet" under "mac-mini"
+    And the Runners panel shows "  [Turn on permission]" under "mac-mini"
+    When I press "Starts a thread that turns it on for mac-mini over Screen Sharing" in the Runners panel
+    Then the open thread is "Rename the Settings tabs"
+
+  # A runner whose own screen is up, with no hand-written address, opens
+  # signed in: its runner answers the address with the password in it.
+  @runners.panel
+  Scenario: A runner's own shared screen opens signed in from its icon
+    Given laptop's screen is on
+    When I open the Runners panel
+    And I open laptop's details in the Runners panel
+    Then the Runners panel shows "Share its screen: on" under "laptop"
+    When I press "Open laptop's screen in your browser" in the Runners panel
+    Then the app opened "https://laptop.example.ts.net:6901/?token=mock-screen-password"
+
   # The Swift app's cards move by a real drag, which its scripts can't make
   # without the real pointer (AGENTS.md, "Tests that need the real screen").
   @runners.panel

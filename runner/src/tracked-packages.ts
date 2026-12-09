@@ -237,15 +237,6 @@ export function packageFiles(root: string, limit: number): { files: string[] } |
   return { files };
 }
 
-// The checkout a patch file is in, as patch trust finds it: the nearest
-// folder up with a .git, else its own folder.
-export function repoTopOf(file: string): string {
-  for (let d = path.dirname(file); ; d = path.dirname(d)) {
-    if (fs.existsSync(path.join(d, '.git'))) return d;
-    if (path.dirname(d) === d) return path.dirname(file);
-  }
-}
-
 function inside(p: string, dir: string): boolean {
   const rel = path.relative(dir, p);
   return rel === '' || (!!rel && !rel.startsWith('..' + path.sep) && rel !== '..' && !path.isAbsolute(rel));

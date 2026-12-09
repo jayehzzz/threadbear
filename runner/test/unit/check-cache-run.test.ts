@@ -61,6 +61,7 @@ function checkout() {
   put('package.json', JSON.stringify({ scripts: { 'convex:typecheck': 'true', 'web:typecheck': 'true', 'web:test': 'true', lint: 'true', 'lint:files': 'true', 'lint:mock-runner': 'true' } }));
   put('node_modules/.package-lock.json', '{}');
   put('mock-runner/ok.mjs', '');
+  put('scripts/unused-exports.mjs', '');
   put('mock-runner/node_modules/.package-lock.json', '{}');
   put('desktop/.keep', '');
   put('bin/swift', '#!/bin/bash\n', 0o755);

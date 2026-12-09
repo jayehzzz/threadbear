@@ -513,6 +513,73 @@ test("a task Convex has no room for stays here and goes up once there's room", a
   store.stop();
 });
 
+test('tasks store, validate, format and clear list, priority, kind and links', () => {
+  const { store } = make();
+  const methods = taskMethods(store);
+  const made = (methods['tasks.create']({
+    projectId: 'p1',
+    title: 'Linear task board',
+    list: '  Milestone   2 ',
+    priority: 'high',
+    kind: 'feature',
+    links: [{ title: 'Spec', url: 'https://example.com/spec' }],
+  }) as { task: ProjectTask }).task;
+  assert.equal(made.list, 'Milestone 2');
+  assert.equal(made.priority, 'high');
+  assert.equal(made.kind, 'feature');
+  assert.deepEqual(made.links, [{ title: 'Spec', url: 'https://example.com/spec' }]);
+  assert.match(taskLines(store.list({ projectId: 'p1' }), 'Threadbear'), /#1 Linear task board \(feature · Milestone 2 · high · todo\)/);
+
+  const cleared = (methods['tasks.update']({
+    taskId: made.id,
+    list: null,
+    priority: null,
+    kind: null,
+    links: null,
+  }) as { task: ProjectTask }).task;
+  assert.equal(cleared.list, undefined);
+  assert.equal(cleared.priority, undefined);
+  assert.equal(cleared.kind, undefined);
+  assert.equal(cleared.links, undefined);
+
+  assert.throws(() => methods['tasks.create']({ projectId: 'p1', title: 'Bad list', list: 'x'.repeat(41) }), /40 characters/);
+  assert.throws(() => methods['tasks.create']({ projectId: 'p1', title: 'Bad pri', priority: 'p0' }), /priority must be one of/);
+  assert.throws(() => methods['tasks.create']({ projectId: 'p1', title: 'Bad kind', kind: 'epic' }), /kind must be one of/);
+  assert.throws(() => methods['tasks.create']({ projectId: 'p1', title: 'Bad link', links: [{ url: 'javascript:alert(1)' }] }), /http\(s\) url/);
+});
+
+test('against a backend before API 131, task metadata stays local and is stripped from Convex writes', async () => {
+  const cx = fakeConvex();
+  const oldSource: TasksSource = { ...cx.source, apiVersion: 130 };
+  const { store } = make({ source: () => oldSource });
+  store.start();
+  await settle();
+  const t = store.create({
+    projectId: 'p1',
+    title: 'Legacy sync',
+    list: 'Backlog',
+    priority: 'urgent',
+    kind: 'bug',
+    links: [{ url: 'https://example.com/1' }],
+    by: 'you',
+  });
+  await settle();
+  const uploaded = cx.rows.get(t.id)!;
+  assert.equal(uploaded.title, 'Legacy sync');
+  assert.equal(uploaded.list, undefined);
+  assert.equal(uploaded.priority, undefined);
+  assert.equal(uploaded.kind, undefined);
+  assert.equal(uploaded.links, undefined);
+  // Convex snapshot without metadata still preserves local metadata while backend < 130.
+  cx.notify();
+  await settle();
+  assert.equal(store.get(t.id)?.list, 'Backlog');
+  assert.equal(store.get(t.id)?.priority, 'urgent');
+  assert.equal(store.get(t.id)?.kind, 'bug');
+  assert.deepEqual(store.get(t.id)?.links, [{ url: 'https://example.com/1' }]);
+  store.stop();
+});
+
 test("parents that go round in a loop (written elsewhere) are refused, not walked for ever", async () => {
   const cx = fakeConvex();
   const { store } = make({ source: () => cx.source });

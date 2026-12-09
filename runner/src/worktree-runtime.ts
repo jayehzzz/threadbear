@@ -27,7 +27,6 @@
 //                   runs after trash.
 
 export const WORKTREE_RT_FIELDS = ['preparing', 'cleaning', 'archivePending', 'trashed'] as const;
-export type WorktreeRtField = (typeof WORKTREE_RT_FIELDS)[number];
 
 export type WorktreeRtFields = {
   preparing?: Promise<void>;

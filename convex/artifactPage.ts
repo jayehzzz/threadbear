@@ -752,6 +752,15 @@ export function privateArtifactGate(
         show('This page is unavailable', 'It may have been removed by its owner.', 'Open Threadbear', '/', false);
         return;
       }
+      if (res.status === 429) {
+        // Not a cookie problem: Try again shouldn't count toward that message.
+        try { sessionStorage.removeItem(loopKey); } catch {}
+        const mins = Math.max(1, Math.ceil(Number(res.headers.get('Retry-After') || 60) / 60));
+        const wait = mins === 1 ? 'a minute' : mins <= 60 ? mins + ' minutes' : Math.ceil(mins / 60) === 1 ? 'an hour' : Math.ceil(mins / 60) + ' hours';
+        // Without the fragment, so the link loads the page again rather than jumping within it.
+        show('Too many sign-ins', 'This page was opened too many times in a short while. Try again in ' + wait + '.', 'Try again', location.href.split('#')[0], false);
+        return;
+      }
       show('Could not open this page', 'Something went wrong while checking access. Try reloading.', 'Try again', location.href, false);
     }).catch(() => {
       checking = false;

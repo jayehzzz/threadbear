@@ -1,14 +1,16 @@
 // Agent Plugins v1.0.0 support (https://agent-plugins.org/specification). Loads portable plugin directories (`plugin.json`,
 // `skills/<name>/SKILL.md`, `mcp.json`), validates them strictly per spec, gates
-// MCP servers on explicit user trust (re-asking whenever mcp.json or referenced
-// plugin files change), and bridges skills + MCP servers into Claude Code, Codex
-// and ACP harnesses.
+// MCP servers on explicit user trust of the whole folder (re-asking whenever any
+// file in it changes, or the program a bare command finds on PATH), starts them
+// from a read-only snapshot of what was trusted, and bridges skills + MCP
+// servers into Claude Code, Codex and ACP harnesses.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { expandHome } from './config.ts';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
+import { startupEnv } from './startup-env.ts';
 import type { Logger } from './log.ts';
 import { ErrorCode, RpcError } from './protocol.ts';
 
@@ -60,7 +62,10 @@ export type LoadedPlugin = {
   skills: PluginSkillSummary[];
   mcpServers: Record<string, RunnerMcpServer>;
   mcpSummaries: PluginMcpSummary[];
+  /** Digest of the whole folder and the programs its servers find on PATH (see pluginTreeDigest). */
   mcpDigest?: string;
+  /** Why its MCP servers can't be trusted (and so were dropped), if so. */
+  trustError?: string;
   mcpCommands: string[];
   ignoredExtensions: string[];
   warnings: string[];
@@ -84,6 +89,8 @@ export type PluginView = {
   enabled: boolean;
   valid: boolean;
   trustState: PluginTrustState;
+  /** What trusting it now would bind (see pluginTreeDigest); sent back with plugins.trust. */
+  digest?: string;
   mcpCommands: string[];
   skills: { name: string; description: string }[];
   mcpServers: PluginMcpSummary[];
@@ -103,7 +110,7 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 
 function staysWithin(rootReal: string, candidate: string): boolean {
   const rel = path.relative(rootReal, candidate);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 function resolveContained(rootReal: string, relOrAbs: string, mustExist = true): string | null {
@@ -171,44 +178,441 @@ function parseSkillFrontmatter(text: string): Record<string, string> | null {
   return out;
 }
 
-function computeMcpDigest(rootReal: string, mcpRaw: Buffer, servers: Record<string, RunnerMcpServer>): string {
-  const hash = crypto.createHash('sha256');
-  hash.update('mcp.json\0');
-  hash.update(mcpRaw);
-  // Also hash any local files inside rootReal referenced by stdio command or args
-  // so editing a bundled script invalidates prior trust.
-  const localFiles = new Set<string>();
-  for (const srv of Object.values(servers)) {
-    if (srv.kind !== 'stdio') continue;
-    const candidates = [srv.command, ...srv.args];
-    for (const token of candidates) {
-      const resolved = resolveContained(rootReal, token, true);
-      if (resolved) {
-        try {
-          if (fs.statSync(resolved).isFile()) localFiles.add(resolved);
-        } catch {
-          // ignore
-        }
+// What trusting a plugin binds (Daybreak 246). A server's code loads more
+// than mcp.json names (an import, its node_modules), so trust covers every
+// file in the plugin folder: its path, kind, exec bit, size and SHA-256, and
+// each link's target, which must stay inside the folder. Trusting copies the
+// folder into a read-only snapshot in the data dir named by that digest, and
+// MCP servers start only from the snapshot, so a file swapped in after the
+// check never runs. The folder and the snapshot are both checked again at each
+// session's start: any change stops the plugin's MCP servers until it's
+// trusted again. Too big a folder, a link out of it or a special file can't be
+// bound, so it can't be trusted either. `.git` and `.DS_Store` aren't copied
+// (nothing can run from what isn't in the snapshot).
+const TREE_MAX_ENTRIES = 10_000;
+const TREE_MAX_BYTES = 100 * 1024 * 1024;
+const TREE_SKIP_LOWER = new Set(['.git', '.ds_store']);
+// Any case, as macOS and Windows disks find `.GIT` as `.git`.
+const skipped = (name: string) => TREE_SKIP_LOWER.has(name.toLowerCase());
+
+// Commands whose job is fetching code at run time: what they run isn't in the
+// folder and a version pin doesn't fix its dependencies, so a server naming
+// one is refused (bundle the package into the plugin folder instead). Also
+// wrappers that look a program up on PATH again after Threadbear has (`env`,
+// `nice`, `timeout` and the like). A list, so not every way there: what a
+// trusted program does once it runs is the program's own behaviour.
+const PACKAGE_RUNNERS = new Set([
+  'npx', 'npm', 'pnpm', 'pnpx', 'yarn', 'yarnpkg', 'bun', 'bunx', 'deno', 'corepack', 'npm-exec',
+  'uv', 'uvx', 'uv-tool', 'pip', 'pipx', 'poetry', 'pdm', 'hatch', 'rye', 'pixi', 'pkgx', 'conda', 'mamba', 'micromamba',
+  'docker', 'podman', 'nerdctl', 'go', 'cargo', 'gem', 'bundle', 'bundler', 'dotnet', 'dnx',
+  'mise', 'asdf', 'volta', 'nix', 'nix-shell', 'nix-env', 'brew',
+  'env', 'genv', 'nice', 'gnice', 'nohup', 'gnohup', 'timeout', 'gtimeout', 'stdbuf', 'gstdbuf', 'arch', 'caffeinate', 'xargs', 'gxargs',
+  'sudo', 'doas', 'su', 'runuser', 'time', 'gtime', 'command', 'exec', 'coreutils', 'busybox', 'toybox', 'script', 'sandbox-exec', 'setsid', 'flock',
+  'chrt', 'ionice', 'taskset', 'unshare', 'nsenter', 'prlimit', 'setarch', 'linux32', 'linux64', 'chroot', 'systemd-run', 'firejail', 'bwrap',
+]);
+
+function isPackageRunner(command: string): boolean {
+  const base = path
+    .basename(command)
+    .toLowerCase()
+    .replace(/[. ]+$/, '')
+    .replace(/\.(?:exe|cmd|bat|ps1|com|js|cjs|mjs)$/, '')
+    .replace(/-cli$/, '');
+  return PACKAGE_RUNNERS.has(base) || /^pip\d/.test(base);
+}
+
+export type PluginLoadOptions = {
+  /** PATH that bare commands are looked up on (defaults to the runner's). */
+  pathEnv?: string;
+  /** Loading a snapshot: the folder it was copied from, which no program may start from either. */
+  sourceRoot?: string;
+  platform?: NodeJS.Platform;
+};
+
+/** A path that names one place: on Windows one with a drive letter (not `\dir`, on whichever drive is current, nor a `\\host` share). */
+function absoluteProgramPath(p: string, platform: NodeJS.Platform): boolean {
+  return platform === 'win32' ? /^[A-Za-z]:[\\/]/.test(p) : path.isAbsolute(p);
+}
+
+/** PATH from an environment, whatever its case on Windows (`Path`). */
+function pathOf(env: Record<string, string | undefined>, platform: NodeJS.Platform = process.platform): string | undefined {
+  if (platform !== 'win32') return env.PATH;
+  const key = Object.keys(env).find((k) => k.toUpperCase() === 'PATH');
+  return key ? env[key] : undefined;
+}
+
+/**
+ * Where a bare command is found on PATH, as an absolute path (not followed
+ * through links, so a Homebrew upgrade behind /opt/homebrew/bin/node keeps it).
+ * Relative PATH entries are skipped. On Windows only an .exe or .com is taken,
+ * as a .cmd or .bat runs through cmd.exe.
+ */
+function findOnPath(name: string, pathEnv: string | undefined, platform: NodeJS.Platform = process.platform): string | undefined {
+  if (!name || /[/\\:]/.test(name) || /[. ]$/.test(name)) return undefined;
+  const exts = platform === 'win32' ? (/\.(?:exe|com)$/i.test(name) ? [''] : ['.exe', '.com']) : [''];
+  for (const raw of (pathEnv ?? '').split(platform === 'win32' ? ';' : path.delimiter)) {
+    const dir = platform === 'win32' ? raw.trim().replace(/^"(.*)"$/, '$1') : raw;
+    if (!dir || !absoluteProgramPath(dir, platform)) continue;
+    for (const ext of exts) {
+      const candidate = path.join(dir, name + ext);
+      try {
+        if (!fs.statSync(candidate).isFile()) continue;
+        if (platform !== 'win32') fs.accessSync(candidate, fs.constants.X_OK);
+        return candidate;
+      } catch {
+        // not here
       }
     }
   }
-  for (const file of [...localFiles].sort()) {
-    hash.update('\0file:');
-    hash.update(path.relative(rootReal, file));
-    hash.update('\0');
+  return undefined;
+}
+
+// Multi-call programs act as the name they're started by (/bin/sh is busybox on Alpine).
+const MULTI_CALL = new Set(['busybox', 'coreutils', 'toybox']);
+
+// One spelling of a path for comparing: the disk's own (realpath.native: its
+// case, Windows' long names), and on macOS and Windows one Unicode form in
+// lower case, as their disks match names that way.
+function pathKey(p: string, platform: NodeJS.Platform): string {
+  // The nearest part that's there, real, then the rest as written.
+  let at = path.resolve(p);
+  let rest = '';
+  let real = at;
+  for (;;) {
     try {
-      hash.update(fs.readFileSync(file));
+      real = path.join(fs.realpathSync.native(at), rest);
+      break;
     } catch {
-      hash.update('<unreadable>');
+      const up = path.dirname(at);
+      if (up === at) break;
+      rest = path.join(path.basename(at), rest);
+      at = up;
     }
   }
+  return platform === 'win32' || platform === 'darwin' ? real.normalize('NFC').toLowerCase() : real;
+}
+
+function inFolder(root: string, p: string, platform: NodeJS.Platform): boolean {
+  return staysWithin(pathKey(root, platform), pathKey(p, platform));
+}
+
+// Whether only root can change `p` or what's at its place: root owns it and
+// the folder it's in, and neither is writable by group or others. Such a
+// program (/bin/sh, /usr/bin/python3) is bound by path; anything else
+// (Homebrew's, nvm's, ~/.local/bin) by its bytes too.
+function rootOnly(p: string, platform: NodeJS.Platform): boolean {
+  if (platform === 'win32') return false;
+  try {
+    const own = fs.lstatSync(p);
+    const dir = fs.statSync(path.dirname(p));
+    return own.uid === 0 && dir.uid === 0 && (own.isSymbolicLink() || (own.mode & 0o022) === 0) && (dir.mode & 0o022) === 0;
+  } catch {
+    return false;
+  }
+}
+
+function hashProgram(real: string): string | undefined {
+  let fd: number;
+  try {
+    fd = fs.openSync(real, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+  } catch {
+    return undefined;
+  }
+  try {
+    const st = fs.fstatSync(fd, { bigint: true });
+    if (!st.isFile()) return undefined;
+    const key = statKey(st);
+    const hit = process.platform === 'win32' ? undefined : shaCache.get(real);
+    if (hit && hit.key === key) return hit.sha;
+    const sha = crypto.createHash('sha256').update(fs.readFileSync(fd)).digest('hex');
+    if (statKey(fs.fstatSync(fd, { bigint: true })) !== key) return undefined;
+    if (shaCache.size > 100_000) shaCache.clear();
+    if (settled(st)) shaCache.set(real, { key, sha });
+    return sha;
+  } catch {
+    return undefined;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * What binds a program outside the plugin folder, or why it can't be: its
+ * path, where its links lead, and unless only root can change it (rootOnly),
+ * its bytes, so a program put earlier on PATH, repointed or rewritten counts
+ * as a change (a Homebrew upgrade of node too: trust it again after).
+ */
+function programIdentity(file: string, platform: NodeJS.Platform, roots: string[]): { id: string; real: string } | { error: string } {
+  let real: string;
+  try {
+    real = fs.realpathSync(file);
+  } catch {
+    return { error: `needs ${file}, which isn't there` };
+  }
+  // Started by its full path it would run from the plugin folder itself (and
+  // load what's beside it there, as a venv's python does), not the snapshot.
+  const home = roots.find((r) => inFolder(r, file, platform) || inFolder(r, real, platform));
+  if (home) {
+    return { error: `starts ${file} by its full path, inside the plugin folder; start it as ./${path.relative(pathKey(home, platform), pathKey(real, platform)).split(path.sep).join('/')} instead` };
+  }
+  // A multi-call program (/bin/sh is busybox on Alpine) acts as the name it's started by.
+  if (isPackageRunner(real) && !MULTI_CALL.has(path.basename(real).toLowerCase())) return { error: `runs ${path.basename(real)}, which fetches code at run time; bundle it in the plugin folder instead` };
+  if (rootOnly(file, platform) && rootOnly(real, platform)) return { id: `${file}\0${real}`, real };
+  const sha = hashProgram(real);
+  // Run but not readable (mode 0111): its bytes can't be bound, so it doesn't start.
+  if (!sha) return { error: `needs ${file}, which Threadbear can't read to bind it` };
+  return { id: `${file}\0${real}\0${sha}`, real };
+}
+
+/**
+ * Whether an mcp.json string, read as written (before `${PLUGIN_ROOT}` and
+ * `${PLUGIN_DATA}` are filled in), could name a file outside the plugin folder
+ * and PLUGIN_DATA: one that could be code a server loads (`node
+ * /elsewhere/x.js`, NODE_OPTIONS=--require ..., PYTHONPATH=lib:/x), changed
+ * with no trust asked. `code`: a value a runtime reads as code paths (an env
+ * var in CODE_ENV), split into its parts, where URLs aren't taken either.
+ * Passes only what can be read for sure: no path characters at all, a plain
+ * relative path without `..`, a `${PLUGIN_ROOT}` or `${PLUGIN_DATA}` path, or
+ * (not in `code`) a URL, each alone or after `--flag=`. This is a check on
+ * what's named, not a sandbox: inline code (`node -e`, `sh -c`) can build any
+ * path, and runs as the trusted plugin's own behaviour.
+ */
+export function namesOutside(raw: string, code = false): boolean {
+  // A drive letter starting a list entry, an option's value or a short flag's
+  // (C:x, --require=C:x, -javaagent:C:x, -rC:x), before ':' splits it off.
+  if (code && /(?:^|[\s;=:,])(?:-[A-Za-z])?[A-Za-z]:(?!\/\/)/.test(raw)) return true;
+  const parts = code ? raw.split(/[\s:;]+/).filter(Boolean) : [raw];
+  return parts.some((part) => {
+    const flag = /^-{1,2}[A-Za-z0-9][\w.-]*=([\s\S]*)$/.exec(part);
+    const v = flag ? flag[1] : part;
+    // `..` as a path part, also glued to a short flag (-I..).
+    if (/(?:^|[\\/]|^-[A-Za-z])\.\.(?:$|[\\/])/.test(v)) return true;
+    if (!code && /^(?!file:)[a-z][a-z0-9+.-]*:\/\/(?:[^@\s/]+@)?(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+)(?::\d+)?(?:[/?#][A-Za-z0-9._~%!$&'()*+,=@/?#:-]*)?$/i.test(v)) return false;
+    // A drive letter anywhere (C:x.js, -rC:x), not a URL's scheme.
+    if (/(?:^|[^A-Za-z0-9+.-])[A-Za-z]:(?!\/\/)/.test(v) || /^-[A-Za-z][A-Za-z]:/.test(v)) return true;
+    if (!/[\\/~]/.test(v)) return false;
+    const placed = /^\$\{PLUGIN_(?:ROOT|DATA)\}((?:\/[A-Za-z0-9_@+.-]+)*\/?)$/.exec(v);
+    if (placed) return false;
+    return !/^(?![-~])[A-Za-z0-9_@+.-]+(?:\/[A-Za-z0-9_@+.-]+)*\/?$/.test(v);
+  });
+}
+
+// Env vars runtimes read as code or where to load it from.
+const CODE_ENV = /^(?:PATH|NODE_OPTIONS|NODE_PATH|PYTHONPATH|PYTHONHOME|PYTHONSTARTUP|PYTHONUSERBASE|PERL5LIB|PERLLIB|PERL5OPT|RUBYLIB|RUBYOPT|GEM_HOME|GEM_PATH|BUNDLE_GEMFILE|CLASSPATH|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS|LUA_(?:PATH|CPATH|INIT)(?:_\d+_\d+)?|PHPRC|PHP_INI_SCAN_DIR|GCONV_PATH|FPATH|PYTHONPYCACHEPREFIX|BASH_ENV|ENV|ZDOTDIR|LD_\w+|DYLD_\w+)$/i;
+
+type Launch = { command: string; lead: string[]; programs: string[] } | { error: string };
+
+/**
+ * How Threadbear starts `file` itself so nothing is looked up on PATH as it
+ * runs: a script's `#!` interpreter is started directly (`#!/usr/bin/env node`
+ * is found on PATH now, by Threadbear) with the script as its argument.
+ * `inRoot`: the file is in the plugin folder (bound by the tree digest);
+ * otherwise its identity is bound too.
+ */
+function launchOf(file: string, inRoot: boolean, pathEnv: string | undefined, platform: NodeJS.Platform, roots: string[], depth = 0): Launch {
+  let own: string[] = [];
+  if (!inRoot) {
+    const identity = programIdentity(file, platform, roots);
+    if ('error' in identity) return identity;
+    own = [identity.id];
+  }
+  let head: Buffer;
+  try {
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+    try {
+      head = Buffer.alloc(512);
+      head = head.subarray(0, fs.readSync(fd, head, 0, head.length, 0));
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return { error: `needs ${file}, which Threadbear can't read` };
+  }
+  if (head[0] !== 0x23 || head[1] !== 0x21) return { command: file, lead: [], programs: own };
+  if (depth >= 2) return { error: 'has a #! interpreter that is itself a script with a #! line' };
+  const nl = head.indexOf(0x0a);
+  if (nl === -1) return { error: 'has a #! line too long to follow' };
+  const line = head.subarray(2, nl).toString('utf8').replace(/\r$/, '');
+  if (/["'\\$`]/.test(line)) return { error: "has a #! line with quotes or escapes Threadbear can't follow" };
+  const tokens = line.trim().split(/\s+/).filter(Boolean);
+  const interp = tokens[0];
+  if (!interp || !absoluteProgramPath(interp, platform)) return { error: 'has a #! line without an absolute interpreter' };
+  const base = path.basename(interp).toLowerCase();
+  let target: string | undefined;
+  let rest: string[];
+  if (base === 'env' || base === 'genv') {
+    rest = tokens.slice(1);
+    if (rest[0] === '-S') rest = rest.slice(1);
+    const name = rest[0];
+    if (!name || name.startsWith('-') || name.includes('=') || name.includes('/')) return { error: "has a #!/usr/bin/env line Threadbear can't follow" };
+    if (isPackageRunner(name)) return { error: `runs ${name}, which fetches code at run time; bundle it in the plugin folder instead` };
+    target = findOnPath(name, pathEnv, platform);
+    if (!target) return { error: `needs ${name}, which isn't on PATH` };
+    rest = rest.slice(1);
+  } else {
+    if (isPackageRunner(interp)) return { error: `runs ${path.basename(interp)}, which fetches code at run time; bundle it in the plugin folder instead` };
+    try {
+      if (!fs.statSync(interp).isFile()) return { error: `needs ${interp}, which isn't a program` };
+    } catch {
+      return { error: `needs ${interp}, which isn't there` };
+    }
+    target = interp;
+    rest = tokens.slice(1);
+  }
+  const loose = rest.find((r) => namesOutside(r));
+  if (loose !== undefined) return { error: `has a #! line naming ${loose}, outside the plugin folder, which trusting it can't bind` };
+  const inner = launchOf(target, false, pathEnv, platform, roots, depth + 1);
+  if ('error' in inner) return inner;
+  return { command: inner.command, lead: [...inner.lead, ...rest, file], programs: [...inner.programs, ...own] };
+}
+
+// SHA-256 of files already read, keyed by what changes whenever a file is
+// written (inode, size, mtime and ctime in ns), so the check at each
+// session's start re-reads only what changed.
+const shaCache = new Map<string, { key: string; sha: string }>();
+
+function statKey(st: fs.BigIntStats): string {
+  return `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+}
+
+// A file written in the last few seconds isn't cached: a second write in the
+// same clock tick (coarse on some disks and kernels) could keep its stat key.
+function settled(st: fs.BigIntStats): boolean {
+  const newest = st.ctimeNs > st.mtimeNs ? st.ctimeNs : st.mtimeNs;
+  return BigInt(Date.now()) * 1_000_000n - newest > 3_000_000_000n;
+}
+
+const TOO_BIG = 'too big';
+
+// Reads one file of the tree as it was listed (`listed`, its lstat): not
+// through a link swapped in since, not a FIFO (opened without blocking), and
+// no more than `budget` bytes, all from one open file so the bytes hashed are
+// the bytes copied.
+function readTreeFile(abs: string, listed: fs.BigIntStats, budget: number, wantBytes: boolean): { sha: string; bytes?: Buffer; size: number } | { error: string } {
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+  let fd: number;
+  try {
+    fd = fs.openSync(abs, flags);
+  } catch (e) {
+    return { error: (e as Error).message };
+  }
+  try {
+    const before = fs.fstatSync(fd, { bigint: true });
+    if (!before.isFile() || before.ino !== listed.ino || before.dev !== listed.dev) return { error: 'changed while it was read' };
+    const size = Number(before.size);
+    if (size > budget) return { error: TOO_BIG };
+    const key = statKey(before);
+    // Windows lets a program set a file's change time back, so there every
+    // file is read again.
+    const hit = process.platform === 'win32' ? undefined : shaCache.get(abs);
+    if (!wantBytes && hit && hit.key === key) return { sha: hit.sha, size };
+    const bytes = Buffer.alloc(size);
+    let got = 0;
+    while (got < size) {
+      const n = fs.readSync(fd, bytes, got, size - got, got);
+      if (n === 0) break;
+      got += n;
+    }
+    if (got !== size || fs.readSync(fd, Buffer.alloc(1), 0, 1, size) !== 0 || statKey(fs.fstatSync(fd, { bigint: true })) !== key) {
+      return { error: 'changed while it was read' };
+    }
+    const sha = crypto.createHash('sha256').update(bytes).digest('hex');
+    if (shaCache.size > 100_000) shaCache.clear();
+    if (settled(before)) shaCache.set(abs, { key, sha });
+    return { sha, size, ...(wantBytes ? { bytes } : {}) };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+type TreeSink = {
+  dir(rel: string): void;
+  file(rel: string, bytes: Buffer, exec: boolean): void;
+  link(rel: string, target: string, isDir: boolean): void;
+};
+
+/**
+ * The digest of everything in a plugin folder; with `sink`, also hands each
+ * entry over as it's read, so a snapshot holds exactly the bytes hashed.
+ */
+function pluginTreeDigest(rootReal: string, sink?: TreeSink): { digest: string } | { error: string } {
+  const hash = crypto.createHash('sha256');
+  hash.update('agent-plugin-tree/2\0');
+  let entries = 0;
+  let bytes = 0;
+  const walk = (relDir: string): string | undefined => {
+    const absDir = relDir ? path.join(rootReal, ...relDir.split('/')) : rootReal;
+    const names = fs.readdirSync(absDir).sort();
+    for (const name of names) {
+      if (skipped(name)) continue;
+      const rel = relDir ? `${relDir}/${name}` : name;
+      const abs = path.join(absDir, name);
+      if (++entries > TREE_MAX_ENTRIES) return `it has more than ${TREE_MAX_ENTRIES} files`;
+      const st = fs.lstatSync(abs, { bigint: true });
+      if (st.isSymbolicLink()) {
+        let real: string;
+        try {
+          real = fs.realpathSync(abs);
+        } catch {
+          return `${rel} is a broken link`;
+        }
+        const relReal = path.relative(rootReal, real);
+        if (real === rootReal || !staysWithin(rootReal, real) || relReal.split(path.sep).some(skipped)) {
+          return `${rel} links outside the plugin folder`;
+        }
+        // Every folder walked is a real one (links aren't followed), so the
+        // target relative to the link's folder lands on the same entry in a copy.
+        const target = path.relative(path.dirname(abs), real).split(path.sep).join('/');
+        hash.update(`l\0${rel}\0${target}\0`);
+        sink?.link(rel, target, fs.statSync(real).isDirectory());
+      } else if (st.isDirectory()) {
+        hash.update(`d\0${rel}\0`);
+        sink?.dir(rel);
+        const err = walk(rel);
+        if (err) return err;
+      } else if (st.isFile()) {
+        const read = readTreeFile(abs, st, TREE_MAX_BYTES - bytes, Boolean(sink));
+        if ('error' in read) return read.error === TOO_BIG ? `it holds more than ${Math.round(TREE_MAX_BYTES / 1024 / 1024)} MB` : `${rel} could not be read (${read.error})`;
+        bytes += read.size;
+        const exec = (Number(st.mode) & 0o111) !== 0;
+        hash.update(`f\0${rel}\0${exec ? 'x' : '-'}\0${read.size}\0${read.sha}\0`);
+        if (sink && read.bytes) sink.file(rel, read.bytes, exec);
+      } else {
+        return `${rel} is not a regular file, folder or link`;
+      }
+    }
+    return undefined;
+  };
+  try {
+    const err = walk('');
+    if (err) return { error: err };
+  } catch (e) {
+    return { error: (e as Error).message };
+  }
+  return { digest: hash.digest('hex') };
+}
+
+/** The trust digest: the whole folder, plus the program each server finds on PATH. */
+function computeMcpDigest(treeDigest: string, programs: string[]): string {
+  const hash = crypto.createHash('sha256');
+  hash.update('agent-plugin-trust/2\0');
+  hash.update(treeDigest);
+  for (const p of programs) hash.update(`\0program:${p}`);
   return hash.digest('hex');
 }
 
 /**
  * Loads and validates an Agent Plugins v1.0.0 directory without starting any subprocess.
  */
-export function loadAgentPlugin(dir: string, pluginDataDir: string): LoadedPlugin {
+export function loadAgentPlugin(dir: string, pluginDataDir: string, opts: PluginLoadOptions = {}): LoadedPlugin {
+  const pathEnv = opts.pathEnv ?? process.env.PATH;
+  const platform = opts.platform ?? process.platform;
+  let sourceReal: string | undefined;
+  try {
+    sourceReal = opts.sourceRoot ? fs.realpathSync(opts.sourceRoot) : undefined;
+  } catch {
+    sourceReal = opts.sourceRoot;
+  }
   const warnings: string[] = [];
   const errors: string[] = [];
   const skills: PluginSkillSummary[] = [];
@@ -345,21 +749,24 @@ export function loadAgentPlugin(dir: string, pluginDataDir: string): LoadedPlugi
   }
 
   // 3. MCP servers discovery (§7.2, §9): root mcp.json
+  const roots = [rootReal, ...(sourceReal ? [sourceReal] : [])];
   let mcpDigest: string | undefined;
+  let trustError: string | undefined;
+  // The programs outside the folder that servers start: bound into the digest
+  // by where PATH finds them, so a program put earlier on PATH afterwards
+  // counts as a change.
+  const programs: string[] = [];
   const mcpEntry = path.join(rootReal, 'mcp.json');
   if (fs.existsSync(mcpEntry)) {
     const mcpReal = resolveContained(rootReal, 'mcp.json', true);
     if (!mcpReal || !fs.statSync(mcpReal).isFile()) {
       warnings.push('mcp.json is invalid or resolves outside the plugin folder; MCP servers were skipped.');
     } else {
-      let mcpRaw: Buffer;
       let mcpDoc: unknown;
       try {
-        mcpRaw = fs.readFileSync(mcpReal);
-        mcpDoc = JSON.parse(mcpRaw.toString('utf8'));
+        mcpDoc = JSON.parse(fs.readFileSync(mcpReal, 'utf8'));
       } catch (e) {
         warnings.push(`mcp.json is not valid JSON (${(e as Error).message}); MCP servers were skipped.`);
-        mcpRaw = Buffer.alloc(0);
         mcpDoc = null;
       }
       if (mcpDoc !== null) {
@@ -384,20 +791,41 @@ export function loadAgentPlugin(dir: string, pluginDataDir: string): LoadedPlugi
                 warnings.push(`mcp.json: stdio server "${serverName}" command must be a single executable token; skipped.`);
                 continue;
               }
-              let resolvedCmd: string;
+              let launch: Launch;
               if (cmd.startsWith('./')) {
                 const inside = resolveContained(rootReal, cmd, true);
                 if (!inside) {
                   warnings.push(`mcp.json: stdio server "${serverName}" command "${cmd}" escapes or is missing inside plugin root; skipped.`);
                   continue;
                 }
-                resolvedCmd = inside;
+                // Not copied into the snapshot, so it couldn't start from there.
+                if (path.relative(rootReal, inside).split(path.sep).some(skipped)) {
+                  warnings.push(`mcp.json: stdio server "${serverName}" command "${cmd}" is in a folder Threadbear doesn't copy (.git); skipped.`);
+                  continue;
+                }
+                launch = launchOf(inside, true, pathEnv, platform, roots);
               } else if (cmd.includes('/') || cmd.includes('\\')) {
                 warnings.push(`mcp.json: stdio server "${serverName}" command "${cmd}" must be a bare name or start with "./"; skipped.`);
                 continue;
+              } else if (isPackageRunner(cmd)) {
+                warnings.push(`mcp.json: stdio server "${serverName}" uses ${cmd}, which fetches code at run time that trusting the plugin can't bind; bundle the package in the plugin folder instead. Skipped.`);
+                continue;
               } else {
-                resolvedCmd = cmd;
+                const found = findOnPath(cmd, pathEnv, platform);
+                if (!found) {
+                  warnings.push(`mcp.json: stdio server "${serverName}" command "${cmd}" isn't on PATH; skipped.`);
+                  continue;
+                }
+                launch = launchOf(found, false, pathEnv, platform, roots);
               }
+              if ('error' in launch) {
+                warnings.push(`mcp.json: stdio server "${serverName}" command "${cmd}" ${launch.error}; skipped.`);
+                continue;
+              }
+              const resolvedCmd = launch.command;
+              const leadArgs = launch.lead;
+              // What really starts, when it isn't just the plugin's own file.
+              const program = launch.programs.length > 0 ? [resolvedCmd, ...leadArgs.map((a) => (staysWithin(rootReal, a) ? path.relative(rootReal, a) : a))].join(' ') : undefined;
 
               let args: string[] = [];
               if (rawServer.args !== undefined) {
@@ -428,6 +856,12 @@ export function loadAgentPlugin(dir: string, pluginDataDir: string): LoadedPlugi
               // Client supplies PLUGIN_ROOT and PLUGIN_DATA (§9.1)
               env.PLUGIN_ROOT = rootReal;
               env.PLUGIN_DATA = dataDirResolved;
+              // It runs from a read-only snapshot: Python's bytecode cache can't go there.
+              env.PYTHONDONTWRITEBYTECODE ??= '1';
+              // Nor does it load modules from the per-user places no trust covers
+              // (Python's user site in your home folder, a NODE_PATH it inherits).
+              env.PYTHONNOUSERSITE ??= '1';
+              env.NODE_PATH ??= '';
 
               let cwd = rootReal;
               if (rawServer.cwd !== undefined) {
@@ -445,10 +879,19 @@ export function loadAgentPlugin(dir: string, pluginDataDir: string): LoadedPlugi
                 cwd = resolvedCwd;
               }
 
+              const rawArgs = Array.isArray(rawServer.args) ? (rawServer.args as string[]) : [];
+              const rawEnv = isPlainObject(rawServer.env) ? Object.entries(rawServer.env as Record<string, string>) : [];
+              const outside = rawArgs.find((a) => namesOutside(a)) ?? rawEnv.find(([k, v]) => CODE_ENV.test(k) && namesOutside(v, true))?.[1];
+              if (outside !== undefined) {
+                warnings.push(`mcp.json: stdio server "${serverName}" names ${outside}, outside the plugin folder, which trusting it can't bind; use \${PLUGIN_ROOT} or \${PLUGIN_DATA} paths. Skipped.`);
+                continue;
+              }
+              args = [...leadArgs, ...args];
               mcpServers[serverName] = { kind: 'stdio', command: resolvedCmd, args, cwd, env };
+              if (launch.programs.length > 0) programs.push(`${serverName}\0${launch.programs.join('\0')}`);
               const displayCmd = [cmd, ...(Array.isArray(rawServer.args) ? rawServer.args : [])].join(' ');
               mcpSummaries.push({ name: serverName, type: 'stdio', detail: displayCmd });
-              mcpCommands.push(`${serverName}: ${displayCmd}`);
+              mcpCommands.push(program ? `${serverName}: ${displayCmd} (runs ${program})` : `${serverName}: ${displayCmd}`);
             } else if (type === 'streamable-http' || type === 'sse') {
               if (Object.keys(rawServer).some((k) => !ALLOWED_REMOTE_KEYS.has(k))) {
                 warnings.push(`mcp.json: remote server "${serverName}" has unsupported fields; skipped.`);
@@ -503,7 +946,17 @@ export function loadAgentPlugin(dir: string, pluginDataDir: string): LoadedPlugi
             }
           }
           if (Object.keys(mcpServers).length > 0) {
-            mcpDigest = computeMcpDigest(rootReal, mcpRaw, mcpServers);
+            const tree = pluginTreeDigest(rootReal);
+            if ('error' in tree) {
+              // Nothing it can't bind runs: no servers, and nothing to trust.
+              trustError = `This plugin can't be trusted to run MCP servers: ${tree.error}.`;
+              warnings.push(trustError);
+              for (const key of Object.keys(mcpServers)) delete mcpServers[key];
+              mcpSummaries.length = 0;
+              mcpCommands.length = 0;
+            } else {
+              mcpDigest = computeMcpDigest(tree.digest, programs.sort());
+            }
           }
         }
       }
@@ -520,6 +973,7 @@ export function loadAgentPlugin(dir: string, pluginDataDir: string): LoadedPlugi
     mcpServers,
     mcpSummaries,
     mcpDigest,
+    ...(trustError ? { trustError } : {}),
     mcpCommands,
     ignoredExtensions,
     warnings,
@@ -552,6 +1006,8 @@ export type AgentPluginsDeps = {
   codexMainDir?: string;
   homeDir?: string;
   platform?: NodeJS.Platform;
+  /** PATH bare MCP commands are looked up on (defaults to the runner's, as it started). */
+  pathEnv?: () => string | undefined;
 };
 
 function defaultSkillRoots(claudeMainDir?: string, codexMainDir?: string, homeDir = os.homedir()): string[] {
@@ -563,6 +1019,36 @@ function defaultSkillRoots(claudeMainDir?: string, codexMainDir?: string, homeDi
   const opencodeDir = path.join(homeDir, '.config', 'opencode');
   if (fs.existsSync(opencodeDir)) roots.push(path.join(opencodeDir, 'skills'));
   return roots;
+}
+
+// A snapshot's folders and files are read-only (so a server can't write into
+// its own PLUGIN_ROOT, Python's __pycache__ included) until it's removed.
+function lockTree(dir: string): void {
+  for (const name of fs.readdirSync(dir)) {
+    const p = path.join(dir, name);
+    const st = fs.lstatSync(p);
+    if (st.isDirectory()) lockTree(p);
+    else if (st.isFile()) fs.chmodSync(p, st.mode & 0o111 ? 0o500 : 0o400);
+  }
+  fs.chmodSync(dir, 0o500);
+}
+
+function removeTree(dir: string): void {
+  const unlock = (d: string) => {
+    try {
+      fs.chmodSync(d, 0o755);
+      for (const name of fs.readdirSync(d)) {
+        const p = path.join(d, name);
+        const st = fs.lstatSync(p);
+        if (st.isDirectory()) unlock(p);
+        else if (st.isFile()) fs.chmodSync(p, 0o644);
+      }
+    } catch {
+      // removed below as far as it can be
+    }
+  };
+  unlock(dir);
+  fs.rmSync(dir, { recursive: true, force: true });
 }
 
 function isSymlink(p: string): boolean {
@@ -577,6 +1063,11 @@ export class AgentPluginsStore {
   private readonly storePath: string;
   private readonly linksPath: string;
   private readonly dataRoot: string;
+  private readonly snapshotRoot: string;
+  // Snapshots found not to be the bytes trusted (on Windows, where a folder
+  // can't be made read-only, a server could write into its own): shown as
+  // changed until trusted again, which makes a fresh one.
+  private readonly brokenSnapshots = new Set<string>();
   private readonly deps: AgentPluginsDeps;
   private stored: StoredPlugin[];
   private cache = new Map<string, LoadedPlugin>();
@@ -586,8 +1077,87 @@ export class AgentPluginsStore {
     this.storePath = path.join(deps.dataDir, 'agent-plugins.json');
     this.linksPath = path.join(deps.dataDir, 'agent-plugins-links.json');
     this.dataRoot = path.join(deps.dataDir, 'agent-plugins-data');
+    this.snapshotRoot = path.join(deps.dataDir, 'agent-plugins-snapshots');
     this.stored = this.readStore();
     this.refreshCache();
+    this.pruneSnapshots();
+  }
+
+  private loadOpts(): PluginLoadOptions {
+    return { pathEnv: this.deps.pathEnv ? this.deps.pathEnv() : pathOf(startupEnv(), this.deps.platform), ...(this.deps.platform ? { platform: this.deps.platform } : {}) };
+  }
+
+  private load(dir: string, id: string, sourceRoot?: string): LoadedPlugin {
+    return loadAgentPlugin(dir, this.pluginDataDir(id), { ...this.loadOpts(), ...(sourceRoot ? { sourceRoot } : {}) });
+  }
+
+  /** The read-only copy a trusted plugin's MCP servers start from. */
+  snapshotDir(digest: string): string {
+    return path.join(this.snapshotRoot, digest);
+  }
+
+  /**
+   * Copies the plugin folder into a snapshot named by its trust digest and
+   * returns the digest. Refuses if the folder isn't the one `expected` was
+   * computed from by the time it's copied.
+   */
+  private snapshot(rootReal: string, id: string, expected: string): string {
+    fs.mkdirSync(this.snapshotRoot, { recursive: true });
+    const tmp = fs.mkdtempSync(path.join(this.snapshotRoot, '.new-'));
+    const platform = this.deps.platform ?? process.platform;
+    const at = (rel: string) => path.join(tmp, ...rel.split('/'));
+    try {
+      const tree = pluginTreeDigest(rootReal, {
+        dir: (rel) => fs.mkdirSync(at(rel)),
+        file: (rel, bytes, exec) => {
+          fs.writeFileSync(at(rel), bytes, { flag: 'wx', mode: 0o600 });
+          if (exec) fs.chmodSync(at(rel), 0o700);
+        },
+        link: (rel, target, isDir) => fs.symlinkSync(platform === 'win32' ? target.split('/').join('\\') : target, at(rel), platform === 'win32' ? (isDir ? 'dir' : 'file') : undefined),
+      });
+      if ('error' in tree) throw new RpcError(ErrorCode.badParams, `This plugin can't be trusted to run MCP servers: ${tree.error}.`);
+      const copy = this.load(tmp, id, rootReal);
+      if (!copy.valid || copy.mcpDigest !== expected) {
+        throw new RpcError(ErrorCode.badParams, 'The plugin folder changed while it was being trusted. Reload and look again.');
+      }
+      const dest = this.snapshotDir(expected);
+      this.brokenSnapshots.delete(expected);
+      if (fs.existsSync(dest)) {
+        const existing = this.load(dest, id, rootReal);
+        if (existing.valid && existing.mcpDigest === expected) {
+          lockTree(dest);
+          removeTree(tmp);
+          return expected;
+        }
+        removeTree(dest);
+      }
+      // Read-only before it's in place, so it's never there writable.
+      lockTree(tmp);
+      fs.renameSync(tmp, dest);
+      return expected;
+    } catch (e) {
+      if (fs.existsSync(tmp)) removeTree(tmp);
+      throw e;
+    }
+  }
+
+  /** Removes snapshots no stored plugin is trusted at, and unfinished ones. */
+  private pruneSnapshots(): void {
+    let names: string[];
+    try {
+      names = fs.readdirSync(this.snapshotRoot);
+    } catch {
+      return;
+    }
+    const keep = new Set(this.stored.map((p) => p.trustedDigest).filter((d): d is string => Boolean(d)));
+    for (const name of names) {
+      if (keep.has(name)) continue;
+      try {
+        removeTree(path.join(this.snapshotRoot, name));
+      } catch (e) {
+        this.deps.log.warn('agent-plugins: could not remove an old snapshot', { name, error: (e as Error).message });
+      }
+    }
   }
 
   private readStore(): StoredPlugin[] {
@@ -616,18 +1186,23 @@ export class AgentPluginsStore {
   private refreshCache(): void {
     this.cache.clear();
     for (const entry of this.stored) {
-      this.cache.set(entry.id, loadAgentPlugin(entry.dir, this.pluginDataDir(entry.id)));
+      this.cache.set(entry.id, this.load(entry.dir, entry.id));
+      // A snapshot no longer the bytes trusted shows as changed from the start,
+      // not only once a session finds it.
+      const digest = entry.trustedDigest;
+      if (digest && fs.existsSync(this.snapshotDir(digest)) && this.load(this.snapshotDir(digest), entry.id, entry.dir).mcpDigest !== digest) this.brokenSnapshots.add(digest);
     }
   }
 
   private trustStateOf(entry: StoredPlugin, loaded: LoadedPlugin): PluginTrustState {
     if (!loaded.valid || !loaded.mcpDigest) return 'not-needed';
     if (!entry.trustedDigest) return 'untrusted';
-    return entry.trustedDigest === loaded.mcpDigest ? 'trusted' : 'changed';
+    // Trusted before snapshots (or its snapshot gone): trust it again to make one.
+    return entry.trustedDigest === loaded.mcpDigest && !this.brokenSnapshots.has(entry.trustedDigest) && fs.existsSync(this.snapshotDir(entry.trustedDigest)) ? 'trusted' : 'changed';
   }
 
   private viewOf(entry: StoredPlugin): PluginView {
-    const loaded = this.cache.get(entry.id) ?? loadAgentPlugin(entry.dir, this.pluginDataDir(entry.id));
+    const loaded = this.cache.get(entry.id) ?? this.load(entry.dir, entry.id);
     return {
       id: entry.id,
       dir: entry.dir,
@@ -637,6 +1212,7 @@ export class AgentPluginsStore {
       enabled: entry.enabled,
       valid: loaded.valid,
       trustState: this.trustStateOf(entry, loaded),
+      ...(loaded.mcpDigest ? { digest: loaded.mcpDigest } : {}),
       mcpCommands: loaded.mcpCommands,
       skills: loaded.skills.map((s) => ({ name: s.name, description: s.description })),
       mcpServers: loaded.mcpSummaries,
@@ -672,7 +1248,7 @@ export class AgentPluginsStore {
     }
 
     // Provisional id for validation; normalize to manifest.name (suffixing if taken)
-    const probe = loadAgentPlugin(realDir, path.join(this.dataRoot, '_probe'));
+    const probe = loadAgentPlugin(realDir, path.join(this.dataRoot, '_probe'), this.loadOpts());
     if (!probe.valid || !probe.name) {
       throw new RpcError(ErrorCode.badParams, probe.errors[0] ?? 'That folder is not a valid Agent Plugins v1.0.0 package.');
     }
@@ -683,7 +1259,7 @@ export class AgentPluginsStore {
       id = `${probe.name}-${n++}`;
     }
 
-    const loaded = loadAgentPlugin(realDir, this.pluginDataDir(id));
+    const loaded = this.load(realDir, id);
     const needsTrust = Boolean(loaded.mcpDigest);
     const entry: StoredPlugin = {
       id,
@@ -707,6 +1283,7 @@ export class AgentPluginsStore {
     this.stored.splice(idx, 1);
     this.cache.delete(id);
     this.writeStore();
+    this.pruneSnapshots();
     this.syncSkills();
     const list = this.list();
     this.deps.publish?.(list);
@@ -717,7 +1294,7 @@ export class AgentPluginsStore {
     const entry = this.stored.find((p) => p.id === id);
     if (!entry) throw new RpcError(ErrorCode.badParams, `Unknown plugin "${id}".`);
     if (enabled) {
-      const loaded = loadAgentPlugin(entry.dir, this.pluginDataDir(entry.id));
+      const loaded = this.load(entry.dir, entry.id);
       this.cache.set(entry.id, loaded);
       if (!loaded.valid) {
         throw new RpcError(ErrorCode.badParams, loaded.errors[0] ?? 'This plugin is not valid and cannot be enabled.');
@@ -735,17 +1312,28 @@ export class AgentPluginsStore {
     return list;
   }
 
-  trust(id: string, enable = true): PluginsListResponse {
+  /**
+   * `shown`: the digest of the plugin as the user saw it (PluginView.digest);
+   * if the folder has changed since, nothing is trusted.
+   */
+  trust(id: string, enable = true, shown?: string): PluginsListResponse {
     const entry = this.stored.find((p) => p.id === id);
     if (!entry) throw new RpcError(ErrorCode.badParams, `Unknown plugin "${id}".`);
-    const loaded = loadAgentPlugin(entry.dir, this.pluginDataDir(entry.id));
+    const loaded = this.load(entry.dir, entry.id);
     this.cache.set(entry.id, loaded);
     if (!loaded.valid) {
       throw new RpcError(ErrorCode.badParams, loaded.errors[0] ?? 'This plugin is not valid and cannot be trusted.');
     }
-    if (loaded.mcpDigest) entry.trustedDigest = loaded.mcpDigest;
+    if (loaded.trustError) throw new RpcError(ErrorCode.badParams, loaded.trustError);
+    if (shown !== undefined && shown !== loaded.mcpDigest) {
+      const list = this.list();
+      this.deps.publish?.(list);
+      throw new RpcError(ErrorCode.badParams, 'The plugin changed since it was shown. Look at it again, then trust it.');
+    }
+    if (loaded.mcpDigest && loaded.rootReal) entry.trustedDigest = this.snapshot(loaded.rootReal, entry.id, loaded.mcpDigest);
     if (enable) entry.enabled = true;
     this.writeStore();
+    this.pruneSnapshots();
     this.syncSkills();
     const list = this.list();
     this.deps.publish?.(list);
@@ -777,7 +1365,7 @@ export class AgentPluginsStore {
       if (!entry.enabled) continue;
       const loaded = this.cache.get(entry.id);
       if (!loaded || !loaded.valid) continue;
-      // If MCP changed on disk after trust, keep the plugin halted until re-trusted.
+      // If anything trust binds changed since, keep the plugin halted until re-trusted.
       const trust = this.trustStateOf(entry, loaded);
       if (trust === 'untrusted' || trust === 'changed') continue;
 
@@ -845,22 +1433,30 @@ export class AgentPluginsStore {
   }
 
   /**
-   * Returns active, trusted MCP servers for new agent sessions.
-   * Re-reads mcp.json / plugin files on disk so a post-trust edit is caught immediately
-   * before any subprocess starts (fail closed).
+   * Returns active, trusted MCP servers for new agent sessions, started from
+   * each plugin's snapshot. Re-reads the plugin folder (and where PATH finds
+   * its programs) first, so a change since it was trusted stops its servers
+   * before any start (fail closed), and checks the snapshot is still the
+   * trusted bytes.
    */
   mcpServers(): Record<string, RunnerMcpServer> {
     const out: Record<string, RunnerMcpServer> = {};
     for (const entry of this.stored) {
       if (!entry.enabled) continue;
       const dataDir = this.pluginDataDir(entry.id);
-      const loaded = loadAgentPlugin(entry.dir, dataDir);
+      const loaded = this.load(entry.dir, entry.id);
       this.cache.set(entry.id, loaded);
       if (!loaded.valid) continue;
       const trust = this.trustStateOf(entry, loaded);
-      if (trust !== 'trusted') continue;
+      if (trust !== 'trusted' || !entry.trustedDigest) continue;
+      const run = this.load(this.snapshotDir(entry.trustedDigest), entry.id, entry.dir);
+      if (!run.valid || run.mcpDigest !== entry.trustedDigest) {
+        this.brokenSnapshots.add(entry.trustedDigest);
+        this.deps.log.warn('agent-plugins: snapshot no longer matches what was trusted; MCP servers not started', { id: entry.id });
+        continue;
+      }
 
-      for (const [rawName, server] of Object.entries(loaded.mcpServers)) {
+      for (const [rawName, server] of Object.entries(run.mcpServers)) {
         let key = rawName;
         if (RESERVED_SERVER_NAMES.has(key) || key in out) {
           key = `${entry.id}__${rawName}`;
@@ -899,7 +1495,7 @@ export function agentPluginMethods(store: AgentPluginsStore): Record<string, (p:
     'plugins.trust': (p) => {
       const id = needStr(p, 'id');
       const enable = typeof p.enable === 'boolean' ? p.enable : true;
-      return store.trust(id, enable);
+      return store.trust(id, enable, typeof p.digest === 'string' ? p.digest : undefined);
     },
     'plugins.reload': () => store.reload(),
   };

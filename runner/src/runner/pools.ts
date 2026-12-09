@@ -603,13 +603,14 @@ export const poolsPart = {
   startWait(this: Runner, st: ThreadState, w: { waitUntil: string; accountId?: string }, lead: string): void {
     const { rec } = st;
     const now = this.clock.now();
-    rec.waitingForRoom = { until: w.waitUntil, ...(w.accountId ? { accountId: w.accountId } : {}) };
     const who = w.accountId ? (this.accounts.get(w.accountId)?.title ?? w.accountId) : undefined;
     // The time it's back, not the minute after it the wait adds.
     const at = resetTime(new Date(Date.parse(w.waitUntil) - (who ? WAIT_SLACK_MS : 0)).toISOString(), now);
     // "Carrying on at" is what keeps this note on show in the app
-    // (is_login_note in desktop/core/src/reducer/row.rs).
+    // (is_login_note in desktop/core/src/reducer/row.rs). Emit before recording
+    // waitingForRoom so a failed write does not strand the queued schedule.
     this.emit(st, { type: 'system.note', text: `${lead} Carrying on at ${at}${who ? ` when ${who} is back` : ''}.`, login: true });
+    rec.waitingForRoom = { until: w.waitUntil, ...(w.accountId ? { accountId: w.accountId } : {}) };
     this.markDirty(st);
     this.armRoomTimer();
   },

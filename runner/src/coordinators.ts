@@ -34,7 +34,7 @@ import {
 } from './coordinator-desk.ts';
 import type { Coordinator, CoordinatorHistoryEntry, CoordinatorLoop, CoordinatorView, LegacyTaskState as TaskState, LoopKind, TaskDetails, TaskDueInput, UnpostponedTaskState, WorkItem } from './coordinator-desk.ts';
 import { heldMode } from './runner/outside.ts';
-export type { Coordinator, CoordinatorLoop, CoordinatorView, LoopKind, LoopState } from './coordinator-desk.ts';
+export type { CoordinatorView } from './coordinator-desk.ts';
 
 export type RunState = typeof runStates[number];
 const moves: Record<RunState, readonly RunState[]> = {

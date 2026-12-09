@@ -45,9 +45,6 @@ const REPLY_CHARS = 8_000;
 // ends settled it with no model asked. `strong`: the strong model's, the
 // one the quiet inbox goes by.
 export type Guess = { by: string; skip: boolean; why: string; strong?: true };
-// Kept on the thread until its next done card, so a wrongHide line can keep
-// the guess that hid it.
-export type InboxGuess = { seq: number; guesses: Guess[] };
 
 // Which prompt made a guess, on each guess line, so the check-in scores
 // each on its own. 2 (22 Nov 2026): the first one said "show" for any

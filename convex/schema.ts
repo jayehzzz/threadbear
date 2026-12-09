@@ -75,6 +75,10 @@ export const projectTaskFields = {
   answer: v.optional(v.string()),
   options: v.optional(v.array(v.object({ label: v.string(), does: v.optional(v.string()) }))),
   due: v.optional(v.string()),
+  list: v.optional(v.string()),
+  priority: v.optional(v.union(v.literal('urgent'), v.literal('high'), v.literal('medium'), v.literal('low'))),
+  kind: v.optional(v.union(v.literal('feature'), v.literal('bug'), v.literal('chore'))),
+  links: v.optional(v.array(v.object({ title: v.optional(v.string()), url: v.string() }))),
   threadIds: v.array(v.string()),
   order: v.number(),
   by: v.union(v.literal('you'), v.literal('agent'), v.literal('librarian')),
@@ -296,6 +300,12 @@ export const threadFields = {
 // (archived). A starred thread that's snoozed stays in "inbox", as Starred
 // is at the top of the phone's inbox.
 // A following runner's failed update to main, in its heartbeat (API 91).
+// A runner's own screen (API 132, experiment runnerScreens): state one of
+// off, starting, needs-permission, on, failed; needs of screen and input;
+// message at most 200 bytes; host a DNS name; port (API 133) 1 to 65535
+// (sync.ts screenOf checks them).
+export const screenKept = v.object({ state: v.string(), needs: v.optional(v.array(v.string())), message: v.optional(v.string()), host: v.optional(v.string()), port: v.optional(v.number()) });
+
 export const updateFailedValidator = v.object({
   kind: v.union(v.literal('build'), v.literal('backend')),
   commit: v.string(),
@@ -369,7 +379,10 @@ export const appSchema = defineSchema({
     expiresAt: v.number(),
   })
     .index('by_ticketHash', ['ticketHash'])
-    .index('by_expiresAt', ['expiresAt']),
+    .index('by_expiresAt', ['expiresAt'])
+    // A sign-in's tickets, oldest first: at most a few live at once, and
+    // dropped when it's revoked (Daybreak 247).
+    .index('by_tokenId_expiresAt', ['tokenId', 'expiresAt']),
   // Short-lived owner capability tokens scoped strictly to one artifact's
   // /a/<slug>/data endpoint, minted when a signed-in owner loads a page with tables.
   artifactDataTokens: defineTable({
@@ -381,7 +394,10 @@ export const appSchema = defineSchema({
   })
     .index('by_tokenHash', ['tokenHash'])
     .index('by_slug', ['slug'])
-    .index('by_expiresAt', ['expiresAt']),
+    .index('by_expiresAt', ['expiresAt'])
+    // A sign-in's owner tokens, oldest first: a few a page and a few dozen
+    // in all live at once, dropped when it's revoked (Daybreak 247).
+    .index('by_tokenId_expiresAt', ['tokenId', 'expiresAt']),
   // One row per runner (the Mac, Tinker Desk later), written every minute.
   // A phone treats one not seen for 3 minutes as offline.
   runners: defineTable({
@@ -415,6 +431,9 @@ export const appSchema = defineSchema({
     // runner/src/fix-update.ts): the main Mac's runner starts the fix thread
     // there, rather than this runner asking it to on a card.
     updateFailed: v.optional(updateFailedValidator),
+    // Its own screen (API 132, experiment runnerScreens; runner/src/screen.ts),
+    // as its heartbeat last said, cut to fit (sync.ts screenOf).
+    screen: v.optional(screenKept),
     // Its active schedules have been copied to scheduleWakes (API 45), once.
     wakesSeeded: v.optional(v.boolean()),
     // How a Mac app reaches this runner to open one of its threads (API 12):

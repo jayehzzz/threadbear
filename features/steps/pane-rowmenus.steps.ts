@@ -19,6 +19,9 @@ Then('exactly one context menu offers {string}', async function (this: Threadbea
     if (menus.length) break;
     await sleep(100);
   }
+  // An open submenu (the folder menu's Sort by) is drawn inside its menu, so
+  // its items also show in the outer one: count only menus not inside another.
+  menus = menus.filter((m, i) => !menus.some((o, j) => j !== i && o.length > m.length && m.every((item) => o.includes(item))));
   assert.equal(menus.length, 1, `one row menu, got ${JSON.stringify(menus)}`);
   for (const item of expected.split(' | ')) assert.ok(menus[0].includes(item), `${item} in ${JSON.stringify(menus)}`);
 });

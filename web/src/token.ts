@@ -45,11 +45,6 @@ export function takeSignInFromHash(): { code?: string; next?: string } {
   return { code, ...(next ? { next } : {}) };
 }
 
-/** Back-compat wrapper returning only the sign-in code from the fragment. */
-export function takeSignInCodeFromHash(): string | undefined {
-  return takeSignInFromHash().code;
-}
-
 // A sign-in link opened in a browser that's already signed in: held here,
 // in memory only, until you say whether to swap (ReplaceSignIn). A thread's
 // words can link to this site with a #code= of their own, and one click

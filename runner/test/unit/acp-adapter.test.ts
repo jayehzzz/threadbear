@@ -4606,3 +4606,36 @@ test('Runner + ACP stall watchdog: an offline or post-sleep OpenCode stall enter
     await registry.killAll(200);
   }
 });
+
+// Session.fullNow (runner/ceiling.ts, raiseEndsCarry): Cursor is at Full
+// only once it's in its agent mode, never after a switch it let go.
+test('fullNow: Cursor is at Full only once it is in its agent mode', async () => {
+  const r = rig({ mode: 'ask', env: { FAKE_ACP_NAME: 'Cursor' }, agent: ACP_AGENTS.cursor });
+  const s = r.start() as unknown as AcpSession;
+  await ready(r, s);
+  assert.equal(s.fullNow(), false);
+  await s.setPermissionMode('full');
+  assert.equal(s.fullNow(), true);
+  await s.setPermissionMode('ask');
+  assert.equal(s.fullNow(), false);
+  const stuck = rig({ mode: 'full', env: { FAKE_ACP_NAME: 'Cursor', FAKE_ACP_NO_SET_MODE: '1' }, agent: ACP_AGENTS.cursor });
+  const t = stuck.start() as unknown as AcpSession;
+  await ready(stuck, t);
+  assert.equal(t.fullNow(), false, 'a switch to its agent mode that failed on Full was let go');
+  // A switch still going: not yet, even back to a mode it was in.
+  const slow = rig({ mode: 'ask', env: { FAKE_ACP_NAME: 'Cursor', FAKE_ACP_SLOW_SET: '60' }, agent: ACP_AGENTS.cursor });
+  const u = slow.start() as unknown as AcpSession;
+  await ready(slow, u);
+  await u.setPermissionMode('full');
+  assert.equal(u.fullNow(), true);
+  const asks = () => slow.log().filter((l) => (l.set as { mode?: string } | undefined)?.mode === 'ask').length;
+  const before = asks();
+  const down = u.setPermissionMode('ask');
+  // Its switch to ask is with the agent now (slow to answer).
+  await until(() => asks() > before);
+  assert.equal(u.fullNow(), false);
+  const up = u.setPermissionMode('full');
+  assert.equal(u.fullNow(), false, 'back to Full while the switch away is still going');
+  await Promise.all([down, up]);
+  assert.equal(u.fullNow(), true);
+});

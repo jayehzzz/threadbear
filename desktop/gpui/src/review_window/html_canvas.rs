@@ -1,8 +1,6 @@
-// Sealed macOS WKWebView host for the shared HTML comparison board
-// (web/src/review-canvas-view.tsx, compiled into assets/review-canvas.html),
-// and for a review beside the thread (web/src/review-pane-host.tsx, compiled
-// into assets/review-pane.html; pane.rs), which is the same view showing
-// another document.
+// Sealed macOS WKWebView host for a design review beside its thread
+// (web/src/review-pane-host.tsx, compiled into assets/review-pane.html;
+// pane.rs).
 //
 // Keeps all path allowlisting, LocalPreview Site isolation, digest checking,
 // and HTTP Range byte slicing in Rust; native/canvas_webkit.m is a thin
@@ -20,11 +18,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use threadbear_core::local_preview::Site;
-use threadbear_core::reducer::{DesignReview, ReviewDraft, UserMarkKind};
+use threadbear_core::reducer::DesignReview;
 
-const CANVAS_HTML: &str = include_str!("../../assets/review-canvas.html");
 const PANE_HTML: &str = include_str!("../../assets/review-pane.html");
-const CAVEAT_FONT: &[u8] = include_bytes!("../../fonts/caveat/Caveat-Bold.ttf");
 
 /// Maximum bytes read per HTTP Range slice (keeps scrubbing fast and memory low).
 const RANGE_CHUNK_MAX: u64 = 4 * 1024 * 1024;
@@ -78,48 +74,14 @@ extern "C" {
     fn tb_canvas_set_hidden(handle: *mut c_void, hidden: bool);
     fn tb_canvas_set_plain_scroll(handle: *mut c_void, plain: bool);
     fn tb_canvas_eval(handle: *mut c_void, js: *const c_char);
-    fn tb_canvas_focus(handle: *mut c_void);
     fn tb_canvas_has_keyboard(handle: *mut c_void) -> bool;
     fn tb_canvas_edit(handle: *mut c_void, command: *const c_char) -> bool;
     fn tb_canvas_close(handle: *mut c_void);
-    #[cfg(feature = "automation")]
-    fn tb_canvas_debug_wheel(handle: *mut c_void, x: f64, y: f64, notches: i32);
-    #[cfg(feature = "automation")]
-    fn tb_canvas_debug_card_scrolls(handle: *mut c_void) -> *const c_char;
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct HtmlCanvasSnapshot {
-    pub(super) stop: usize,
-    pub(super) stops: usize,
-    pub(super) lit: String,
-    pub(super) roaming: bool,
-    /// A fly to a stop or a place is still under way.
-    pub(super) flying: bool,
-    pub(super) camera: [f32; 3],
-    pub(super) active_card: Option<(usize, usize)>,
-    pub(super) playing: Option<String>,
-    pub(super) live_cards: Vec<(usize, usize)>,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct HtmlMarkRequest {
-    pub(super) kind: UserMarkKind,
-    pub(super) option_id: String,
-    pub(super) shot: usize,
-    pub(super) bbox: [f64; 4],
-    pub(super) path: Vec<[f64; 2]>,
 }
 
 #[derive(Debug, Clone)]
 pub(super) enum CanvasEvent {
     Ready,
-    TogglePick(String),
-    AddMark(HtmlMarkRequest),
-    Snapshot(HtmlCanvasSnapshot),
-    SetTool(String),
-    Key(String),
-    Focused(bool),
     /// What a review beside the thread is showing: the option, the shot in
     /// view, and how far into its clip or sound it is.
     At {
@@ -129,22 +91,9 @@ pub(super) enum CanvasEvent {
     },
 }
 
-/// Which document the view shows. The native side lets its main frame load
-/// `index.html` and nothing else, so this is chosen here.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Document {
-    Board,
-    Pane,
-}
-
 #[derive(Clone)]
 struct CardEntry {
-    token: String,
     site: Arc<Site>,
-    option: usize,
-    shot: usize,
-    path: PathBuf,
-    digest: String,
     /// The data: pictures taken out of its page, answered only as the app
     /// made them (Daybreak 236 review: a card is an agent's html too).
     pictures: Arc<threadbear_web::pictures::Shelf>,
@@ -176,7 +125,6 @@ fn made_stills(current: &HashMap<(usize, usize), PathBuf>) -> MadeStills {
 }
 
 struct ServeData {
-    document: Document,
     session_token: String,
     stills: HashMap<(usize, usize), PathBuf>,
     made: MadeStills,
@@ -453,17 +401,9 @@ extern "C" fn tb_canvas_serve(
                     "text/html; charset=utf-8",
                     Some(CANVAS_CSP),
                     None,
-                    match data.document {
-                        Document::Board => CANVAS_HTML,
-                        Document::Pane => PANE_HTML,
-                    }
-                    .as_bytes()
-                    .to_vec(),
+                    PANE_HTML.as_bytes().to_vec(),
                     None,
                 );
-            }
-            "fonts/Caveat-Bold.ttf" => {
-                fill_response(out, 200, "font/ttf", None, None, CAVEAT_FONT.to_vec(), None);
             }
             other => {
                 let parts: Vec<&str> = other.split('/').collect();
@@ -593,111 +533,11 @@ extern "C" fn tb_canvas_serve(
 fn parse_event(value: &Value) -> Option<CanvasEvent> {
     match value.get("type")?.as_str()? {
         "ready" => Some(CanvasEvent::Ready),
-        "togglePick" => Some(CanvasEvent::TogglePick(
-            value.get("optionId")?.as_str()?.to_owned(),
-        )),
-        "setTool" => Some(CanvasEvent::SetTool(
-            value.get("tool")?.as_str()?.to_owned(),
-        )),
-        "key" => Some(CanvasEvent::Key(value.get("key")?.as_str()?.to_owned())),
         "at" => Some(CanvasEvent::At {
             option: value.get("option")?.as_u64()? as usize,
             shot: value.get("shot")?.as_u64()? as usize,
             time: value.get("time").and_then(Value::as_u64),
         }),
-        "addMark" => {
-            let m = value.get("mark")?;
-            let kind = match m.get("kind")?.as_str()? {
-                "highlight" => UserMarkKind::Highlight,
-                "pin" => UserMarkKind::Pin,
-                _ => UserMarkKind::Circle,
-            };
-            let option_id = m.get("optionId")?.as_str()?.to_owned();
-            let shot = m.get("shot")?.as_u64()? as usize;
-            let b = m.get("box")?.as_array()?;
-            if b.len() != 4 {
-                return None;
-            }
-            let bbox = [
-                b[0].as_f64()?,
-                b[1].as_f64()?,
-                b[2].as_f64()?,
-                b[3].as_f64()?,
-            ];
-            let path = m
-                .get("path")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|p| {
-                            let pair = p.as_array()?;
-                            Some([pair.first()?.as_f64()?, pair.get(1)?.as_f64()?])
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            Some(CanvasEvent::AddMark(HtmlMarkRequest {
-                kind,
-                option_id,
-                shot,
-                bbox,
-                path,
-            }))
-        }
-        "snapshot" => {
-            let s = value.get("snapshot")?;
-            let stop = s.get("stop")?.as_u64()? as usize;
-            let stops = s.get("stops")?.as_u64()? as usize;
-            let lit = s
-                .get("lit")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let roaming = s.get("roaming").and_then(Value::as_bool).unwrap_or(false);
-            let flying = s.get("flying").and_then(Value::as_bool).unwrap_or(false);
-            let cam = s.get("camera").and_then(Value::as_array);
-            let camera = cam
-                .filter(|c| c.len() == 3)
-                .and_then(|c| {
-                    Some([
-                        c[0].as_f64()? as f32,
-                        c[1].as_f64()? as f32,
-                        c[2].as_f64()? as f32,
-                    ])
-                })
-                .unwrap_or([0.4, 0., 0.]);
-            let active_card = s
-                .get("activeCard")
-                .and_then(Value::as_array)
-                .and_then(|a| Some((a.first()?.as_u64()? as usize, a.get(1)?.as_u64()? as usize)));
-            let playing = s.get("playing").and_then(Value::as_str).map(str::to_owned);
-            let live_cards = s
-                .get("liveCards")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|item| {
-                            let pair = item.as_array()?;
-                            Some((
-                                pair.first()?.as_u64()? as usize,
-                                pair.get(1)?.as_u64()? as usize,
-                            ))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            Some(CanvasEvent::Snapshot(HtmlCanvasSnapshot {
-                stop,
-                stops,
-                lit,
-                roaming,
-                flying,
-                camera,
-                active_card,
-                playing,
-                live_cards,
-            }))
-        }
         _ => None,
     }
 }
@@ -727,35 +567,12 @@ extern "C" fn tb_canvas_on_message(instance_id: u64, json_ptr: *const c_char) {
 }
 
 #[no_mangle]
-extern "C" fn tb_canvas_on_focus(instance_id: u64, focused: bool) {
-    if let Some(tx) = SENDERS
-        .lock()
-        .ok()
-        .and_then(|m| m.get(&instance_id).cloned())
-    {
-        let _ = tx.unbounded_send(CanvasEvent::Focused(focused));
-    }
-}
+extern "C" fn tb_canvas_on_focus(_instance_id: u64, _focused: bool) {}
 
-/// Whether this Mac can run the sealed WKWebView comparison board (macOS 14+ with WebRTC lock).
+/// Whether this Mac can run the sealed WKWebView review pane (macOS 14+ with WebRTC lock).
 pub(super) fn supported() -> bool {
     // SAFETY: Pure capability query on AppKit/WebKit.
     unsafe { tb_canvas_supported() }
-}
-
-fn sha256_hex_bounded(path: &Path, limit: u64) -> Option<String> {
-    let file = File::open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > limit {
-        return None;
-    }
-    let mut buf = Vec::with_capacity(meta.len().min(limit) as usize);
-    let mut reader = file.take(limit.saturating_add(1));
-    reader.read_to_end(&mut buf).ok()?;
-    if (buf.len() as u64) > limit {
-        return None;
-    }
-    Some(threadbear_core::local_preview::digest(&buf))
 }
 
 /// A review's still as WebKit is handed it (Daybreak 236): never the file
@@ -807,7 +624,6 @@ fn carry_made_stills(old: &ServeData, new: &mut ServeData) {
 }
 
 fn build_serve_data(
-    document: Document,
     session_token: &str,
     review: &DesignReview,
 ) -> (ServeData, HashMap<(usize, usize), String>) {
@@ -831,7 +647,7 @@ fn build_serve_data(
                         .map(|m| m.is_file() && m.len() <= MAX_CARD_HTML_BYTES)
                         .unwrap_or(false);
                     if within_cap {
-                        if let Some(site) = Site::page_only(&real_path, digest.clone()) {
+                        if let Some(site) = Site::page_only(&real_path, digest) {
                             let token = random_token();
                             let encoded = threadbear_web::preview_rules::encode_path(&site.page);
                             let card_url = format!("tb-card://{token}/{encoded}");
@@ -841,15 +657,10 @@ fn build_serve_data(
                                 CARD_PICTURES.trim_end_matches('/')
                             ));
                             cards.insert(
-                                token.clone(),
+                                token,
                                 CardEntry {
                                     pictures,
-                                    token,
                                     site: Arc::new(site),
-                                    option: oi,
-                                    shot: si,
-                                    path: real_path,
-                                    digest,
                                 },
                             );
                         }
@@ -861,7 +672,6 @@ fn build_serve_data(
 
     (
         ServeData {
-            document,
             session_token: session_token.to_owned(),
             made: made_stills(&stills),
             stills,
@@ -890,7 +700,6 @@ fn pane_key(review: &DesignReview) -> String {
 }
 
 pub(super) struct HtmlCanvas {
-    document: Document,
     instance_id: u64,
     session_token: String,
     handle: *mut c_void,
@@ -904,27 +713,9 @@ pub(super) struct HtmlCanvas {
 }
 
 impl HtmlCanvas {
-    pub(super) fn open(
-        parent: *mut c_void,
-        review: &DesignReview,
-    ) -> Option<(HtmlCanvas, mpsc::UnboundedReceiver<CanvasEvent>)> {
-        Self::open_document(Document::Board, parent, review)
-    }
-
     /// The view for a review beside the thread: the pane's document, which
     /// scrolls as a page does.
     pub(super) fn open_pane(
-        parent: *mut c_void,
-        review: &DesignReview,
-    ) -> Option<(HtmlCanvas, mpsc::UnboundedReceiver<CanvasEvent>)> {
-        let opened = Self::open_document(Document::Pane, parent, review)?;
-        // SAFETY: the handle was made just now, on the main thread.
-        unsafe { tb_canvas_set_plain_scroll(opened.0.handle, true) };
-        Some(opened)
-    }
-
-    fn open_document(
-        document: Document,
         parent: *mut c_void,
         review: &DesignReview,
     ) -> Option<(HtmlCanvas, mpsc::UnboundedReceiver<CanvasEvent>)> {
@@ -933,7 +724,7 @@ impl HtmlCanvas {
         }
         let instance_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let session_token = random_token();
-        let (serve_data, card_urls) = build_serve_data(document, &session_token, review);
+        let (serve_data, card_urls) = build_serve_data(&session_token, review);
         let (tx, rx) = mpsc::unbounded();
         if let Ok(mut reg) = REGISTRY.lock() {
             reg.insert(instance_id, Arc::new(serve_data));
@@ -953,19 +744,17 @@ impl HtmlCanvas {
             }
             return None;
         }
+        // SAFETY: the handle was made just now, on the main thread.
+        unsafe { tb_canvas_set_plain_scroll(handle, true) };
         Some((
             HtmlCanvas {
-                document,
                 instance_id,
                 session_token,
                 handle,
                 ready: false,
                 frame: Cell::new((0., 0., 0., 0.)),
                 hidden: Cell::new(true),
-                review_key: match document {
-                    Document::Board => format!("{}:{}", review.id, review.revision),
-                    Document::Pane => pane_key(review),
-                },
+                review_key: pane_key(review),
                 card_urls,
                 last_sync: String::new(),
                 pending_commands: Vec::new(),
@@ -1000,14 +789,13 @@ impl HtmlCanvas {
         }
     }
 
+    pub(super) fn hidden(&self) -> bool {
+        self.hidden.get()
+    }
+
     pub(super) fn has_keyboard(&self) -> bool {
         // SAFETY: `self.handle` is owned by `self` on the main thread.
         unsafe { tb_canvas_has_keyboard(self.handle) }
-    }
-
-    pub(super) fn focus(&self) {
-        // SAFETY: `self.handle` is owned by `self` on the main thread.
-        unsafe { tb_canvas_focus(self.handle) };
     }
 
     pub(super) fn edit(&self, command: &str) -> bool {
@@ -1016,64 +804,6 @@ impl HtmlCanvas {
         };
         // SAFETY: `self.handle` is owned by `self` on the main thread.
         unsafe { tb_canvas_edit(self.handle, c.as_ptr()) }
-    }
-
-    /// Checks whether any sealed HTML card file changed on disk since activation.
-    /// Revokes changed cards so they fall back cleanly to their still.
-    pub(super) fn check_changed_cards(&mut self) -> Option<String> {
-        let data = REGISTRY
-            .lock()
-            .ok()
-            .and_then(|reg| reg.get(&self.instance_id).cloned())?;
-        let mut changed: Option<(String, (usize, usize), String)> = None;
-        for card in data.cards.values() {
-            let now = sha256_hex_bounded(&card.path, MAX_CARD_HTML_BYTES);
-            if now.as_deref() != Some(card.digest.as_str()) {
-                let name =
-                    threadbear_core::highlights::last_component(&card.path.to_string_lossy())
-                        .to_owned();
-                changed = Some((card.token.clone(), (card.option, card.shot), name));
-                break;
-            }
-        }
-        let (bad_token, key, name) = changed?;
-        self.card_urls.remove(&key);
-        if let Ok(mut reg) = REGISTRY.lock() {
-            if let Some(old) = reg.get(&self.instance_id).cloned() {
-                let mut new_cards = old.cards.clone();
-                new_cards.remove(&bad_token);
-                reg.insert(
-                    self.instance_id,
-                    Arc::new(ServeData {
-                        document: old.document,
-                        session_token: old.session_token.clone(),
-                        stills: old.stills.clone(),
-                        made: old.made.clone(),
-                        media: old.media.clone(),
-                        cards: new_cards,
-                    }),
-                );
-            }
-        }
-        self.last_sync.clear();
-        Some(name)
-    }
-
-    pub(super) fn sync(
-        &mut self,
-        review: &DesignReview,
-        draft: &ReviewDraft,
-        dark: bool,
-        tool: &str,
-        show_notes: bool,
-        initial_focus: Option<(usize, usize)>,
-    ) -> bool {
-        self.serve(review);
-        if !self.ready {
-            return false;
-        }
-        let payload = self.build_sync_payload(review, draft, dark, tool, show_notes, initial_focus);
-        self.send_sync(&payload)
     }
 
     /// What the pane's document shows: the review, which of its options, and
@@ -1091,26 +821,18 @@ impl HtmlCanvas {
         if !self.ready {
             return false;
         }
-        let mut payload =
-            self.build_sync_payload(review, &ReviewDraft::default(), dark, "", true, None);
-        payload["option"] = json!(option);
-        payload["marks"] = json!(marks);
-        payload["colors"] = colors.clone();
+        let payload = self.build_pane_payload(review, option, marks, dark, colors);
         self.send_sync(&payload)
     }
 
     /// The files this review's document may read, made again when the review changes.
     fn serve(&mut self, review: &DesignReview) {
-        let next_key = match self.document {
-            Document::Board => format!("{}:{}", review.id, review.revision),
-            // A tick is a new revision, and new addresses for the option's
-            // pages would load them again under the pointer: the pane keeps
-            // them while the files are the same.
-            Document::Pane => pane_key(review),
-        };
+        // A tick is a new revision, and new addresses for the option's
+        // pages would load them again under the pointer: the pane keeps
+        // them while the files are the same.
+        let next_key = pane_key(review);
         if next_key != self.review_key {
-            let (mut serve_data, card_urls) =
-                build_serve_data(self.document, &self.session_token, review);
+            let (mut serve_data, card_urls) = build_serve_data(&self.session_token, review);
             if let Ok(mut reg) = REGISTRY.lock() {
                 // The stills WebKit already has stay held in the books while
                 // their addresses still name the same files (a pick or a mark
@@ -1149,45 +871,6 @@ impl HtmlCanvas {
         self.eval(&format!("window.__tbCanvas?.command({cmd});"));
     }
 
-    /// For specs: mouse-wheel notches at a point on the board, as fractions
-    /// of its width and height, through the window's own event dispatch.
-    #[cfg(feature = "automation")]
-    pub(super) fn debug_wheel(&self, fx: f64, fy: f64, notches: i32) {
-        let (_, _, w, h) = self.frame.get();
-        // SAFETY: `self.handle` is owned by `self` on the main thread.
-        unsafe {
-            tb_canvas_debug_wheel(self.handle, fx * f64::from(w), fy * f64::from(h), notches)
-        };
-    }
-
-    /// For specs: how far each live card's page has scrolled, as
-    /// `[option, shot, scrollTop]`. Lags a call behind (see the native side).
-    #[cfg(feature = "automation")]
-    pub(super) fn debug_card_scrolls(&self) -> Vec<(usize, usize, f64)> {
-        // SAFETY: `self.handle` is owned by `self` on the main thread; the
-        // string stays valid until the next call, and is copied here.
-        let json = unsafe {
-            let ptr = tb_canvas_debug_card_scrolls(self.handle);
-            if ptr.is_null() {
-                return Vec::new();
-            }
-            std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
-        };
-        let Ok(Value::Object(by_token)) = serde_json::from_str::<Value>(&json) else {
-            return Vec::new();
-        };
-        let mut out: Vec<(usize, usize, f64)> = self
-            .card_urls
-            .iter()
-            .filter_map(|(&(o, s), url)| {
-                let token = url.strip_prefix("tb-card://")?.split('/').next()?;
-                Some((o, s, by_token.get(token)?.as_f64()?))
-            })
-            .collect();
-        out.sort_by_key(|&(o, s, _)| (o, s));
-        out
-    }
-
     fn eval(&self, js: &str) {
         let Ok(c) = CString::new(js) else {
             return;
@@ -1214,14 +897,13 @@ impl Drop for HtmlCanvas {
 }
 
 impl HtmlCanvas {
-    fn build_sync_payload(
+    fn build_pane_payload(
         &self,
         review: &DesignReview,
-        draft: &ReviewDraft,
+        option: usize,
+        marks: bool,
         dark: bool,
-        tool: &str,
-        show_notes: bool,
-        initial_focus: Option<(usize, usize)>,
+        colors: &Value,
     ) -> Value {
         let session_token = &self.session_token;
         let card_urls = &self.card_urls;
@@ -1237,7 +919,12 @@ impl HtmlCanvas {
                     .enumerate()
                     .map(|(si, shot)| {
                         let still_src = format!("still:{oi}:{si}");
-                        let still_url = format!("tb-canvas://{session_token}/still/{oi}/{si}");
+                        let has_still = !shot.image.path.is_empty();
+                        let still_url = if has_still {
+                            format!("tb-canvas://{session_token}/still/{oi}/{si}")
+                        } else {
+                            String::new()
+                        };
                         let mut pic_entry = json!({
                             "src": still_src,
                             "url": still_url,
@@ -1274,36 +961,36 @@ impl HtmlCanvas {
                             None
                         };
 
-                        let marks: Vec<Value> = shot
-                        .marks
-                        .iter()
-                        .map(|m| {
-                            let mut obj = json!({
-                                "kind": match m.kind {
-                                    threadbear_core::reducer::MarkKind::Circle => "circle",
-                                    threadbear_core::reducer::MarkKind::Underline => "underline",
-                                    threadbear_core::reducer::MarkKind::Highlight => "highlight",
-                                    threadbear_core::reducer::MarkKind::Arrow => "arrow",
-                                },
-                                "box": m.bbox,
-                            });
-                            if let Some(note) = &m.note {
-                                obj["note"] = json!(note);
-                            }
-                            obj["ink"] = json!(match m.ink {
-                                threadbear_core::reducer::MarkInk::Yellow => "yellow",
-                                threadbear_core::reducer::MarkInk::Green => "green",
-                                threadbear_core::reducer::MarkInk::Rose => "rose",
-                            });
-                            obj
-                        })
-                        .collect();
+                        let marks_json: Vec<Value> = shot
+                            .marks
+                            .iter()
+                            .map(|m| {
+                                let mut obj = json!({
+                                    "kind": match m.kind {
+                                        threadbear_core::reducer::MarkKind::Circle => "circle",
+                                        threadbear_core::reducer::MarkKind::Underline => "underline",
+                                        threadbear_core::reducer::MarkKind::Highlight => "highlight",
+                                        threadbear_core::reducer::MarkKind::Arrow => "arrow",
+                                    },
+                                    "box": m.bbox,
+                                });
+                                if let Some(note) = &m.note {
+                                    obj["note"] = json!(note);
+                                }
+                                obj["ink"] = json!(match m.ink {
+                                    threadbear_core::reducer::MarkInk::Yellow => "yellow",
+                                    threadbear_core::reducer::MarkInk::Green => "green",
+                                    threadbear_core::reducer::MarkInk::Rose => "rose",
+                                });
+                                obj
+                            })
+                            .collect();
 
                         let mut shot_obj = json!({
                             "src": still_src,
                             "kind": kind,
-                            "preview": true,
-                            "marks": marks,
+                            "preview": has_still,
+                            "marks": marks_json,
                         });
                         if let Some(title) = &shot.title {
                             shot_obj["title"] = json!(title);
@@ -1324,32 +1011,10 @@ impl HtmlCanvas {
                     "reference": opt.reference,
                     "shots": shots,
                 });
-                // The board has one place for an option's words, so each
-                // shot's note goes there with it; the pane has a place
-                // under each shot.
-                let note = match self.document {
-                    Document::Board => opt.words(),
-                    Document::Pane => opt.note.clone(),
-                };
-                if let Some(note) = note {
+                if let Some(note) = &opt.note {
                     opt_obj["note"] = json!(note);
                 }
                 opt_obj
-            })
-            .collect();
-
-        let draft_marks: Vec<Value> = draft
-            .marks
-            .iter()
-            .map(|m| {
-                json!({
-                    "n": m.n,
-                    "kind": m.kind.name(),
-                    "optionId": m.option_id,
-                    "shot": m.shot,
-                    "box": m.bbox,
-                    "path": m.path,
-                })
             })
             .collect();
 
@@ -1358,7 +1023,6 @@ impl HtmlCanvas {
             "title": review.title,
             "status": review.status,
             "revision": review.revision,
-            "canMark": true,
             "options": options,
             "draft": { "notes": {} },
         });
@@ -1369,32 +1033,21 @@ impl HtmlCanvas {
             review_obj["recommended"] = json!(rec);
         }
 
-        let draft_obj = json!({
-            "pickedId": draft.picked_id(),
-            "pickedIds": draft.picked_ids,
-            "notes": draft.notes,
-            "reply": draft.reply,
-            "none": draft.none,
-            "marks": draft_marks,
-        });
-
         json!({
             "review": review_obj,
-            "draft": draft_obj,
             "pictures": pictures,
             "theme": if dark { "dark" } else { "light" },
-            "tool": tool,
-            "showNotes": show_notes,
-            "canMark": true,
+            "colors": colors,
+            "option": option,
+            "marks": marks,
             "liveHtml": true,
-            "initialFocus": initial_focus.map(|(o, s)| json!([o, s])),
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_event, parse_range, sha256_hex_bounded, CanvasEvent, RANGE_CHUNK_MAX};
+    use super::{parse_event, parse_range, CanvasEvent, RANGE_CHUNK_MAX};
     use serde_json::json;
 
     #[test]
@@ -1475,7 +1128,6 @@ mod tests {
                 .map(|(k, p)| (k, p.to_path_buf()))
                 .collect();
             super::ServeData {
-                document: super::Document::Board,
                 session_token: "t".into(),
                 made: super::made_stills(&stills),
                 stills,
@@ -1538,31 +1190,19 @@ mod tests {
     }
 
     #[test]
-    fn bounded_digest_rejects_oversized_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let file = dir.path().join("card.html");
-        std::fs::write(&file, b"0123456789").expect("write");
-        assert!(sha256_hex_bounded(&file, 10).is_some());
-        assert!(sha256_hex_bounded(&file, 9).is_none());
-    }
-
-    #[test]
     fn parses_bridge_events_safely() {
         assert!(matches!(
             parse_event(&json!({"type": "ready"})),
             Some(CanvasEvent::Ready)
         ));
         assert!(matches!(
-            parse_event(&json!({"type": "togglePick", "optionId": "A"})),
-            Some(CanvasEvent::TogglePick(id)) if id == "A"
+            parse_event(&json!({"type": "at", "option": 1, "shot": 2, "time": 15})),
+            Some(CanvasEvent::At {
+                option: 1,
+                shot: 2,
+                time: Some(15),
+            })
         ));
         assert!(parse_event(&json!({"type": "unknown"})).is_none());
-        assert!(matches!(
-            parse_event(&json!({
-                "type": "addMark",
-                "mark": { "kind": "circle", "optionId": "B", "shot": 1, "box": [0.1, 0.2, 0.5, 0.6], "path": [[0.1, 0.2]] }
-            })),
-            Some(CanvasEvent::AddMark(m)) if m.option_id == "B" && m.shot == 1
-        ));
     }
 }

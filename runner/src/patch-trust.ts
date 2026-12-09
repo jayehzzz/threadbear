@@ -48,11 +48,11 @@ import { hashFileCached, isBinary, isStandardRuntimeBinary, looksRunnable, MAX_R
 import { describeChanges, fileShas, TrustedVersions, versionKey, type FileShas, type PatchChanges } from './patch-changes.ts';
 import { allowCommand } from './shell-allowlist.ts';
 import { clicksOnly, IS_WINDOWS, realPathSync } from './platform.ts';
-import { followOptions, isFile, MAX_PATH, namedPaths, PICTURES, realpath, repoTop, resolveHelper, SCANNED, scanModule, scriptScan, type ModuleScan } from './module-scan.ts';
+import { followOptions, isFile, MAX_PATH, namedPaths, PICTURES, realpath, repoTop, resolveHelper, SCANNED, scanModule, scriptScan } from './module-scan.ts';
 import { folderEntries, folderFp, folderScan, MAX_ENTRIES, RepoStore, type RepoRecord } from './patch-repos.ts';
 import { exposure } from './patch-exposure.ts';
 import { legacyPatchHash } from './patch-trust-legacy.ts';
-export { followOptions, MAX_PATH, namedPaths, scanModule, type ModuleScan };
+export { followOptions, namedPaths, scanModule };
 
 export type TrustVerdict =
   // `files`: the files its hash covered (its helpers and the scripts it

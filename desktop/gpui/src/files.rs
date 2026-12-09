@@ -39,7 +39,7 @@ use crate::style::px;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::{path::Path, sync::Arc};
-use threadbear_core::folders::{picture_size, FileRead};
+use threadbear_core::folders::{picture_size, Crumb, FileRead};
 use threadbear_core::highlights::{self as core, Viewer};
 use threadbear_core::inbox::ThreadSummary;
 use threadbear_core::text_file::{words, MarkdownView, LIMIT};
@@ -2333,6 +2333,34 @@ impl SidePane {
         }
     }
 
+    /// A file's path bar: its folder and each one above it.
+    pub(crate) fn file_crumbs(&self, path: &str, remote: bool) -> Option<Vec<Crumb>> {
+        let folder = threadbear_core::folders::parent(path)?;
+        let home = self.folder_home(remote, &folder);
+        Some(threadbear_core::folders::crumbs(&folder, &home))
+    }
+
+    /// The path bar under a file: its folder and each one above, to click,
+    /// which turns the panel into that folder's (folders.rs, `path_bar`).
+    fn file_path_bar(
+        &mut self,
+        panel_id: &str,
+        path: &str,
+        remote: bool,
+        p: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let list = self.file_crumbs(path, remote)?;
+        let pick = crate::folders::CrumbPick::File {
+            panel: panel_id.to_owned(),
+        };
+        Some(
+            self.path_bar(panel_id, &list, pick, p, window, cx)
+                .into_any_element(),
+        )
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "baselined at 258 lines when the lint was turned on (20 Nov 2026); split it when it's next worked on"
@@ -2416,7 +2444,15 @@ impl SidePane {
             .filter(|m| m.owner.as_deref() == Some(panel_id))
             .map(|m| (m.position, m.view.clone()));
         if let Some(edit) = open.edit.as_ref().filter(|_| editing) {
+            // Code and plain text open here, being worked on, so the path
+            // bar is here too. Going to a folder closes this panel, which
+            // saves what was typed (`drop_file_panel`).
             let body = self.render_edit(&panel_key, edit, cx);
+            let path_bar = self.file_path_bar(&panel_key, path, meta.remote, p, window, cx);
+            let column = v_flex()
+                .size_full()
+                .child(div().flex_1().min_h_0().child(body))
+                .children(path_bar);
             return self
                 .file_keys(
                     div()
@@ -2424,7 +2460,18 @@ impl SidePane {
                         .relative()
                         .size_full()
                         .track_focus(&focus)
-                        .child(body),
+                        .child(column)
+                        .when_some(menu, |s, (position, view)| {
+                            s.child(
+                                deferred(
+                                    anchored()
+                                        .position(position)
+                                        .snap_to_window_with_margin(px(8.))
+                                        .child(div().occlude().child(view)),
+                                )
+                                .with_priority(1),
+                            )
+                        }),
                     &panel_key,
                     cx,
                 )
@@ -2575,6 +2622,7 @@ impl SidePane {
                     .p(px(0.))
                     .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                         // Copy Image, the picture's own right-click (`FilePreviewView.menu`).
+                        cx.stop_propagation();
                         let position = event.position;
                         let (path3, owner) = (path2.clone(), menu_owner.clone());
                         entity
@@ -2697,13 +2745,15 @@ impl SidePane {
             }));
         let review = self.file_review_bar(&meta, cx);
         let find = self.render_find_bar(&panel_key, cx);
+        let path_bar = self.file_path_bar(&panel_key, path, meta.remote, p, window, cx);
         let column = v_flex()
             .size_full()
             .when_some(cut, |s, c| s.child(c))
             .children(find)
             .children(share)
-            .child(body)
-            .children(review);
+            .child(div().flex_1().min_h_0().child(body))
+            .children(review)
+            .children(path_bar);
         self.file_keys(
             div()
                 .id("hl-file")
@@ -3338,6 +3388,100 @@ impl Threadbear {
         cx.notify();
     }
 
+    /// A folder in a file panel's path bar, clicked: the panel becomes that
+    /// folder's, with the file (or the folder below on the way to it) picked
+    /// and Back to the file. A tab already open on that folder is brought
+    /// forward instead, browsing it, and the file's tab stays.
+    pub(crate) fn file_panel_to_folder(
+        &mut self,
+        file_panel: &str,
+        folder: &str,
+        selecting: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(meta) = self.side.read(cx).file_panels.get(file_panel).cloned() else {
+            return;
+        };
+        let Some(thread) = self
+            .threads
+            .get(&meta.thread_id)
+            .map(|t| (**t).clone())
+            .or_else(|| self.pane_thread())
+        else {
+            return;
+        };
+        let picked = selecting.unwrap_or_else(|| meta.path.clone());
+        let picked = threadbear_core::folders::join(folder, core::last_component(&picked));
+        let folder_panel = core::folder_panel(folder);
+        if self.dock.read(cx).layout().contains(&folder_panel) {
+            self.side.update(cx, |s, cx| {
+                s.browse_folder_panel(&folder_panel, folder, picked, cx);
+            });
+            self.dock.update(cx, |m, cx| m.select(&folder_panel, cx));
+            return;
+        }
+        let file = PanePreview::new(Target::File(meta.path), meta.title, folder_panel.clone());
+        self.side.update(cx, |s, cx| {
+            s.open_folder_panel_state(&folder_panel, folder, None, &thread, cx);
+            if let Some(m) = s.folder_panels.get_mut(&folder_panel) {
+                m.current.back = vec![file];
+            }
+            s.pick_in_folder_panel(&folder_panel, picked);
+        });
+        self.swap_preview_panel(file_panel, &folder_panel, cx);
+    }
+
+    /// Back in a folder panel that came from a file's path bar, at the
+    /// file: the panel is the file's again. Already open in a tab of its
+    /// own, that tab comes forward and the folder stays.
+    pub(crate) fn folder_panel_to_file(
+        &mut self,
+        folder_panel: &str,
+        file: PanePreview,
+        cx: &mut Context<Self>,
+    ) {
+        let Target::File(path) = &file.target else {
+            return;
+        };
+        let thread_id = self
+            .side
+            .read(cx)
+            .folder_panels
+            .get(folder_panel)
+            .map(|m| m.thread_id.clone());
+        let Some(thread) = thread_id
+            .and_then(|id| self.threads.get(&id).map(|t| (**t).clone()))
+            .or_else(|| self.pane_thread())
+        else {
+            return;
+        };
+        let file_panel = core::file_panel(path);
+        if self.dock.read(cx).layout().contains(&file_panel) {
+            self.dock.update(cx, |m, cx| m.select(&file_panel, cx));
+            return;
+        }
+        self.side.update(cx, |s, cx| {
+            s.open_file_state(path, Some(file.title.clone()), None, false, &thread, cx);
+        });
+        self.swap_preview_panel(folder_panel, &file_panel, cx);
+    }
+
+    /// One file or folder panel's tab becomes another's, in the same place
+    /// and still following its thread. The old one's state goes when the
+    /// dock no longer has it (`thread_tabs_layout_changed`).
+    fn swap_preview_panel(&mut self, old_panel: &str, new_panel: &str, cx: &mut Context<Self>) {
+        if let Some(home) = self.thread_panels.thread_tabs.remove(old_panel) {
+            self.thread_panels
+                .thread_tabs
+                .insert(new_panel.to_owned(), home);
+        }
+        self.dock
+            .update(cx, |m, cx| m.rename(old_panel, new_panel, cx));
+        let layout = self.dock.read(cx).layout().clone();
+        self.save_thread_pane_store(&layout, cx);
+        cx.notify();
+    }
+
     /// Closes a file or folder panel from BearDock.
     pub(crate) fn close_preview_panel(&mut self, panel: &str, cx: &mut Context<Self>) {
         if self.dock.read(cx).layout().contains(panel) {
@@ -3658,7 +3802,8 @@ impl Threadbear {
 /// "edit" true or false is the pencil or Done, "insert" types text at the end
 /// of the file being worked on, "save" is ⌘S, and "resolve" ("file" or
 /// "mine") is the conflict bar's button, each saying how the editor and the
-/// file end.
+/// file end. "pathBar" is what the file's path bar says, and "crumb" a
+/// folder in it clicked.
 #[cfg(feature = "automation")]
 pub(crate) fn preview_command(
     app: &Entity<Threadbear>,
@@ -3702,6 +3847,36 @@ pub(crate) fn preview_command(
                 Ok(json!("ok"))
             })
             .map_err(str::to_owned);
+    }
+    // The file's path bar: its words, or one of its folders clicked.
+    if cmd["pathBar"].as_bool() == Some(true) || cmd["crumb"].is_string() {
+        let id = active_file_panel(side, cx).ok_or("no file is open in the pane")?;
+        let (list, width) = {
+            let pane = side.read(cx);
+            let meta = pane
+                .file_panels
+                .get(&id)
+                .ok_or("no file is open in the pane")?;
+            let list = pane
+                .file_crumbs(&meta.path, meta.remote)
+                .ok_or("the file has no folder")?;
+            (list, pane.bar_width(&id))
+        };
+        let Some(name) = cmd["crumb"].as_str() else {
+            let (words, _) = crate::folders::path_bar_words(&list, width, window);
+            return Ok(json!(format!("ok {words}")));
+        };
+        let index = list
+            .iter()
+            .position(|c| c.name == name)
+            .ok_or_else(|| format!("no folder called {name} in the file's path bar"))?;
+        let (path, selecting) = (
+            list[index].path.clone(),
+            list.get(index + 1).map(|c| c.path.clone()),
+        );
+        let pick = crate::folders::CrumbPick::File { panel: id };
+        side.update(cx, |pane, cx| pane.pick_crumb(&pick, path, selecting, cx));
+        return Ok(json!("ok"));
     }
     if cmd["play"].as_bool() == Some(true) {
         // The film's play button, for a picture of it playing.

@@ -1497,3 +1497,40 @@ test('superseded mode acknowledgements never reopen a restricted shell', async (
   state.close!();
   await session.end();
 });
+
+// Session.fullNow (runner/ceiling.ts, raiseEndsCarry): Full counts only once
+// the CLI acked it with its sandbox off, never while the switch is pending,
+// after a lower overtook it, or with the sandbox still on.
+test('fullNow says Full only once the CLI took it with the sandbox off', async () => {
+  const { session, state } = start([], { permissionMode: 'auto' }, MAC);
+  const s = session as unknown as { fullNow: () => boolean; mode: string };
+  assert.equal(s.fullNow(), false);
+  state.holdSandbox = true;
+  const raise = session.setPermissionMode('full');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(s.fullNow(), false, 'the switch is still going');
+  state.sandboxWaiters.shift()!();
+  await raise;
+  assert.equal(s.fullNow(), true);
+  // A lower overtaking a raise still pending: never Full.
+  const again = session.setPermissionMode('auto');
+  await new Promise((r) => setImmediate(r));
+  state.sandboxWaiters.shift()?.();
+  await again;
+  const pendingFull = session.setPermissionMode('full');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(state.sandboxWaiters.length, 1, 'the raise is with the CLI');
+  const lower = session.setPermissionMode('auto');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(s.fullNow(), false);
+  state.holdSandbox = false;
+  while (state.sandboxWaiters.length) state.sandboxWaiters.shift()!();
+  await Promise.all([pendingFull, lower]);
+  assert.equal(s.fullNow(), false);
+  // A plan approved at Full sets the mode by itself; the sandbox still on
+  // means it isn't Full yet.
+  s.mode = 'full';
+  assert.equal(s.fullNow(), false);
+  state.close!();
+  await session.end();
+});

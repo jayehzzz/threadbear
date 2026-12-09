@@ -322,10 +322,6 @@ function wakeCause(tasks: WokeTask[]): string | undefined {
 // fold away the answer before it, unless a summary covers them. A summary
 // from a wake-up doesn't. Quiet code-review rounds fold into `Worked for …`
 // behind the reply they reviewed (Mike, 30 Nov 2026).
-export function replies(body: TurnMessage[], keepTurn?: string): number[] {
-  return pickReplies(body, keepTurn ? new Set([keepTurn]) : new Set()).shown;
-}
-
 function pickReplies(body: TurnMessage[], keepTurns: ReadonlySet<string>): { shown: number[]; foldedReviewEnds: number[] } {
   const turns: [number, number][] = [];
   let start = 0;

@@ -1061,7 +1061,25 @@ function nudgedSince(events: PersistedEvent[], note: string): boolean {
 // one of those threads. Only the promise can be matched by rule (the reply
 // isn't written yet), so a card about looks that makes no promise gets a line
 // in the plain-card note instead. Both are the turn's one card note.
-export type PlainCardKind = 'asks' | 'next' | 'sketch';
+// A card with three or more answers to pick from ('pick'). The sketch-first
+// rules took menus, screens and layouts put in words first from 10 cases to 0
+// in the four days after 3 Dec 2026, but choices about how a feature behaves
+// still came as words: "When an email arrives for an open thread, how should
+// its agent handle it?" (39d3b5b8), "How should Threadbear's side pane handle
+// scripts in local HTML pages?" (ad6221fe, 6 Dec), and Mike answered "can you
+// give me some examples visually of how this is going to work?". The
+// plain-card note's fourth sentence asked for a worked example on every one
+// of those cards and changed none: agents checked the wording and sent the
+// card again. With that as the first of two checks, replays of the email
+// card, an inbox for every kind of message, where Memory should go and what
+// the Usage icon follows showed worked examples 12 times in 12 (0 in 8 on the
+// note as it was), and three cards where words are right (a security rule, an
+// experiment to keep or drop, a name) stayed words. A rule that looked for
+// "how should X handle Y" in the question first missed most of those: agents
+// word the same question a new way each time
+// (~/dev/me/misc/end-turn-eval/sketch-first). Two answers are a yes or no,
+// which words carry, so those keep the note as it was.
+export type PlainCardKind = 'asks' | 'next' | 'sketch' | 'pick';
 export const PLAIN_CARD_NUDGE = 'Not ended: read this card as the user will.';
 export function plainCardNudge(kind: PlainCardKind = 'asks'): string {
   if (kind === 'next') {
@@ -1069,6 +1087,9 @@ export function plainCardNudge(kind: PlainCardKind = 'asks'): string {
   }
   if (kind === 'sketch') {
     return `${PLAIN_CARD_NUDGE} It asks them to choose before they have seen anything, and offers the picture afterwards. Show first: make a rough version of each choice now and put them up with show_options (for one thing rather than a choice, sketch it in a \`\`\`html block in your reply), then ask about what they can see. If nothing here is something to look at, call end_turn again as it was. This note comes once a turn.`;
+  }
+  if (kind === 'pick') {
+    return `${PLAIN_CARD_NUDGE} Two checks. One: are they picking how something will look, work or behave for them (a layout, a menu, where something shows up, what happens when an email arrives, what a feature does)? Then don't ask from descriptions: make a rough version or a short worked example of each answer (what they would see, step by step, with realistic made-up content), put them up with show_options, and ask about what they can see. Two: they read the card first, often on their phone, before your reply or any file it links, with this thread forgotten. If a label or does uses a name you or a file coined ("plan B", "thin machine"), or a term they wouldn't use, reword it to say what that choice does in their words. Then call end_turn again; if neither check finds anything, call it again as it was. This note comes once a turn.`;
   }
   return `${PLAIN_CARD_NUDGE} They read it first, often on their phone, before your reply or any file it links, with this thread forgotten. Would they know what each question and button means? If a label or does uses a name you or a file coined ("plan B", "thin machine"), or a term they wouldn't use, reword it to say what that choice does in their words, then call end_turn again. If the answers are things they'd judge by eye or watch happen (a layout, a menu, a look, how a feature would behave for them), show a rough version or worked example of each with show_options before asking. If it already reads plainly, call end_turn again as it was. This note comes once a turn.`;
 }
@@ -1083,7 +1104,11 @@ export function wantsPlainCard(asks: Ask[], next?: string[]): boolean {
 // The agent making a picture: "mock it up", "mock up all four", "sketch",
 // "wireframe". Not "mock the API", and not a preview, which is as often a
 // deploy as a picture.
-const DRAWS = String.raw`(?:mock(?:\s(?:it|them|this|that|these|those|both|each|one|two|three|four))?[\s-]?up|sketch|wireframe)`;
+// A sketch of something made of words is no picture: "I'll sketch a 5-minute
+// run-sheet for each" got the note on 7 Dec 2026 (1a96b21b), on a card about
+// which talk to give.
+const WORDS_SKETCH = String.raw`(?:\s+[^\s.;:!?]+){0,5}?\s+(?:run-?sheets?|beat sheets?|plans?|outlines?|agendas?|scripts?|schedules?|itinerar(?:y|ies)|roadmaps?|timelines?|proposals?|specs?|approach(?:es)?|architectures?|schemas?|APIs?|drafts?|code|makeover)\b`;
+const DRAWS = String.raw`(?:mock(?:\s(?:it|them|this|that|these|those|both|each|one|two|three|four))?[\s-]?up|sketch(?!${WORDS_SKETCH})|wireframe)`;
 const DRAWING = String.raw`(?:mock-?ups?|sketch(?:es)?|wireframes?)`;
 const PUTS_PICTURE_OFF = [
   // "so I can mock it up", "I'll sketch", "should I mock up", "I mock up all four"
@@ -1093,9 +1118,19 @@ const PUTS_PICTURE_OFF = [
   // "a working preview of your pick"
   /\b(?:previews?|mock-?ups?|sketch(?:es)?|prototypes?)\s+of\s+(?:your|the|whichever)\s+(?:pick|choice|one)\b/i,
 ];
+// A card that already opens a review, or a picture or page on this machine, has
+// shown something: "Tell me what's off and I redo the sketch", under a link to
+// the sketch, got the note too (eadb1a97, 4 Dec 2026).
+const SHOWN_ALREADY = /^review:|^(?:\/|~\/)\S.*\.(?:html?|png|jpe?g|gif|webp|svg|pdf|mp4|mov)$/i;
 export function defersPicture(asks: Ask[]): boolean {
-  if (asks.some((a) => a.links?.some((l) => l.url.startsWith('review:')))) return false;
+  if (asks.some((a) => a.links?.some((l) => SHOWN_ALREADY.test(l.url)))) return false;
   return asks.some((a) => [a.action, a.why, ...(a.options ?? []), ...(a.optionNotes ?? [])].some((t) => typeof t === 'string' && PUTS_PICTURE_OFF.some((re) => re.test(t))));
+}
+
+// Three or more answers on one question, with nothing shown yet.
+export function picksFromSeveral(asks: Ask[]): boolean {
+  if (asks.some((a) => a.links?.some((l) => SHOWN_ALREADY.test(l.url)))) return false;
+  return asks.some((a) => (a.options?.length ?? 0) >= 3);
 }
 
 // A change only Mike can judge, left as a soft line at the end of a done

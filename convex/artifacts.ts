@@ -82,6 +82,7 @@ export const artifactDataReadResponse = v.union(
 const INLINE_HTML_LIMIT = 512 * 1024;
 const VIEW_TICKET_MS = 30_000;
 const DATA_TOKEN_MS = 2 * 60 * 60_000;
+const MINUTE = 60_000;
 const DIGEST_RE = /^[0-9a-f]{64}$/;
 const DATA_TOKEN_RE = /^[a-f0-9]{48}$/;
 
@@ -452,19 +453,68 @@ export async function manageArtifact(
   return { url, visibility, digest, hasTables, changed: false };
 }
 
+// Signing in to a hosted page (Daybreak 247). Every load of a private page,
+// or of ?owner=1, trades the browser's token for a 30 s ticket (POST /a/auth)
+// and the ticket for a two-hour owner token when the page has tables, so a
+// phone or browser token, a stale or stolen one included, could otherwise
+// make rows without end. Each sign-in is counted before anything is written,
+// per sign-in (the device's token), per sign-in and page, per source
+// (X-Forwarded-For, as VISITOR_WRITE_LIMITS), per page and deployment-wide;
+// a request the limits refuse writes nothing. Reloading a page now and then
+// is far inside them: 30 sign-ins to one page in ten minutes is one every 20
+// seconds. And what's live is capped whatever the rate: a sign-in keeps at
+// most LIVE_TICKETS tickets and, of owner tokens, LIVE_TOKENS_PER_PAGE for one
+// page and LIVE_TOKENS in all, the oldest going to make room, so the newest
+// load always gets one that works. Revoking the sign-in drops the rest
+// (dropSignInViews).
+export const VIEW_LIMITS = {
+  signIn: [{ max: 60, windowMs: 10 * MINUTE }, { max: 300, windowMs: 24 * 60 * MINUTE }],
+  signInPage: [{ max: 30, windowMs: 10 * MINUTE }],
+  source: [{ max: 120, windowMs: 10 * MINUTE }],
+  page: [{ max: 120, windowMs: 10 * MINUTE }],
+  everyone: [{ max: 300, windowMs: 10 * MINUTE }, { max: 2000, windowMs: 24 * 60 * MINUTE }],
+} as const;
+export const LIVE_TICKETS = 8;
+export const LIVE_TOKENS_PER_PAGE = 8;
+export const LIVE_TOKENS = 32;
+// How many of a sign-in's rows one mint reads: its live ones and then some,
+// so rows from before these caps (or expired ones not yet swept) go too.
+const LIVE_SCAN = 64;
+
+async function viewLimits(tokenId: Id<'tokens'>, slug: string, source: string | undefined): Promise<Limit[]> {
+  const { signIn, signInPage, source: perSource, page, everyone } = VIEW_LIMITS;
+  const from = await sha256(`${process.env.RUNNER_KEY ?? ''}\nview\n${source ?? ''}`);
+  return [
+    ...signIn.map((l) => ({ key: `view:signIn:${l.windowMs}:${tokenId}`, ...l })),
+    ...signInPage.map((l) => ({ key: `view:signInPage:${l.windowMs}:${tokenId}:${slug}`, slug, ...l })),
+    ...perSource.map((l) => ({ key: `view:source:${l.windowMs}:${from}`, ...l })),
+    ...page.map((l) => ({ key: `view:page:${l.windowMs}:${slug}`, slug, ...l })),
+    ...everyone.map((l) => ({ key: `view:everyone:${l.windowMs}`, ...l })),
+  ];
+}
+
 export async function issueViewTicket(
   ctx: MutationCtx,
   token: string,
   slug: string,
-): Promise<{ ok: true; ticket: string } | { ok: false; status: 401 | 404 }> {
+  source?: string,
+): Promise<{ ok: true; ticket: string } | { ok: false; status: 401 | 404 } | { ok: false; status: 429; retryAfterMs: number }> {
   let tokenId: Id<'tokens'>;
   try {
     tokenId = (await checkPhoneToken(ctx, token)).id;
   } catch {
     return { ok: false, status: 401 };
   }
+  // The limits are looked at before the page (whose row can hold 512 KB of
+  // HTML), so a refused sign-in reads only its counters, and counted once the
+  // page is known to be there, so a made-up slug leaves no counter behind.
+  if (!ARTIFACT_SLUG.test(slug)) return { ok: false, status: 404 };
+  const limits = await viewLimits(tokenId, slug, source);
+  const room = await ctx.runMutation(components.artifactData.lib.checkWrite, { limits });
+  if (!room.ok) return { ok: false, status: 429, retryAfterMs: room.retryAfterMs };
   const current = await bySlug(ctx, slug);
   if (!current) return { ok: false, status: 404 };
+  await ctx.runMutation(components.artifactData.lib.countWrite, { limits });
 
   const now = Date.now();
   for (const stale of await ctx.db
@@ -472,6 +522,14 @@ export async function issueViewTicket(
     .withIndex('by_expiresAt', (q) => q.lt('expiresAt', now))
     .take(32)) {
     await ctx.db.delete('artifactViews', stale._id);
+  }
+  // Room for this one: the sign-in's oldest tickets go past LIVE_TICKETS.
+  const mine = await ctx.db
+    .query('artifactViews')
+    .withIndex('by_tokenId_expiresAt', (q) => q.eq('tokenId', tokenId))
+    .take(LIVE_SCAN);
+  for (const old of mine.slice(0, Math.max(0, mine.length - (LIVE_TICKETS - 1)))) {
+    await ctx.db.delete('artifactViews', old._id);
   }
   const raw = crypto.getRandomValues(new Uint8Array(24));
   const ticket = Array.from(raw, (b) => b.toString(16).padStart(2, '0')).join('');
@@ -526,17 +584,70 @@ export async function consumeViewTicketAndMintDataToken(
     .take(32)) {
     await ctx.db.delete('artifactDataTokens', stale._id);
   }
+  const epoch = page.dataEpoch ?? 0;
+  await makeRoomForDataToken(ctx, taken.tokenId, slug, epoch, now);
   const raw = crypto.getRandomValues(new Uint8Array(24));
   const dataToken = Array.from(raw, (b) => b.toString(16).padStart(2, '0')).join('');
   await ctx.db.insert('artifactDataTokens', {
     tokenHash: await sha256(dataToken),
     slug,
     tokenId: taken.tokenId,
-    epoch: page.dataEpoch ?? 0,
+    epoch,
     expiresAt: now + DATA_TOKEN_MS,
   });
   return { allowed: true, dataToken };
 }
+
+// Before a sign-in gets another owner token (VIEW_LIMITS): its expired ones
+// and this page's from an older epoch (which open nothing now) go, then its
+// oldest for this page past LIVE_TOKENS_PER_PAGE, then its oldest anywhere
+// past LIVE_TOKENS. Only hashes are kept, so an old token can't be handed
+// out again: a reload gets a new one and the oldest stops working, which
+// for a tab left open that long means reloading it.
+async function makeRoomForDataToken(ctx: MutationCtx, tokenId: Id<'tokens'>, slug: string, epoch: number, now: number): Promise<void> {
+  const mine = await ctx.db
+    .query('artifactDataTokens')
+    .withIndex('by_tokenId_expiresAt', (q) => q.eq('tokenId', tokenId))
+    .take(LIVE_SCAN);
+  const live: typeof mine = [];
+  for (const row of mine) {
+    if (row.expiresAt <= now || (row.slug === slug && row.epoch !== epoch)) await ctx.db.delete('artifactDataTokens', row._id);
+    else live.push(row);
+  }
+  const thisPage = live.filter((row) => row.slug === slug);
+  const overPage = new Set(thisPage.slice(0, Math.max(0, thisPage.length - (LIVE_TOKENS_PER_PAGE - 1))).map((row) => row._id));
+  for (const id of overPage) await ctx.db.delete('artifactDataTokens', id);
+  const rest = live.filter((row) => !overPage.has(row._id));
+  for (const row of rest.slice(0, Math.max(0, rest.length - (LIVE_TOKENS - 1)))) await ctx.db.delete('artifactDataTokens', row._id);
+}
+
+// A revoked or lapsed sign-in's tickets and owner tokens (Daybreak 247), a
+// batch at a time: tokens.ts dropDevices starts it once a revoke's devices
+// are gone, and the hourly expired sweep (sync:dropExpiredSenders) for the
+// ones that ran out. They open nothing already (takeViewTicket and
+// verifyDataToken check the sign-in); this takes the rows.
+const DROP_VIEWS_BATCH = 100;
+export const dropSignInViews = internalMutation({
+  args: { tokenId: v.id('tokens') },
+  returns: v.null(),
+  handler: async (ctx, { tokenId }) => {
+    const signIn = await ctx.db.get('tokens', tokenId);
+    if (signIn && !signIn.revokedAt && signIn.expiresAt >= Date.now()) return null;
+    let left = DROP_VIEWS_BATCH;
+    for (const row of await ctx.db.query('artifactViews').withIndex('by_tokenId_expiresAt', (q) => q.eq('tokenId', tokenId)).take(left)) {
+      await ctx.db.delete('artifactViews', row._id);
+      left--;
+    }
+    if (left > 0) {
+      for (const row of await ctx.db.query('artifactDataTokens').withIndex('by_tokenId_expiresAt', (q) => q.eq('tokenId', tokenId)).take(left)) {
+        await ctx.db.delete('artifactDataTokens', row._id);
+        left--;
+      }
+    }
+    if (left === 0) await ctx.scheduler.runAfter(0, internal.artifacts.dropSignInViews, { tokenId });
+    return null;
+  },
+});
 
 export async function verifyDataToken(ctx: QueryCtx, token: string, slug: string): Promise<boolean> {
   if (!DATA_TOKEN_RE.test(token) || !ARTIFACT_SLUG.test(slug)) return false;
@@ -706,7 +817,6 @@ export async function readArtifactDataHttp(ctx: QueryCtx, opts: { slug: string; 
 // changed something counts, so requests for missing pages, tables or rights,
 // repeated adds and removes of rows already gone cost nothing. The owner's
 // writes never count here (they have a budget of their own, OWNER_WRITE_LIMITS).
-const MINUTE = 60_000;
 export const VISITOR_WRITE_LIMITS = {
   source: [{ max: 30, windowMs: 10 * MINUTE }, { max: 100, windowMs: 24 * 60 * MINUTE }],
   sourceAnywhere: { max: 100, windowMs: 10 * MINUTE },

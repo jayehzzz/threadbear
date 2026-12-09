@@ -184,6 +184,49 @@ When('I click the sticky decision bar', async function (this: ThreadbearWorld) {
   await this.app.do({ cmd: 'click', title: 'Jump to decision card', tip: 'Jump to decision card' });
 });
 
+// A reply tall enough to scroll the open Done card with follow-ups out of the viewport.
+When('the agent there finishes a long reply that is done with follow-ups', async function (this: ThreadbearWorld) {
+  const d = await this.app.dump();
+  const paragraphs = Array.from(
+    { length: 28 },
+    (_, i) => `Update ${i + 1}: Rebuilt the demo APK with the larger Gradle heap and verified that Tiny Island, Weather, Tower, Companion and Tea Flip launch cleanly after clearing the crash guard.`,
+  ).join('\n\n');
+  const next = [
+    'Switch the Weather app from Busselton to San Francisco',
+    'Remove the stuck trivia game building on the home screen',
+    'Stop briefly opened apps getting blocked after screen sleep',
+  ];
+  await this.app.do({
+    cmd: 'mock',
+    method: 'stream',
+    params: {
+      threadId: d.selection?.id,
+      text: paragraphs,
+      hz: 120,
+      completed: { needs: 'nothing', next },
+    },
+  });
+  await this.until(
+    'the long done turn finished',
+    (now) =>
+      now.selection?.status === 'idle' &&
+      now.transcript.rows.some((r) => r.kind === 'asks' && r.onScreen && (r.height ?? 0) > 40),
+    20_000,
+  );
+});
+
+When('I click the sticky done bar', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', title: 'Jump to done card', tip: 'Jump to done card' });
+});
+
+When('I click Archive on the sticky done bar', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', title: 'Archive this thread' });
+});
+
+When('I remove the picked follow-up', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'click', title: 'Remove this follow-up', tip: 'Remove this follow-up' });
+});
+
 // Another lab's review is a row of the transcript over the reply, its text
 // the heading then "; #1 fixed: <claim>" a finding (RowDebug).
 Then("the transcript's review line says {string}", async function (this: ThreadbearWorld, words: string) {

@@ -66,12 +66,12 @@ export const THREAD_REQUESTS: Record<string, Row> = {
   'patches.trust': { what: "Trusting a repo's patches", relay: { no: 'Trust is given on that Mac.' }, phone: { no: 'Not on the phone.' } },
   'patches.untrust': { what: "No longer trusting a repo's patches", relay: { no: 'Trust is kept on that Mac.' }, phone: { no: 'Not on the phone.' } },
   'plans.approve': { what: 'Approving a plan', relay: { no: 'Not sent through Convex from the Mac yet.' }, phone: { no: 'Not on the phone yet.' } },
-  'reviews.list': { what: 'Design reviews', relay: { no: 'Reviews open in the Mac app from that Mac.' }, phone: { via: 'designReviews' } },
-  'reviews.create': { what: 'Starting a design review', relay: { no: 'Reviews open in the Mac app from that Mac.' }, phone: { no: 'Not on the phone.' } },
-  'reviews.get': { what: 'Reading a design review', relay: { no: 'Reviews open in the Mac app from that Mac.' }, phone: { via: 'designReviews' } },
-  'reviews.save': { what: 'Saving a design review', relay: { no: 'Reviews open in the Mac app from that Mac.' }, phone: { no: 'Not on the phone.' } },
-  'reviews.respond': { what: 'Answering a design review', relay: { no: 'Reviews open in the Mac app from that Mac.' }, phone: { via: 'respondReview' } },
-  'reviews.cancel': { what: 'Cancelling a design review', relay: { no: 'Reviews open in the Mac app from that Mac.' }, phone: { no: 'Not on the phone.' } },
+  'reviews.list': { what: 'Design reviews', relay: 'yes', phone: { via: 'designReviews' } },
+  'reviews.create': { what: 'Starting a design review', relay: { no: 'Agents start reviews on their own runner.' }, phone: { no: 'Not on the phone.' } },
+  'reviews.get': { what: 'Reading a design review', relay: 'yes', phone: { via: 'designReviews' } },
+  'reviews.save': { what: 'Saving a design review', relay: { no: 'Drafts on another runner stay on this machine until you send.' }, phone: { no: 'Not on the phone.' } },
+  'reviews.respond': { what: 'Answering a design review', relay: 'yes', phone: { via: 'respondReview' } },
+  'reviews.cancel': { what: 'Cancelling a design review', relay: { no: 'Reviews cancel on the runner that made them.' }, phone: { no: 'Not on the phone.' } },
 };
 
 /** docs/parity.md: the table, works first, then the gaps. */

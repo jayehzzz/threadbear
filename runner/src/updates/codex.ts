@@ -23,7 +23,6 @@ import { VERSION_RE, compareVersions, type Exec } from './exec.ts';
 
 export const CODEX_PACKAGE = '@openai/codex';
 export const NPM_LATEST = 'https://registry.npmjs.org/@openai/codex/latest';
-export const INSTALL_TIMEOUT_MS = 5 * 60_000;
 
 // A's resolver (adapters/codex/appserver.ts resolveCodexBinary): from an
 // install folder, a launcher or codex.js to the native binary behind it.

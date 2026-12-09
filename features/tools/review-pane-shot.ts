@@ -20,7 +20,6 @@ fs.mkdirSync(out, { recursive: true });
 if (os.hostname().split('.')[0] !== 'tinker-desk') throw new Error('Run through remote.sh tinker-desk --desk; this brings a window to the front');
 if (recording()) throw new Error('Another job is recording this desktop');
 assertOwnScreen();
-process.env.TB_MOCK_REVIEW_PANE = '1';
 process.env.TB_MOCK_REVIEW_NOTES = '1';
 
 type Pane = { option?: string | null; marks: boolean; showing: boolean };

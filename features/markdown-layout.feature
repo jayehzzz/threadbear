@@ -29,3 +29,5 @@ Feature: Tables and lists fit their words
     Then the wide table keeps its headers on one line and overflows sideways instead of crushing them
     When I swipe sideways over the wide table to reveal its trailing columns
     Then the wide table scrolls sideways to show its trailing column without starting a page swipe
+    When I hold the middle mouse button over the wide table and drag right
+    Then the wide table scrolls back to show its first column

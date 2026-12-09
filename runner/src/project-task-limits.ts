@@ -12,6 +12,12 @@ export const TASK_TITLE_MAX = 80;
 export const TASK_TEXT_MAX = 2000;
 export const TASK_OPTIONS_MAX = 8;
 export const TASK_THREADS_MAX = 20;
+export const TASK_LIST_MAX = 40;
+export const TASK_LINKS_MAX = 8;
+export const TASK_LINK_TITLE_MAX = 120;
+export const TASK_LINK_URL_MAX = 500;
+export const TASK_PRIORITIES = ['urgent', 'high', 'medium', 'low'] as const;
+export const TASK_KINDS = ['feature', 'bug', 'chore'] as const;
 // A project's or a thread's id, or a person owner's name.
 export const TASK_REF_MAX = 200;
 // createdAt, updatedAt, closedAt and due: ISO times.
@@ -21,6 +27,7 @@ export const TASK_TIME_MAX = 40;
 export const TASK_DOC_MAX = 24 * 1024;
 export const TASK_NUMBER_MAX = 1_000_000_000;
 const TASK_ID = /^t_[a-z0-9]{6,20}$/;
+const TASK_LINK_URL = /^https?:\/\/\S+$/i;
 
 type Task = {
   id: string;
@@ -31,6 +38,10 @@ type Task = {
   answer?: string;
   options?: { label: string; does?: string }[];
   due?: string;
+  list?: string;
+  priority?: string;
+  kind?: string;
+  links?: { title?: string; url: string }[];
   threadIds: string[];
   parentId?: string;
   number: number;
@@ -53,6 +64,12 @@ export function badProjectTask(t: Task): string | undefined {
   if (t.projectId !== undefined && (!t.projectId || t.projectId.length > TASK_REF_MAX)) return `the project id must be 1 to ${TASK_REF_MAX} characters`;
   if ((t.details?.length ?? 0) > TASK_TEXT_MAX || (t.answer?.length ?? 0) > TASK_TEXT_MAX) return `details and answer are at most ${TASK_TEXT_MAX} characters`;
   if ((t.options?.length ?? 0) > TASK_OPTIONS_MAX || t.options?.some((o) => !o.label.trim() || o.label.length > 240 || (o.does?.length ?? 0) > 1000)) return `at most ${TASK_OPTIONS_MAX} options, each a label of up to 240 characters`;
+  if (t.list !== undefined && (!t.list.trim() || t.list.length > TASK_LIST_MAX)) return `a list name must be 1 to ${TASK_LIST_MAX} characters`;
+  if (t.priority !== undefined && !(TASK_PRIORITIES as readonly string[]).includes(t.priority)) return `priority must be one of ${TASK_PRIORITIES.join(', ')}`;
+  if (t.kind !== undefined && !(TASK_KINDS as readonly string[]).includes(t.kind)) return `kind must be one of ${TASK_KINDS.join(', ')}`;
+  if ((t.links?.length ?? 0) > TASK_LINKS_MAX || t.links?.some((l) => !TASK_LINK_URL.test(l.url) || l.url.length > TASK_LINK_URL_MAX || (l.title !== undefined && l.title.length > TASK_LINK_TITLE_MAX))) {
+    return `at most ${TASK_LINKS_MAX} links, each an http(s) url up to ${TASK_LINK_URL_MAX} characters`;
+  }
   if (t.threadIds.length > TASK_THREADS_MAX) return `at most ${TASK_THREADS_MAX} threads`;
   if (t.threadIds.some((id) => !id || id.length > TASK_REF_MAX)) return `a thread id is 1 to ${TASK_REF_MAX} characters`;
   if ((t.owner?.name?.length ?? 0) > TASK_REF_MAX) return `an owner's name is at most ${TASK_REF_MAX} characters`;

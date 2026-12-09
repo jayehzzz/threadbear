@@ -24,10 +24,10 @@ and "iPhone" read every thread through Convex, with the same functions (convex/p
 | Pressing a reply button | `buttons.press` | Yes | Yes | Yes | Yes |
 | A message's reply buttons | `buttons.list` | Yes | Yes | Yes | Yes |
 | The slash command list | `threads.commands` | Yes | Yes | Yes | Yes |
+| Design reviews | `reviews.list` | Yes | Yes | Yes | Yes |
+| Reading a design review | `reviews.get` | Yes | Yes | Yes | Yes |
+| Answering a design review | `reviews.respond` | Yes | Yes | Yes | Yes |
 | Hibernate until something happens | `threads.hibernateWhen` | Yes | No: The phone hibernates until a time only. | No: The phone hibernates until a time only. | No: The phone hibernates until a time only. |
-| Design reviews | `reviews.list` | No: Reviews open in the Mac app from that Mac. | Yes | Yes | Yes |
-| Reading a design review | `reviews.get` | No: Reviews open in the Mac app from that Mac. | Yes | Yes | Yes |
-| Answering a design review | `reviews.respond` | No: Reviews open in the Mac app from that Mac. | Yes | Yes | Yes |
 | What fills its context | `threads.contextUsage` | No: Asked of the CLI on that Mac; the ring's popover there shows the totals only. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
 | Ticking an ask on the card | `threads.tickAsk` | No: Ticks stay on that Mac. | No: The phone sends picks with its answer instead. | No: The phone sends picks with its answer instead. | No: The phone sends picks with its answer instead. |
 | Editing a message | `threads.edit` | No: It undoes file changes on that Mac, so it waits for a way to show what it undid. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
@@ -49,9 +49,9 @@ and "iPhone" read every thread through Convex, with the same functions (convex/p
 | Trusting a repo's patches | `patches.trust` | No: Trust is given on that Mac. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
 | No longer trusting a repo's patches | `patches.untrust` | No: Trust is kept on that Mac. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
 | Approving a plan | `plans.approve` | No: Not sent through Convex from the Mac yet. | No: Not on the phone yet. | No: Not on the phone yet. | No: Not on the phone yet. |
-| Starting a design review | `reviews.create` | No: Reviews open in the Mac app from that Mac. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
-| Saving a design review | `reviews.save` | No: Reviews open in the Mac app from that Mac. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
-| Cancelling a design review | `reviews.cancel` | No: Reviews open in the Mac app from that Mac. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
+| Starting a design review | `reviews.create` | No: Agents start reviews on their own runner. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
+| Saving a design review | `reviews.save` | No: Drafts on another runner stay on this machine until you send. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
+| Cancelling a design review | `reviews.cancel` | No: Reviews cancel on the runner that made them. | No: Not on the phone. | No: Not on the phone. | No: Not on the phone. |
 
 # What each app draws
 

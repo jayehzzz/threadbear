@@ -77,7 +77,13 @@ export const outsidePart = {
   // with his next message (heldMail), and a note in the thread says why.
   holdForOwner(this: Runner, st: ThreadState, msg: QueuedSend): void {
     const { rec } = st;
+    const first = msg.text.slice(0, msg.text.indexOf('\n') < 0 ? msg.text.length : msg.text.indexOf('\n')).trim().slice(0, 200);
+    const what = first ? `A message (${first})` : 'A message';
+    const then = msg.outside ? 'Its agent reads it with your next message.' : 'Send a message here to carry on.';
+    this.withhold(st, 'outside content came for a Codex thread', `${what} wasn't passed to this thread's agent by itself: it carries something from outside (an email), and Codex runs tools like email without asking. ${then}`);
     if (msg.helperRunId) this.coordinators?.helperUpdateWithheld(rec.id, msg.helperRunId);
+    // The runner's network carry-on: no turn runs for it (net-wait.ts).
+    this.netWait(st, { kind: 'withheld', turnId: msg.turnId });
     if (msg.seq !== undefined) rec.withheldSeqs = [...new Set([...(rec.withheldSeqs ?? []), msg.seq])];
     if (msg.outside) {
       const held = (rec.heldMail ??= []);
@@ -85,10 +91,6 @@ export const outsidePart = {
       if (held.length > HELD_MAIL_MAX) held.splice(0, held.length - HELD_MAIL_MAX);
     }
     this.markDirty(st);
-    const first = msg.text.slice(0, msg.text.indexOf('\n') < 0 ? msg.text.length : msg.text.indexOf('\n')).trim().slice(0, 200);
-    const what = first ? `A message (${first})` : 'A message';
-    const then = msg.outside ? 'Its agent reads it with your next message.' : 'Send a message here to carry on.';
-    this.withhold(st, 'outside content came for a Codex thread', `${what} wasn't passed to this thread's agent by itself: it carries something from outside (an email), and Codex runs tools like email without asking. ${then}`);
   },
 
   // Whether what waited-on threads said came from one reading outside
@@ -157,15 +159,12 @@ export const outsidePart = {
     if (st.rt.turn) st.rt.turn.hadOutside = st.rt.turn.hadOutside ?? rec.outside.source;
     this.markDirty(st);
     if (was) return;
-    this.emit(st, { type: 'system.note', text: outsideNote(source, rec.provider, rec.permissionMode), outside: true }, turnId);
-    // A CLI started with more never reads the email: the turn about to
-    // start gets a fresh one on the held mode (deliver releases a CLI
-    // marked to leave), rather than trusting a live mode change that may
-    // not take (Codex's review, 3 Dec 2026). Any live one, not only one
-    // whose saved mode is above it: a change from the menu may still be on
-    // its way to it (Codex's third review).
+    // Lower and detach any live CLI BEFORE writing the note: if emit throws
+    // (e.g. ENOSPC) and the queue retries, rec.outside is already set, so the
+    // live CLI must already be marked to leave and never read outside content.
     if (st.rt.session) this.cli(st, { kind: 'leave' });
     this.applyHeldMode(st);
+    this.emit(st, { type: 'system.note', text: outsideNote(source, rec.provider, rec.permissionMode), outside: true }, turnId);
     this.log.info('marked a thread as reading outside content', { threadId: rec.id, source });
   },
 

@@ -27,6 +27,7 @@ const phone = load('phone');
 const share = load('share');
 const relay = load('relay');
 const tokens = load('tokens');
+const artifacts = load('artifacts');
 const devices = load('devices');
 
 // `root`: a copy of convex/ to run instead (a stepping-stone test).
@@ -343,9 +344,13 @@ test('what waits for one runner is capped, in number and in bytes', async () => 
   const s = await setup();
   let refused = 'ok';
   let n = 0;
-  for (; n < 300 && refused === 'ok'; n++) refused = await outcome(call(s.ctx, phone.create, { token: TOKEN, text: 'x', runnerId: MINI }));
+  // From two sign-ins, so neither reaches its own send limit (SEND_LIMITS) first.
+  for (; n < 300 && refused === 'ok'; n++) refused = await outcome(call(s.ctx, phone.create, { token: n % 2 ? TOKEN : OTHER_TOKEN, text: 'x', runnerId: MINI }));
   assert.equal(refused, 'tooMany');
   assert.ok(n <= 201, `stopped after ${n}`);
+  // Full for everyone, not just those two.
+  await signInAs(s, 'third-phone');
+  assert.equal(await outcome(call(s.ctx, phone.create, { token: 'third-phone', text: 'x', runnerId: MINI })), 'tooMany');
   // Another runner isn't held up by Mac mini's.
   assert.equal(await outcome(call(s.ctx, phone.create, { token: TOKEN, text: 'x', runnerId: LAPTOP })), 'ok');
   // Big ones stop sooner, and checking reads no more than the cap.
@@ -423,14 +428,19 @@ const apns = (n: number) => n.toString(16).padStart(64, '0');
 
 test('one phone token keeps at most a few registrations, and only real-looking ones', async () => {
   const s = await setup();
-  for (let i = 0; i < 300; i++) await call(s.ctx, phone.registerDevice, { token: TOKEN, apnsToken: apns(i), environment: 'production' });
+  // New addresses: only so many a day (DEVICE_LIMITS), and only five kept.
+  let registered = 0;
+  for (let i = 0; i < 30; i++) if ((await outcome(call(s.ctx, phone.registerDevice, { token: TOKEN, apnsToken: apns(i), environment: 'production' }))) === 'ok') registered++;
+  assert.equal(registered, phone.DEVICE_LIMITS.signIn[0].max);
   const mine = s.rows('devices').filter((d) => d.tokenId === s.tokenId);
   assert.equal(mine.length, 5);
-  assert.ok(mine.some((d) => d.apnsToken === apns(299)), 'the newest stays');
+  assert.ok(mine.some((d) => d.apnsToken === apns(registered - 1)), 'the newest stays');
+  // Refreshing one it has is free, however often.
+  for (let i = 0; i < 30; i++) assert.equal(await outcome(call(s.ctx, phone.registerDevice, { token: TOKEN, apnsToken: apns(registered - 1), environment: 'production' })), 'ok');
   assert.equal(await outcome(call(s.ctx, phone.registerDevice, { token: TOKEN, apnsToken: 'z'.repeat(100_000), environment: 'sandbox' })), 'invalid');
   assert.equal(await outcome(call(s.ctx, phone.registerDevice, { token: TOKEN, apnsToken: '', environment: 'sandbox' })), 'invalid');
   // Registering the same phone again replaces its row.
-  await call(s.ctx, phone.registerDevice, { token: TOKEN, apnsToken: apns(299), environment: 'production' });
+  await call(s.ctx, phone.registerDevice, { token: TOKEN, apnsToken: apns(registered - 1), environment: 'production' });
   assert.equal(s.rows('devices').filter((d) => d.tokenId === s.tokenId).length, 5);
 });
 
@@ -471,9 +481,9 @@ test('revoking a token with a flood of registrations commits at once, and they g
   let runs = 0;
   while (s.scheduled.length && runs < 200) {
     const next = s.scheduled.shift() as { fn: string; args: Record<string, unknown> };
-    assert.match(next.fn, /dropDevices|dropSenderCommands/);
+    assert.match(next.fn, /dropDevices|dropSenderCommands|dropSignInViews/);
     s.resetReads();
-    await call(s.ctx, next.fn.endsWith('dropSenderCommands') ? sync.dropSenderCommands : tokens.dropDevices, next.args);
+    await call(s.ctx, next.fn.endsWith('dropSenderCommands') ? sync.dropSenderCommands : next.fn.endsWith('dropSignInViews') ? artifacts.dropSignInViews : tokens.dropDevices, next.args);
     assert.ok(s.bytesRead() < 2 * 1024 * 1024, `batch read ${s.bytesRead()}`);
     runs++;
   }
@@ -1034,6 +1044,46 @@ test('a runner key\'s updateFailed is cut to fit, read by the main key only, and
   await call(s.ctx, sync.heartbeat, { key: MINI_KEY, runner });
   const after = (await call(s.ctx, sync.otherRunnersList, { key: OWNER, runnerId: LAPTOP })) as { runnerId: string; updateFailed?: unknown }[];
   assert.equal(after.find((r) => r.runnerId === MINI)?.updateFailed, undefined);
+});
+
+// API 132: a runner's own screen (runner/src/screen.ts) is kept as the app
+// reads it, cut to fit, never refused, and read by the main key.
+test("a runner's screen is kept in the app's shape, cut to fit, and gone once it stops sending it", async () => {
+  const s = await setup();
+  const runner = { runnerId: MINI, name: 'mac-mini', version: 'v', startedAt: '2026-11-19T00:00:00Z', draining: false, threadCount: 1 };
+  const others = async () => ((await call(s.ctx, sync.otherRunnersList, { key: OWNER, runnerId: LAPTOP })) as { runnerId: string; screen?: unknown }[]).find((r) => r.runnerId === MINI)?.screen;
+  const listed = async () => ((await call(s.ctx, sync.runnersList, { key: OWNER })) as { runnerId: string; screen?: unknown }[]).find((r) => r.runnerId === MINI)?.screen;
+  await call(s.ctx, sync.heartbeat, { key: MINI_KEY, runner: { ...runner, screen: { state: 'needs-permission', needs: ['screen', 'input', 'everything', 'input'], host: 'mac-mini.example.ts.net', message: 'x'.repeat(5000) } } });
+  const kept = { state: 'needs-permission', needs: ['screen', 'input'], host: 'mac-mini.example.ts.net', message: 'x'.repeat(200) };
+  assert.deepEqual(await others(), kept);
+  assert.deepEqual(await listed(), kept);
+  // Not a host: left out; a state it doesn't know: the whole screen.
+  await call(s.ctx, sync.heartbeat, { key: MINI_KEY, runner: { ...runner, screen: { state: 'on', host: 'evil host/../' + 'a'.repeat(300), port: 70000 } } });
+  assert.deepEqual(await others(), { state: 'on' });
+  // API 133: the port it's served on.
+  await call(s.ctx, sync.heartbeat, { key: MINI_KEY, runner: { ...runner, screen: { state: 'on', host: 'mac-mini.example.ts.net', port: 6901 } } });
+  assert.deepEqual(await others(), { state: 'on', host: 'mac-mini.example.ts.net', port: 6901 });
+  await call(s.ctx, sync.heartbeat, { key: MINI_KEY, runner: { ...runner, screen: { state: 'sideways' } } });
+  assert.equal(await others(), undefined);
+  await call(s.ctx, sync.heartbeat, { key: MINI_KEY, runner: { ...runner, screen: { state: 'on', host: 'mac-mini.example.ts.net' } } });
+  await call(s.ctx, sync.heartbeat, { key: MINI_KEY, runner });
+  assert.equal(await others(), undefined);
+});
+
+test("screen.set and screen.token go to another runner only from the owner key, with nothing but a switch or a key", async () => {
+  const s = await setup();
+  const { commandArgs } = relay as { commandArgs: (kind: string, a: unknown) => Record<string, unknown> };
+  const KEY = Buffer.alloc(32, 9).toString('base64');
+  assert.deepEqual(commandArgs('call', { method: 'screen.set', params: { on: true, password: 'x' } }), { method: 'screen.set', params: { on: true } });
+  assert.deepEqual(commandArgs('call', { method: 'screen.token', params: { key: KEY, other: 1 } }), { method: 'screen.token', params: { key: KEY } });
+  assert.throws(() => commandArgs('call', { method: 'screen.set', params: { on: 'yes' } }), /on: true or false/);
+  for (const key of ['', 'x', Buffer.alloc(31).toString('base64'), Buffer.alloc(33).toString('base64'), `${KEY.slice(0, -1)}!`]) {
+    assert.throws(() => commandArgs('call', { method: 'screen.token', params: { key } }), /X25519/, key);
+  }
+  assert.notEqual(await outcome(call(s.ctx, relay.queueCommand, { key: MINI_KEY, runnerId: LAPTOP, kind: 'call', args: { method: 'screen.set', params: { on: true } } })), 'ok');
+  const id = await call(s.ctx, relay.queueCommand, { key: OWNER, runnerId: MINI, kind: 'call', args: { method: 'screen.token', params: { key: KEY } } });
+  const row = (s.rows('commands') as unknown as { _id: unknown; args: Record<string, unknown> }[]).find((c) => c._id === id)!;
+  assert.deepEqual(row.args, { method: 'screen.token', params: { key: KEY }, from: 'mac' });
 });
 
 test('an F-Droid phone registers its UnifiedPush endpoint and keys (API 93), and only a public https one', async () => {
@@ -2033,4 +2083,334 @@ test('Daybreak 241: the owning token updates its own phone, and a re-paired phon
     if (/dropDevices/.test(next.fn)) await call(s.ctx, tokens.dropDevices, next.args);
   }
   assert.deepEqual(((await call(s.ctx, devices.targets, {})) as { apnsToken: string }[]).map((t) => t.apnsToken), [tok]);
+});
+
+// Tasks added by hand from a phone or browser (Daybreak 247's follow-up): a
+// stale or stolen sign-in can't add rows without end.
+const { TASK_ADD_LIMITS, TASK_HARD_CAP } = phone as { TASK_ADD_LIMITS: { signIn: { max: number; windowMs: number }[]; everyone: { max: number; windowMs: number }[] }; TASK_HARD_CAP: { rows: number; bytes: number } };
+async function taskSetup() {
+  const s = await setup();
+  await s.ctx.db.insert('projects', { runnerId: MINI, id: 'p1', title: 'P', updatedAt: 'now' } as never);
+  await s.ctx.db.insert('projects', { runnerId: MINI, id: 'p2', title: 'Q', updatedAt: 'now' } as never);
+  return s;
+}
+const addTask = (s: S, token = TOKEN, title = 'Buy milk', extra: Record<string, unknown> = {}) => call(s.ctx, phone.createTask, { token, runnerId: MINI, projectId: 'p1', title, ...extra });
+async function signInAs(s: S, token: string) {
+  const now = Date.now();
+  await s.ctx.db.insert('tokens', { hash: await sha256(token), name: token, kind: 'browser', expiresAt: now + 100 * DAY, createdAt: now });
+}
+const snapshot = (s: S) => JSON.stringify([s.rows('projectTasks'), s.rows('runnerStorage'), s.componentRows('writeLimits'), s.scheduled.length]);
+// The jobs createTask leaves (countTasksOf), run as the scheduler would.
+async function runTaskJobs(s: S) {
+  for (let i = s.scheduled.length - 1; i >= 0; i--) {
+    const job = s.scheduled[i] as { fn: string; args: Record<string, unknown> };
+    if (!job.fn.endsWith('countTasksOf')) continue;
+    s.scheduled.splice(i, 1);
+    await call(s.ctx, phone.countTasksOf, job.args);
+  }
+}
+
+test('247 follow-up: adding tasks by hand works, and one sign-in gets only so many in ten minutes', async () => {
+  const s = await taskSetup();
+  const perTen = TASK_ADD_LIMITS.signIn[0]!.max;
+  for (let i = 0; i < perTen; i++) {
+    const made = await addTask(s, TOKEN, `Task ${i}`);
+    assert.equal(made.title, `Task ${i}`);
+    assert.equal(made.number, i + 1);
+    assert.equal(made.order, i + 1);
+    await runTaskJobs(s);
+  }
+  assert.equal(s.rows('projectTasks').length, perTen);
+  // The runner's counts were made by their own job and kept up since.
+  assert.deepEqual(taskCounts(s), { rows: perTen, bytes: storedTaskBytes(s) });
+  // Past it: refused, saying how long to wait, and nothing written.
+  const before = snapshot(s);
+  await assert.rejects(addTask(s), /Too many tasks added for now\. Try again in 10 minutes\./);
+  assert.equal(await outcome(addTask(s)), 'rateLimited');
+  assert.equal(snapshot(s), before);
+  // Another sign-in has its own.
+  assert.equal(await outcome(addTask(s, OTHER_TOKEN)), 'ok');
+  assert.deepEqual(taskCounts(s), { rows: perTen + 1, bytes: storedTaskBytes(s) });
+  // And ten minutes on, this one adds again.
+  assert.equal(await later(TASK_ADD_LIMITS.signIn[0]!.windowMs + 1000, () => outcome(addTask(s))), 'ok');
+});
+
+test('247 follow-up: tasks have a deployment-wide ceiling every ten minutes and a day, and one sign-in a day of its own', async () => {
+  const s = await taskSetup();
+  const tokens = Array.from({ length: 16 }, (_, i) => `browser-${i}`);
+  for (const t of tokens) await signInAs(s, t);
+  // Ten minutes: sign-ins under their own limits together reach the deployment's.
+  let added = 0;
+  for (const t of tokens.slice(0, 3)) for (let i = 0; i < TASK_ADD_LIMITS.signIn[0]!.max; i++) if ((await outcome(addTask(s, t))) === 'ok') added++;
+  assert.equal(added, TASK_ADD_LIMITS.everyone[0]!.max);
+  assert.equal(await outcome(addTask(s, tokens[10])), 'rateLimited', 'a fresh sign-in too');
+
+  // A day: over many ten-minute windows.
+  const s2 = await taskSetup();
+  for (const t of tokens) await signInAs(s2, t);
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    let mine = 0;
+    for (let w = 0; w < 9; w++) {
+      for (let i = 0; i < TASK_ADD_LIMITS.signIn[0]!.max; i++) if ((await outcome(addTask(s2, tokens[0]))) === 'ok') mine++;
+      now += 11 * 60_000;
+    }
+    assert.equal(mine, TASK_ADD_LIMITS.signIn[1]!.max, 'one sign-in\'s day');
+    await assert.rejects(addTask(s2, tokens[0]), /Try again in \d+ hours\./);
+    let all = mine;
+    for (let w = 0; w < 12; w++) {
+      for (const t of tokens.slice(1, 3)) for (let i = 0; i < TASK_ADD_LIMITS.signIn[0]!.max; i++) if ((await outcome(addTask(s2, t))) === 'ok') all++;
+      now += 11 * 60_000;
+    }
+    assert.equal(all, TASK_ADD_LIMITS.everyone[1]!.max, 'the deployment\'s day');
+    const before = snapshot(s2);
+    assert.equal(await outcome(addTask(s2, tokens[15])), 'rateLimited');
+    assert.equal(snapshot(s2), before);
+  } finally {
+    Date.now = realNow;
+  }
+  assert.equal(s2.rows('projectTasks').length, TASK_ADD_LIMITS.everyone[1]!.max);
+});
+
+test('247 follow-up: a runner far over its task cap takes no more by hand; over it but under twice, Mike\'s still go in', async () => {
+  const s = await taskSetup();
+  await addTask(s);
+  await runTaskJobs(s);
+  const row = s.rows('runnerStorage').find((r) => r.runnerId === MINI)!;
+  await s.ctx.db.patch(row._id, { taskRows: TASK_HARD_CAP.rows / 2 + 10 });
+  assert.equal(await outcome(addTask(s)), 'ok', 'over the runner cap, under twice it');
+  for (const counts of [{ taskRows: TASK_HARD_CAP.rows }, { taskRows: 10, taskBytes: TASK_HARD_CAP.bytes - 10 }]) {
+    await s.ctx.db.patch(row._id, counts);
+    const before = snapshot(s);
+    s.resetReads();
+    assert.equal(await outcome(addTask(s)), 'full');
+    assert.equal(snapshot(s), before);
+    assert.ok(s.reads() < 10, `refused after ${s.reads()} reads`);
+  }
+});
+
+test('247 follow-up: a runner with more tasks than its first count could read is still capped, at another cap\'s worth', async () => {
+  const s = await taskSetup();
+  // Rows from before any counts, more than one count may read, on another project.
+  const old = { projectId: 'p2', type: 'task', title: 'old', state: 'todo', threadIds: [], by: 'agent', rev: 1, createdAt: 'x', updatedAt: 'x' };
+  for (let i = 0; i < TASK_HARD_CAP.rows / 2 + 5; i++) await s.ctx.db.insert('projectTasks', { runnerId: MINI, id: `t_old${String(i).padStart(6, '0')}`, number: i + 1, order: i + 1, ...old } as never);
+  // The first add here doesn't count them itself (its own read of the project is enough): a job does.
+  assert.equal(await outcome(addTask(s)), 'ok');
+  assert.equal(taskCounts(s).rows, undefined);
+  await runTaskJobs(s);
+  const row = s.rows('runnerStorage').find((r) => r.runnerId === MINI)!;
+  assert.equal(row.taskCountFull, true);
+  assert.equal(row.taskRows, TASK_HARD_CAP.rows / 2);
+  // From there, each add counts, so the cap comes another cap's worth on.
+  await s.ctx.db.patch(row._id, { taskRows: TASK_HARD_CAP.rows - 1 });
+  assert.equal(await outcome(addTask(s)), 'ok');
+  assert.equal(await outcome(addTask(s, OTHER_TOKEN)), 'full');
+});
+
+test('247 follow-up: a missing, foreign or empty parent, refused before the project\'s tasks are read', async () => {
+  const s = await taskSetup();
+  // A project with plenty in it, so a refusal after its read would show.
+  const old = { projectId: 'p1', type: 'task', title: 'old', state: 'todo', threadIds: [], by: 'agent', rev: 1, createdAt: 'x', updatedAt: 'x' };
+  for (let i = 0; i < 300; i++) await s.ctx.db.insert('projectTasks', { runnerId: MINI, id: `t_old${String(i).padStart(6, '0')}`, number: i + 1, order: i + 1, ...old } as never);
+  // One with an odd number from before: the next is still a whole one.
+  await s.ctx.db.insert('projectTasks', { runnerId: MINI, id: 't_oddnumber', number: 999.5, order: 400.25, ...old } as never);
+  const top = await addTask(s, TOKEN, 'Top');
+  assert.equal(top.number, 1000);
+  assert.equal(top.order, 401.25);
+  const other = await call(s.ctx, phone.createTask, { token: TOKEN, runnerId: MINI, projectId: 'p2', title: 'Elsewhere' });
+  const before = snapshot(s);
+  s.resetReads();
+  assert.equal(await outcome(addTask(s, TOKEN, 'x', { parentId: 't_missing01' })), 'badArgs');
+  assert.equal(await outcome(addTask(s, TOKEN, 'x', { parentId: other.id })), 'badArgs', 'a task of another project');
+  assert.equal(snapshot(s), before);
+  assert.ok(s.reads() < 20, `refused after ${s.reads()} reads`);
+  const sub = await addTask(s, TOKEN, 'Under it', { parentId: top.id });
+  assert.equal(sub.parentId, top.id);
+  // An empty parent is a top-level task, after the others.
+  const flat = await addTask(s, TOKEN, 'Flat', { parentId: '' });
+  assert.equal(flat.parentId, undefined);
+  assert.equal(flat.order, top.order + 1);
+});
+
+// What a phone or browser sends a runner (Daybreak 247's follow-up): every
+// command queue() makes counts against SEND_LIMITS.
+const { SEND_LIMITS, UPLOAD_LIMITS_EVERYONE } = phone as { SEND_LIMITS: { signIn: { max: number; windowMs: number }[]; everyone: { max: number; windowMs: number }[] }; UPLOAD_LIMITS_EVERYONE: { max: number; windowMs: number }[] };
+const sendSnapshot = (s: S) => JSON.stringify([s.rows('commands'), s.rows('commandFiles'), s.history.length, s.componentRows('writeLimits'), s.scheduled.length, s.pendingTimers().length]);
+// Runners of their own, so what waits for one (WAITING_PER_RUNNER) never stops a test first.
+async function moreRunners(s: S, n: number): Promise<string[]> {
+  const ids = Array.from({ length: n }, (_, i) => `runner-${i}`);
+  for (const runnerId of ids) await s.ctx.db.insert('runners', { runnerId, name: runnerId, version: 'v', startedAt: 'x', draining: false, threadCount: 1, lastSeenAt: Date.now() });
+  return ids;
+}
+// The runners took everything waiting, as they do when online.
+async function takeAll(s: S) {
+  for (const c of s.rows('commands')) if (c.state === 'pending') await s.ctx.db.patch(c._id, { state: 'done' });
+}
+
+test('247 follow-up: one sign-in sends only so many in ten minutes, every kind counting, and a refusal writes nothing', async () => {
+  const s = await setup();
+  await call(s.ctx, sync.upsertThreads, { key: MINI_KEY, threads: [thread('B', MINI)] });
+  await call(s.ctx, sync.upsertThreads, { key: OWNER, threads: [thread('T', LAPTOP)] });
+  const max = SEND_LIMITS.signIn[0]!.max;
+  // Normal sending works, and different kinds all count.
+  const first = await call(s.ctx, phone.send, { token: TOKEN, threadId: 'B', text: 'hello' });
+  assert.equal(s.rows('commands').find((c) => c._id === first)!.kind, 'send');
+  await call(s.ctx, phone.interrupt, { token: TOKEN, threadId: 'B' });
+  await call(s.ctx, phone.update, { token: TOKEN, threadId: 'T', change: { title: 'Renamed' } });
+  let sent = 3;
+  for (let i = 0; sent < max; i++, sent++) await call(s.ctx, phone.send, { token: TOKEN, threadId: i % 2 ? 'B' : 'T', text: `m${i}` });
+  // A send taken back still counted.
+  assert.equal(await call(s.ctx, phone.cancel, { token: TOKEN, commandId: first }), true);
+  const photo = await phoneUpload(s, 'refused-photo');
+  const before = sendSnapshot(s);
+  await assert.rejects(call(s.ctx, phone.send, { token: TOKEN, threadId: 'B', text: 'one more' }), /Too many sent for now\. Try again in 10 minutes\./);
+  s.resetReads();
+  assert.equal(await outcome(call(s.ctx, phone.send, { token: TOKEN, threadId: 'B', text: 'with a photo', images: [photo] })), 'rateLimited');
+  assert.ok(s.reads() < 5, `refused after ${s.reads()} reads`);
+  assert.equal(await outcome(call(s.ctx, phone.create, { token: TOKEN, text: 'new thread', runnerId: LAPTOP })), 'rateLimited');
+  assert.equal(await outcome(call(s.ctx, phone.update, { token: TOKEN, threadId: 'B', change: { archive: true } })), 'rateLimited');
+  // Not a command, no history, no counter, nothing scheduled.
+  assert.equal(sendSnapshot(s), before);
+  // Another sign-in has its own, and ten minutes on this one sends again.
+  assert.equal(await outcome(call(s.ctx, phone.send, { token: OTHER_TOKEN, threadId: 'B', text: 'from the web' })), 'ok');
+  await takeAll(s);
+  assert.equal(await later(SEND_LIMITS.signIn[0]!.windowMs + 1000, () => outcome(call(s.ctx, phone.send, { token: TOKEN, threadId: 'B', text: 'later' }))), 'ok');
+});
+
+test('247 follow-up: sends have a deployment-wide ceiling, and one sign-in a day of its own', async () => {
+  const s = await setup();
+  const runners = await moreRunners(s, 8);
+  const tokens = ['send-a', 'send-b', 'send-c', 'send-d'];
+  for (const t of tokens) await signInAs(s, t);
+  let n = 0;
+  const create = (token: string) => outcome(call(s.ctx, phone.create, { token, text: 'x', runnerId: runners[n++ % runners.length]! }));
+  let ok = 0;
+  for (const t of tokens.slice(0, 3)) for (let i = 0; i < SEND_LIMITS.signIn[0]!.max; i++) if ((await create(t)) === 'ok') ok++;
+  assert.equal(ok, SEND_LIMITS.everyone[0]!.max);
+  const before = sendSnapshot(s);
+  assert.equal(await create(tokens[3]!), 'rateLimited', 'a fresh sign-in too');
+  assert.equal(sendSnapshot(s), before);
+
+  // A day: one sign-in's 2,000 over many ten-minute windows, the runners taking each window's.
+  const s2 = await setup();
+  const r2 = await moreRunners(s2, 2);
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    let mine = 0;
+    for (let w = 0; w < 11; w++) {
+      for (let i = 0; i < SEND_LIMITS.signIn[0]!.max; i++) if ((await outcome(call(s2.ctx, phone.create, { token: TOKEN, text: 'x', runnerId: r2[i % 2]! }))) === 'ok') mine++;
+      await takeAll(s2);
+      now += 11 * 60_000;
+    }
+    assert.equal(mine, SEND_LIMITS.signIn[1]!.max);
+    await assert.rejects(call(s2.ctx, phone.create, { token: TOKEN, text: 'x', runnerId: r2[0]! }), /Try again in \d+ hours\./);
+    assert.equal(await outcome(call(s2.ctx, phone.create, { token: OTHER_TOKEN, text: 'x', runnerId: r2[0]! })), 'ok');
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('247 follow-up: photo upload URLs have a deployment-wide ceiling as well as each sign-in\'s', async () => {
+  const s = await setup();
+  const tokens = ['up-a', 'up-b', 'up-c', 'up-d'];
+  for (const t of tokens) await signInAs(s, t);
+  let ok = 0;
+  for (const t of tokens) for (let i = 0; i < 60; i++) if ((await outcome(call(s.ctx, phone.imageUploadUrl, { token: t }))) === 'ok') ok++;
+  assert.equal(ok, UPLOAD_LIMITS_EVERYONE[0]!.max);
+  const before = JSON.stringify([s.rows('phoneUploads'), s.componentRows('writeLimits')]);
+  await assert.rejects(call(s.ctx, phone.imageUploadUrl, { token: TOKEN }), /Too many photos for now\. Try again in/);
+  assert.equal(JSON.stringify([s.rows('phoneUploads'), s.componentRows('writeLimits')]), before);
+});
+
+test('247 follow-up: one sign-in fills at most half of what may wait for a runner, so the others still get through', async () => {
+  const s = await setup();
+  let n = 0;
+  for (; n < 150; n++) if ((await outcome(call(s.ctx, phone.create, { token: TOKEN, text: 'x', runnerId: MINI }))) !== 'ok') break;
+  assert.equal(n, 100);
+  assert.equal(await outcome(call(s.ctx, phone.create, { token: TOKEN, text: 'x', runnerId: MINI })), 'tooMany');
+  assert.equal(await outcome(call(s.ctx, phone.create, { token: OTHER_TOKEN, text: 'from the laptop', runnerId: MINI })), 'ok');
+});
+
+test('247 follow-up: the deployment\'s daily ceilings on sends, upload URLs and new push addresses', async () => {
+  // Sends: three sign-ins, each under its own day, together reach the deployment's.
+  const s = await setup();
+  const runners = await moreRunners(s, 8);
+  const tokens = ['day-a', 'day-b', 'day-c', 'day-d'];
+  for (const t of tokens) await signInAs(s, t);
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    let n = 0;
+    let all = 0;
+    for (let w = 0; w < 11; w++) {
+      for (const t of tokens.slice(0, 3)) for (let i = 0; i < SEND_LIMITS.signIn[0]!.max; i++) if ((await outcome(call(s.ctx, phone.create, { token: t, text: 'x', runnerId: runners[n++ % runners.length]! }))) === 'ok') all++;
+      await takeAll(s);
+      now += 11 * 60_000;
+    }
+    assert.equal(all, SEND_LIMITS.everyone[1]!.max);
+    assert.equal(await outcome(call(s.ctx, phone.create, { token: tokens[3]!, text: 'x', runnerId: runners[0]! })), 'rateLimited');
+
+    // Upload URLs: an hour's worth from four sign-ins, five hours running.
+    const s2 = await setup();
+    for (const t of tokens) await signInAs(s2, t);
+    let urls = 0;
+    for (let h = 0; h < 6; h++) {
+      for (const t of tokens) for (let i = 0; i < 50; i++) if ((await outcome(call(s2.ctx, phone.imageUploadUrl, { token: t }))) === 'ok') urls++;
+      now += 61 * 60_000;
+    }
+    assert.ok(urls <= UPLOAD_LIMITS_EVERYONE[1]!.max, `${urls} upload URLs`);
+    assert.equal(urls, UPLOAD_LIMITS_EVERYONE[1]!.max);
+  } finally {
+    Date.now = realNow;
+  }
+
+  // New push addresses: each sign-in's 20 a day, the deployment's 100.
+  const s3 = await setup();
+  const phones = Array.from({ length: 6 }, (_, i) => `push-${i}`);
+  for (const t of phones) await signInAs(s3, t);
+  let registered = 0;
+  for (const [p, t] of phones.entries()) {
+    for (let i = 0; i < 25; i++) if ((await outcome(call(s3.ctx, phone.registerDevice, { token: t, apnsToken: apns(p * 100 + i), environment: 'production' }))) === 'ok') registered++;
+  }
+  assert.equal(registered, phone.DEVICE_LIMITS.everyone[0].max);
+});
+
+test('247 follow-up: what makes no command counts against nothing, and a refused registration changes nothing', async () => {
+  const s = await setup();
+  await call(s.ctx, sync.upsertThreads, { key: MINI_KEY, threads: [thread('B', MINI)] });
+  const sentCount = () => s.componentRows('writeLimits').find((r) => r.key === `send:signIn:${SEND_LIMITS.signIn[0]!.windowMs}:${s.tokenId}`)?.count ?? 0;
+  // A markSeen already covered by one waiting returns that one, uncounted.
+  const seen = await call(s.ctx, phone.update, { token: TOKEN, threadId: 'B', change: { markSeen: true } });
+  assert.equal(sentCount(), 1);
+  assert.equal(await call(s.ctx, phone.update, { token: TOKEN, threadId: 'B', change: { markSeen: true } }), seen);
+  assert.equal(sentCount(), 1);
+  // Refused because too much waits for the runner: not counted either.
+  for (let i = 0; i < 99; i++) await call(s.ctx, phone.create, { token: TOKEN, text: 'x', runnerId: MINI });
+  assert.equal(sentCount(), 100);
+  assert.equal(await outcome(call(s.ctx, phone.create, { token: TOKEN, text: 'x', runnerId: MINI })), 'tooMany');
+  assert.equal(sentCount(), 100);
+  // Past the limit, a change is refused before anything of the thread is read.
+  for (let i = 0; i < 100; i++) await call(s.ctx, phone.create, { token: TOKEN, text: 'x', runnerId: LAPTOP });
+  s.resetReads();
+  assert.equal(await outcome(call(s.ctx, phone.update, { token: TOKEN, threadId: 'B', change: { markSeen: true } })), 'rateLimited');
+  assert.ok(s.reads() < 5, `refused after ${s.reads()} reads`);
+
+  // A sign-in out of new push addresses: refused, its rows and counters as they were.
+  const s2 = await setup();
+  for (let i = 0; i < phone.DEVICE_LIMITS.signIn[0].max; i++) await call(s2.ctx, phone.registerDevice, { token: TOKEN, apnsToken: apns(i), environment: 'production' });
+  const before = JSON.stringify([s2.rows('devices'), s2.componentRows('writeLimits')]);
+  await assert.rejects(call(s2.ctx, phone.registerDevice, { token: TOKEN, apnsToken: apns(500), environment: 'production' }), /Too many push registrations for now\. Try again in \d+ hours\./);
+  assert.equal(JSON.stringify([s2.rows('devices'), s2.componentRows('writeLimits')]), before);
+});
+
+test('247 follow-up: a device\'s viewing note holds a thread id, nothing bigger', async () => {
+  const s = await setup();
+  await call(s.ctx, phone.registerDevice, { token: TOKEN, apnsToken: apns(1), environment: 'production' });
+  assert.equal(await outcome(call(s.ctx, phone.setViewing, { token: TOKEN, apnsToken: apns(1), threadId: 'x'.repeat(100_000), open: true })), 'badArgs');
+  assert.equal(await outcome(call(s.ctx, phone.setViewing, { token: TOKEN, apnsToken: apns(1), threadId: 'T', open: true })), 'ok');
 });

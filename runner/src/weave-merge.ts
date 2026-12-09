@@ -12,8 +12,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const WEAVE_MERGE = 'weaveMerge';
-
 export type MergeDriverOption = string | { driver: string; logPath?: string; repo?: string };
 
 // Inline CommonJS merge-driver shim passed to `node --input-type=commonjs -e`

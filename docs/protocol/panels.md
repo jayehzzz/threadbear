@@ -339,7 +339,12 @@ keeps the files the first answer brought.
 
 `github.prStates` gives the coloured state of each PR link in a transcript,
 one `gh pr list` per repo (its latest 300), kept a minute; `github.prAct`
-forgets that repo's states so the icons catch up. None of these is in a
+forgets that repo's states so the icons catch up. `github.repoPrs` lists a
+project's open (or all) pull requests across the GitHub repos resolved from
+its folders (through `safe-git.ts`'s `untrustedGitRunSync`, never executing
+repo hooks, and `gh pr list -R owner/repo` from the temp folder), cached 45
+seconds per repo and cleared on `github.prAct`; clicking one opens the normal
+PR tab. None of these is in a
 thread key's reads (rpc-gate.ts): a thread can't merge or comment through
 the app's connection. Another runner's thread still opens its PRs through
 this Mac's gh.

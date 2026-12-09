@@ -15,15 +15,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {
-  CARRIED_MAX_FAILS,
   CARRY_MS,
   STALE_ENTRY_LOCK_MS,
   classifyLandEntry,
   type QueueEntry,
-  type QueueResult,
 } from './land-machine.ts';
 
-export { CARRIED_MAX_FAILS, CARRY_MS, type QueueEntry, type QueueResult };
+export { CARRY_MS, type QueueEntry };
 
 // Where each check leaves its line (worktrees.ts, logCheckTimes), beside the
 // landing lock in the repo's common git directory. The runner's updater

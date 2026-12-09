@@ -663,6 +663,53 @@ pub fn short_ref(url: &str) -> Option<String> {
     PrRef::parse(url).map(|r| format!("{}#{}", r.repo, r.number))
 }
 
+/// One PR in a project's Pull Requests list (`github.repoPrs`).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoPr {
+    pub url: String,
+    #[serde(default)]
+    pub owner: String,
+    #[serde(default)]
+    pub repo: String,
+    pub number: u64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub state: PrState,
+    #[serde(default)]
+    pub head: String,
+    #[serde(default)]
+    pub base: String,
+    #[serde(default)]
+    pub additions: u64,
+    #[serde(default)]
+    pub deletions: u64,
+    #[serde(default)]
+    pub review: String,
+    #[serde(default)]
+    pub ci: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+impl RepoPr {
+    pub fn ago(&self, now_ms: i64) -> Option<String> {
+        crate::inbox::parse_ms(&self.updated_at).map(|at| crate::highlights::run_ago(at, now_ms))
+    }
+}
+
+pub fn decode_repo_prs(value: &serde_json::Value) -> Vec<RepoPr> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| serde_json::from_value(v.clone()).ok())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

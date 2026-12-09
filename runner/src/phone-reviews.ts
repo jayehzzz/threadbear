@@ -64,6 +64,7 @@ export function phoneReview(review: DesignReview, noPreview: ReadonlySet<string>
   return {
     id: review.id, title: review.title, status: review.status, revision: review.revision,
     canMark: true as const,
+    canReplyImages: true as const,
     ...(review.note ? { note: review.note } : {}),
     ...(review.recommended ? { recommended: review.recommended } : {}),
     draft: { ...phoneDraft(review.response ?? review.draft), nextMark: Math.max(0, ...(review.draft.marks ?? []).map((m) => m.n)), markCount: review.draft.marks?.length ?? 0 },
@@ -126,6 +127,14 @@ export function draftFromPhone(raw: unknown, images: readonly ImageRef[] = []): 
     out.reply = r.reply;
   }
   if (r.none === true) out.none = true;
+  if (r.replyImages !== undefined) {
+    if (!Array.isArray(r.replyImages)) throw bad();
+    const replyImages = r.replyImages.map((idx): ImageRef => {
+      if (typeof idx !== 'number' || !Number.isSafeInteger(idx) || !images[idx]) throw bad();
+      return images[idx];
+    });
+    if (replyImages.length) out.images = replyImages;
+  }
   if (r.marks !== undefined) {
     if (!Array.isArray(r.marks)) throw bad();
     const marks = r.marks.map((m): ReviewUserMark => {

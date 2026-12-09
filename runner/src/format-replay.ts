@@ -242,8 +242,6 @@ export async function touchesFormatted(cwd: string, range: string, formats: Form
 
 // --------------------------------------------------------------- formatting a tree
 
-export type FormatNote = { commit?: string; what: string };
-
 function runCommand(command: string, cwd: string, timeoutMs: number): Promise<{ ok: boolean; text: string }> {
   return new Promise((resolve) => {
     // Git Bash on Windows; a group of its own elsewhere, so a time limit

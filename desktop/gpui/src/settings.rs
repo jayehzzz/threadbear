@@ -19,7 +19,7 @@ use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use threadbear_client::config::RunnerConfig;
 use threadbear_core::completion_sound::{self, Ding};
-use threadbear_core::inbox::InboxOrder;
+use threadbear_core::inbox::{InboxGroup, InboxOrder};
 use threadbear_core::zoom;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -54,6 +54,12 @@ pub struct Saved {
     pub collapsed_schedule_sections: Option<Vec<String>>,
     /// `inboxOrder`: `InboxOrder`'s raw value.
     pub inbox_order: Option<String>,
+    /// `inboxGroup`: `InboxGroup`'s name. None groups nothing.
+    pub inbox_group: Option<String>,
+    /// `expandedInboxGroups`: the Inbox's groups opened up, by group
+    /// ("project:<id>", "folder:<path>", "machine:<runner>"); the rest
+    /// start folded.
+    pub expanded_inbox_groups: Option<Vec<String>>,
     /// `appearance`: "system", "light" or "dark" (`AppAppearance`).
     pub appearance: Option<String>,
     /// Appearance's accent, `style::Accent`'s name. None is the system's.
@@ -294,6 +300,18 @@ impl Settings {
 
     pub fn set_inbox_order(&mut self, order: InboxOrder) {
         self.saved.inbox_order = Some(order.name().to_string());
+    }
+
+    pub fn inbox_group(&self) -> InboxGroup {
+        self.saved
+            .inbox_group
+            .as_deref()
+            .and_then(InboxGroup::from_name)
+            .unwrap_or_default()
+    }
+
+    pub fn set_inbox_group(&mut self, group: InboxGroup) {
+        self.saved.inbox_group = (group != InboxGroup::None).then(|| group.name().to_string());
     }
 
     pub fn section_order(&self) -> Vec<&'static str> {

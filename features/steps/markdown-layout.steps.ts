@@ -110,3 +110,35 @@ Then('the wide table scrolls sideways to show its trailing column without starti
     assert.ok(surfaceAfter.x < surfaceXBeforeSwipe - 50, `expected table to scroll left (Surface ${surfaceXBeforeSwipe} -> ${surfaceAfter.x})`);
   }
 });
+let surfaceXBeforeMiddleDrag: number | undefined;
+When('I hold the middle mouse button over the wide table and drag right', async function (this: ThreadbearWorld) {
+  const drawn = await lines(this);
+  const cell = drawn.find(l => l.text.trim() === 'Offline');
+  assert.ok(cell, `expected the Offline header in view to drag from in ${JSON.stringify(drawn)}`);
+  surfaceXBeforeMiddleDrag = drawn.find(l => l.text.trim() === 'Surface')?.x;
+  // Drag across the table's own visible width, from its leftmost visible
+  // header to the trailing one, so both ends stay inside the window (Offline
+  // sits at the pane's right edge; a fixed +400 ran off a Windows window).
+  // Repeat until the first column is back, as one width may not be enough.
+  for (let i = 0; i < 4; i++) {
+    const now = await lines(this);
+    if (now.some(l => l.text.trim() === 'Surface' && l.w >= 30)) break;
+    const right = now.find(l => l.text.trim() === 'Offline') ?? cell;
+    const row = now.filter(l => Math.abs(l.y - right.y) <= 4 && l.w > 0);
+    const left = row.reduce((a, b) => (b.x < a.x ? b : a), right);
+    const y = Math.round(right.y + right.h / 2);
+    // The leftmost header may be clipped on its left; its right end is in view.
+    const x = Math.round(left.x + left.w - 4);
+    const toX = Math.round(right.x + right.w - 4);
+    assert.ok(toX - x >= 50, `expected room to drag across the table header row in ${JSON.stringify(now)}`);
+    okValue(await this.app.do({cmd: 'point', button: 'middle', x, y, toX, toY: y}));
+  }
+});
+Then('the wide table scrolls back to show its first column', async function (this: ThreadbearWorld) {
+  const drawn = await lines(this);
+  const surface = drawn.find(l => l.text.trim() === 'Surface');
+  assert.ok(surface && surface.w >= 30, `expected the Surface column back in view after a middle drag in ${JSON.stringify(drawn)}`);
+  if (surfaceXBeforeMiddleDrag !== undefined) {
+    assert.ok(surface.x > surfaceXBeforeMiddleDrag + 50, `expected the table to scroll right (Surface ${surfaceXBeforeMiddleDrag} -> ${surface.x})`);
+  }
+});

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { PersistedEvent } from '../../src/protocol.ts';
 import { AGENT_MESSAGE_PREFIX } from '../../src/protocol.ts';
-import { EMPTY_STOP_NOTE, endTurnMessageStands, oneReplyAlreadyWritten, handsOverAStep, offersToTakeItBack, PLAIN_CARD_NUDGE, plainCardNudge, plainCardNudged, wantsPlainCard, defersPicture, TRY_IT_FIRST, tryFirstNudge, archiveFromTool, snoozeFromTool, bylineFromTool, endedThisTurn, CODEX_END_TURN_DESCRIPTION, CODEX_ONE_REPLY_DESCRIPTION, END_TURN_DESCRIPTION, END_TURN_FULL_NAME, endTurnDescription, needsFromText, needsFromTool, ONE_REPLY_DESCRIPTION, replyAsks, replyAsksNudge, replyWithoutRepeat, splitReplySection, projectStepNudge, summaryFromTool, summaryMarkdown, turnReply, unansweredItems } from '../../src/needs.ts';
+import { EMPTY_STOP_NOTE, endTurnMessageStands, oneReplyAlreadyWritten, handsOverAStep, offersToTakeItBack, PLAIN_CARD_NUDGE, plainCardNudge, plainCardNudged, wantsPlainCard, defersPicture, picksFromSeveral, TRY_IT_FIRST, tryFirstNudge, archiveFromTool, snoozeFromTool, bylineFromTool, endedThisTurn, CODEX_END_TURN_DESCRIPTION, CODEX_ONE_REPLY_DESCRIPTION, END_TURN_DESCRIPTION, END_TURN_FULL_NAME, endTurnDescription, needsFromText, needsFromTool, ONE_REPLY_DESCRIPTION, replyAsks, replyAsksNudge, replyWithoutRepeat, splitReplySection, projectStepNudge, summaryFromTool, summaryMarkdown, turnReply, unansweredItems } from '../../src/needs.ts';
 import { END_TURN_TOOL } from '../../src/needs.ts';
 import { SERVER_NAME } from '../../src/threadbear-mcp.ts';
 import { ClaudeNormalizer, fileContext } from '../../src/adapters/claude/normalize.ts';
@@ -885,6 +885,21 @@ test('unansweredItems: items an earlier project-step note listed before a Done t
 // A card that asks for a pick from words and promises the picture after it.
 // The three real cards, and the reply line from a fourth thread, each of which
 // Mike answered with "show me some examples" or "preview them all" (3 Dec 2026).
+test('a card with three or more answers gets the two-checks note, worked examples first', () => {
+  const three = ['One', 'Two', 'Three'];
+  assert.ok(picksFromSeveral([{ action: 'When an email arrives for an open thread, how should its agent handle it?', options: three }]));
+  assert.ok(picksFromSeveral([{ action: 'Ship it?', options: ['Yes', 'No'] }, { action: 'Where should rule changes show up?', options: three }]), 'any one question');
+  const note = plainCardNudge('pick');
+  assert.ok(note.startsWith(PLAIN_CARD_NUDGE), "the turn's one card note");
+  assert.ok(note.indexOf('worked example') < note.indexOf('thin machine'), 'the worked example comes before the wording');
+  assert.match(note, /show_options/);
+  // A yes or no, and a card that already shows them something.
+  assert.ok(!picksFromSeveral([{ action: 'When you quit Threadbear, should its background runner shut down too?', options: ['Keep it running', 'Shut it down'] }]));
+  assert.ok(!picksFromSeveral([{ action: 'How should entrants hear they got votes?', options: three, links: [{ title: 'Compare them', url: 'review:abc-123' }] }]));
+  assert.ok(!picksFromSeveral([{ action: 'How should the pane handle scripts?', options: three, links: [{ title: 'The storyboard', url: '/tmp/x/storyboard.html' }] }]));
+  assert.ok(!picksFromSeveral([]));
+});
+
 test('a card that puts the picture off until they pick gets the sketch-first note', () => {
   assert.ok(defersPicture([{ action: 'Hibernate menu: how should "or wake when my inbox empties" fit in, so I can mock it up?', options: ['Tick box at bottom', 'Hold Option key', 'Separate item', 'Side menu, as asked'] }]));
   assert.ok(defersPicture([{ action: `On the docs' page 3 ("The rules"), how should the defineMachine code change as you scroll? I'll build a working preview of your pick.`, options: ['Build it up', 'Highlight each part', 'Chalk notes'] }]));
@@ -900,6 +915,12 @@ test('a card that puts the picture off until they pick gets the sketch-first not
   assert.ok(!defersPicture([{ action: 'Which way for the sync tests?', options: ['Mock it', 'Real server'], optionNotes: ['I mock the API in the tests', 'I build a preview deploy and send you the link'] }]));
   assert.ok(!defersPicture([{ action: 'Look at the mockups and say which to build.', links: [{ title: 'See the mockups', url: '/Users/x/mockups.html' }] }]));
   assert.ok(!defersPicture([{ action: 'Is the sketch in my reply what you meant?', options: ['Yes', 'No'] }]));
+  // A sketch of words, and a card whose sketch is already linked.
+  assert.ok(!defersPicture([{ action: 'Which lightning demo do you want to run at AiOS tomorrow night?', options: ['Threadbear', 'Convex OS', 'Prep both'], optionNotes: ["I'll map out a tight 5-minute live demo arc", "I'll plan the 5-minute flip-and-edit demo", "I'll sketch a 5-minute run-sheet for each so you can decide tomorrow"] }]));
+  assert.ok(!defersPicture([{ action: "What do you want to do with Ian's five PRs?", options: ['Salvage', 'Makeover'], optionNotes: ['I open one small PR', 'I sketch out a plan for a makeover, for you to pick from'] }]));
+  assert.ok(!defersPicture([{ action: "Does the Pack + Land split feel like the game you're imagining?", options: ['Yes, go deeper', 'Close, but tweak', 'Not it'], optionNotes: ['I write up the first hour of play', "Tell me what's off and I redo the sketch", 'I sketch two other ways to join the crafting and the grid'], links: [{ title: 'Open the sketch', url: '/tmp/craftgame-mock/e.html' }] }]));
+  assert.ok(defersPicture([{ action: 'Make the first five site changes?', options: ['Make them all', 'Show me first'], optionNotes: ['I change the site and push it live', 'I mock up the changed join page and home list for you to look at'], links: [{ title: 'Open swtech.au', url: 'https://swtech.au' }] }]), 'a link to a website is not a picture of the change');
+  assert.ok(defersPicture([{ action: 'Which layout?', options: ['Sidebar', 'Tabs'], optionNotes: ['I sketch it. Then we plan the build', 'I build it straight away'] }]), 'a plan in the next sentence');
   assert.ok(!defersPicture([]));
   const note = plainCardNudge('sketch');
   assert.ok(note.startsWith(PLAIN_CARD_NUDGE), 'one card note a turn, whichever it is');

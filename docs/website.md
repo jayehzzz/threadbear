@@ -139,7 +139,15 @@ itself a sandboxed, opaque origin) and never reads cookies: a visitor gets
 only what each table's `access` allows on an **Anyone with link** page, and the
 owner, after the same sign-in gate (`?owner=1` on a public page), gets a
 two-hour bearer token that opens that one page's data (`artifactDataTokens`).
-Removing the web copy deletes its rows and tokens. Writes from anyone without
+Removing the web copy deletes its rows and tokens. Each load's sign-in
+(`POST /a/auth`) is counted before it writes anything, per phone or browser
+sign-in, per sign-in and page, per source, per page and deployment-wide
+(`VIEW_LIMITS` in `convex/artifacts.ts`, Daybreak 247; past one, a 429 and
+"Too many sign-ins"), and a sign-in keeps at most 8 live tickets and, of
+owner tokens, 8 for one page and 32 in all, the oldest going so the newest
+load always gets one that works. Revoking a sign-in, or its running out,
+deletes its tickets and owner tokens a batch at a time
+(`artifacts:dropSignInViews`). Writes from anyone without
 the owner's token are limited per source (the `X-Forwarded-For`
 address, hashed with the slug and keyed with `RUNNER_KEY`): a share of each
 table's rows (kept on the row as `source`, never returned) and a rate; and

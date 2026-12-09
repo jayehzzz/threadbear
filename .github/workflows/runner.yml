@@ -81,7 +81,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     # One macOS job finished 420 of 428 test files before hitting 45 minutes.
     # Give the hosted Macs time to finish the suite and retry failed files.
-    timeout-minutes: ${{ matrix.os == 'macos-26' && 60 || 45 }}
+    # By 8 Dec the Node 24 Mac job (unit tests, then the deploy tests) took
+    # 52 to 55 of its 60 minutes, and on a slow host every file ran about
+    # 1.6 times longer: it stopped at 449 of 454 files at 60 minutes with
+    # nothing stuck (run 48146262557). The per-minute progress lines still
+    # show a file that hangs, so the limit only needs to cover a slow host.
+    timeout-minutes: ${{ matrix.os == 'macos-26' && 80 || 45 }}
     strategy:
       fail-fast: false
       matrix:
@@ -122,7 +127,7 @@ jobs:
         # What INSTALL.md section 6 has a Linux runner install: ImageMagick
         # and rsvg-convert stand in for macOS's sips and Quick Look when
         # pictures are converted, and the image tests use them.
-        timeout-minutes: 15
+        timeout-minutes: 25
         run: scripts/ci-apt-install.sh imagemagick librsvg2-bin
 
       - name: Packages

@@ -15,9 +15,9 @@
 // the queue (kickQueue), so a message that waited behind a busy turn while
 // Mike raised the thread is held too. Each method's `this` is the Runner;
 // runner.ts puts them on its prototype.
-import type { Runner, ThreadState } from '../runner.ts';
+import type { Runner, ThreadState, Turn } from '../runner.ts';
 import type { RunnerPart } from './part.ts';
-import type { PermissionMode } from '../protocol.ts';
+import type { PermissionMode, TurnOutcome } from '../protocol.ts';
 import type { QueuedSend } from '../store.ts';
 import { above, CEILING_REFUSED, ceilingMode, higherMode, lowerMode, raises, type Authority } from '../access.ts';
 export { CEILING_REFUSED, ceilingMode, higherMode, lowerMode };
@@ -94,6 +94,55 @@ export const ceilingPart = {
     const rec = st.rec;
     rec.carryCeiling = rec.carryCeiling !== undefined ? lowerMode(ceilingMode(rec.carryCeiling), ceilingMode(ceiling)) : ceilingMode(ceiling);
     this.markDirty(st);
+  },
+
+  // Mike raised `st` to Full while a turn ran (`held`, what its agent gets
+  // now; `was`, what it had): the turn is marked, and its model going on
+  // once the CLI has Full in effect (Session.fullNow) marks it as carried
+  // on at Full (noteFullSeen). Anything below Full meanwhile (a lower, an
+  // outside hold) takes the marks off. Not an agent's raise (`notMike`, as
+  // update_thread from another thread), nor with a session on its way out
+  // (another folder or login in the same call: also `notMike`; picked in
+  // another, raiseEndsCarry sees the handoff), a turn the
+  // runner answered itself, a compaction (its message still to go), or a
+  // coordinator's helper, which goes by its run's ceiling.
+  noteRaiseMidTurn(this: Runner, st: ThreadState, held: PermissionMode, was: PermissionMode, notMike: boolean): void {
+    const turn = st.rt.turn;
+    if (!turn) return;
+    if (held !== 'full') {
+      delete turn.raisedFull;
+      delete turn.fullSeen;
+      return;
+    }
+    if (!raises(held, was) || notMike || !turn.dispatched || turn.local || turn.housekeeping || turn.precompact || turn.helperRunId || st.rec.coordinatorHelperFor) return;
+    turn.raisedFull = true;
+  },
+
+  // Its model gave output with the CLI at Full after the raise: Full
+  // reached the turn while it was live. Not a compaction's.
+  noteFullSeen(this: Runner, st: ThreadState): void {
+    const turn = st.rt.turn;
+    if (turn?.raisedFull && !turn.precompact && st.rt.session?.fullNow?.()) turn.fullSeen = true;
+  },
+
+  // Whether a turn that ended ends the carry ceiling because Mike raised it
+  // to Full mid-turn. His raise of a running turn is his say for it to go
+  // on at Full on what it holds, as the cards Full wouldn't have shown are
+  // allowed on the spot, so a carry-on resuming it gives those words nothing
+  // he didn't (thread 60a6fb86, 7 Dec 2026: a schedule's Auto thread raised
+  // to Full mid-turn lost the line two hours on, and the network carry-on
+  // was held at Auto for good). Only once Full really reached the live turn
+  // (noteFullSeen: a raise the CLI didn't take, one still switching, or a
+  // Codex turn whose sandbox stays as it started never counts), the turn
+  // not stopped (Mike, an archive, a mode switch that failed), and the
+  // thread still Full. A raise while idle never counts: a carry-on would be
+  // the first time those words run at Full. Words its CLI hadn't started on
+  // refused the raise (checkRaiseOverCeiling); queued and saved stopped
+  // messages keep their own ceilings.
+  raiseEndsCarry(this: Runner, st: ThreadState, turn: Turn, outcome: TurnOutcome | undefined): boolean {
+    // Not with a handoff waiting (another folder or login, picked before or
+    // after the raise): the next turn is a fresh session told the thread.
+    return Boolean(turn.raisedFull && turn.fullSeen) && outcome !== 'interrupted' && this.modeOf(st.rec) === 'full' && !st.rec.handoff;
   },
 
   noteInterruptedCeiling(this: Runner, st: ThreadState, seq: number, ceiling: PermissionMode | undefined): void {
@@ -192,8 +241,12 @@ export const ceilingPart = {
 
   // A message about to be handed to `st`'s agent whose ceiling it's above
   // now: held back, with a note saying what it was.
-  withholdMessage(this: Runner, st: ThreadState, q: Pick<QueuedSend, 'text' | 'origin' | 'scheduleId' | 'seq' | 'helperRunId'>): void {
+  withholdMessage(this: Runner, st: ThreadState, q: Pick<QueuedSend, 'text' | 'origin' | 'scheduleId' | 'seq' | 'helperRunId'> & { turnId?: string }): void {
     if (q.helperRunId) this.coordinators?.helperUpdateWithheld(st.rec.id, q.helperRunId);
+    // The runner's network carry-on, held as it left the queue: the wait
+    // carrying it ends (net-wait.ts, withheld). After the helper's run is
+    // told why, so a result held for the wait doesn't end it first.
+    if (q.turnId) this.netWait(st, { kind: 'withheld', turnId: q.turnId });
     // Queued again after its first showing never reached the agent: that
     // row is kept out of what an agent is told the thread said too.
     if (q.seq !== undefined) st.rec.withheldSeqs = [...new Set([...(st.rec.withheldSeqs ?? []), q.seq])];

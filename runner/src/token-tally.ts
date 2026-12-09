@@ -12,7 +12,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { openSqlite, type DatabaseSync } from './sqlite.ts';
 import type { Account, Provider } from './protocol.ts';
 import type { Clock, TimerHandle } from './clock.ts';
 import type { Logger } from './log.ts';
@@ -466,7 +466,7 @@ export class TokenTally {
     }
     let db: DatabaseSync;
     try {
-      db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1000 });
+      db = openSqlite(dbPath, { readOnly: true, timeout: 1000 });
     } catch (err) {
       this.log.warn('token tally: could not open OpenCode db', { file: dbPath, error: String(err) });
       return;

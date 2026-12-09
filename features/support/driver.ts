@@ -75,6 +75,10 @@ export type Dump = {
     archived: number;
     /** The Inbox's sort: "needsYou", "newest" or "oldest". */
     sort?: string;
+    /** What the Inbox is grouped by: "none", "project", "folder" or "machine" (GPUI only). */
+    group?: string;
+    /** The Inbox's groups, top to bottom, while it's grouped (GPUI only). */
+    groups?: { title: string; count: number; folded: boolean }[];
     /** Before the runner's first list: the grey loading rows are showing. */
     loading?: boolean;
     /** The Threads panel has the keyboard, for its arrows and Esc (GPUI only). */

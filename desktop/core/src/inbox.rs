@@ -758,6 +758,138 @@ impl InboxOrder {
     }
 }
 
+/// What the Inbox's rows are grouped by, from the group menu on its heading.
+/// Grouping keeps the sort: each group sits where its first row would, and
+/// its rows keep their order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum InboxGroup {
+    #[default]
+    None,
+    Project,
+    Folder,
+    Machine,
+}
+
+impl InboxGroup {
+    pub const ALL: [InboxGroup; 4] = [
+        InboxGroup::None,
+        InboxGroup::Project,
+        InboxGroup::Folder,
+        InboxGroup::Machine,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            InboxGroup::None => "None",
+            InboxGroup::Project => "Project",
+            InboxGroup::Folder => "Folder",
+            InboxGroup::Machine => "Machine",
+        }
+    }
+
+    /// The name scripts and the settings file use for it.
+    pub fn name(self) -> &'static str {
+        match self {
+            InboxGroup::None => "none",
+            InboxGroup::Project => "project",
+            InboxGroup::Folder => "folder",
+            InboxGroup::Machine => "machine",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<InboxGroup> {
+        InboxGroup::ALL.into_iter().find(|g| g.name() == name)
+    }
+
+    /// Its icon in the group menu.
+    pub fn symbol(self) -> &'static str {
+        match self {
+            InboxGroup::None => "list.bullet",
+            InboxGroup::Project => "square.stack.3d.up",
+            InboxGroup::Folder => "folder",
+            InboxGroup::Machine => "desktopcomputer",
+        }
+    }
+}
+
+/// One group of the Inbox's rows: `rows[start..start + len]` after
+/// `group_rows`. An empty key is the rows with none ("No project").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupSpan {
+    pub key: String,
+    pub title: String,
+    pub start: usize,
+    pub len: usize,
+}
+
+impl GroupSpan {
+    pub fn contains(&self, index: usize) -> bool {
+        (self.start..self.start + self.len).contains(&index)
+    }
+}
+
+/// A thread's project group: its first project, as its tile shows, or the
+/// empty key for none.
+pub fn project_group(t: &ThreadSummary) -> (String, String) {
+    match t.projects.as_deref().and_then(|p| p.first()) {
+        Some(p) => (
+            p.id.clone(),
+            if p.title.is_empty() {
+                "Untitled project".into()
+            } else {
+                p.title.clone()
+            },
+        ),
+        None => (String::new(), "No project".into()),
+    }
+}
+
+/// A thread's folder group: its whole path, titled by its last part.
+pub fn folder_group(t: &ThreadSummary) -> (String, String) {
+    if t.cwd.trim().is_empty() {
+        (String::new(), "No folder".into())
+    } else {
+        (t.cwd.clone(), folder_name(&t.cwd))
+    }
+}
+
+/// Gathers already-sorted rows into groups by `key_of` (key, title). The
+/// groups go in the order of their first rows, so under Needs you first the
+/// group with the most urgent thread leads. The keyless group goes last,
+/// unless its first row is `urgent`: a card that times out mustn't sink
+/// below threads that can wait.
+pub fn group_rows<T: Borrow<ThreadSummary>>(
+    rows: Vec<T>,
+    key_of: impl Fn(&ThreadSummary) -> (String, String),
+    urgent: impl Fn(&T) -> bool,
+) -> (Vec<T>, Vec<GroupSpan>) {
+    let mut groups: Vec<(String, String, Vec<T>)> = Vec::new();
+    for row in rows {
+        let (key, title) = key_of(summary(&row));
+        match groups.iter_mut().find(|g| g.0 == key) {
+            Some(g) => g.2.push(row),
+            None => groups.push((key, title, vec![row])),
+        }
+    }
+    if let Some(at) = groups.iter().position(|g| g.0.is_empty()) {
+        if !urgent(&groups[at].2[0]) {
+            let keyless = groups.remove(at);
+            groups.push(keyless);
+        }
+    }
+    let (mut out, mut spans) = (Vec::new(), Vec::new());
+    for (key, title, rows) in groups {
+        spans.push(GroupSpan {
+            key,
+            title,
+            start: out.len(),
+            len: rows.len(),
+        });
+        out.extend(rows);
+    }
+    (out, spans)
+}
+
 /// A sidebar section and its threads. The rows are whatever the caller keeps
 /// its threads in: the app shares them (`Arc<ThreadSummary>`), so building the
 /// sections copies pointers, not a summary's every field. The app keeps them
@@ -1367,6 +1499,52 @@ pub fn parse_ms(iso: &str) -> Option<i64> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn grouping_keeps_the_sort_and_puts_no_project_last_unless_it_needs_you() {
+        let in_project = |n: u32, id: &str, title: &str| {
+            thread(n, json!({ "projects": [{ "id": id, "title": title }] }))
+        };
+        // Already sorted, as the Inbox hands them over.
+        let rows = vec![
+            thread(1, json!({})),
+            in_project(2, "pb", "Picamie"),
+            in_project(3, "tb", "Threadbear"),
+            in_project(4, "pb", "Picamie"),
+            thread(5, json!({})),
+        ];
+        let (grouped, spans) = group_rows(rows.clone(), project_group, |_: &ThreadSummary| false);
+        let order: Vec<&str> = grouped.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(order, ["t2", "t4", "t3", "t1", "t5"]);
+        let titles: Vec<(&str, usize, usize)> = spans
+            .iter()
+            .map(|g| (g.title.as_str(), g.start, g.len))
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                ("Picamie", 0, 2),
+                ("Threadbear", 2, 1),
+                ("No project", 3, 2)
+            ]
+        );
+        assert!(spans[2].contains(4) && !spans[2].contains(2));
+
+        // A thread with no project that needs Mike keeps its place at the top.
+        let (grouped, spans) = group_rows(rows, project_group, |t: &ThreadSummary| t.id == "t1");
+        assert_eq!(grouped[0].id, "t1");
+        assert_eq!(spans[0].title, "No project");
+    }
+
+    #[test]
+    fn group_names_round_trip() {
+        for g in InboxGroup::ALL {
+            assert_eq!(InboxGroup::from_name(g.name()), Some(g));
+        }
+        assert_eq!(InboxGroup::from_name("tags"), None);
+        let t = thread(1, json!({ "cwd": "/Users/m/dev/me/threadbear/" }));
+        assert_eq!(folder_group(&t).1, "threadbear");
+    }
 
     #[test]
     fn a_thread_on_its_way_to_another_machine_says_so_in_its_box() {

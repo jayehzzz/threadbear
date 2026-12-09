@@ -13,13 +13,17 @@ import type { Notification } from './runner.ts';
 import type { Post, Subscribe } from './sync.ts';
 import { ErrorCode, RpcError } from './protocol.ts';
 import { atomicWriteFileSync, readJsonSync } from './fsutil.ts';
-import { badProjectTask, MAX_TASK_BYTES_PER_RUNNER, MAX_TASKS_PER_CALL, MAX_TASKS_PER_RUNNER, taskBytes, TASK_NUMBER_MAX, TASK_OPTIONS_MAX, TASK_TEXT_MAX, TASK_THREADS_MAX, TASK_TITLE_MAX } from './project-task-limits.ts';
+import { badProjectTask, MAX_TASK_BYTES_PER_RUNNER, MAX_TASKS_PER_CALL, MAX_TASKS_PER_RUNNER, taskBytes, TASK_KINDS, TASK_LINKS_MAX, TASK_LIST_MAX, TASK_NUMBER_MAX, TASK_OPTIONS_MAX, TASK_PRIORITIES, TASK_TEXT_MAX, TASK_THREADS_MAX, TASK_TITLE_MAX } from './project-task-limits.ts';
+import { PROJECT_TASK_METADATA_API_VERSION } from './sync.ts';
 
-export { TASK_TITLE_MAX };
+export { TASK_KINDS, TASK_PRIORITIES, TASK_TITLE_MAX };
 export const TASK_TYPES = ['task', 'question'] as const;
 export const TASK_STATES = ['todo', 'doing', 'waiting', 'done', 'dropped'] as const;
 export type TaskType = (typeof TASK_TYPES)[number];
 export type TaskState = (typeof TASK_STATES)[number];
+type TaskPriority = (typeof TASK_PRIORITIES)[number];
+type TaskKind = (typeof TASK_KINDS)[number];
+type TaskLink = { title?: string; url: string };
 export type TaskOwner = { kind: 'you' } | { kind: 'agent' } | { kind: 'person'; name: string };
 export type TaskOption = { label: string; does?: string };
 export type TaskBy = 'you' | 'agent' | 'librarian';
@@ -37,6 +41,10 @@ export type ProjectTask = {
   answer?: string;
   options?: TaskOption[];
   due?: string;
+  list?: string;
+  priority?: TaskPriority;
+  kind?: TaskKind;
+  links?: TaskLink[];
   threadIds: string[];
   order: number;
   by: TaskBy;
@@ -46,7 +54,7 @@ export type ProjectTask = {
   closedAt?: string;
 };
 
-export type TasksSource = { post: Post; subscribe: Subscribe; key: string; runnerId: string };
+export type TasksSource = { post: Post; subscribe: Subscribe; key: string; runnerId: string; apiVersion?: number };
 
 export type NewTask = {
   projectId: string;
@@ -58,6 +66,10 @@ export type NewTask = {
   details?: string | null;
   options?: TaskOption[] | null;
   due?: string | null;
+  list?: string | null;
+  priority?: TaskPriority | null;
+  kind?: TaskKind | null;
+  links?: TaskLink[] | null;
   threadId?: string;
   by: TaskBy;
 };
@@ -74,6 +86,10 @@ export type TaskEdit = {
   answer?: string | null;
   options?: TaskOption[] | null;
   due?: string | null;
+  list?: string | null;
+  priority?: TaskPriority | null;
+  kind?: TaskKind | null;
+  links?: TaskLink[] | null;
   addThread?: string;
   beforeId?: string | null;
 };
@@ -294,10 +310,11 @@ export class ProjectTaskStore {
 
   private async adoptNow(src: TasksSource): Promise<void> {
     const all = [...this.items.values()].filter((t) => !this.uploaded.has(t.id));
+    const supportsMeta = (src.apiVersion ?? PROJECT_TASK_METADATA_API_VERSION) >= PROJECT_TASK_METADATA_API_VERSION;
     try {
       for (let i = 0; i < all.length; i += MAX_TASKS_PER_CALL) {
         const chunk = all.slice(i, i + MAX_TASKS_PER_CALL);
-        const res = (await src.post('mutation', 'sync:putProjectTasks', { key: src.key, runnerId: src.runnerId, adopt: true, tasks: chunk.map((task) => ({ task })) })) as PutResult[];
+        const res = (await src.post('mutation', 'sync:putProjectTasks', { key: src.key, runnerId: src.runnerId, adopt: true, tasks: chunk.map((task) => ({ task: forConvex(task, supportsMeta) })) })) as PutResult[];
         // A runner handing over writes nothing more (freeze).
         if (this.frozen) return;
         const projects = new Set<string>();
@@ -319,7 +336,7 @@ export class ProjectTaskStore {
             // base, a rev of this copy, could match Convex's and overwrite
             // it), as a flush's conflict takes Convex's copy too.
             this.pending.delete(r.id);
-            this.items.set(r.id, r.conflict);
+            this.items.set(r.id, mergeLegacyMeta(r.conflict, now, supportsMeta));
             projects.add(r.conflict.projectId);
           } else if (now === sent) {
             // As Convex has it now, at the rev it took it at, so the next
@@ -352,13 +369,15 @@ export class ProjectTaskStore {
   // Convex's rows, as they change: they replace this copy, except tasks
   // changed here that are still on their way.
   heard(rows: ProjectTask[]): void {
+    const src = this.deps.source();
+    const supportsMeta = (src?.apiVersion ?? PROJECT_TASK_METADATA_API_VERSION) >= PROJECT_TASK_METADATA_API_VERSION;
     const projects = new Set<string>();
     const next = new Map<string, ProjectTask>();
     for (const row of rows) {
       if (!row || typeof row.id !== 'string') continue;
       const local = this.items.get(row.id);
       if (this.pending.has(row.id) && local) next.set(row.id, local);
-      else next.set(row.id, { ...row, threadIds: row.threadIds ?? [] });
+      else next.set(row.id, mergeLegacyMeta({ ...row, threadIds: row.threadIds ?? [] }, local, supportsMeta));
     }
     for (const [id, local] of this.items) {
       // Made here and not up yet.
@@ -374,13 +393,18 @@ export class ProjectTaskStore {
     if (this.flushing) return this.flushing;
     const src = this.adopted && !this.frozen && this.deps.on() ? this.deps.source() : undefined;
     if (!src || !this.pending.size) return;
+    const supportsMeta = (src.apiVersion ?? PROJECT_TASK_METADATA_API_VERSION) >= PROJECT_TASK_METADATA_API_VERSION;
     this.flushing = (async () => {
       let sentSome = false;
       let full = false;
       try {
         const ids = [...this.pending.keys()].slice(0, MAX_TASKS_PER_CALL);
         const sent = ids.map((id) => ({ task: this.items.get(id)!, baseRev: this.pending.get(id) }));
-        const res = (await src.post('mutation', 'sync:putProjectTasks', { key: src.key, runnerId: src.runnerId, tasks: sent.map((s) => (s.baseRev === undefined ? { task: s.task } : s)) })) as PutResult[];
+        const res = (await src.post('mutation', 'sync:putProjectTasks', {
+          key: src.key,
+          runnerId: src.runnerId,
+          tasks: sent.map((s) => (s.baseRev === undefined ? { task: forConvex(s.task, supportsMeta) } : { task: forConvex(s.task, supportsMeta), baseRev: s.baseRev })),
+        })) as PutResult[];
         const projects = new Set<string>();
         for (const r of res ?? []) {
           const now = this.items.get(r.id);
@@ -406,7 +430,7 @@ export class ProjectTaskStore {
           this.pending.delete(r.id);
           if (r.conflict) {
             this.deps.log.warn('project tasks: changed elsewhere meanwhile; kept that change', { id: r.id });
-            this.items.set(r.id, r.conflict);
+            this.items.set(r.id, mergeLegacyMeta(r.conflict, now, supportsMeta));
             projects.add(r.conflict.projectId);
           } else if (r.rev !== undefined && now) {
             this.items.set(r.id, { ...now, rev: r.rev });
@@ -552,12 +576,36 @@ function clip(text: string): string {
   return text;
 }
 
-function setOrClear<K extends 'owner' | 'details' | 'answer' | 'options' | 'due'>(task: ProjectTask, key: K, value: ProjectTask[K] | undefined): void {
+function forConvex(task: ProjectTask, supportsMeta: boolean): ProjectTask {
+  if (supportsMeta) return task;
+  const { list: _l, priority: _p, kind: _k, links: _lk, ...legacy } = task;
+  return legacy;
+}
+
+function mergeLegacyMeta(row: ProjectTask, local: ProjectTask | undefined, supportsMeta: boolean): ProjectTask {
+  if (supportsMeta || !local) return row;
+  return {
+    ...row,
+    ...(local.list !== undefined ? { list: local.list } : {}),
+    ...(local.priority !== undefined ? { priority: local.priority } : {}),
+    ...(local.kind !== undefined ? { kind: local.kind } : {}),
+    ...(local.links !== undefined ? { links: local.links } : {}),
+  };
+}
+
+function setOrClear<K extends 'owner' | 'details' | 'answer' | 'options' | 'due' | 'list' | 'priority' | 'kind' | 'links'>(task: ProjectTask, key: K, value: ProjectTask[K] | undefined): void {
   if (value === undefined) delete task[key];
   else task[key] = value;
 }
 
-function applyOptional(task: ProjectTask, p: Pick<TaskEdit, 'owner' | 'details' | 'options' | 'due'>): void {
+function cleanList(list: string): string | undefined {
+  const s = list.replace(/\s+/g, ' ').trim();
+  if (!s) return undefined;
+  if (s.length > TASK_LIST_MAX) throw bad(`A list name is at most ${TASK_LIST_MAX} characters.`);
+  return s;
+}
+
+function applyOptional(task: ProjectTask, p: Pick<TaskEdit, 'owner' | 'details' | 'options' | 'due' | 'list' | 'priority' | 'kind' | 'links'>): void {
   if (p.owner !== undefined) setOrClear(task, 'owner', p.owner === null ? undefined : p.owner.kind === 'person' ? { kind: 'person', name: typeof p.owner.name === 'string' ? p.owner.name.trim() : '' } : { kind: p.owner.kind });
   if (p.details !== undefined) setOrClear(task, 'details', p.details === null || !p.details.trim() ? undefined : clip(p.details));
   if (p.options !== undefined) {
@@ -565,6 +613,19 @@ function applyOptional(task: ProjectTask, p: Pick<TaskEdit, 'owner' | 'details' 
     setOrClear(task, 'options', p.options === null || !p.options.length ? undefined : p.options.map((o) => ({ label: o.label.trim(), ...(o.does?.trim() ? { does: o.does.trim() } : {}) })));
   }
   if (p.due !== undefined) setOrClear(task, 'due', p.due === null ? undefined : p.due);
+  if (p.list !== undefined) setOrClear(task, 'list', p.list === null ? undefined : cleanList(p.list));
+  if (p.priority !== undefined) setOrClear(task, 'priority', p.priority === null ? undefined : p.priority);
+  if (p.kind !== undefined) setOrClear(task, 'kind', p.kind === null ? undefined : p.kind);
+  if (p.links !== undefined) {
+    if ((p.links?.length ?? 0) > TASK_LINKS_MAX) throw bad(`At most ${TASK_LINKS_MAX} links.`);
+    setOrClear(
+      task,
+      'links',
+      p.links === null || !p.links.length
+        ? undefined
+        : p.links.map((l) => ({ url: l.url.trim(), ...(l.title?.trim() ? { title: l.title.trim() } : {}) })),
+    );
+  }
 }
 
 // ------------------------------------------------------------- the methods
@@ -588,6 +649,10 @@ function oneOf<T extends string>(v: unknown, list: readonly T[], name: string): 
   return v as T;
 }
 
+function oneOfOrNull<T extends string>(v: unknown, list: readonly T[], name: string): T | null | undefined {
+  return v === null ? null : oneOf(v, list, name);
+}
+
 function str(v: unknown, name: string): string | undefined {
   if (v === undefined) return undefined;
   if (typeof v !== 'string') throw bad(`${name} must be a string.`);
@@ -604,6 +669,12 @@ function options(v: unknown): TaskOption[] | null | undefined {
   return v as TaskOption[];
 }
 
+function links(v: unknown): TaskLink[] | null | undefined {
+  if (v === undefined || v === null) return v;
+  if (!Array.isArray(v) || v.some((l) => typeof l?.url !== 'string' || (l.title !== undefined && typeof l.title !== 'string'))) throw bad('links must be a list of { url, title? }.');
+  return v as TaskLink[];
+}
+
 export function taskEdit(p: Record<string, unknown>): TaskEdit {
   if (p.rev !== undefined && typeof p.rev !== 'number') throw bad('rev must be a number.');
   return {
@@ -617,6 +688,10 @@ export function taskEdit(p: Record<string, unknown>): TaskEdit {
     answer: strOrNull(p.answer, 'answer'),
     options: options(p.options),
     due: strOrNull(p.due, 'due'),
+    list: strOrNull(p.list, 'list'),
+    priority: oneOfOrNull(p.priority, TASK_PRIORITIES, 'priority'),
+    kind: oneOfOrNull(p.kind, TASK_KINDS, 'kind'),
+    links: links(p.links),
     addThread: str(p.addThread, 'addThread'),
     beforeId: strOrNull(p.beforeId, 'beforeId'),
   };
@@ -634,7 +709,7 @@ export function taskMethods(store: ProjectTaskStore): Record<string, (p: Record<
       if (!projectId || title === undefined) throw bad('projectId and title are needed.');
       const e = taskEdit(p);
       return {
-        task: store.create({ projectId, title, type: e.type, state: e.state, owner: e.owner, parentId: e.parentId, details: e.details, options: e.options, due: e.due, threadId: str(p.threadId, 'threadId'), by: 'you' }),
+        task: store.create({ projectId, title, type: e.type, state: e.state, owner: e.owner, parentId: e.parentId, details: e.details, options: e.options, due: e.due, list: e.list, priority: e.priority, kind: e.kind, links: e.links, threadId: str(p.threadId, 'threadId'), by: 'you' }),
       };
     },
     'tasks.update': (p) => {
@@ -693,7 +768,7 @@ export function drainTaskMethods(store: ProjectTaskStore): Record<string, (p: Re
           const title = str(o.title, 'title');
           if (!projectId || title === undefined) throw bad('projectId and title are needed.');
           const e = taskEdit(o);
-          return { result: store.create({ projectId, title, type: e.type, state: e.state, owner: e.owner, parentId: e.parentId, details: e.details, options: e.options, due: e.due, threadId: str(o.threadId, 'threadId'), by: 'agent' }) };
+          return { result: store.create({ projectId, title, type: e.type, state: e.state, owner: e.owner, parentId: e.parentId, details: e.details, options: e.options, due: e.due, list: e.list, priority: e.priority, kind: e.kind, links: e.links, threadId: str(o.threadId, 'threadId'), by: 'agent' }) };
         }
         case 'update': {
           const id = str((p.args as unknown[])[0], 'id');

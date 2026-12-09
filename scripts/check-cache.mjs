@@ -152,6 +152,9 @@ const code = (f) => /\.(ts|mts|cts|tsx|js|mjs|cjs|jsx|json)$/.test(f) || rootCon
 const STEPS = [
   [/^runner typecheck$/, code],
   [/^mock runner parse$/, under('mock-runner/')],
+  // scripts/unused-exports.mjs reads every module, each HTML page's script
+  // tags, each package.json and its own list of what passes.
+  [/^unused exports$/, (f) => code(f) || f.endsWith('.html') || f === 'scripts/unused-exports-allow.txt'],
   // web's tests read shared/cases/; web and convex import nothing outside
   // these (the packages are the top's lockfile, and vendor/'s tarball).
   [/^(convex|web) /, (f) => rootConfig(f) || under('convex/', 'web/', 'shared/', 'vendor/', 'convex.json')(f)],

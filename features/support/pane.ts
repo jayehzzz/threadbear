@@ -56,7 +56,6 @@ export const previewLine = (d: Dump): string | undefined => (d as WithPane).pane
 // The preview line without " (editing)": code and plain text open with their
 // own text up to type in, which is still that file showing.
 export const previewShown = (d: Dump): string | undefined => previewLine(d)?.replace(/ \(editing\)$/, '');
-export const paneItems = (d: Dump) => (d as WithPane).panels?.items ?? [];
 export const highlightsFetching = (d: Dump): boolean => (d as WithPane).panels?.fetchingHighlights ?? false;
 export const sections = (d: Dump): PaneSection[] => pane(d)?.sections ?? [];
 export const section = (d: Dump, title: string) => sections(d).find((s) => s.title === title);

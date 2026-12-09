@@ -303,13 +303,6 @@ export function claudeSettingsWithoutCommands(cwd: string): Record<string, unkno
   return out;
 }
 
-// Whether `file` is one claudeCommands reads for `cwd`.
-export function isClaudeSettingsFile(file: string, cwd: string, home: string = os.homedir()): boolean {
-  const target = path.resolve(file);
-  const dir = path.resolve(cwd);
-  return SETTINGS_FILES.some((rel) => path.join(dir, rel) === target) || mcpFiles(dir, home).includes(target);
-}
-
 function commandParts(value: unknown, grants: boolean): Record<string, unknown> | undefined {
   if (!isObject(value)) return undefined;
   const out: Record<string, unknown> = {};
@@ -984,7 +977,7 @@ function reachedFiles(parts: Record<string, unknown>, dir: string, sources: stri
   const envPath = (name: string | undefined, value: string, rel: string) => {
     if (name === undefined || (IS_WINDOWS ? name.toUpperCase() : name) !== 'PATH') return;
     const home = os.homedir();
-    const dirs = trustedProgramDirs(home, opts.top);
+    const dirs = trustedProgramDirs(home, opts.top, undefined, opts.programs);
     for (const e of value.split(path.delimiter)) {
       const check = inspectPathEntry(e, { home, top: opts.top, strict: true });
       if (!check.ok || !dirs.has(dirKey(check.dir))) {

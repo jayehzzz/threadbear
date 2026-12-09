@@ -132,16 +132,14 @@ import {
   webPage,
 } from './patches.ts';
 import { cutSafely } from './safe-cut.ts';
-import { DRAIN_AGENT_MS, DRAIN_BACKGROUND_MS, DRAIN_CHECK_MS, DRAIN_MAX_OLD_MS, DRAIN_SETTLE_MS, FOLDER_CACHE_MS, HOOK_TELL_CHARS, HOOK_TELL_LIMIT, LIVE_POLL_MS, LIVE_SHARE_MS, NO_WAKE_TIME, PATCHES_TTL_MS, SAVE_RETRY_MS, UNTIL_RESTART } from './runner/timings.ts';
-export { DRAIN_AGENT_MS, DRAIN_BACKGROUND_MS, DRAIN_CHECK_MS, DRAIN_MAX_OLD_MS, DRAIN_SETTLE_MS, FOLDER_CACHE_MS, HOOK_TELL_CHARS, HOOK_TELL_LIMIT, LIVE_POLL_MS, LIVE_SHARE_MS, NO_WAKE_TIME, PATCHES_TTL_MS, SAVE_RETRY_MS, UNTIL_RESTART };
-import { CARRY_ON_BACK, CARRY_ON_MOVED, CARRY_ON_NETWORK, CARRY_ON_RESTART, CARRY_ON_SIGNED_OUT, CARRY_ON_TOKEN, NET_CARRY_ON_MAX, NET_PROBE_FIRST_MS, NET_PROBE_MAX_MS, NET_WAIT_MAX_MS, STOPPED_CARRY_ON_MAX_AGE_MS, STOPPED_WORK_WAKES, STOPPED_WORK_WAKE_MAX_AGE_MS, UNREAD_SHELLS_WAKE, WROTE_INSTEAD, isCarryOn, isUnreadShellsNudge, stoppedWorkMessage, unreadShellsMessage } from './runner/carry-on.ts';
-export { CARRY_ON_BACK, CARRY_ON_MOVED, CARRY_ON_NETWORK, CARRY_ON_RESTART, CARRY_ON_SIGNED_OUT, CARRY_ON_TOKEN, NET_CARRY_ON_MAX, NET_PROBE_FIRST_MS, NET_PROBE_MAX_MS, NET_WAIT_MAX_MS, STOPPED_CARRY_ON_MAX_AGE_MS, STOPPED_WORK_WAKES, STOPPED_WORK_WAKE_MAX_AGE_MS, WROTE_INSTEAD, isCarryOn, stoppedWorkMessage };
-import { TITLE_PROMPT, askedLine, checkImages, checkVideos, cleanTitle, fromMike, isAutomaticInput, matchAnswers, oneLine, scheduledMessageId, titleFrom, userMessage } from './runner/messages.ts';
-export { TITLE_PROMPT, askedLine, checkImages, cleanTitle, fromMike, isAutomaticInput, matchAnswers, oneLine, scheduledMessageId, titleFrom, userMessage };
-import { codexSessionMode, effortTitle, explicitModelKind, isClaudeModel, modelAccounts, modelRow, modelTitle, ModelListsPending } from './runner/models.ts';
-export { effortTitle, isClaudeModel, modelRow, modelTitle };
+import { DRAIN_MAX_OLD_MS, DRAIN_SETTLE_MS, FOLDER_CACHE_MS, LIVE_POLL_MS, LIVE_SHARE_MS, NO_WAKE_TIME, SAVE_RETRY_MS, UNTIL_RESTART } from './runner/timings.ts';
+export { DRAIN_MAX_OLD_MS, DRAIN_SETTLE_MS, LIVE_POLL_MS, LIVE_SHARE_MS, NO_WAKE_TIME, SAVE_RETRY_MS, UNTIL_RESTART };
+import { CARRY_ON_BACK, CARRY_ON_MOVED, CARRY_ON_NETWORK, CARRY_ON_RESTART, CARRY_ON_SIGNED_OUT, CARRY_ON_TOKEN, STOPPED_WORK_WAKES, UNREAD_SHELLS_WAKE, WROTE_INSTEAD, isCarryOn, isUnreadShellsNudge, unreadShellsMessage } from './runner/carry-on.ts';
+export { CARRY_ON_BACK, CARRY_ON_MOVED, CARRY_ON_NETWORK, CARRY_ON_RESTART, CARRY_ON_SIGNED_OUT, CARRY_ON_TOKEN, WROTE_INSTEAD };
+import { askedLine, checkImages, checkVideos, cleanTitle, fromMike, isAutomaticInput, oneLine, scheduledMessageId, titleFrom, userMessage } from './runner/messages.ts';
+export { askedLine, cleanTitle, oneLine, scheduledMessageId, titleFrom };
+import { codexSessionMode, effortTitle, explicitModelKind, modelAccounts, modelTitle, ModelListsPending } from './runner/models.ts';
 import { newRuntime } from './runner/runtime.ts';
-export { newRuntime };
 import { FolderCache } from './folder-cache.ts';
 import { worktreesPart, type WorktreesPart } from './runner/worktrees.ts';
 import { networkPart, type NetworkPart } from './runner/network.ts';
@@ -436,6 +434,11 @@ export type Turn = {
   clearsCarry?: boolean;
   // A slash command that only tends the session (/compact, /status).
   housekeeping?: boolean;
+  // Mike raised the thread to Full while it ran, and then (fullSeen) its
+  // model went on with the CLI at Full: its end ends carryCeiling too
+  // (runner/ceiling.ts, raiseEndsCarry).
+  raisedFull?: true;
+  fullSeen?: true;
   deliveryKnown?: boolean;
   startedMessages?: Set<string>;
   cancelledMessages?: Set<string>;
@@ -550,13 +553,19 @@ export type Runtime = {
   // one comes (holdForToken). Messages wait in the queue meanwhile.
   holds?: Set<TurnHold>;
   // kickQueue couldn't start what's at the front of the queue (a receipt or
-  // the turn's first event couldn't be written): nothing retries it by
-  // itself, so the thread isn't "starting" (queueStarts). Cleared only as
+  // the turn's first event couldn't be written): only queueRetry tries it
+  // again, so the thread isn't "starting" (queueStarts). Cleared only as
   // the next turn opens (startTurn), so a nested kickQueue's failure, set
   // after that, stays; and removing the failed message without a kick
   // (unqueue, dropScheduled) leaves it set, keeping the thread in the Inbox
   // (OpenCode's review, 1 Dec 2026).
   queueFailed?: true;
+  // Already sent the failed-start notice for the current outage, so periodic
+  // retries do not spam notices or Sentry.
+  queueNoticed?: true;
+  // Retries a queue whose start failed (retryQueueSoon) so a transient write
+  // failure like ENOSPC recovers on its own without manual resends.
+  queueRetry?: TimerHandle;
   // A restored worktree's setup running (setUpRestored): a writer a
   // stopping save waits for.
   restoreSetup?: Promise<void>;
@@ -566,6 +575,9 @@ export type Runtime = {
   spare?: Spare;
   generation: number;
   closing?: Promise<void>;
+  // The last message that started or joined a turn here (net-wait's
+  // turnStarted): a network carry-on never seen to is one no turn ran for.
+  netStartedTurn?: string;
   releasedGen?: number; // generation of the session being released on purpose
   resumed: boolean; // the live session was started with resume
   retriedFresh: boolean;
@@ -1211,7 +1223,14 @@ export class Runner {
     // made outside Threadbear lifts it (limit-recheck.ts).
     if (this.usage) {
       const usage = this.usage;
-      this.limitRecheck = new LimitRecheck({ clock: this.clock, log: this.log, accounts: () => this.safeAccounts(), adapters: this.adapters, record: (id, r) => this.recordReading(usage, id, r), dry: (id) => (this.ranDry.get(id) ?? 0) > this.clock.now() });
+      this.limitRecheck = new LimitRecheck({ clock: this.clock, log: this.log, accounts: () => this.safeAccounts(), adapters: this.adapters, record: (id, r) => this.recordReading(usage, id, r), dry: (id) => (this.ranDry.get(id) ?? 0) > this.clock.now(),
+        // Codex refused the read for its sign-in, after trying to renew it
+        // (CodexAdapter.readLimits): counted as a refused turn is.
+        refused: (account, error, since) => {
+          if (!this.signIn || account.provider !== 'codex' || !isCodexAuthError(error)) return false;
+          return this.signIn.noteRefused(account.id, refusalHoldMs(error), since);
+        },
+      });
       this.limitRecheck.start();
     }
     let { records, broken } = this.store.loadAll();
@@ -1950,6 +1969,8 @@ export class Runner {
       rt.deltaTimer?.cancel();
       rt.ciTimer?.cancel();
       rt.wakeTimer?.cancel();
+      rt.queueRetry?.cancel();
+      rt.queueRetry = undefined;
       rt.turn?.interruptTimer?.cancel();
       this.cli(st, { kind: 'drop', forget: false });
       this.store.forget(st.rec.id);
@@ -1962,6 +1983,8 @@ export class Runner {
     rt.idleTimer?.cancel();
     rt.deltaTimer?.cancel();
     rt.ciTimer?.cancel();
+    rt.queueRetry?.cancel();
+    rt.queueRetry = undefined;
     // A shell its last turn ended waiting on has ended and the CLI is still
     // to wake for it (a 90 s grace on OpenCode), or the runner's nudge for
     // one waits in the queue, which recovery would clear: stopping loses
@@ -3024,6 +3047,27 @@ export class Runner {
       // (kickQueue starts it here if background work is holding the thread).
       // One of Mike's held back only by a cold compaction goes into the turn
       // once it has compacted (runner/cold-compact.ts).
+      // Identical plain-text resends while a start keeps failing (e.g. a full
+      // disk) retry the message already kept in the queue instead of adding a
+      // duplicate copy to run later.
+      const lastQueued = rec.queue.at(-1);
+      const same = rt.queueFailed && !opts.queue && mikeWrote && !msg.answers && !msg.images.length && !msg.videos?.length && !msg.editOf && lastQueued &&
+        !isAutomaticInput(lastQueued) &&
+        fromMike(lastQueued.text, lastQueued) &&
+        lastQueued.text === msg.text &&
+        !lastQueued.answers &&
+        !lastQueued.images.length &&
+        !lastQueued.videos?.length &&
+        !lastQueued.editOf &&
+        !lastQueued.waitForRoom &&
+        Boolean(lastQueued.byOwner) === Boolean(msg.byOwner) &&
+        lastQueued.ceiling === msg.ceiling
+        ? lastQueued
+        : undefined;
+      if (same) {
+        this.kickQueue(st);
+        return same.turnId;
+      }
       if (rt.turn?.precompact && !opts.queue) this.noteQueuedMeanwhile(st, msg);
       if (rec.queue[0]?.waitForRoom === 'message' && fromMike(text, opts)) rec.queue[0].waitForRoom = 'reset';
       rec.queue.push(msg);
@@ -3260,7 +3304,12 @@ export class Runner {
       const wait = this.beforeTurn(st, true);
       if (wait) {
         rec.queue.unshift({ ...msg, waitForRoom: 'reset', scheduledSince: msg.scheduledSince ?? 0 });
-        this.startWait(st, wait, 'The schedule is waiting for a login with room.');
+        try {
+          this.startWait(st, wait, 'The schedule is waiting for a login with room.');
+        } catch (e) {
+          rec.queue.shift();
+          throw e;
+        }
         return;
       }
     }
@@ -3276,13 +3325,17 @@ export class Runner {
     // New work (a review's answer comes this way without sendTo).
     rt.reviewPausedByStop = undefined;
     delete rec.finished;
-    // A review can be replayed after a failed turn.started append. Its
-    // stable message ID keeps the original user row rather than duplicating it.
-    const reviewMessage = msg.reviewId ? this.store.log(rec.id).read(1, rec.lastSeq).find(e => e.type === 'user.message' && e.reviewId === msg.reviewId && e.turnId === msg.turnId) : undefined;
+    // A retry after a partial append (e.g. user.message wrote before ENOSPC
+    // failed turn.started or a later note) reuses the original rows for this
+    // turnId rather than duplicating them in the transcript.
+    const recent = rt.queueFailed && rec.lastSeq > 0 ? this.store.log(rec.id).read(Math.max(1, rec.lastSeq - 32), rec.lastSeq) : [];
+    const existingMessage = recent.find(e => e.type === 'user.message' && e.turnId === msg.turnId);
+    const reviewMessage = msg.reviewId ? (existingMessage ?? this.store.log(rec.id).read(1, rec.lastSeq).find(e => e.type === 'user.message' && e.reviewId === msg.reviewId && e.turnId === msg.turnId)) : undefined;
     const scheduledMessage = msg.scheduledSince !== undefined ? this.scheduledMessage(st, msg.turnId, msg.scheduledSince) : undefined;
-    const messageSeq = reviewMessage?.seq ?? scheduledMessage?.seq ?? this.emit(st, userMessage(msg), msg.turnId).seq;
+    const messageSeq = existingMessage?.seq ?? reviewMessage?.seq ?? scheduledMessage?.seq ?? this.emit(st, userMessage(msg), msg.turnId).seq;
+    const existingStarted = recent.some(e => e.type === 'turn.started' && e.turnId === msg.turnId);
     try {
-      this.emit(st, { type: 'turn.started', turnId: msg.turnId }, msg.turnId);
+      if (!existingStarted) this.emit(st, { type: 'turn.started', turnId: msg.turnId }, msg.turnId);
       this.noteHelperStart(st, msg.turnId);
     } catch (e) {
       this.markDirty(st);
@@ -3292,7 +3345,10 @@ export class Runner {
     delete rec.quietWake;
     rt.idleTimer?.cancel();
     rt.idleTimer = undefined;
+    rt.queueRetry?.cancel();
+    rt.queueRetry = undefined;
     rt.queueFailed = undefined;
+    rt.queueNoticed = undefined;
     // Mike's own message lifts outside content's hold as it reaches the
     // agent; outside content with nobody watching starts the turn held back
     // (runner/outside.ts).
@@ -3335,7 +3391,13 @@ export class Runner {
     // if the line's still down it fails and the wait starts over. A turn
     // that isn't the runner's carry-on ends that outage's count.
     this.netWait(st, { kind: 'turnStarted', turnId: msg.turnId });
-    if (!scheduledStart) this.beforeTurn(st);
+    try {
+      if (!scheduledStart) this.beforeTurn(st);
+    } catch (e) {
+      rt.turn = undefined;
+      this.markDirty(st);
+      throw e;
+    }
     // A subagent's card can still be open (docs/protocol/needs-you.md, "A subagent's card").
     rec.status = runningSession(rt) ? (rt.approvals.size ? 'waiting' : 'running') : 'starting';
     this.markDirty(st);
@@ -3910,6 +3972,7 @@ export class Runner {
     if (rt.turn?.dispatched && !rt.closing && !rt.turn.foreignOutput && ((o.kind === 'delta' && o.delta.text.length > 0) ||
       (o.kind === 'event' && ['assistant.text', 'reasoning', 'tool.call', 'tool.result', 'edit.diff', 'image'].includes(o.event.type)))) {
       rt.turn.modelOutput = true;
+      if (rt.turn.raisedFull) this.noteFullSeen(st);
     }
     switch (o.kind) {
       case 'inputAccepted':
@@ -5062,7 +5125,9 @@ export class Runner {
     // Nor housekeeping (/compact, /status), which isn't work on them. New
     // work ends it once the model has started on it, however it ends: a
     // CLI that failed to start never had it (Codex's last review).
-    if (finished && !finished.local && !finished.housekeeping && (outcome === 'completed' || (finished.clearsCarry && finished.modelOutput)) && !rec.waitingForNetwork) delete rec.carryCeiling;
+    // A raise to Full mid-turn that its agent acted on ends it too
+    // (runner/ceiling.ts, raiseEndsCarry).
+    if (finished && !finished.local && !finished.housekeeping && (outcome === 'completed' || (finished.clearsCarry && finished.modelOutput) || this.raiseEndsCarry(st, finished, outcome)) && !rec.waitingForNetwork) delete rec.carryCeiling;
     // The turn may have added a patch file or a convex/ folder.
     this.forgetFolders();
     // The folder's turn.end hooks, after a turn the agent finished itself
@@ -5828,6 +5893,9 @@ export class Runner {
       // Claude CLI takes a raise now, and a lowered Codex turn carries on
       // as it started.
       if (rt.turn) rt.turn.access = moreAccess(rt.turn.access, held);
+      // Raised to Full mid-turn: whether its agent then acts at Full
+      // decides the carry ceiling as it ends (runner/ceiling.ts).
+      this.noteRaiseMidTurn(st, held, wasHeld, release || Boolean(params.byAgent));
       // Out of Full with the folder's untrusted permission rules loaded:
       // they stop applying now, even to a turn the CLI starts by itself,
       // and the next message gets a CLI without them.
@@ -6063,6 +6131,8 @@ export class Runner {
     rt.deltaTimer?.cancel();
     rt.ciTimer?.cancel();
     rt.wakeTimer?.cancel();
+    rt.queueRetry?.cancel();
+    rt.queueRetry = undefined;
     rt.turn?.interruptTimer?.cancel();
     // A new generation makes everything the old CLI still reports (output,
     // approvals, its exit) go nowhere; the CLI is forgotten and stopped.
@@ -6571,6 +6641,10 @@ export class Runner {
     const removed = st.rec.queue[i];
     if (removed.waitForRoom) this.emit(st, { type: 'system.note', text: 'Removed the scheduled prompt from the queue.', supersededReminder: turnId });
     st.rec.queue.splice(i, 1);
+    if (st.rec.queue.length === 0) {
+      st.rt.queueRetry?.cancel();
+      st.rt.queueRetry = undefined;
+    }
     this.markDirty(st);
     if (removed.waitForRoom) this.releaseDeferredQueue(st);
     if (!st.rt.turn && st.rec.queue.length === 0 && st.rec.pendingReview?.every((w) => w.done)) this.reconcilePendingReview(st);
@@ -6605,6 +6679,10 @@ export class Runner {
     } finally {
       if (receipted.size) {
         st.rec.queue = st.rec.queue.filter((q) => !receipted.has(q));
+        if (st.rec.queue.length === 0) {
+          st.rt.queueRetry?.cancel();
+          st.rt.queueRetry = undefined;
+        }
         this.markDirty(st);
         if ([...receipted].some(q => q.waitForRoom)) this.releaseDeferredQueue(st);
       }
@@ -6665,21 +6743,32 @@ export class Runner {
     // restored separately from the coordinator's registry.
     const queue = st.rec.queue.filter((msg) => !msg.helperRunId || this.coordinators?.helperRunActive(st.rec.id, msg.helperRunId));
     if (queue.length !== st.rec.queue.length) {
+      const dropped = st.rec.queue.filter((msg) => !queue.includes(msg));
       st.rec.queue = queue;
       this.markDirty(st);
+      // A network carry-on among them: no turn runs for it (net-wait.ts).
+      for (const msg of dropped) this.netWait(st, { kind: 'withheld', turnId: msg.turnId });
     }
     try {
       this.prepareQueue(st);
     } catch (e) {
       // Keep the queue intact and let other threads' wake/idle handling
       // continue even when a receipt cannot be saved (e.g. a full disk).
-      this.log.error('could not prepare queued messages', { threadId: st.rec.id, error: String(e) });
+      if (!st.rt.queueFailed) this.log.error('could not prepare queued messages', { threadId: st.rec.id, error: String(e) });
       st.rt.queueFailed = true;
       this.markDirty(st);
+      this.retryQueueSoon(st);
       return false;
     }
     if (st.rt.turn) return false;
     if (st.rec.queue.length === 0) {
+      // Idle with nothing queued: a network carry-on the wait still carries
+      // that never started a turn here went some way that ran none (held
+      // back, dropped, an edit clearing the queue), so the wait ends
+      // (net-wait.ts, withheld). One whose turn ran is that turn's to end,
+      // as it lost the line again or not.
+      const carrying = st.rec.netCarryOn?.turnId;
+      if (carrying && carrying !== st.rt.netStartedTurn) this.netWait(st, { kind: 'withheld', turnId: carrying });
       this.settleHelperPending(st);
       return false;
     }
@@ -6726,25 +6815,40 @@ export class Runner {
       const legacy = this.legacyCeiling(next);
       if (legacy !== undefined) next.ceiling = legacy;
     }
-    if (!this.underCeiling(st, next.ceiling)) {
-      this.withholdMessage(st, next);
-      return this.kickQueue(st);
-    }
-    if (this.outsideOnCodex(st, next)) {
-      this.holdForOwner(st, next);
-      return this.kickQueue(st);
-    }
     try {
+      if (!this.underCeiling(st, next.ceiling)) {
+        this.withholdMessage(st, next);
+        return this.kickQueue(st);
+      }
+      if (this.outsideOnCodex(st, next)) {
+        this.holdForOwner(st, next);
+        return this.kickQueue(st);
+      }
       this.startTurn(st, next, live);
       return true;
     } catch (e) {
       st.rec.queue.unshift(next);
+      // Report once per outage, not on every periodic retry (this reaches Sentry).
+      if (!st.rt.queueNoticed) {
+        st.rt.queueNoticed = true;
+        this.log.error('could not start a queued message', { threadId: st.rec.id, error: String(e) });
+        this.notice('error', `Couldn't start a message in "${st.rec.title}": ${(e as Error).message}. It's kept, and goes by itself once it can.`);
+      }
       st.rt.queueFailed = true;
       this.markDirty(st);
-      this.log.error('could not start a queued message', { threadId: st.rec.id, error: String(e) });
-      this.notice('error', `Couldn't start a message in "${st.rec.title}": ${(e as Error).message}`);
+      this.retryQueueSoon(st);
       return false;
     }
+  }
+
+  private retryQueueSoon(st: ThreadState): void {
+    if (st.rt.queueRetry || this.stopping) return;
+    st.rt.queueRetry = this.clock.setTimeout(() => {
+      st.rt.queueRetry = undefined;
+      if (this.stopping || st.rt.deleted || st.rt.turn) return;
+      // A snoozed or archived thread keeps its queue until it comes back.
+      if (this.bucket(st.rec) === 'inbox') this.kickQueue(st);
+    }, SAVE_RETRY_MS);
   }
 
   // A schedule's ceiling (set by main.ts from the scheduler), for a reminder

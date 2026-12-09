@@ -642,16 +642,12 @@ fn every_picture_path_shares_this_one() {
         ("file_thumbs.rs", include_str!("../file_thumbs.rs")),
         ("folders.rs", include_str!("../folders.rs")),
         (
-            "review_window/canvas.rs",
-            include_str!("../review_window/canvas.rs"),
+            "review_window/pane.rs",
+            include_str!("../review_window/pane.rs"),
         ),
         (
-            "review_window/stage.rs",
-            include_str!("../review_window/stage.rs"),
-        ),
-        (
-            "review_window/reply_pictures.rs",
-            include_str!("../review_window/reply_pictures.rs"),
+            "review_window/pane/native_body.rs",
+            include_str!("../review_window/pane/native_body.rs"),
         ),
         (
             "review_window/html_canvas.rs",
@@ -1318,10 +1314,6 @@ fn decode_now_is_waited_for_off_the_background_threads() {
     for (name, source) in [
         ("folders.rs", include_str!("../folders.rs")),
         ("projects_page.rs", include_str!("../projects_page.rs")),
-        (
-            "review_window/canvas.rs",
-            include_str!("../review_window/canvas.rs"),
-        ),
         ("file_thumbs.rs", include_str!("../file_thumbs.rs")),
     ] {
         let code = source.split("#[cfg(test)]").next().unwrap_or(source);

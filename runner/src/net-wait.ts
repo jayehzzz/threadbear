@@ -46,6 +46,11 @@
 //               a message waiting, snoozed or archived) or a coordinator's
 //               helper whose run is over: the wait just ends.
 //   carriedOn   the runner's carry-on was sent, as turnId.
+//   withheld    a queued message was held back or dropped as it left the
+//               queue (raised above its ceiling meanwhile, runner/ceiling.ts;
+//               outside content on a Codex thread, runner/outside.ts; a
+//               helper's run over): if it was the carry-on, no turn will run
+//               for it, so the wait ends.
 //   tick        a probe round: a wait older than NET_WAIT_MAX_MS ends with
 //               a note.
 //   reset       the runner carries the thread on some other way (a
@@ -71,6 +76,7 @@ export type NetWaitEvent =
   | { kind: 'turnEnded'; turnId: string; outcome: 'completed' | 'interrupted' | 'failed'; reached: boolean; stopped: boolean; crashed?: boolean; errorKind?: 'usageLimit' | 'auth' }
   | { kind: 'up'; now: number; busy: boolean; movedOn: boolean; helperDone: boolean }
   | { kind: 'carriedOn'; turnId: string; since: string; tries: number }
+  | { kind: 'withheld'; turnId: string }
   | { kind: 'tick'; now: number }
   | { kind: 'reset' };
 
@@ -121,6 +127,9 @@ export function moveNetWait(s: NetWait, e: NetWaitEvent): NetWaitMove {
     case 'carriedOn':
       if (s.kind !== 'none') return stay;
       return { state: { kind: 'carrying', turnId: e.turnId, since: e.since, tries: e.tries }, effects: [] };
+    case 'withheld':
+      if (s.kind === 'carrying' && s.turnId === e.turnId) return { state: NONE, effects: [] };
+      return stay;
     case 'tick':
       if (s.kind === 'waiting' && expired(s.since, e.now)) return { state: NONE, effects: [{ kind: 'note', note: 'gaveUp' }] };
       return stay;

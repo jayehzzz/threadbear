@@ -3,6 +3,7 @@
 
 import Markdown, { defaultUrlTransform } from 'react-markdown';
 import { BudgetedPicture } from './budgeted-picture';
+import { errorText } from './command';
 import remarkGfm from 'remark-gfm';
 import { go } from './route';
 import { escapeDestinations, findStep, readLink } from './thread-links';
@@ -45,20 +46,29 @@ type Body = FunctionReturnType<typeof api.phone.eventBody>;
 function HeldPicture({ token, threadId, seq, index }: { token: string; threadId: string; seq: number; index: number }) {
   const request = useMutation(api.phone.requestPicture);
   const [asked, setAsked] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
   const picture = useLiveQuery(api.phone.heldPicture, asked ? { token, threadId, seq, index } : 'skip');
   if (picture) return <OutLink href={picture.url}><BudgetedPicture className="tool-picture" src={picture.url} alt={`Picture ${index + 1} from this tool`} /></OutLink>;
-  if (failed) return <span className="muted">Couldn't ask for that picture.</span>;
+  const ask = () => {
+    setFailed(null);
+    setAsked(true);
+    request({ token, threadId, seq, index }).catch((e: unknown) => {
+      setAsked(false);
+      setFailed(errorText(e));
+    });
+  };
+  if (failed !== null) {
+    return (
+      <span className="muted">
+        Couldn't ask for that picture: {failed}{' '}
+        <button className="link" title="Asks the runner for this picture again." onClick={ask}>
+          Try again
+        </button>
+      </span>
+    );
+  }
   return (
-    <button
-      className="link"
-      disabled={asked}
-      title="Asks the runner to upload this picture. It's kept here for a day."
-      onClick={() => {
-        setAsked(true);
-        request({ token, threadId, seq, index }).catch(() => setFailed(true));
-      }}
-    >
+    <button className="link" disabled={asked} title="Asks the runner to upload this picture. It's kept here for a day." onClick={ask}>
       {asked ? 'Asking the runner…' : `Show picture ${index + 1}`}
     </button>
   );

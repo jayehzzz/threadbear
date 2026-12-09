@@ -2,8 +2,6 @@
 // stay stable while Codex and ACP share the exact same boundary rules.
 export {
   CLAUDE_COORDINATOR_BUILTINS,
-  COORDINATOR_WORKER,
-  COORDINATOR_WORKER_PROMPT,
   HELPER_REPORT,
   coordinatorTool,
   isHelperQuestionTool,

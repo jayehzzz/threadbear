@@ -12,6 +12,7 @@ use crate::platform;
 use crate::theme::{DockTheme, GAP};
 use crate::windows::FloatingWindows;
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::prelude::*;
@@ -1245,6 +1246,11 @@ impl DockView {
                     .id(ElementId::Name(
                         format!("dock-header-close-{}", group.id).into(),
                     ))
+                    // Named for screen readers and the app's scripts, as the
+                    // tooltip's words (a spec presses "Close <title>").
+                    .test_support()
+                    .role(Role::Button)
+                    .aria_label(format!("Close {title}"))
                     .flex_none()
                     .size(px(24.))
                     .flex()
@@ -1364,6 +1370,9 @@ impl DockView {
                     .rounded(px(4.))
                     .invisible_unless_hover(close_group, selected && !single)
                     .hover(|s| s.bg(theme.tab_selected))
+                    .test_support()
+                    .role(Role::Button)
+                    .aria_label(format!("Close {title_for_tip}"))
                     .child(
                         svg()
                             .path(Lucide::Close.path())

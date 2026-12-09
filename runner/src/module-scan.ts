@@ -7,7 +7,7 @@ import fs from './trusted-fs.ts';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseSync } from 'oxc-parser';
-import { Reads, type FollowOptions } from './script-trust.ts';
+import { programMemo, Reads, type FollowOptions } from './script-trust.ts';
 import { realPath } from './platform.ts';
 
 // scanModule for a script a patch's command runs: its problem as words.
@@ -585,7 +585,7 @@ export function namedPaths(src: string): string[] {
 // (FollowOptions.launches): a schedule's check run by its digest, or a hook.
 export function followOptions(folder: string, reads?: Reads): FollowOptions {
   const real = realpath(folder);
-  return { folder: real, top: repoTop(real), scanJs: scriptScan, resolveImport: (dir, spec) => resolveHelper(dir, spec, reads), namedPaths, launches: true, ...(reads ? { reads } : {}) };
+  return { folder: real, top: repoTop(real), scanJs: scriptScan, resolveImport: (dir, spec) => resolveHelper(dir, spec, reads), namedPaths, launches: true, programs: programMemo(), ...(reads ? { reads } : {}) };
 }
 
 // The top of the git checkout (or worktree) `dir` is in, else `dir`.

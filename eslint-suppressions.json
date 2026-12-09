@@ -663,7 +663,7 @@
   },
   "runner/test/unit/release.test.ts": {
     "mikecann-lint/no-sleep-in-tests": {
-      "count": 3
+      "count": 2
     }
   },
   "runner/test/unit/remote-turn.test.ts": {
