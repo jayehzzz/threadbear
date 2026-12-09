@@ -163,7 +163,7 @@ export function jobsNudged(events: PersistedEvent[]): boolean {
 // promote silently into background tasks on turn/completed and trap the
 // finished thread in "Still running" indefinitely, while a repeat call still
 // allows intentionally leaving legitimate background work running.
-export const OPEN_SHELLS_NUDGE = 'Not ended: a shell command is still running';
+const OPEN_SHELLS_NUDGE = 'Not ended: a shell command is still running';
 export function openShellsNudge(shells: string[]): string {
   const which = shells
     .slice(0, 3)

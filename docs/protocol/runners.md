@@ -248,7 +248,7 @@ only way the app opens another runner's thread.
   answers with that file. Any other path is `-32000`, `Files on another runner
   are kept there for now.` Pictures in replies and pinned ones stay as they
   were: only the phone and the website show them.
-- **Shared file previews (API 131).** `files.previewShare { threadId, path,
+- **Shared file previews (API 134).** `files.previewShare { threadId, path,
   action }` lets the desktop user keep a snapshot of a file on the thread's
   runner. Actions are `share`, `remove` and `read`. A share replaces the
   previous snapshot for this exact thread and path, using the preview bytes
