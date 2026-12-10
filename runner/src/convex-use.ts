@@ -108,7 +108,12 @@ export class ConvexUseTally {
       sent += d.sent;
       bodies += d.bodies;
     }
-    return estimate({ sent, bodies, since: new Date(this.since).toISOString(), days: Math.max(1, (this.now() - this.since) / DAY_MS) }, fullSync);
+    const first = dayKey(this.since);
+    // The first day carries a new Mac's initial upload of existing threads, so
+    // count it once rather than scaling it across every day of the month.
+    const once = first >= from ? this.days[first] : undefined;
+    const start = once ? Date.parse(first) + DAY_MS : this.since;
+    return estimate({ sent, bodies, since: new Date(this.since).toISOString(), days: Math.max(1, (this.now() - start) / DAY_MS), once }, fullSync);
   }
 
   private prune(): boolean {
@@ -126,11 +131,12 @@ export class ConvexUseTally {
 
 // The estimate from 30 days' counts, scaled up to a month while there are
 // fewer days than that, so a busy first week warns before the month is out.
-export function estimate(c: { sent: number; bodies: number; since: string; days: number }, fullSync = false): ConvexUse {
+export function estimate(c: { sent: number; bodies: number; since: string; days: number; once?: Day }, fullSync = false): ConvexUse {
+  const once = c.once ?? { sent: 0, bodies: 0 };
   const scale = WINDOW_DAYS / Math.min(WINDOW_DAYS, Math.max(1, c.days));
-  const io = Math.round(c.sent * IO_PER_SENT_BYTE * scale);
+  const io = Math.round((once.sent + Math.max(0, c.sent - once.sent) * scale) * IO_PER_SENT_BYTE);
   // Bodies are kept 30 days, so what's stored is a month's worth however long it's been.
-  const storage = Math.round(c.bodies * STORAGE_PER_BODY_BYTE * scale);
+  const storage = Math.round((once.bodies + Math.max(0, c.bodies - once.bodies) * scale) * STORAGE_PER_BODY_BYTE);
   const out: ConvexUse = { sent: c.sent, bodies: c.bodies, io, storage, since: c.since };
   const ioOver = io >= FREE_IO_BYTES * WARN_AT;
   const storageOver = storage >= FREE_STORAGE_BYTES * WARN_AT;

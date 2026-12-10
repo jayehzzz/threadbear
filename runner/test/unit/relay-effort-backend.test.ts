@@ -27,6 +27,14 @@ async function setup() {
   return b;
 }
 
+test("commandArgs keeps an agent's mark, ceiling and outside source on a send, never its answers, and none of them on the user's own", () => {
+  assert.deepEqual(commandArgs('send', { text: 'hi', by: 'agent', ceiling: 'ask', outside: 'x'.repeat(60), answers: [{ action: 'a', answer: 'b' }], notOwner: true }), { text: 'hi', by: 'agent', ceiling: 'ask', outside: 'x'.repeat(40) });
+  assert.deepEqual(commandArgs('send', { text: 'hi', by: 'agent' }), { text: 'hi', by: 'agent' });
+  assert.deepEqual(commandArgs('send', { text: 'hi', ceiling: 'ask', outside: 'gmail', answers: [{ action: 'a', answer: 'b' }] }), { text: 'hi', answers: [{ action: 'a', answer: 'b' }] });
+  assert.deepEqual(commandArgs('send', { text: 'hi', by: 'mike' }), { text: 'hi' });
+  assert.throws(() => commandArgs('send', { text: 'hi', by: 'agent', ceiling: 'root' }), /ceiling must be one of/);
+});
+
 test('commandArgs accepts effort (and null) on update commands and rejects invalid or mixed ones', () => {
   for (const level of ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']) {
     assert.deepEqual(commandArgs('update', { effort: level }), { effort: level });

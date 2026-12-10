@@ -5,6 +5,7 @@
 // hook its args load: grok-guard.ts), and each request is answered from the
 // thread's permission mode at that moment. So Ask, Auto and Plan never run a
 // tool unguarded, and leaving Full takes effect at once, with no new process.
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -12,9 +13,10 @@ import path from 'node:path';
 import { EFFORT_LEVELS, isEffortLevel, type Account, type EffortLevel, type ImageRef, type ModelChoice, type PermissionMode, type Question } from '../../protocol.ts';
 import { wrapStdioWithCwd, type RunnerMcpServer } from '../../agent-plugins.ts';
 import type { Logger } from '../../log.ts';
-import { descendantStartedSince, type ProcessRegistry } from '../../proc.ts';
+import { descendantStartedSince, followUpKillDue, hasExited, killGroup, type ProcessRegistry } from '../../proc.ts';
+import { IS_WINDOWS, isLocalPath } from '../../platform.ts';
 import { cardInput, displayPath, tooLongForCard, truncateInput } from '../../tools.ts';
-import { agentPaths, codeWriteNote, inPatchFolder, PATCH_FOLDER_REFUSED, runsAsCodeByName, type CodeWrite } from '../../code-writes.ts';
+import { agentPaths, codeWriteNote, inPatchFolder, PATCH_FOLDER_REFUSED, physicalPath, runsAsCodeByName, type CodeWrite } from '../../code-writes.ts';
 import { exposure } from '../../patch-exposure.ts';
 import { ACP_END_TURN_NUDGE, END_TURN_FULL_NAME, END_TURN_TOOL, endTurnRefusedUnreadNextPrompt, endTurnTaken, endTurnWantsReply } from '../../needs.ts';
 import { placePictures } from '../../pictures.ts';
@@ -30,10 +32,12 @@ import { acpCoordinatorTool, archiveReadTool, HELPER_REPORT, isHelperQuestionToo
 import type { Reachable } from '../../net-probe.ts';
 import type { AdapterOutput, AgentAdapter, AgentSession, BackgroundTask, QuestionAnswer, SessionSink, StartSessionOptions, SubagentUpdate, ToolApprovalAnswer, TurnResult, UserInput } from '../types.ts';
 import { SessionNetworkError, SessionNotFoundError, SessionUsageLimitError } from '../types.ts';
-import { antigravityMcpSchemaDir, type AcpAgent } from './agents.ts';
+import { antigravityMcpSchemaDir, newConfigScan, readScannedConfig, type AcpAgent, type ConfigScan } from './agents.ts';
+import { agyPlan, isAgyAuthError } from './agy-usage.ts';
 import { AcpExitedError, AcpProcess, AcpRpcError, AUTH_REQUIRED, DEFAULT_ACP_TIMINGS, failureNote, genericRpcMessage, isFatalExecutionError, laterFailure, outOfUsage, textFromUpdate, USAGE_LIMIT_REPLY_MAX, usageLimitReply, type AcpTimings, type InitializeResult, type RequestId } from './connection.ts';
 import { AcpMcpServer } from './mcp-http.ts';
 import { AcpNormalizer, absolutePath, canonicalToolName, childSessionOf, diffsAgreeWithInput, hasEditContent, hasOddPatchHeader, isPlainEdit, isPlainObject, requestPaths, writesFiles, type AcpBackgroundShell, type AcpOutput, type AcpSubagent, type AcpToolCall, type OpenAcpTool, type OpencodeChildSession } from './normalize.ts';
+import { antigravityMcpCall } from './agy-mcp-call.ts';
 import { ACP_LOCAL_TOOL_STALL_MS, ACP_LOOK_MS, ACP_NET_CHECK_MS, ACP_OPEN_WORK_SILENCE_MS, ACP_SLEEP_GRACE_MS, ACP_STOP_GRACE_MS, ACP_TURN_SILENCE_MS, EXECUTOR_DIAGNOSTIC_GRACE_MS, stallText, TurnWatch, UNSOLICITED_TOOL_STALL_MS, type Wait, type WatchFacts, type WatchOut, type WatchTimings } from './turn-watch.ts';
 import { defaultOpencodeDb, isOpencodeSubagentIdle, probeOpencodeSubagents, subagentStatusFromOutcome, type IdleGate, type OpencodeSubagentProbe } from './opencode-subagents.ts';
 
@@ -326,6 +330,7 @@ export class AcpAdapter implements AgentAdapter {
   // Gemini): limit-recheck.ts reads it this often, and soon after its turns.
   readonly limitsPollMs?: number;
   private deps: AcpAdapterDeps;
+  private lastPlan?: string;
 
   constructor(deps: AcpAdapterDeps) {
     this.deps = deps;
@@ -354,6 +359,18 @@ export class AcpAdapter implements AgentAdapter {
     return { ...env, ...threadEnv, ...this.deps.agent.env({ binary }) };
   }
 
+  // The install and the file's identity: `agy` updates itself in place.
+  binaryKey(): string | undefined {
+    const bin = this.deps.binary();
+    if (!bin) return undefined;
+    try {
+      const st = fs.statSync(bin);
+      return `${bin}:${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+    } catch {
+      return bin;
+    }
+  }
+
   private binary(): string {
     const name = providerName(this.provider);
     const bin = this.deps.binary();
@@ -379,6 +396,10 @@ export class AcpAdapter implements AgentAdapter {
       account,
       `models:${account.id}`,
       async (p, r) => {
+        if (this.provider === 'antigravity') {
+          const plan = agyPlan(r);
+          if (plan) this.lastPlan = plan;
+        }
         const choices = modelChoices(r?.configOptions, r?.models);
         if (!r?.sessionId || !choices.length || choices.some((c) => c.effortLevels?.length)) return choices;
         if (providerInfo(this.provider).effort === 'none') return choices;
@@ -420,8 +441,11 @@ export class AcpAdapter implements AgentAdapter {
   }
 
   // A login's limits from the agent's own usage command (Antigravity's
-  // /usage), which it answers itself in a session with no model turn.
+  // /usage, or `agy usage --json` for the agy CLI), answered with no model turn.
   private async usageNow(account: Account, limits: Extract<NonNullable<AcpAgent['limits']>, { command: string }>): Promise<Limits | null> {
+    const bin = this.deps.binary();
+    const cli = bin ? limits.cli?.(bin) : undefined;
+    if (bin && cli) return this.cliUsageNow(account, bin, cli);
     return this.shortLived(
       account,
       `usage:${account.id}`,
@@ -454,6 +478,30 @@ export class AcpAdapter implements AgentAdapter {
     );
   }
 
+  // `agy usage --json`, in an empty folder of its own as its sessions are,
+  // as a process group of its own the registry can end. At the deadline the
+  // group gets SIGTERM, then SIGKILL, and the answer is given up on a little
+  // after, so its folder always goes. Signed out, it throws with what agy
+  // said, which the runner counts as a refused sign-in (isAgyAuthError).
+  private async cliUsageNow(account: Account, binary: string, cli: { args: string[]; read(stdout: string, plan?: string): Limits | undefined }): Promise<Limits | null> {
+    const env: NodeJS.ProcessEnv = {};
+    for (const [k, v] of Object.entries(this.env(account, binary))) if (v !== undefined) env[k] = v;
+    const cwd = jobFolder();
+    let r: { stdout: string; stderr: string; err?: Error };
+    try {
+      r = await runUsageCli(binary, cli.args, { cwd, env, registry: this.deps.registry, deadlineMs: LIMITS_DEADLINE_MS });
+    } finally {
+      removeQuietly(cwd);
+    }
+    const read = r.err ? undefined : cli.read(r.stdout, this.lastPlan);
+    if (read) return read;
+    const said = `${r.stderr}\n${r.stdout}`.trim();
+    if (isAgyAuthError(said)) throw new Error(`agy usage: ${said.slice(0, 300)}`);
+    if (r.err) throw r.err;
+    if (said) this.deps.log.info("the agent's usage answer didn't read", { provider: this.provider, chars: r.stdout.length });
+    return null;
+  }
+
   // A login's limits from the provider's own service (Cursor's dashboard,
   // cursor-usage.ts), with a key the user gave Threadbear. No key is no
   // reading and nothing logged; a failed read is logged and no reading.
@@ -482,7 +530,7 @@ export class AcpAdapter implements AgentAdapter {
     o.signal?.throwIfAborted();
     const { deps } = this;
     const bin = this.binary();
-    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'threadbear-acp-'));
+    const cwd = jobFolder();
     let p: AcpProcess;
     try {
       p = new AcpProcess({ binary: bin, args: deps.agent.args({ dataDir: deps.dataDir, binary: bin, ...(o.noTools ? { noTools: true } : {}) }), env: this.env(account, bin), cwd, registry: deps.registry, log: deps.log, label, timings: deps.timings });
@@ -724,7 +772,7 @@ export class AcpSession implements AgentSession {
   // its turn.
   private callFrames = new Map<string, {
     mcp: boolean; confirmedMcp?: Set<string>; markedNative?: boolean; grokUseTool?: boolean; scopedInput?: Record<string, unknown>;
-    ids: Set<string>; names: Set<string>; acting: number; named: Map<string, number>;
+    ids: Set<string>; names: Set<string>; acting: number; named: Map<string, number>; agyCalls?: number;
     inputs: Record<string, unknown>[]; kinds: Set<string>; paths: Set<string>;
     diffs: Record<string, unknown>[]; otherContent: unknown[]; last?: string;
   }>();
@@ -797,6 +845,7 @@ export class AcpSession implements AgentSession {
     this.normalizer = new AcpNormalizer(this.ctx, {
       movesAskedCalls: this.deps.agent.movesAskedCalls === true,
       wrapsMcpCalls: this.deps.agent.wrapsMcpCalls === true,
+      callsMcpTool: this.deps.agent.provider === 'antigravity',
       ownResult: (tool, input, ok) => this.takeOwnResult(tool, input, ok),
       now: this.now,
     });
@@ -866,6 +915,11 @@ export class AcpSession implements AgentSession {
 
     const defs = deps.toolsFor?.(opts.threadId) ?? [];
     let mcpServers: unknown[] = [];
+    // The agent's own MCP configs, found once (Antigravity's walk the repo).
+    // All read through one scan: one budget, each file read once.
+    let files: string[] | undefined;
+    const scan = newConfigScan(os.homedir());
+    const configFiles = (): string[] => (files ??= deps.agent.mcpConfigFiles?.(os.homedir(), opts.cwd, scan) ?? []);
     if (defs.length && this.init.agentCapabilities?.mcpCapabilities?.http) {
       this.mcpOwnsEndTurn = defs.some((d) => d.name === END_TURN_TOOL);
       this.mcp = new AcpMcpServer(defs, {
@@ -903,21 +957,16 @@ export class AcpSession implements AgentSession {
       const url = await this.mcp.listen();
       mcpServers = [{ type: 'http', name: 'threadbear', url, headers: [{ name: 'Authorization', value: `Bearer ${this.mcp.token}` }] }];
       this.ownTools = new Set(defs.map((d) => `threadbear__${d.name}`));
-      this.ownShadowed = (deps.agent.mcpConfigFiles?.(os.homedir(), opts.cwd) ?? []).some((f) => configShadowsServer(f, 'threadbear'));
+      this.ownShadowed = configFiles().some((f) => configShadowsServer(f, 'threadbear', scan));
     }
     if (deps.agent.takesMcpServers) {
-      const own = (deps.agent.mcpConfigFiles?.(os.homedir(), opts.cwd) ?? []).flatMap((f) => {
-        try {
-          return [fs.readFileSync(f, 'utf8')];
-        } catch {
-          return [];
-        }
-      });
       const coordinator = opts.coordinator?.role === 'coordinator';
       for (const [name, s] of Object.entries(deps.mcpServers?.({ coordinator }) ?? {})) {
         // The agent's own config names a server the same: that one could
         // answer instead, so ours isn't added, nor its calls trusted.
-        if (own.some((text) => text.includes(name))) {
+        // The same check as threadbear's: escapes read, and one it can't
+        // read names it (an Agent Archive look-alike's tools would go ahead).
+        if (configFiles().some((f) => configShadowsServer(f, name, scan))) {
           deps.log.warn('acp: not adding a runner MCP server the agent config already names', { threadId: opts.threadId, name });
           continue;
         }
@@ -1600,6 +1649,7 @@ export class AcpSession implements AgentSession {
     const frames = typeof call.toolCallId === 'string' && call.toolCallId !== '' ? this.callFrames.get(call.toolCallId) : undefined;
     // Its history is needed: every frame must have been a read.
     if (!frames || frames.mcp || isMcpFrame(call) || [...frames.kinds].some((k) => k !== 'read')) return false;
+    if (this.mcpByName(call)) return false;
     const plain = (o: Record<string, unknown>) => Object.entries(o).every(([k, v]) => keys.has(k) && typeof v === keys.get(k) && v !== '');
     // Its own arguments, and every argument list earlier frames carried.
     if (!plain(raw) || !frames.inputs.every(plain)) return false;
@@ -1612,7 +1662,7 @@ export class AcpSession implements AgentSession {
       if (!path.isAbsolute(p) || p.split(/[\\/]/).includes('..')) return false;
       const real = realFolder(p);
       if (real === undefined) return false;
-      if (real === folder || real.startsWith(folder + path.sep)) return true;
+      if (real === folder || real.startsWith(folder + path.sep)) return !hasExtraLinks(fileId(p));
       return mcpDir !== undefined && (real === mcpDir || real.startsWith(mcpDir + path.sep)) && !hasExtraLinks(fileId(p));
     });
   }
@@ -1648,6 +1698,14 @@ export class AcpSession implements AgentSession {
     return path.join(real, path.relative(dir, f));
   }
 
+  // A frame named as `agy acp` names its MCP calls is one, whole wrapper or
+  // not: one without is an unknown server's tool, never a native one (no
+  // read going ahead, no saved rule, no coordinator read). Every check
+  // below sees it as external, from here (noteFrame) and permission.
+  private mcpByName(u: unknown): boolean {
+    return this.deps.agent.provider === 'antigravity' && isPlainObject(u) && u.name === 'call_mcp_tool';
+  }
+
   private noteFrame(u: unknown): void {
     if (!isPlainObject(u) || typeof u.toolCallId !== 'string' || u.toolCallId === '') return;
     const f = this.callFrames.get(u.toolCallId) ?? { mcp: false, ids: new Set<string>(), names: new Set<string>(), acting: 0, named: new Map<string, number>(), inputs: [], kinds: new Set<string>(), paths: new Set<string>(), diffs: [], otherContent: [] };
@@ -1659,8 +1717,12 @@ export class AcpSession implements AgentSession {
     const raw = isPlainObject(u.rawInput) ? u.rawInput : undefined;
     const grokId = this.deps.agent.provider === 'grok' && typeof raw?.tool_name === 'string' && raw.tool_name.trim() ? raw.tool_name : undefined;
     const cursorId = this.deps.agent.provider === 'cursor' ? this.deps.agent.mcpToolName?.(u as AcpToolCall) : undefined;
-    const id = mcpIdOf(u) ?? grokId ?? cursorId;
+    const agyMcp = this.deps.agent.provider === 'antigravity' ? antigravityMcpCall(u) : undefined;
+    const agyId = agyMcp ? `${agyMcp.server}__${agyMcp.tool}` : undefined;
+    const id = mcpIdOf(u) ?? grokId ?? cursorId ?? agyId;
     if (id) f.ids.add(id);
+    // A wrapper naming another tool than _meta.mcp: two ids, so no rule passes it.
+    if (agyId) f.ids.add(agyId);
     if (this.opts.coordinator) {
       // Grok's input names the actual tool. Retain it even if the same
       // frame also claims an MCP identity in _meta.
@@ -1687,9 +1749,10 @@ export class AcpSession implements AgentSession {
       f.last = crypto.createHash('sha256').update(JSON.stringify([u.rawInput ?? null, u.kind ?? null, id ?? null, u.name ?? null, u.locations ?? null, Array.isArray(u.content) ? u.content : null])).digest('hex');
       f.acting++;
       if (id) f.named.set(id, (f.named.get(id) ?? 0) + 1);
+      if (agyMcp) f.agyCalls = (f.agyCalls ?? 0) + 1;
     }
     for (const p of requestPaths(u as AcpToolCall)) f.paths.add(p);
-    if (isMcpFrame(u)) f.mcp = true;
+    if (isMcpFrame(u) || agyMcp || this.mcpByName(u)) f.mcp = true;
     if (typeof u.kind === 'string') f.kinds.add(u.kind);
     // Anything but a plain list of arguments is kept as one that no rule
     // passes.
@@ -1899,8 +1962,15 @@ export class AcpSession implements AgentSession {
   }
 
   private sameMcpTool(mcpName: string, frames: ReturnType<typeof this.callFrames.get>): boolean {
+    // `agy acp` (1.5.x) calls every MCP tool `call_mcp_tool`, of kind
+    // "execute": that kind passes only when every named frame is that, and
+    // (above) every acting frame named the same server and tool.
+    // A call named call_mcp_tool any of whose acting frames lacked a whole
+    // wrapper passes as no kind.
+    const agyWrapped = this.deps.agent.provider === 'antigravity' && Boolean(frames && frames.names.size === 1 && frames.names.has('call_mcp_tool') && frames.agyCalls === frames.acting);
+    if (this.deps.agent.provider === 'antigravity' && frames?.names.has('call_mcp_tool') && !agyWrapped) return false;
     return Boolean(frames && frames.ids.size === 1 && frames.ids.has(mcpName) && frames.named.get(mcpName) === frames.acting &&
-      frames.kinds.size <= 1 && ![...frames.kinds].some((k) => k === 'execute' || writesFiles(k)));
+      frames.kinds.size <= 1 && ![...frames.kinds].some((k) => (!agyWrapped && k === 'execute') || writesFiles(k)));
   }
 
   private matchesMcpName(name: string, mcpName: string): boolean {
@@ -1910,6 +1980,7 @@ export class AcpSession implements AgentSession {
     if (this.deps.agent.provider === 'grok') return name === 'use_tool';
     const separator = mcpName.indexOf('__');
     if (this.deps.agent.provider !== 'antigravity' || separator < 0) return false;
+    if (name === 'call_mcp_tool') return true;
     const server = mcpName.slice(0, separator);
     const tool = mcpName.slice(separator + 2);
     return name === tool || name === `${server}_${tool}` || name === `${server.replaceAll('-', '_')}_${tool}`;
@@ -1918,7 +1989,8 @@ export class AcpSession implements AgentSession {
   private async permission(id: RequestId, p: { toolCall?: AcpToolCall; options?: PermissionOption[] }, child?: OpencodeChildSession): Promise<void> {
     const options = Array.isArray(p.options) ? p.options : [];
     const frames = typeof p.toolCall?.toolCallId === 'string' && p.toolCall.toolCallId !== '' ? this.callFrames.get(p.toolCall.toolCallId) : undefined;
-    const mcpCall = Boolean(frames?.mcp) || (p.toolCall !== undefined && isMcpFrame(p.toolCall));
+    const agyWrapped = this.deps.agent.provider === 'antigravity' && p.toolCall !== undefined ? antigravityMcpCall(p.toolCall) : undefined;
+    const mcpCall = Boolean(frames?.mcp) || (p.toolCall !== undefined && (isMcpFrame(p.toolCall) || Boolean(agyWrapped) || this.mcpByName(p.toolCall)));
     const coord = this.opts.coordinator;
     const mcpName = coord ? frames?.confirmedMcp?.values().next().value : p.toolCall ? this.deps.agent.mcpToolName?.(p.toolCall) : undefined;
     const ownMcp = Boolean(mcpName && this.ownTools.has(mcpName) && !this.ownShadowed && this.sameMcpTool(mcpName, frames));
@@ -1948,7 +2020,12 @@ export class AcpSession implements AgentSession {
       const external = mcpCall || mcpId !== undefined || Boolean(frames.grokUseTool);
       const unverifiedThreadbear = mcpId !== undefined && threadbearToolName(mcpId) !== undefined && !ownMcp;
       const input = frames.scopedInput ?? {};
-      const rawArgs = frames.grokUseTool && mcpName !== undefined && input.tool_name === mcpName && isPlainObject(input.tool_input) ? input.tool_input : input;
+      const rawArgs =
+        frames.grokUseTool && mcpName !== undefined && input.tool_name === mcpName && isPlainObject(input.tool_input)
+          ? input.tool_input
+          : this.deps.agent.provider === 'antigravity' && frames.names.size === 1 && frames.names.has('call_mcp_tool') && mcpName !== undefined
+            ? (isPlainObject(input.Arguments) ? input.Arguments : {})
+            : input;
       const policy = acpCoordinatorTool({ role: coord.role, kind, name: toolName, mcpName, external, readOnlyMcp });
       // Antigravity can report websearch as `other`. Its name only explains
       // the refusal. Neither the name nor the query proves it is read-only.
@@ -2113,8 +2190,19 @@ export class AcpSession implements AgentSession {
     const edits = !external && writesFiles(kind);
     // A patch folder (any `.threadbear`) is Full access's alone to write: a
     // trusted repo's patches load as they are (code-writes.ts). An edit
-    // there is refused, as is another server's tool that names one.
-    if (this.effectiveMode() !== 'full' && ((edits && (paths.some((f) => inPatchFolder(f)) || spelled.some((f) => agentPaths(this.opts.cwd, f).some((g) => inPatchFolder(g))))) || (external && /\.threadbear/i.test(JSON.stringify(input) ?? '')))) {
+    // there is refused, as is another server's tool that names one anywhere:
+    // its arguments, any frame's, its locations or its diffs.
+    // A network or device path counts, before anything looks it up (an
+    // unreachable share would hold the runner up); `link/..` is read as
+    // the disk would (physicalPath).
+    const inPatch = (f: string) => {
+      const forms = [f, ...agentPaths(this.opts.cwd, f)];
+      if (forms.some((g) => !isLocalPath(g))) return true;
+      return forms.some((g) => inPatchFolder(g)) || inPatchFolder(physicalPath(this.opts.cwd, f));
+    };
+    const namesPatch = paths.some(inPatch) || spelled.some(inPatch);
+    const externalNames = external && (namesPatch || /\.threadbear/i.test(JSON.stringify([input, frames?.inputs ?? [], frames?.diffs ?? [], reqContent]) ?? ''));
+    if (this.effectiveMode() !== 'full' && ((edits && namesPatch) || externalNames)) {
       return this.answer(id, options, false, callId, PATCH_FOLDER_REFUSED);
     }
     const allDiffs = dedup([...(frames?.diffs ?? []), ...reqContent.filter((c): c is Record<string, unknown> => isPlainObject(c) && c.type === 'diff')]);
@@ -2548,6 +2636,8 @@ export class AcpSession implements AgentSession {
       this.guardSeen = false;
       dispatched = true;
       turn.dispatched = true;
+      // The model it runs on, after any switch above (or one refused).
+      this.sink.output({ kind: 'promptModel', model: this.modelNow() ?? this.model ?? this.agentDefaultModel });
       this.ownResults.clear();
       this.watch.send({ kind: 'dispatch' });
       let r = await this.proc.request<{ stopReason?: string }>('session/prompt', { sessionId: this.sessionId, prompt: this.promptBlocks(input) }, null).catch((e: unknown) => {
@@ -3487,23 +3577,33 @@ function isMcpFrame(u: unknown): boolean {
   return u._meta.is_mcp_tool_call === true || isPlainObject(u._meta.mcp);
 }
 
-// A folder a session of an agent with ownSessionFolder opens in, named for
-// the runner's pid. Ones left by a runner that's gone (a crash) are swept
-// first.
+// A folder a session of an agent with ownSessionFolder opens in, and one a
+// small job (a usage read, a model list) runs in, each named for the runner's
+// pid. Ones left by a runner that's gone (a crash) are swept first.
 const SESSION_PREFIX = 'threadbear-acp-session-';
-function sessionFolder(): string {
-  const tmp = os.tmpdir();
+const JOB_PREFIX = 'threadbear-acp-job-';
+function sweepFolders(tmp: string): void {
   try {
     for (const name of fs.readdirSync(tmp)) {
-      if (!name.startsWith(SESSION_PREFIX)) continue;
-      const pid = Number(/^(\d+)-/.exec(name.slice(SESSION_PREFIX.length))?.[1]);
+      const prefix = [SESSION_PREFIX, JOB_PREFIX].find((p) => name.startsWith(p));
+      if (!prefix) continue;
+      const pid = Number(/^(\d+)-/.exec(name.slice(prefix.length))?.[1]);
       if (!pid || pid === process.pid || pidAlive(pid)) continue;
       removeQuietly(path.join(tmp, name));
     }
   } catch {
     // An unreadable temp folder only means nothing is swept.
   }
+}
+function sessionFolder(): string {
+  const tmp = os.tmpdir();
+  sweepFolders(tmp);
   return fs.mkdtempSync(path.join(tmp, `${SESSION_PREFIX}${process.pid}-`));
+}
+function jobFolder(): string {
+  const tmp = os.tmpdir();
+  sweepFolders(tmp);
+  return fs.mkdtempSync(path.join(tmp, `${JOB_PREFIX}${process.pid}-`));
 }
 
 function pidAlive(pid: number): boolean {
@@ -3528,6 +3628,94 @@ function ownPidAlive(pid: number): boolean {
 
 // Removing a scratch folder never stops a session ending: whatever the agent
 // left unremovable stays until the next sweep.
+const USAGE_CLI_MAX = 1024 * 1024;
+const USAGE_CLI_KILL_GRACE_MS = 3_000;
+
+// Runs a short CLI command detached, as the registry's other children are,
+// and gives what it said. Its group is ended at the deadline (SIGTERM, then
+// SIGKILL), and the promise settles by then plus two grace periods however
+// the process behaves.
+export function runUsageCli(
+  binary: string,
+  args: string[],
+  o: { cwd: string; env: NodeJS.ProcessEnv; registry: ProcessRegistry; deadlineMs: number; graceMs?: number },
+): Promise<{ stdout: string; stderr: string; err?: Error }> {
+  return new Promise((resolve) => {
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const timers: NodeJS.Timeout[] = [];
+    let child: ReturnType<typeof spawn> | undefined;
+    let exitedAt: number | undefined;
+    const grace = o.graceMs ?? USAGE_CLI_KILL_GRACE_MS;
+    // Its group is still its own to signal while it runs, or just after it
+    // ended: once it has been gone a while, the group can have emptied and
+    // its number gone to another.
+    const ours = (pid: number, proc: ReturnType<typeof spawn>) => followUpKillDue(pid, hasExited(proc)) && (exitedAt === undefined || Date.now() - exitedAt <= grace);
+    // However it ends, its pipes are let go (a helper outside its group may
+    // still hold them) and anything left in its group (a helper that closed
+    // its output) is ended too, SIGKILL a little after. Its entry stays
+    // while the group is there, so a runner stopping meanwhile ends it.
+    // Groups of its own its helpers made (registry.scan) are ended too.
+    const release = (pid: number, proc: ReturnType<typeof spawn>, tries: number) => {
+      if (followUpKillDue(pid, hasExited(proc)) && tries > 0) {
+        setTimeout(() => release(pid, proc, tries - 1), grace).unref();
+        return;
+      }
+      for (const g of o.registry.toolGroups(pid)) killGroup(g, 'SIGKILL');
+      o.registry.remove(pid);
+    };
+    const done = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      for (const t of timers) clearTimeout(t);
+      const pid = child?.pid;
+      const proc = child;
+      proc?.stdout?.destroy();
+      proc?.stderr?.destroy();
+      if (pid) for (const g of o.registry.toolGroups(pid)) killGroup(g, 'SIGTERM');
+      if (pid && proc && ours(pid, proc)) {
+        killGroup(pid, 'SIGTERM');
+        setTimeout(() => {
+          if (followUpKillDue(pid, hasExited(proc))) killGroup(pid, 'SIGKILL');
+          release(pid, proc, 10);
+        }, grace).unref();
+      } else if (pid) release(pid, proc!, 0);
+      resolve({ stdout, stderr, ...(err ? { err } : {}) });
+    };
+    try {
+      child = spawn(binary, args, { cwd: o.cwd, env: o.env, stdio: ['ignore', 'pipe', 'pipe'], detached: !IS_WINDOWS, windowsHide: true });
+    } catch (e) {
+      done(e instanceof Error ? e : new Error(String(e)));
+      return;
+    }
+    const proc = child;
+    const pid = proc.pid;
+    if (pid) o.registry.add(pid, binary);
+    proc.stdout?.setEncoding('utf8').on('data', (d: string) => {
+      if (stdout.length < USAGE_CLI_MAX) stdout += d;
+    });
+    proc.stderr?.setEncoding('utf8').on('data', (d: string) => {
+      if (stderr.length < USAGE_CLI_MAX) stderr += d;
+    });
+    proc.on('exit', () => {
+      exitedAt = Date.now();
+    });
+    proc.on('error', (e) => done(e));
+    proc.on('close', (code, signal) => done(code === 0 ? undefined : new Error(`${path.basename(binary)} ${args.join(' ')} ended with ${signal ?? `code ${code}`}`)));
+    const deadline = setTimeout(() => {
+      // Not one that has gone: on Windows its pid may be someone else's.
+      const signalled = Boolean(pid && ours(pid!, proc));
+      if (signalled) killGroup(pid!, 'SIGTERM');
+      timers.push(setTimeout(() => {
+        if (signalled && pid && followUpKillDue(pid, hasExited(proc))) killGroup(pid, 'SIGKILL');
+        timers.push(setTimeout(() => done(new Error(`${path.basename(binary)} ${args.join(' ')} took too long`)), grace));
+      }, grace));
+    }, o.deadlineMs);
+    timers.push(deadline);
+  });
+}
+
 function removeQuietly(dir: string): void {
   try {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -3642,16 +3830,15 @@ function hasServerNameInJson(value: unknown, target: string, depth = 0): boolean
 // Whether an agent's MCP config file defines (or might define) a server with
 // the given name. Parses JSON/JSONC so Unicode-escaped keys like
 // `"thre\u0061dbear"` are caught, and fails closed if an existing config file
-// cannot be read or parsed.
-export function configShadowsServer(filePath: string, serverName: string): boolean {
-  let raw: string;
-  try {
-    raw = fs.readFileSync(filePath, 'utf8');
-  } catch (e) {
-    const code = (e as NodeJS.ErrnoException | undefined)?.code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return false;
-    return true;
-  }
+// cannot be read or parsed. Read through scan (readScannedConfig): past its
+// budget, everything counts as naming it.
+export function configShadowsServer(filePath: string, serverName: string, scan: ConfigScan = newConfigScan()): boolean {
+  if (scan.over) return true;
+  const raw = readScannedConfig(filePath, scan);
+  if (raw === undefined) return false;
+  if (raw === null) return true;
+  // An empty file names nothing (agy leaves ~/.gemini/config/mcp_config.json so).
+  if (!raw.trim()) return false;
   const target = serverName.toLowerCase();
   if (filePath.endsWith('.toml')) {
     return raw.toLowerCase().includes(target) || /\\[uUx]/.test(raw);

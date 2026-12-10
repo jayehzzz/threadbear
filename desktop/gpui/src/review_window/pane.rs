@@ -103,7 +103,7 @@ fn is_left_sidebar_panel(panel: &str) -> bool {
 mod page {
     use super::super::html_canvas;
     use futures::channel::mpsc::UnboundedReceiver;
-    pub(super) use html_canvas::{CanvasEvent as Event, HtmlCanvas as Page};
+    pub(super) use html_canvas::{CanvasEvent as Event, HtmlCanvas as Page, Watch, WATCH_EVERY};
     use threadbear_core::reducer::DesignReview;
 
     pub(super) fn supported() -> bool {
@@ -143,7 +143,22 @@ mod page {
     )]
     pub(super) struct Page;
 
+    #[allow(
+        dead_code,
+        reason = "no page's view here yet, so nothing watches one; the Mac's does"
+    )]
+    pub(super) enum Watch {
+        Fine,
+        Redraw,
+        GaveUp,
+    }
+
+    pub(super) const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
     impl Page {
+        pub(super) fn watch(&mut self) -> Watch {
+            Watch::Fine
+        }
         pub(super) fn mark_ready(&mut self) {}
         pub(super) fn place(&self, _x: f32, _y: f32, _w: f32, _h: f32, _hidden: bool) {}
         pub(super) fn hidden(&self) -> bool {
@@ -388,6 +403,8 @@ pub(crate) struct ReviewPane {
     page: Option<page::Page>,
     page_failed: bool,
     _events: Option<Task<()>>,
+    /// The page's watchdog's ticks (html_canvas.rs, card_watch.rs).
+    _watch: Option<Task<()>>,
     /// Pure-GPUI body state (Windows, Linux, or macOS fallback).
     native: NativeBodyState,
     /// The frame the page's place was last drawn in, and where.
@@ -450,6 +467,7 @@ impl ReviewPane {
             page: None,
             page_failed: false,
             _events: None,
+            _watch: None,
             native: NativeBodyState::default(),
             drawn: Rc::new(Cell::new((0, Bounds::default()))),
             showing: false,
@@ -486,6 +504,7 @@ impl ReviewPane {
         self.load_error = None;
         self.page = None;
         self._events = None;
+        self._watch = None;
         self.showing = false;
         self.tell_box(cx);
         let (client, thread_id) = (self.client.clone(), self.thread_id.clone());
@@ -678,6 +697,7 @@ impl ReviewPane {
     fn rest(&mut self) {
         self.page = None;
         self._events = None;
+        self._watch = None;
         self.showing = false;
     }
 
@@ -697,6 +717,38 @@ impl ReviewPane {
                 }
             }
         }));
+        // Its cards run within a budget the app holds: a page that freezes
+        // the pane, or takes it past its processor time or memory, is
+        // stopped and shown as its still from then on.
+        self._watch = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(page::WATCH_EVERY).await;
+            if !matches!(this.update(cx, |this, cx| this.watch_page(cx)), Ok(true)) {
+                break;
+            }
+        }));
+    }
+
+    /// The page's watchdog's tick. False once there's no page to watch.
+    fn watch_page(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(page) = self.page.as_mut() else {
+            return false;
+        };
+        match page.watch() {
+            page::Watch::Fine => true,
+            page::Watch::Redraw => {
+                cx.notify();
+                true
+            }
+            page::Watch::GaveUp => {
+                // The app draws the review itself from now on.
+                self.page_failed = true;
+                self.page = None;
+                self._events = None;
+                self.showing = false;
+                cx.notify();
+                false
+            }
+        }
     }
 
     fn heard(&mut self, event: page::Event, cx: &mut Context<Self>) {

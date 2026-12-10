@@ -151,6 +151,10 @@ int main(int argc, char **argv) {
                                      NSProcessInfo.processInfo.systemUptime - began, woke ? @" (woke the screen for it)" : @""]);
     CGDirectDisplayID id_ = display.displayID;
 
+    // Round again for each relaunch (film.sh relaunch): the app quits and
+    // starts again on the same mock, and its new window comes onto the
+    // display as the first one did.
+    for (;;) {
     // The window, once the app has one and the display has its mode.
     CGRect bounds = CGRectZero, frame = CGRectZero;
     CGWindowID win = 0;
@@ -212,11 +216,29 @@ int main(int argc, char **argv) {
     [json writeToFile:[dir stringByAppendingPathComponent:@"stage.json"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
     say([NSString stringWithFormat:@"window %u on it at %.0fx%.0f", win, frame.size.width, frame.size.height]);
     NSString *stop = [dir stringByAppendingPathComponent:@"stage.stop"];
-    while (![[NSFileManager defaultManager] fileExistsAtPath:stop] && kill(pid, 0) == 0) {
+    NSString *next = [dir stringByAppendingPathComponent:@"relaunch.pid"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    while (![fm fileExistsAtPath:stop] && kill(pid, 0) == 0) {
       [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.5]];
     }
-    [[NSFileManager defaultManager] removeItemAtPath:stop error:nil];
+    // A relaunch says it's coming (relaunch.pid, 0 until the new app's up)
+    // before the app quits, so the display waits for the new pid, 60 s at most.
+    pid_t again = 0;
+    for (int i = 0; i < 240 && !again && [fm fileExistsAtPath:next] && ![fm fileExistsAtPath:stop]; i++) {
+      int said = [[NSString stringWithContentsOfFile:next encoding:NSUTF8StringEncoding error:nil] intValue];
+      if (said > 0 && said != pid && kill(said, 0) == 0) again = said;
+      else [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.25]];
+    }
+    [fm removeItemAtPath:next error:nil];
+    if (again) {
+      say([NSString stringWithFormat:@"the app started again as %d", again]);
+      pid = again;
+      continue;
+    }
+    [fm removeItemAtPath:stop error:nil];
     say(@"stage down");
+    break;
+    }
   }
   return 0;
 }

@@ -2973,6 +2973,8 @@ function farRelay(opts: { takes?: boolean } = {}) {
   const relay = new Relay({
     source: () => ({
       key: 'owner',
+      // One that keeps an agent's mark on a send (API 134).
+      apiVersion: 134,
       post: async (_kind, fn, args) => {
         calls.push({ fn, args });
         if (fn === 'relay:remoteThread') return { runnerId: 'cloud', status: 'idle', needs: 'nothing' };
@@ -3036,6 +3038,10 @@ test("another runner's threads: listed with their runner, searched, read and mes
   assert.equal(q.args.threadId, f.FAR);
   assert.equal(q.args.kind, 'send');
   assert.match(String((q.args.args as { text: string }).text), /^\[Sent by the agent in the thread "Review the YouTube comments"[\s\S]*How far did the Linux port get\?$/);
+  // Said to be an agent's, with how far it reaches, as a send on this
+  // runner is (9 Dec 2026: neither went, so that runner had no ceiling for it).
+  assert.equal((q.args.args as { by?: string }).by, 'agent');
+  assert.equal((q.args.args as { ceiling?: string }).ceiling, 'full');
 
   // The tools that change a thread here say where it is, not that it's missing.
   const moved = await call('update_thread', { threadId: 'ba5bb5ec', title: 'x' });
@@ -3367,7 +3373,6 @@ test("a short id is found on the other runner of a handover once it answers, and
   assert.equal(ok.error, false, ok.text);
   assert.equal(slept, 2);
   assert.deepEqual(sent.map((s) => (s as { method: string }).method), ['threads.send']);
-
   // It answers, without the thread at first.
   slept = 0;
   missing = 1;

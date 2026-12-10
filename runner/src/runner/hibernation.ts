@@ -438,7 +438,7 @@ export const hibernationPart = {
     // true for turn 1); any later message from Mike means he took it over.
     const log = this.store.log(rec.id);
     const said = log.read(1, log.lastSeq).filter((e) => e.type === 'user.message');
-    if (said.slice(1).some((m) => (!m.origin || m.origin === 'phone') && !sentByAgent(m.text))) return false;
+    if (said.slice(1).some((m) => (!m.origin || m.origin === 'phone') && !m.notOwner && !sentByAgent(m.text))) return false;
     const laterQueued = said.length === 0 ? rec.queue.slice(1) : rec.queue;
     return !laterQueued.some((q) => fromMike(q.text, q));
   },

@@ -119,6 +119,13 @@ test("a folder that isn't a repo, or has no origin, is refused saying why", asyn
   await assert.rejects(repoOf(dir), /has no origin/);
 });
 
+test('a repo git refuses says git\'s own reason instead of claiming it is not a repo', async () => {
+  const dir = tmp('tb-vr-refused-');
+  execFileSync('git', ['init', '-q', dir]);
+  execFileSync('git', ['-C', dir, 'config', 'pager.log', 'less']);
+  await assert.rejects(repoOf(dir), (e: Error) => /pager\.log/.test(e.message) && !/isn't in a git repo/.test(e.message));
+});
+
 test('starting a thread: boxes:startThread with the repo, the login by email and the first message; listed at once as starting', async () => {
   const { dir } = repo();
   sh(dir, 'remote', 'set-url', 'origin', 'git@github.com:mikecann/threadbear.git');

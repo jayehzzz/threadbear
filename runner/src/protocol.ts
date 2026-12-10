@@ -899,7 +899,7 @@ export type EventBody =
   | { type: 'button.updated'; button: ReplyButton }
   // origin is set only on messages the runner sent by itself (the resume
   // after a restart).
-  | { type: 'user.message'; text: string; images: ImageRef[]; videos?: ImageRef[]; origin?: MessageOrigin; wakeReason?: string; scheduleId?: string; reviewId?: string; reviewResponse?: ReviewDraft; answers?: AskAnswer[]; editOf?: number; sentAs?: string }
+  | { type: 'user.message'; text: string; images: ImageRef[]; videos?: ImageRef[]; origin?: MessageOrigin; notOwner?: true; wakeReason?: string; scheduleId?: string; reviewId?: string; reviewResponse?: ReviewDraft; answers?: AskAnswer[]; editOf?: number; sentAs?: string }
   // summary: the turn's summary, written by the runner from end_turn
   // givesWay: the turn's summary, with bullet replies off: any message of
   // the turn is the reply over it, however short
@@ -987,7 +987,7 @@ export type EventBody =
   // website can say what a thread did by itself. queuedUserInput: the note
   // recovery leaves for queued messages a restart stopped, true when any was
   // someone's own (restart.ts).
-  | { type: 'system.note'; text: string; wake?: true; login?: true; folder?: true; savedMessage?: true; boxLost?: true; outside?: true; supersededReminder?: string; queuedUserInput?: boolean }
+  | { type: 'system.note'; text: string; wake?: true; login?: true; folder?: true; savedMessage?: true; boxLost?: true; outside?: true; elsewhere?: true; supersededReminder?: string; queuedUserInput?: boolean }
   | { type: 'error'; message: string }
   // A command action that ran (patches.ts): its output, truncated like a
   // tool result. Outside any turn.

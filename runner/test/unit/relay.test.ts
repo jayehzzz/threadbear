@@ -613,6 +613,24 @@ test('a new thread there takes pictures, words or not', async () => {
   assert.deepEqual(h.calls.find((c) => c.fn === 'relay:queueCommand')!.args.args, { text: '', cwd: '/Users/b/x', images: ['st1'] });
 });
 
+// 9 Dec 2026 (Codex's review of the asks settled elsewhere change): the
+// gate's marks (rpc-gate.ts: notOwner, ceiling, outside) were dropped here,
+// so an agent's send_message to a thread on another runner arrived there
+// as the user's own words, at that thread's full reach.
+test("an agent's message to another runner's thread goes as an agent's, with its ceiling, and never as the user's or with answers", async () => {
+  const h = harness({ apiVersion: 134 });
+  const send = h.relay.call(T, 'threads.send', { threadId: T, text: 'status', notOwner: true, ceiling: 'ask', outside: 'gmail', answers: [{ action: 'a', answer: 'b' }], sender: { threadId: 'S', mode: 'ask' } });
+  await new Promise((r) => setImmediate(r));
+  h.subs.get('relay:commandState')![0]!.onUpdate({ state: 'taken' });
+  assert.deepEqual(await send, { turnId: '' });
+  assert.deepEqual(h.calls.at(-1)!.args.args, { text: 'status', by: 'agent', ceiling: 'ask', outside: 'gmail' });
+  // A backend from before API 134 would drop the mark and that runner take
+  // the words as his: said, rather than sent.
+  const old = harness({ apiVersion: 133 });
+  await assert.rejects(old.relay.call(T, 'threads.send', { threadId: T, text: 'x', notOwner: true, ceiling: 'ask' }), /backend is updated/);
+  assert.equal(old.calls.length, 0);
+});
+
 test("pictures that can't go say why, and nothing is queued or uploaded", async () => {
   // An older backend would drop them and send the words alone.
   const old = harness({ apiVersion: 62 });

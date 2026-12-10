@@ -277,7 +277,14 @@ only way the app opens another runner's thread.
   the archive reads as Mike's, as before.
 - `threads.send` (text, `answers` and pictures, below;
   the answer has `queued: true` when that runner hasn't taken it in the 20
-  seconds),
+  seconds; one marked `notOwner`, as the RPC gate marks a thread's own
+  send, goes as a `send` command with `by: "agent"`, its `ceiling` and its
+  `outside` source and no `answers`, from backend API 134, and that runner
+  sends it on as not Mike's: never his latest message, at most that
+  ceiling, held back as its sender is. An older backend would drop the
+  mark, so the send is refused with "works once your Convex backend is
+  updated"; a runner from before 9 Dec 2026 ignores it and takes the words
+  as his, as before),
   `threads.interrupt`, `approvals.respond`, `secrets.answer` (sealed to the
   other runner's key from its row, as the phone seals it, so the value
   never reaches the backend in the clear), `threads.markSeen` (only when

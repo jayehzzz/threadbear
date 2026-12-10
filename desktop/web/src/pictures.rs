@@ -12,7 +12,7 @@
 // place a sealed page's policy lets it take pictures from, and a local
 // page's own picture files once they've been made fit. The shelf goes with
 // the page, and what's held for its pictures with it.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 use threadbear_core::data_pictures;
 
@@ -118,7 +118,15 @@ struct Inner {
     made: HashMap<String, Arc<Bounded>>,
     /// What those hold, as `browser_cost` counts it.
     held_bytes: u64,
+    /// Pictures refused for good: not ones the app reads, or no room left
+    /// on the shelf (which never frees any). Asked for again, they're
+    /// refused without being decoded again (Opus's review: a page asking
+    /// for one in a loop kept the app decoding it).
+    refused: HashSet<String>,
 }
+
+/// The most refusals a shelf remembers (past it, a refusal is decoded again).
+const MAX_REFUSED: usize = 4096;
 
 static SHELVES: LazyLock<Mutex<HashMap<String, Weak<Shelf>>>> = LazyLock::new(Default::default);
 
@@ -199,15 +207,24 @@ impl Shelf {
     }
 
     fn made_of(&self, digest: String, bytes: &[u8]) -> Result<Arc<Bounded>, Refused> {
-        if let Some(made) = self
-            .inner
-            .lock()
-            .ok()
-            .and_then(|i| i.made.get(&digest).cloned())
         {
-            return Ok(made);
+            let inner = self.inner.lock().map_err(|_| Refused::Failed)?;
+            if let Some(made) = inner.made.get(&digest) {
+                return Ok(made.clone());
+            }
+            if inner.refused.contains(&digest) {
+                return Err(Refused::Failed);
+            }
         }
-        let made = Arc::new(bound(bytes.to_vec())?);
+        let made = match bound(bytes.to_vec()) {
+            Ok(made) => Arc::new(made),
+            Err(Refused::Failed) => {
+                self.refuse(digest);
+                return Err(Refused::Failed);
+            }
+            // No room in the app's books just now: may fit later.
+            Err(Refused::Busy) => return Err(Refused::Busy),
+        };
         let mut inner = self.inner.lock().map_err(|_| Refused::Failed)?;
         // Made twice at once: the first one kept, the other's hold let go.
         if let Some(first) = inner.made.get(&digest) {
@@ -215,11 +232,22 @@ impl Shelf {
         }
         let cost = made.cost();
         if inner.held_bytes.saturating_add(cost) > MAX_HELD_BYTES {
+            if inner.refused.len() < MAX_REFUSED {
+                inner.refused.insert(digest);
+            }
             return Err(Refused::Busy);
         }
         inner.held_bytes += cost;
         inner.made.insert(digest, made.clone());
         Ok(made)
+    }
+
+    fn refuse(&self, digest: String) {
+        if let Ok(mut inner) = self.inner.lock() {
+            if inner.refused.len() < MAX_REFUSED {
+                inner.refused.insert(digest);
+            }
+        }
     }
 
     /// How many pictures are held for this shelf, for tests.
@@ -292,6 +320,9 @@ pub(crate) mod tests {
     /// otherwise; anything else is refused.
     pub(crate) fn stand_in_bounder() {
         set_bounder(|bytes: Vec<u8>| {
+            if bytes.windows(6).any(|w| w == b"marked") {
+                MARKED_DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
                 return Err(Refused::Failed);
             }
@@ -303,6 +334,37 @@ pub(crate) mod tests {
             let png = [b"made:".as_slice(), &bytes].concat();
             Ok(Bounded::new(png, (side, side), ()))
         });
+    }
+
+    /// How often the stand-in has decoded a picture with `marked` in it.
+    static MARKED_DECODES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    // A picture refused for good (no room left on its page's shelf, or not
+    // one the app reads) is refused again without being decoded again,
+    // however often the page asks for it.
+    #[test]
+    fn a_refused_picture_is_not_decoded_again() {
+        stand_in_bounder();
+        let shelf = Shelf::new();
+        let big = b"\x89PNG\r\n\x1a\nbig".to_vec();
+        shelf.bound("https://x/a.png", &big).unwrap();
+        let again = b"\x89PNG\r\n\x1a\nbig marked".to_vec();
+        let junk = b"marked, not a picture".to_vec();
+        let before = MARKED_DECODES.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            shelf.bound("https://x/b.png", &again).err(),
+            Some(Refused::Busy)
+        );
+        assert_eq!(
+            shelf.bound("https://x/c", &junk).err(),
+            Some(Refused::Failed)
+        );
+        for _ in 0..100 {
+            assert!(shelf.bound("https://x/b.png", &again).is_err());
+            assert!(shelf.bound("https://x/c", &junk).is_err());
+        }
+        let decoded = MARKED_DECODES.load(std::sync::atomic::Ordering::Relaxed) - before;
+        assert_eq!(decoded, 2);
     }
 
     #[test]

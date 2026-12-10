@@ -62,6 +62,7 @@ export class ClaudeNormalizer {
   private agentByToolUse = new Map<string, string>();
   private agentModels = new Map<string, string>();
   private model?: string; // the session's model, from init
+  private answered = false; // it sent an init or a result: the CLI got going
   private contextNow?: number; // tokens in the context at the last model call
 
   constructor(ctx: NormalizerContext) {
@@ -154,6 +155,7 @@ export class ClaudeNormalizer {
       this.subagentTask(msg, out);
     }
     if (msg.subtype === 'init' && typeof msg.session_id === 'string') {
+      this.answered = true;
       out.push({ kind: 'session', nativeSessionId: msg.session_id, model: msg.model });
       if (typeof msg.model === 'string') this.model = msg.model;
       // The version of the CLI running this session, so CLI updates know
@@ -556,6 +558,10 @@ export class ClaudeNormalizer {
     const window = contextWindowOf(msg.modelUsage, this.model);
     if (window !== undefined && this.contextNow !== undefined) out.push({ kind: 'context', contextTokens: this.contextNow, contextWindow: window });
     out.push({ kind: 'result', result });
+    // A result with no init before it (for example a resume the CLI refused)
+    // still means the CLI launched: do not count it as a failed start.
+    if (!this.answered) out.push({ kind: 'cliVersion' });
+    this.answered = true;
   }
 }
 

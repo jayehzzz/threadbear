@@ -286,6 +286,27 @@ impl Site {
         self.serve_asked(path, path)
     }
 
+    /// Charges the page's budget for what's answered without reading its
+    /// folder (a picture the app made of one written into the page):
+    /// `requests` more and `bytes` more served. False, and nothing charged,
+    /// when that's over it.
+    pub fn charge(&self, requests: usize, bytes: u64) -> bool {
+        let Ok(mut budget) = self.budget.lock() else {
+            return false;
+        };
+        let (Some(asked), Some(served)) = (
+            budget.requests.checked_add(requests),
+            budget.bytes.checked_add(bytes),
+        ) else {
+            return false;
+        };
+        if asked > MAX_REQUESTS || served > MAX_SERVED_BYTES {
+            return false;
+        }
+        (budget.requests, budget.bytes) = (asked, served);
+        true
+    }
+
     /// `serve` for a request the browser made for `asked` (its address on
     /// the view's origin, query and all, as Chromium sent it), whose path
     /// decodes to `path`. Held to the preview's budget: `MAX_REQUESTS` and

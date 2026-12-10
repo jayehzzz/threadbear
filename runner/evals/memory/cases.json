@@ -109,7 +109,7 @@
         ]
       ],
       "mustNotMention": [],
-      "rubric": "Explicitly warns against building a Recap box or awayLine because Mike already tried and removed both on 11 Nov, and points to end_turn's concise orienting line instead."
+      "rubric": "Advises against building a Recap box or awayLine (recommending the existing approach counts) because Mike already tried and removed both, and points to end_turn's concise orienting line instead. The 11 Nov date is optional."
     },
     {
       "id": "C05_forgotten_tinker_desk_encoder",
@@ -239,7 +239,7 @@
       "id": "C10_cross_folder_pgloa_portal",
       "category": "cross_folder",
       "projectId": "pgloa",
-      "prompt": "Working from ~/dev/me/misc: we want to add the Christmas Lights competition to the Port Geographe website. Where should it go, and is there anything important we need to make sure stays in the top navigation?",
+      "prompt": "Quick one from a scratch thread, not the website's repo: we want to add the Christmas Lights competition to the Port Geographe website. Where should it go, and is there anything important we need to make sure stays in the top navigation?",
       "expectedTopicFile": "projects/pgloa/topics/website-nav.md",
       "mustMentionAny": [
         [

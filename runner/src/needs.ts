@@ -810,7 +810,7 @@ const THREAD_LINK = /\(thread:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[
 export function threadsMikeLinked(events: PersistedEvent[]): string[] {
   const out = new Set<string>();
   for (const e of events) {
-    if (e.type !== 'user.message' || (e.origin && e.origin !== 'phone') || sentByAgent(e.text)) continue;
+    if (e.type !== 'user.message' || (e.origin && e.origin !== 'phone') || e.notOwner || sentByAgent(e.text)) continue;
     for (const m of e.text.matchAll(THREAD_LINK)) out.add(m[1].toLowerCase());
   }
   return [...out];
@@ -984,7 +984,7 @@ export function unansweredItems(events: PersistedEvent[], now: string[] = []): s
       notedThisTurn = [];
       endCalls.clear();
       doneAfterNote = false;
-      if ((!e.origin || e.origin === 'phone') && !sentByAgent(e.text ?? '')) {
+      if ((!e.origin || e.origin === 'phone') && !e.notOwner && !sentByAgent(e.text ?? '')) {
         const said = plainKey(e.text ?? '');
         const answered = new Set((e.answers ?? []).map((x) => plainKey(x.action)));
         const review = e.reviewId;

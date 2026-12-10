@@ -42,6 +42,7 @@ export function userMessage(msg: QueuedSend): EventBody {
     images: msg.images,
     ...(msg.videos?.length ? { videos: msg.videos } : {}),
     ...(msg.origin ? { origin: msg.origin } : {}),
+    ...(msg.notOwner ? { notOwner: true as const } : {}),
     ...(msg.wakeReason ? { wakeReason: msg.wakeReason } : {}),
     ...(msg.scheduleId ? { scheduleId: msg.scheduleId } : {}),
     ...(msg.reviewId ? { reviewId: msg.reviewId, reviewResponse: msg.reviewResponse } : {}),

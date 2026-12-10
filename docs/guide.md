@@ -391,7 +391,9 @@ On the desktop, a review opens in the pane beside the thread, which widens to
 fit a page and restores the widths when you send a reply or close it. You see
 one option at a time: its pictures, pages, clips and sounds one under the other,
 with the agent's notes under each. On macOS 14+, HTML pages run live (sealed
-offline), clips play in place and sounds have a play bar; once you've clicked in
+offline); one that freezes the review, or keeps the Mac's processor or memory
+busy, is stopped within a few seconds and shows its picture with a line saying
+why. Clips play in place and sounds have a play bar; once you've clicked in
 the pane, Space plays or pauses the clip or sound you're on. On Windows and
 Linux, pictures, marks and notes render natively in the pane and clips, sounds
 and pages open in their own apps. A note with a small coloured ring points at
@@ -507,9 +509,11 @@ return or relaunch, while dragging one into another split or a window of its
 own keeps it open across threads.
 
 A link to a folder opens a folder panel that works like a Finder
-window (a link to an app, such as `/Applications/Bearmail.app`, launches it instead). Double-click a folder to go in, or a file to open it in its own tab,
-and the back arrow takes you back to where you were. Press the space bar to open the
-picked file in the pane, or use the path along the bottom to go up. ⌘↑ goes up too, and ⌘⇧.
+window (a link to an app, such as `/Applications/Bearmail.app`, launches it instead). Double-click a folder to go in, or a file to open it in its own tab.
+Press the space bar to open the picked file in the pane, or use the path along the bottom
+to go up. Its back and forward arrows take you back to where you were and on again, and
+after going up, the folders you came from stay in faint grey after the one you're in, to
+click to go back down. ⌘↑ goes up too, and ⌘⇧.
 shows hidden files. The button in the bar, or Show as in the right-click menu, swaps the list for
 icons, with thumbnails of pictures, and the list sorts by whichever column
 you click. Right-click the empty space under the list to open the folder in
@@ -517,8 +521,9 @@ Finder or copy its path. It works for folders on your other Macs too, though onl
 Mac's pictures have thumbnails.
 
 A file open in the pane has the same path along its bottom, ending with the file's
-folder. Click a folder in it and the tab shows that folder with the file picked; the back
-arrow takes you back to the file. If that folder already has a tab, it comes to the front instead.
+folder. Click a folder in it and the tab shows that folder with the file picked, and the
+file in faint grey at the end of the path; the back arrow takes you back to the file. If
+that folder already has a tab, it comes to the front instead.
 
 On a Mac, Office and iWork documents in the pane show a read-only Quick Look
 thumbnail. Videos and sound files (WAV, MP3, M4A, AIFF, CAF, FLAC, AAC) have
@@ -1540,7 +1545,9 @@ Linear-style list grouped by urgency (**Needs you**, **In progress**,
 open its slide-in detail sheet, step through tasks one by one with the up/down
 arrows, answer decisions, mark your step **Done**, postpone with **Not now**
 (tomorrow at 9 a.m., a date you pick or once another task is done), confirm
-finished work with **Got it, close**, or **Undo** a close.
+finished work with **Got it, close**, or **Undo** a close. **Not now** on a
+coordinator's question card closes that decision for good: the coordinator
+won't ask it again unless you bring it up.
 
 Beside the conversation sits the **Project brief**: a calm, read-only living
 document the coordinator keeps up to date with where the project stands,
@@ -1989,16 +1996,18 @@ which stay on one row with `+N` to expand when a pool has many logins). OpenCode
 free models work with no login; Cursor needs `agent login` first, and Grok
 `grok login`.
 Gemini on a Google AI plan (Pro or Ultra) runs through Google's own
-Antigravity agent, the way T3 Code does: download `agy_acp_server.par` for
-your Mac from the [ACP Registry](https://agentclientprotocol.com) (version
-1.4.5 works; 1.5.0 didn't start sessions on a Mac on 20 Nov 2026), set its
-path as `antigravityPath` in `runner.json`, and sign it in once with your
-Google account. Threadbear can't sign it in for you yet: the login shows up
-once `~/.gemini/antigravity-acp/acp_token.json` exists, which signing in
-from an ACP client that uses that folder makes. It then shows as a Gemini
-login with your plan's models.
-Google's FAQ says using an Antigravity login from other software can get the
-account suspended, so that risk is yours. Every tool it uses asks Threadbear
+Antigravity agent. The `agy` command (Google's Antigravity CLI, which
+installs to `~/.local/bin/agy`) is found by itself, and on Ultra it also
+runs Claude Opus and Sonnet from your plan. Sign it in once by running
+`agy` in Terminal. Or download the older `agy_acp_server.par` from the
+[ACP Registry](https://agentclientprotocol.com) (1.4.5 works; it has only
+Gemini models) and set its path as `antigravityPath` in `runner.json`; that
+path, when set, is used instead of `agy`. Threadbear can't sign either in
+for you yet: the login shows up once `~/.gemini/antigravity-cli/cache/onboarding.json`
+(for `agy`) or `~/.gemini/antigravity-acp/acp_token.json` (for the `.par`)
+exists. It then shows as a Gemini login with your plan's models. Usage
+shows the plan's Gemini and Claude and GPT limits apart, and a thread waits
+only when its own model's group is out. Every tool it uses asks Threadbear
 first, and reads inside the thread's folder go ahead.
 Everything the agent wants to do comes through Threadbear first: on Ask and
 Plan first you get the usual cards, Auto sends cards whose full action is

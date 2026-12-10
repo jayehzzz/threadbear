@@ -1496,7 +1496,7 @@ async function main(): Promise<void> {
     open: openThread,
     // The runner's, though shown as typed: it doesn't lift outside content's
     // hold (runner/outside.ts).
-    send: (threadId, text) => void runner.send(threadId, text, [], { queue: true, notOwner: true }),
+    send: (threadId, text) => void runner.send(threadId, text, [], { queue: true, notOwner: true, mikesAct: true }),
     // The app's Bring Them In and Let's Discuss titles (UpdatesPanel).
     openByHand: () => runner.list(['inbox', 'snoozed']).find((t) => /^(Bring in|Discuss) Mike's release /.test(t.title))?.id,
   });

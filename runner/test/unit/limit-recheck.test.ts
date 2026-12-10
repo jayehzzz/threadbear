@@ -734,3 +734,19 @@ test("a refusal the runner didn't record (a sign-in since the read started) stil
   assert.equal(reads, 2);
   r.stop();
 });
+
+// agy's usage says when a login out in both groups is back (agy-usage.ts):
+// the reading carries it, as no deciding window does.
+test("a read's blockedUntil goes into the reading it records", async () => {
+  const clock = new FakeClock(T0);
+  const recorded: { id: string; blocked?: boolean; blockedUntil?: number }[] = [];
+  const adapter = {
+    provider: 'antigravity',
+    limitsPollMs: POLL,
+    readLimits: async () => ({ kind: 'limits' as const, windows: [{ kind: 'weekly' as const, title: 'Weekly', remainingPercent: 0 }], blocked: true, blockedUntil: T0 + 3_600_000, aside: ['Weekly'] }),
+  } as unknown as AgentAdapter;
+  const r = new LimitRecheck({ clock, log: nullLogger, accounts: () => [gemini({ week: 80 })], adapters: { antigravity: adapter }, record: (id, reading) => recorded.push({ id, blocked: reading.blocked, blockedUntil: reading.blockedUntil }) });
+  await r.refreshNow({ force: true });
+  assert.deepEqual(recorded, [{ id: 'antigravity-main', blocked: true, blockedUntil: T0 + 3_600_000 }]);
+  r.stop();
+});

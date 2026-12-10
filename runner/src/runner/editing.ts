@@ -176,7 +176,7 @@ export const editingPart = {
     const no = (why: string) => new RpcError(ErrorCode.badParams, why);
     if (!ev || ev.type !== 'user.message') throw no(`There's no message at ${seq} to edit.`);
     if (cutOut(rec, seq)) throw no('That message was already taken out by an earlier edit.');
-    if ((ev.origin && ev.origin !== 'phone') || sentByAgent(ev.text)) throw no('Only your own messages can be edited.');
+    if ((ev.origin && ev.origin !== 'phone') || ev.notOwner || sentByAgent(ev.text)) throw no('Only your own messages can be edited.');
     // It started a turn: its turn.started comes straight after it. One sent
     // into a running turn went into that turn and can't be cut out alone.
     const next = log.read(seq + 1, seq + 3).find((e) => e.type === 'turn.started');

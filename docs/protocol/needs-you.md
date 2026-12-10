@@ -902,6 +902,21 @@ sub-agents above. `HELD_NUDGE` keeps the next turn from dropping the asks. No sa
   worded from the signed proposal (`Add this rule to <where>: "<line>"`, the line Markdown-escaped, options `Add` and `Skip`),
   so the card needs Mike. Add or Skip in `answers` approves or dismisses it once the ask's signed binding holds and the proposal is what it showed (no Add from a phone view the scrubbing changed);
   settled in Librarian or already in the rules, the ask is `resolved`. More in runner/src/experiments/memoryVault.md.
+- **Asks settled elsewhere.** With the crossThreadSharing experiment on, an ask on an idle inbox thread's open card
+  that Mike has already settled by what he said in another thread (he made that decision there, or started or turned
+  down the job it offers) is `resolved` by the runner (`settleAsksElsewhere`), once the librarian's small model has
+  picked it and its strong one has agreed. No turn starts: a `system.note` (`elsewhere: true`, so it reaches the phone
+  and website) says which ask and which thread handled it, and its agent hears with his next message, as a cross-thread
+  note under the same ceiling that a later note from that thread doesn't replace. A card he had already seen stays seen.
+  It goes by the message of his that was judged: once he has written in that thread again (a message still waiting
+  in its queue counts), started editing, or pressed Stop with messages kept back, nothing is ticked on its account. A card with a message waiting to go to its thread (his answer, held for a folder
+  check or for room on a login) counts as answered and is left alone. The models see each ask whole, with what picking
+  each option would do. An ask he settled only part of there stays open, and the thread gets a quiet
+  cross-thread note of what is under way, once for each card and thread. The check runs a few seconds after he writes in a thread (messages sent within those seconds
+  are read together), and when a turn ends with a card (one its CLI opened by itself too), against threads he wrote in
+  during the last day. A thread's opening prompt counts as his only when nothing else started the thread. Not for ticked asks, rule asks or a coordinator's card.
+  Mike, 9 Dec 2026: he picked a fix in one thread and started a job in another, and a third thread's card, written
+  before either, still asked whether to start both. More in runner/src/experiments/crossThreadSharing.md.
 
 ```ts
 type Ask = { action: string; where?: string; reply?: string; why?: string; options?: string[]; optionNotes?: string[]; suggested?: number; links?: AskLink[] }

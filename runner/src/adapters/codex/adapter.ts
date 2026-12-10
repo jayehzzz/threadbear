@@ -1031,8 +1031,8 @@ export class CodexSession implements AgentSession {
     if (method === 'account/rateLimits/updated') return this.toNormalizer(method, this.rateLimits.update(p));
     if (method === 'configWarning') {
       const text = [p.summary, p.details].filter((x) => typeof x === 'string' && x).join(': ');
-      // Codex 0.172 sends this deprecation as configWarning. Like
-      // deprecationNotice, it belongs in the session's notes.
+      // Codex 0.172 emits this deprecation as configWarning; keep it as a
+      // session note rather than a runner-wide warning banner.
       if (text && !text.startsWith('`[features].multi_agent` is deprecated.')) this.hooks.notice(`Codex config: ${text}`);
     }
     this.toNormalizer(method, p);

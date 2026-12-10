@@ -48,7 +48,7 @@ const KNOWN: Record<string, { everywhere: true } | { linux: string; files: strin
   '/usr/local/bin/tailscale': { linux: "behind a darwin check: a runner's screen is Mac only (ScreenManager.supported)", files: ['screen.ts'] },
   '/usr/bin/tailscale': { linux: "behind a darwin check: a runner's screen is Mac only (ScreenManager.supported)", files: ['screen.ts'] },
   '/usr/bin/caffeinate': { linux: 'behind a darwin check: keeping awake is Mac only', files: ['keep-awake.ts'] },
-  '/usr/bin/lockf': { linux: 'behind a darwin check; flock on Linux', files: ['worktrees.ts', 'build-cache-cleanup.ts'] },
+  '/usr/bin/lockf': { linux: 'behind a darwin check; flock on Linux', files: ['worktrees.ts', 'build-cache-cleanup.ts', 'main-installs.ts'] },
   '/usr/bin/tar': { linux: "used only if it exists; /bin/tar otherwise; a runner's screen is Mac only", files: ['codex-artifacts.ts', 'screen.ts'] },
   '/bin/tar': { linux: 'the Linux fallback for non-usrmerge systems', files: ['codex-artifacts.ts'] },
   '/usr/bin/python3': { linux: 'only when it exists (fs.existsSync), else python3 on the PATH', files: ['year-token-maker.ts'] },

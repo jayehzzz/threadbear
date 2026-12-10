@@ -1,0 +1,69 @@
+{
+  "release": "2026-12-09",
+  "highlights": [
+    {
+      "kind": "changed",
+      "title": "Reviews open beside the thread",
+      "text": "Picking a review card opens it in the side pane next to the thread, rather than in a window of its own. Click any option's picture on the card to start there.",
+      "media": {
+        "type": "clip",
+        "src": "review-pane.mp4",
+        "poster": "review-pane.webp",
+        "width": 1600,
+        "height": 1058,
+        "alt": "Clicking the Map first picture on a Walk done screen review card opens the review in the side pane beside the thread, with the three options in a strip along its bottom. Clicking Stats first in the strip shows that one."
+      }
+    },
+    {
+      "kind": "added",
+      "title": "Group the Inbox",
+      "text": "The group button beside the Inbox's sort arrows groups threads by project, folder or machine. Groups start folded, and Shift-click opens or folds them all.",
+      "media": {
+        "type": "clip",
+        "src": "inbox-groups.mp4",
+        "poster": "inbox-groups.webp",
+        "width": 920,
+        "height": 1180,
+        "alt": "The group button beside the Inbox's sort arrows opens a Group by menu with None, Project, Folder and Machine. Picking Folder folds the Inbox into threadbare, photo-sync, misc and meetup-site groups; misc opens, then a Shift-click opens them all."
+      }
+    },
+    {
+      "kind": "changed",
+      "title": "Done cards scroll with the thread",
+      "text": "A finished thread's card sits at the end of the thread rather than over the message box. Scroll away and a slim bar keeps Jump and Archive to hand.",
+      "media": {
+        "type": "clip",
+        "src": "done-card-scroll.mp4",
+        "poster": "done-card-scroll.webp",
+        "width": 1080,
+        "height": 1640,
+        "alt": "A follow-up is ticked on a Done card at the end of a long reply. Scrolling up leaves a slim bar over the message box saying Done, 3 follow-ups, with Jump and Archive buttons and the ticked follow-up as a chip. Jump scrolls back down to the card."
+      }
+    },
+    {
+      "kind": "added",
+      "title": "A path bar under files",
+      "text": "A file open in the side pane has a path bar along its bottom. Click a folder in it to browse there, and Back goes back to the file.",
+      "media": {
+        "type": "clip",
+        "src": "file-path-bar.mp4",
+        "poster": "file-path-bar.webp",
+        "width": 660,
+        "height": 1640,
+        "alt": "A Markdown file open in the side pane has a path bar along its bottom ending in docs. Clicking docs turns the tab into the docs folder with the file picked, and Back turns it into the file again."
+      }
+    }
+  ],
+  "added": [
+    "Hold the middle mouse button and drag to scroll a wide table sideways."
+  ],
+  "changed": [],
+  "fixed": [
+    {
+      "text": "A queued message that fails to start, say on a full disk, tries again by itself, and sending the same words again doesn't queue a second copy.",
+      "credit": "Andres Gutierrez"
+    },
+    "A Codex login whose sign-in ran out while it was out of room renews it, or shows as signed out, rather than warning over and over that it couldn't read its limits.",
+    "Security: trusting an agent plugin now covers every file in its folder, so a changed file asks again, and plugins started through npx and similar are refused. A thread on Ask or Auto can't change a schedule into one that starts on Full access, and a signed-out phone or browser can't fill your backend with messages, tasks or page sign-ins."
+  ]
+}

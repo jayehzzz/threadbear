@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { tempFolder } from '../support/temp.ts';
 import type { ThreadbearWorld } from '../support/world.ts';
-import { okValue } from '../support/driver.ts';
+import { okValue, sleep } from '../support/driver.ts';
 import { pane, previewLine } from '../support/pane.ts';
 
 // `folder`'s answer ends with the names; its summary reads "(list, 5 rows,
@@ -85,6 +85,28 @@ Then('the file\'s path bar ends with {string}', async function (this: Threadbear
 
 When('I click {string} in the file\'s path bar', async function (this: ThreadbearWorld, name: string) {
   await this.app.do({ cmd: 'preview', crumb: name });
+});
+
+Then('the path bar\'s grey trail reads {string}', async function (this: ThreadbearWorld, words: string) {
+  let answer = '';
+  for (let i = 0; i < 100; i += 1) {
+    answer = String(await this.app.do({ cmd: 'folder', trail: true })).replace(/^ok ?/, '');
+    if (answer === words) return;
+    await sleep(100);
+  }
+  assert.equal(answer, words, 'the path bar\'s grey trail');
+});
+
+When('I click {string} in the folder\'s path bar', async function (this: ThreadbearWorld, name: string) {
+  await this.app.do({ cmd: 'folder', crumb: name });
+});
+
+When('I press Back on the path bar', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'preview', back: true });
+});
+
+When('I press Forward on the path bar', async function (this: ThreadbearWorld) {
+  await this.app.do({ cmd: 'preview', forward: true });
 });
 
 When('I right-click the folder row {string}', async function (this: ThreadbearWorld, name: string) {

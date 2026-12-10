@@ -1262,7 +1262,7 @@ export function phoneCommands(runner: Runner, remote?: Pick<Peers, 'owns' | 'cal
         body = placeVideoPaths(text, saved);
         fallbackOpts = { ...o, videos: undefined };
       }
-      return at(id, 'threads.send', { text: body, ...(images.length ? { images } : {}), origin: o.origin, ...(o.answers ? { answers: o.answers } : {}), ...(o.askViews ? { askViews: o.askViews } : {})}, () => runner.send(id, body, images, fallbackOpts)) as { turnId: string };
+      return at(id, 'threads.send', { text: body, ...(images.length ? { images } : {}), origin: o.origin, ...(o.answers ? { answers: o.answers } : {}), ...(o.askViews ? { askViews: o.askViews } : {}), ...(o.notOwner ? { notOwner: true } : {}), ...(o.ceiling ? { ceiling: o.ceiling } : {}), ...(o.outside ? { outside: o.outside } : {}) }, () => runner.send(id, body, images, fallbackOpts)) as { turnId: string };
     },
     confirmRequestStart: (id, approvalId, claim, release) =>
       at(id, 'drain.confirmRequestStart', { approvalId, claim, release }, () => runner.confirmRequestStart(id, approvalId, claim, release)),

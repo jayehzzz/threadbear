@@ -2953,8 +2953,11 @@ export function buildThreadbearTools(
         await sameCaller(sender);
         const remote = opts.remote?.();
         if (hit.other && remote) {
-          // A send command for that runner, as the Mac app's (relay.ts).
-          const r = (await remote.call(id, 'threads.send', { threadId: id, text: head + text, sender: { threadId: selfId, mode: sender?.mode ?? 'full' } })) as { queued?: boolean } | undefined;
+          // A send command for that runner, as the Mac app's (relay.ts),
+          // said to be an agent's, with its ceiling and what holds this
+          // thread back, as the send below says them here: this call
+          // doesn't pass the RPC gate, which marks a thread's own send.
+          const r = (await remote.call(id, 'threads.send', { threadId: id, text: head + text, notOwner: true, ceiling, ...(mark ? { outside: mark } : {}), sender: { threadId: selfId, mode: sender?.mode ?? 'full' } })) as { queued?: boolean } | undefined;
           if (r?.queued) return `Queued for ${id.slice(0, 8)} "${hit.other.t.title}" on ${hit.other.runner}, which hasn't picked it up yet (it may be busy restarting or asleep). It gets it when it next checks in.`;
           return `Sent to ${id.slice(0, 8)} "${hit.other.t.title}" on ${hit.other.runner}.`;
         }

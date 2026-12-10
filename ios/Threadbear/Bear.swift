@@ -271,10 +271,13 @@ nonisolated private struct OutsideHead: Shape {
 }
 
 /// "Bear with me · 12s" with the waving bear, while a turn runs. The
-/// seconds count from when the phone first saw it working.
+/// seconds count from the turn's start (`Turns.liveStart`), or else from
+/// when the phone first saw it working.
 struct WorkingLine: View {
     var text: String?
-    @State private var started = Date.now
+    var since: Date?
+    @State private var seen = Date.now
+    private var started: Date { since ?? seen }
 
     var body: some View {
         HStack(spacing: 8) {

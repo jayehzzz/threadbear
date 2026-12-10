@@ -1,0 +1,67 @@
+{
+  "release": "2026-12-08",
+  "highlights": [
+    {
+      "kind": "added",
+      "title": "OpenDyslexic font",
+      "text": "Settings > Appearance > Font has OpenDyslexic now, a typeface made to be easier to read with dyslexia.",
+      "credit": "Andres Gutierrez",
+      "media": {
+        "type": "clip",
+        "src": "opendyslexic.mp4",
+        "poster": "opendyslexic.webp",
+        "width": 1600,
+        "height": 1058,
+        "alt": "The whole window switches from the usual font to OpenDyslexic, with heavier bottoms on each letter, across the thread list, the reply and the message box."
+      }
+    },
+    {
+      "kind": "changed",
+      "title": "Wide tables scroll sideways",
+      "text": "A table too wide for the reply shows a scrollbar and a fade at its edge. Swipe sideways or hold Shift and use the wheel to see the rest.",
+      "media": {
+        "type": "clip",
+        "src": "wide-table.mp4",
+        "poster": "wide-table.webp",
+        "width": 1080,
+        "height": 900,
+        "alt": "A reply's eight-column table of upload paths scrolls sideways to show the Checksums, Offline queue and Errors last week columns, with a scrollbar under it moving along, then scrolls back."
+      }
+    },
+    {
+      "kind": "changed",
+      "title": "See when an email holds a thread back",
+      "text": "When an email wakes a thread, the access chip under the message box turns amber while it runs on no more than Auto. Pick Full access from it to lift the hold.",
+      "media": {
+        "type": "clip",
+        "src": "email-hold.mp4",
+        "poster": "email-hold.webp",
+        "width": 1360,
+        "height": 680,
+        "alt": "The access chip under the message box reads Auto in amber with an envelope. Its menu shows Full access with a Lifts email hold tag; picking it turns the chip back to a plain Full access."
+      }
+    }
+  ],
+  "added": [
+    "Right-click the empty space in a folder open in the side pane to open it in Finder or copy its path."
+  ],
+  "changed": [
+    "Clicking a link to an app, like an Open Bearmail button on a card, opens the app instead of showing its folder."
+  ],
+  "fixed": [
+    "A thread waiting for the network no longer stops early when Claude starts a turn of its own that never reaches the API. It carries on by itself once the connection's back.",
+    "Scheduled runs no longer go ahead early when a check was cut short by your Mac sleeping.",
+    {
+      "text": "Clicking a Settings link pinned in Highlights now opens Settings.",
+      "credit": "Yukihiro Shinoda"
+    },
+    "Switching pools in the model picker keeps the tab you were on.",
+    {
+      "text": "Removing a recipe no longer crashes the app.",
+      "credit": "Wayne Sutton"
+    },
+    "Design reviews with plenty of formatting in their notes now open on your phone and the web.",
+    "One phone that can't take notifications no longer stops the rest getting theirs.",
+    "Security: the built-in browser is updated to Chromium 158, a signed-out phone or browser's waiting messages can't run on your Macs any more, a hosted page's scripts can't flood your backend, and pictures from pages and reviews can't use more memory than the app allows."
+  ]
+}

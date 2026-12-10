@@ -5,10 +5,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { parseSync } from 'oxc-parser';
 import {
-  applyMutant, buildReverseGraph, countOutcomes, formatReport, getFileKey, isGlue, listMutants, listNewSurvivors, listTargets, pickTests, runMutation,
+  applyMutant, buildReverseGraph, countOutcomes, formatReport, getFileKey, isGlue, listMutants, listNewSurvivors, listTargets, mergeTimes, pickTests, runMutation,
   sampleMutants, type FileResult, type Mutant, type State,
 } from '../../scripts/mutate.ts';
 import { tmpDir } from '../helpers/tmp.ts';
@@ -211,6 +212,17 @@ test('the tests run for a module: nearest first, then quickest, within the budge
   assert.deepEqual(pickTests(undefined, times, { budgetMs: 60_000, slowestMs: 30_000 }), { tests: [], covering: 0, tooSlow: [] });
 });
 
+test('a test file takes the smaller of check.sh\'s time and the one measured here, so one slow night does not leave it out for good', () => {
+  const check = new Map([['test/unit/gate.test.ts', 45_000], ['test/unit/quick.test.ts', 900], ['test/unit/unmeasured.test.ts', 2000]]);
+  const times = mergeTimes(check, { 'test/unit/gate.test.ts': 160_000, 'test/unit/quick.test.ts': 300, 'test/unit/mine-only.test.ts': 7000 });
+  assert.deepEqual([...times].sort(), [['test/unit/gate.test.ts', 45_000], ['test/unit/mine-only.test.ts', 7000], ['test/unit/quick.test.ts', 300], ['test/unit/unmeasured.test.ts', 2000]]);
+  // Which keeps the module's own test in: 160 s is over three times the 30, and 45 s isn't.
+  const reach = new Map([['test/unit/gate.test.ts', 1]]);
+  assert.deepEqual(pickTests(reach, new Map([['test/unit/gate.test.ts', 160_000]]), { budgetMs: 60_000, slowestMs: 30_000 }).tooSlow, ['test/unit/gate.test.ts']);
+  assert.deepEqual(pickTests(reach, times, { budgetMs: 60_000, slowestMs: 30_000 }).tests, ['test/unit/gate.test.ts']);
+  assert.deepEqual(check.get('test/unit/quick.test.ts'), 900);
+});
+
 const result = (outcome: 'killed' | 'survived' | 'timeout', sig: string, line = 1) => ({ sig, kind: 'comparison' as const, line, column: 1, original: '<', replacement: '<=', outcome, ms: 1 });
 const fileResult = (over: Partial<FileResult>): FileResult => ({ key: 'k', at: '2026-12-08T12:00:00.000Z', status: 'done', covering: 2, tests: ['test/unit/a.test.ts'], mutants: 4, results: [], ...over });
 
@@ -365,4 +377,56 @@ test('the scratch copy is never the checkout, and never a folder this tool did n
   fs.writeFileSync(path.join(mine, 'notes.txt'), 'keep me');
   await assert.rejects(runMutation({ ...base, scratch: mine }), /isn't a scratch copy this tool made/);
   assert.equal(fs.readFileSync(path.join(mine, 'notes.txt'), 'utf8'), 'keep me');
+});
+
+test('a module is run again when a test of its own that was too slow to run no longer is', async () => {
+  const runner = makeRunner({
+    'package.json': '{ "type": "module" }',
+    'src/clamp.ts': CLAMP,
+    'test/helpers/clean-env.ts': 'export {};\n',
+    'test/unit/clamp.test.ts': CLAMP_TEST,
+    'test/unit/big.test.ts': "import { test } from 'node:test';\nimport assert from 'node:assert/strict';\nimport { isBig } from '../../src/clamp.ts';\ntest('100 is big', () => { assert.equal(isBig(100), true); });\n",
+  });
+  const work = tmpDir('tb-mutate-work-');
+  const times = path.join(work, 'test-times');
+  const options = { source: path.dirname(runner), scratch: path.join(work, 'scratch'), results: path.join(work, 'results'), files: ['src/clamp.ts'], times, concurrency: 1, quiet: true };
+  const summary = (night: Awaited<ReturnType<typeof runMutation>>) => night.ran.map((f) => `${f.file} ${f.status} ${f.killed}/${f.survived}/${f.timedOut} with ${f.tests} of ${f.covering}`);
+  const tooSlow = () => (JSON.parse(fs.readFileSync(path.join(work, 'results/state.json'), 'utf8')) as State).files['src/clamp.ts']?.tooSlow;
+
+  // The test that tries 100 itself is too slow to run for each mutant, so `>` for `>=` goes unnoticed.
+  fs.writeFileSync(times, '300 test/unit/clamp.test.ts\n200000 test/unit/big.test.ts\n');
+  assert.deepEqual(summary(await runMutation(options)), ['src/clamp.ts done 2/2/0 with 1 of 2']);
+  assert.deepEqual(tooSlow(), ['test/unit/big.test.ts']);
+  assert.deepEqual((await runMutation(options)).ran, []);
+
+  // It's quick again: the module is done again with it, and that survivor is gone.
+  fs.writeFileSync(times, '300 test/unit/clamp.test.ts\n400 test/unit/big.test.ts\n');
+  assert.deepEqual(summary(await runMutation(options)), ['src/clamp.ts done 3/1/0 with 2 of 2']);
+  assert.equal(tooSlow(), undefined);
+  assert.deepEqual((await runMutation(options)).ran, []);
+});
+
+test('a read-only folder a stopped test left in the temp folder goes with it, and does not cost the night its record', async () => {
+  // The test file leaves a folder in its temp folder that can't be emptied
+  // as it is, as a test stopped before it tidied its plugin snapshots does.
+  const leaveStuck = "import fs from 'node:fs';\nimport path from 'node:path';\nconst stuck = path.join(process.env.TMPDIR ?? '', 'stuck');\nif (!fs.existsSync(stuck)) { fs.mkdirSync(stuck, { recursive: true }); fs.writeFileSync(path.join(stuck, 'f'), ''); fs.chmodSync(stuck, 0o555); }\n";
+  const runner = makeRunner({
+    'package.json': '{ "type": "module" }',
+    'src/clamp.ts': CLAMP,
+    'test/helpers/clean-env.ts': 'export {};\n',
+    'test/unit/clamp.test.ts': leaveStuck + CLAMP_TEST,
+  });
+  const work = tmpDir('tb-mutate-work-');
+  const night = path.join(work, 'results/nights/2026-12-09');
+  // The temp folder a run gives its tests (mutate.ts names it from its pid, which is this one).
+  const stuck = path.join(fs.realpathSync(os.tmpdir()), `tbm${process.pid.toString(36)}`, 'stuck');
+  try {
+    const ran = await runMutation({ source: path.dirname(runner), scratch: path.join(work, 'scratch'), results: path.join(work, 'results'), files: ['src/clamp.ts'], night, concurrency: 1, quiet: true });
+    assert.deepEqual(ran.ran.map((f) => `${f.file} ${f.status} ${f.killed}/${f.survived}/${f.timedOut}`), ['src/clamp.ts done 2/2/0']);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(night, 'mutation.json'), 'utf8')).totals, ran.totals);
+    assert.ok(!fs.existsSync(path.dirname(stuck)), 'the temp folder is gone, read-only folder and all');
+  } finally {
+    if (fs.existsSync(stuck)) fs.chmodSync(stuck, 0o755);
+    fs.rmSync(path.dirname(stuck), { recursive: true, force: true });
+  }
 });

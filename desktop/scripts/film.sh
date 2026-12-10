@@ -10,6 +10,9 @@
 #   desktop/scripts/film.sh dump | shot <file.png> | log [--mock]
 #   desktop/scripts/film.sh record <out.mov> [--seconds N] [--window ID]
 #   desktop/scripts/film.sh cut                   (ends a recording)
+#   desktop/scripts/film.sh relaunch              (the app quits and starts again on the same mock)
+#   desktop/scripts/film.sh relaunch --arm        (then quit it yourself, ⌘W or ⌘Q, in a take)
+#   desktop/scripts/film.sh relaunch --caught     (after that quit: the stage takes the new window)
 #   desktop/scripts/film.sh stop
 #
 # start   builds the app with the scripted control on the host (remote.sh),
@@ -352,6 +355,48 @@ The whole log: $host:$base/stage.log"
     echo "$out"
     ;;
   cut) there "touch $base/rec/take.mov.stop" ;;
+  relaunch)
+    # The app quits and starts again on the same mock (dev-app.sh rebuild
+    # --no-build), its threads carrying on meanwhile, for a clip of a thread
+    # picking up after a quit. The stage keeps its display for the new app
+    # (relaunch.pid) and puts its window where the old one was; record again
+    # afterwards, as a recording follows one window.
+    # --arm is for a quit the take does itself (⌘W closing the window quits
+    # the app, window_menu.rs): the supervisor starts it again instead of
+    # ending the mock with it, and --caught then hands the new window to the
+    # stage. Unarmed, a quit takes the mock and the stage down with the app.
+    app_json="\$(find \"\$TMPDIR\" -path '*/film/app.json' 2>/dev/null | head -1)"
+    mode="${1:-}"
+    if [ "$mode" = "--caught" ]; then
+      old="$(there "cat $base/relaunch.old 2>/dev/null")"
+      [ -n "$old" ] || die "relaunch --arm first"
+      there "for i in \$(seq 1 150); do p=\$(sed -E 's/.*\"app\":([0-9]+).*/\\1/' \"$app_json\"); [ \"\$p\" != $old ] && [ -f \"\$(dirname \"$app_json\")/automation.json\" ] && break; sleep 0.2; done"
+      # The supervisor's relaunch skips what dev-app.sh's start and rebuild
+      # do once it's up (ready()): the look and the window size it was given.
+      inst="$(there "cat \"\$(dirname \"$app_json\")/instance.json\"")"
+      look="$(sed -nE 's/.*"appearance": *"([a-z]+)".*/\1/p' <<<"$inst")"
+      size="$(sed -nE 's/.*"size": *"([0-9]+)x([0-9]+)".*/\1 \2/p' <<<"$inst")"
+      devapp do '{"cmd":"waitFor","ready":true,"timeout":30}' >/dev/null
+      [ -z "$look" ] || devapp do "{\"cmd\":\"appearance\",\"mode\":\"$look\"}" >/dev/null
+      [ -z "$size" ] || devapp do "{\"cmd\":\"resize\",\"w\":${size% *},\"h\":${size#* }}" >/dev/null
+      there "rm -f $base/stage.json"
+    else
+      old="$(there "cat \"$app_json\"" | sed -E 's/.*"app":([0-9]+).*/\1/')"
+      if [ "$mode" != "--arm" ]; then there "rm -f $base/stage.json"; fi
+      there "echo 0 > $base/relaunch.pid"
+      if [ "$mode" = "--arm" ]; then
+        there "echo $old > $base/relaunch.old; touch \"\$(dirname \"$app_json\")/relaunch\""
+        exit 0
+      fi
+      there "desktop/scripts/dev-app.sh rebuild --no-build --id film" || { there "rm -f $base/relaunch.pid"; die "the app didn't start again"; }
+    fi
+    there "rm -f $base/relaunch.old"
+    pid="$(there "cat \"$app_json\"" | sed -E 's/.*"app":([0-9]+).*/\1/')"
+    [[ "$pid" =~ ^[0-9]+$ ]] && [ "$pid" != "$old" ] || die "couldn't find the new app's pid"
+    there "echo $pid > $base/relaunch.pid; for i in \$(seq 1 375); do [ -f $base/stage.json ] && break; grep -q '^error' $base/stage.log && break; sleep 0.2; done; tail -2 $base/stage.log"
+    there "[ -f $base/stage.json ]" || die "the stage didn't take the new window (film.sh stop, then start again)"
+    devapp do '{"cmd":"focus"}' >/dev/null
+    ;;
   stop)
     # The stage goes when the app does, and the lock with it. Also clean up
     # an orphaned hold.pl still waiting on the lock (which never sees

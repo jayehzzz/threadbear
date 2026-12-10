@@ -329,6 +329,19 @@ export function commandArgs(kind: Kind, raw: unknown): Record<string, unknown> {
     case 'send':
       if (str(a.text) === undefined) throw bad('a send needs text');
       out = pick(a, ['text', 'answers']);
+      // An agent on the main Mac sent it (its send_message, API 134): that
+      // runner takes it as not Mike's, no further than the ceiling its
+      // sender reaches, and held back if its sender is by outside content
+      // (runner/src/rpc-gate.ts sets all three). Never with answers to a
+      // card, which only his apps send. His own message carries none of them.
+      if (a.by === 'agent') {
+        out = { text: a.text, by: 'agent' };
+        if (a.ceiling !== undefined) {
+          if (!PERMISSION_MODES.includes(a.ceiling as never)) throw bad(`ceiling must be one of ${PERMISSION_MODES.join(', ')}`);
+          out.ceiling = a.ceiling;
+        }
+        if (typeof a.outside === 'string' && a.outside) out.outside = a.outside.slice(0, 40);
+      }
       break;
     case 'respond':
       if (!str(a.approvalId) || !['allow', 'allowAlways', 'deny', 'answered'].includes(String(a.decision))) throw bad('a respond needs approvalId and decision');

@@ -413,6 +413,21 @@ output cannot renew image work. Rejected oversized output imports no images.
   Another landing waits; exiting, including a crash, releases the lock.
   Beside it, `threadbear-land-times.log` records how long each landing's
   check took (branch, commit, step times, no output), cut back at 1 MiB.
+  Once it has landed, for each `package-lock.json` whose `node_modules` in
+  the main checkout another worktree links to, and which is behind that
+  lock (whether this landing moved it or an unvouched sync did) (`runner/src/main-installs.ts`), it runs `npm
+  ci` of main's commit, when `runner/landed-main.json` vouches for it, in
+  `runner/npm-builds/` in the data dir, from that commit's package.json,
+  lock, `.npmrc` and tarballs alone (read with git and checked against
+  their hashes),
+  renames the result over the main checkout's `node_modules` and removes
+  the old one. npm never runs in the checkout itself. One at a time per
+  checkout, under a lock file beside its build folder. It writes
+  `node_modules/.threadbear-installed.json` (the lock's hash). A folder
+  whose package.json has install scripts of its own, a binding.gyp, a
+  shrinkwrap or linked folders is left alone, with a line saying so; so are
+  pnpm, yarn and bun installs, and Windows. `scripts/sync-main.sh` and this
+  repo's `worktree-setup.sh` do the same.
   In a repo with a GitHub workflow marked `# tb land: hold while red`
   (in this one, every workflow but `mac-release.yml`), it runs your `gh` to ask GitHub how that
   workflow's last runs on main went, when the landing changes files it
@@ -687,19 +702,25 @@ output cannot renew image work. Rejected oversized output imports no images.
   (`seen.mjs`, which does nothing) whose running Grok reports, so a thread
   whose plugin didn't load is stopped. The guard reads
   `~/.grok/trusted_folders.toml` (`runner/src/adapters/acp/grok-guard.ts`).
-- **When Google's antigravity-acp (Gemini) is set up and signed in**
-  (`antigravityPath` in `runner.json`, or an `agy_acp_server.par` on your
-  PATH, signed by Google), it starts that for threads on Gemini, runs
-  `/usr/bin/codesign --verify` on it and the `localharness_external` beside
-  it, and runs it with `--version` when the runner starts. Each session opens
-  in an empty folder under your temp folder (`threadbear-acp-session-*`),
-  removed when it ends, as Antigravity writes a `skills/` folder into the
-  folder its session opens in. Threadbear never updates or downloads it.
-  To show how much of your Google plan is left, it also starts it for a few
-  seconds a minute after the runner starts, every 10 minutes after that and
-  shortly after each Gemini turn (at most every 2 minutes), in an empty
-  folder under your temp folder (`threadbear-acp-*`, removed after), and asks
-  it `/usage`, which the server answers itself without a model turn
+- **When Google's Antigravity (shown as Gemini) is set up and signed in**
+  (`antigravityPath` in `runner.json`, else `~/.local/bin/agy`, `agy` on
+  your PATH (on a Mac only) or an `agy_acp_server.par` on your PATH, the
+  first signed in; each signed by Google), it starts the file a link to it
+  really leads to, as checked, for threads on Gemini (`agy acp` for `agy`), runs
+  `/usr/bin/codesign --verify` on it (and on the `localharness_external`
+  beside a `.par`), and runs it with `--version` when the runner starts.
+  Each session opens in an empty folder under your temp folder
+  (`threadbear-acp-session-*`), removed when it ends, as the `.par` writes a
+  `skills/` folder into the folder its session opens in. Threadbear never
+  updates or downloads it (`agy` updates itself).
+  To show how much of your Google plan is left, it also reads it a minute
+  after the runner starts, every 10 minutes after that and shortly after each
+  Gemini turn (at most every 2 minutes), in an empty folder under your temp
+  folder (`threadbear-acp-job-*`, removed after, and swept if a crash left
+  it): `agy usage --json` for `agy` (a process group of its own, ended
+  after 50 seconds, along with anything it left running), or for a `.par`,
+  starting it and asking it `/usage`. Either asks Google
+  without a model turn
   (`runner/src/adapters/acp/agy-usage.ts`, `runner/src/limit-recheck.ts`).
 - **New installs start threads on Auto.** On Auto, Claude runs with its
   safety check approving or blocking each action, and Codex asks before
@@ -1094,6 +1115,12 @@ output cannot renew image work. Rejected oversized output imports no images.
   second opinion on any proposed relay) to steer running threads, settle
   stale inbox duplicates, or queue quiet notes for the next turn without
   pushing into snoozed, archived, private or outside-tainted threads.
+  A few seconds after you write in a thread, and when a turn ends with a
+  card of questions, the same two models are also sent your latest message
+  there (with its agent's words just before and since) and, for idle inbox
+  threads that name that thread or read alike, their open questions and
+  the start of their agent's last message, to tick off any you have
+  already settled.
   Mike's publishing runner also sends commit messages to Opus through its
   Claude pool when preparing a daily release, to write the plain-language release notes.
   The input includes subjects and bodies of merged commits, including pull requests.
@@ -1204,8 +1231,27 @@ output cannot renew image work. Rejected oversized output imports no images.
   server with the same name as one of Threadbear's, so a look-alike server
   still asks before running: `~/.cursor/mcp.json`,
   `~/.config/opencode/opencode.json` (or `.jsonc`), `~/.grok/config.toml`,
-  and `$GEMINI_HOME`'s `settings.json`, `antigravity/mcp_config.json` and
-  `antigravity-acp/settings.json`, plus each one's copy in the folder. OpenCode itself reads
+  and `$GEMINI_HOME`'s `settings.json`, `config/mcp_config.json`,
+  `config/plugins/*/mcp_config.json`, `antigravity/mcp_config.json` and
+  `antigravity-acp/settings.json`, plus `.gemini/settings.json` in the
+  thread's folder, and `mcp_config.json` in `.agents/`, `.agent/`,
+  `_agents/` and `_agent/` in the thread's folder and each folder above it
+  up to its git repository's top, a linked folder's too (each other tool's
+  copy is in the folder), each read where it is; such a folder that's a
+  link isn't gone into and counts as naming it. A repository's plugins
+  there (a `plugins` folder or a `plugins.json`) aren't followed: any there
+  counts as naming it, so in that repository Threadbear's own tools ask in
+  Gemini threads. Your own `config/plugins.json` is followed to the plugin
+  folders it names and the `*plugins*.json` manifests it inherits from,
+  wherever they are, 64 of each at most. One it can't follow for certain
+  (a network path, more than that, a file, or a link to one, not named
+  like a manifest or in Antigravity's sign-in folders) isn't opened and
+  counts as naming it, as does a config that isn't a plain file, has
+  another hard link, links into those folders (or, in a repository, links
+  at all) or is on a network path, and any look that opens more than 512
+  files or 4 MB in all. Each file is read once, at its real place. Agent
+  Archive's name is looked for the same way.
+  OpenCode itself reads
   `~/.config/opencode` and, as it does anywhere, your `~/.claude/skills`; a
   folder's own OpenCode config and plugins are turned off. To show OpenCode's
   tokens and estimated API spend in Usage, `runner/src/token-tally.ts` also
@@ -1224,7 +1270,10 @@ output cannot renew image work. Rejected oversized output imports no images.
   (never opened). Grok itself reads `~/.grok`, and as it does anywhere your
   `~/.claude` settings, hooks, skills and `CLAUDE.md`; its threads run your
   own Grok and Claude hooks.
-- Whether `$GEMINI_HOME/antigravity-acp/acp_token.json` (`~/.gemini` by
+- Whether `~/.local/bin/agy`, or `agy` or `agy_acp_server.par` on your PATH,
+  exists and where it really leads, whether
+  `$GEMINI_HOME/antigravity-cli/cache/onboarding.json` (for `agy`) or
+  `$GEMINI_HOME/antigravity-acp/acp_token.json` (for a `.par`; `~/.gemini` by
   default) exists (never opened), and on an Antigravity thread whether its
   own `$GEMINI_HOME/antigravity-acp/brain/<sessionId>/mcp` directory exists
   (never opened, so Antigravity can read its lazy MCP tool schemas without
@@ -1356,7 +1405,61 @@ support) and accepts bridge messages only from the main frame. Each HTML option
 shot renders live and directly interactive inside an opaque
 `<iframe sandbox="allow-scripts">` served from its own `tb-card://<token>`
 origin backed by `LocalPreviewSite` (single-file digest-checked, zero network,
-clipboard/drag/print/file-picker blocked). Videos and sounds play inline with
+clipboard/drag/print/file-picker blocked). Each card runs at most four workers
+at once (none in a frame inside it or in a worker), ended with its page
+(`desktop/gpui/native/card_workers.js`). The app watches the pane from
+outside (`desktop/gpui/src/review_window/card_watch.rs`): once a second it asks
+the pane which cards are running and how long its main thread was held up (a
+50 ms beat in a script world no page reaches, counting each time it's over
+25 ms late while the page is in sight, up to 5 seconds at a time), and reads
+with `proc_pid_rusage` the processor time and memory of WebKit's web content,
+GPU and networking processes (only review panes use WebKit in the app; a
+page's Blobs are held in the networking one), and from the IORegistry the GPU
+process's graphics chip time (the GPU driver's `accumulatedGPUTime` for that
+process's queues, each matched to what it was at the last read, at most 2
+seconds a read, a read the registry changed under retried, and one that
+still can't be read counting as not read). The chip's time only tells a page
+waiting on it is working: it's no budget, as the driver's queues can't be
+told apart reliably enough to stop a page on. "Busy" below means, in sight, those processes used a
+quarter of a core or the GPU process a quarter of the graphics chip while
+the pane waited, and out of sight the web content process alone (the other
+two may be working for another pane). The pane is stopped if it doesn't answer for 5 seconds
+while they're busy, or for 20 seconds in sight whatever they're doing; if,
+while they're busy, it's held up more than 15 seconds in all of any 30 (in
+sight all the while by the beat, busy from the ask before, else by how long
+its answers took; the
+first time in a review it's only loaded again, with nothing held: heavy
+pages loading over and over can add up to it too); if they use more than 25
+seconds of processor time in any 30, or more than 2 GB together (each at
+its most since the last read, if that rose, after the first); or if its process
+crashes or WebKit ends it over a limit while in sight, or out of sight while
+cards were running, over WebKit's own limit, or for a crash or an ending
+WebKit doesn't explain over 1 GB (macOS ends a process out of sight to free
+memory, and WebKit calls that a crash). An ending the app asked for never
+counts. The app then kills the
+web content process (SIGKILL, only after checking it's WebKit's WebContent
+process) and the networking one if it holds more than 256 MB, and once it has
+ended loads the pane again, showing the cards to blame as their stills with a
+line saying why, for as long as the app runs. After three stops a review's
+pages show as stills, and after five the pane draws the review itself; stops
+are counted per review for as long as the app runs, and after ten stops of
+pages in all its reviews (a stop with none running isn't theirs) no review's
+pages run until the app is opened again. MediaRecorder, WebCodecs, media
+sources and WebGPU are off in the pane (WebKit's settings, checked before the
+pane is used, and the card and worker guards), speech is taken away from
+cards, and a card's policy has `media-src 'none'`, so no card keeps the
+Mac's media encoders or decoders, or speech, busy outside the budget. A card
+that keeps the graphics chip busy without holding the pane up, or makes
+macOS's compositor work hard, isn't stopped while the pane is in sight (out
+of sight its pages are taken down after 10 seconds). If the
+processes can't be read for 10 seconds, no page runs until they can. "Out of
+sight" includes the window minimised or covered and the app hidden. Any other
+ending while the pane is out of sight isn't counted, and the pane loads again
+when it's back. Out of sight for 10
+seconds, the pane's pages are taken down (their workers end with them) and
+load again when it's back. A
+card's own pictures are charged to its page's request and byte budget, and
+one refused for good isn't decoded again. Videos and sounds play inline with
 native controls. On Windows, Linux, and older macOS, the review pane renders
 pictures, hand-drawn agent marks, and notes directly in GPUI
 (`desktop/gpui/src/review_window/pane/native_body.rs`) and opens clips, sounds, and

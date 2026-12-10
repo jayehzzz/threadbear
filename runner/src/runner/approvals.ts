@@ -137,7 +137,7 @@ export const approvalsPart = {
     });
     // Approving a plan isn't writing here: it doesn't lift outside content's
     // hold (runner/outside.ts; Codex's review, 3 Dec 2026).
-    this.send(params.threadId, PLAN_GO_AHEAD, [], { notOwner: true });
+    this.send(params.threadId, PLAN_GO_AHEAD, [], { notOwner: true, mikesAct: true });
     return {};
   },
 

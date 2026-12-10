@@ -21,6 +21,7 @@ Layout rules:
 - Each topic file should be compact markdown with frontmatter (\`type: preference | requirement | implementation-choice | fact | gotcha\`) and crisp bullets. When adding or pruning a topic file, update that scope's \`MEMORY.md\` index (keep it under 200 lines, 1 bullet per topic pointing to \`topics/<slug>.md\`). Never blank out an existing \`MEMORY.md\`.
 - Tier-1 rule proposals ("proposals"): ONLY for genuine standing rules in \`global/RULES.md\` or \`projects/<id>/CREW.md\`. These are queued for human approval, never applied directly.
 - Pruning ("prune"): list stale, superseded, or contradicted \`*/topics/<slug>.md\` paths to delete cleanly (git history keeps them reversible).
+- When a thread finishes something a topic lists as pending (a review, a release, a fix), rewrite that line as done and drop its follow-up steps; prune the topic only when nothing in it is still worth knowing.
 
 Reply with JSON only, no prose and no code fence:
 {"writes": {"<vault-path>": "<full markdown content>"}, "proposals": {"<tier1-path>": "<full markdown content>"}, "prune": ["<tier2-topic-path>"], "summary": "one short line"}`;

@@ -4,19 +4,19 @@
 // is the Runner; runner.ts puts them on its prototype.
 import type { Runner } from '../runner.ts';
 import type { RunnerPart } from './part.ts';
-import type { Account, ImageRef, Pool, Provider } from '../protocol.ts';
+import type { Account, ImageRef, Pool, Provider, UsageWindow } from '../protocol.ts';
 import { ErrorCode, RpcError } from '../protocol.ts';
 import { cutOut } from '../store.ts';
-import { accountRoom, resetTime } from '../usage.ts';
+import { accountRoom, MIN_ROOM_PERCENT, resetTime, type UsageReading } from '../usage.ts';
 import { DEFAULT_POOL_FOLDERS, peekRunnerJson, readRunnerJson, writeRunnerJson } from '../config.ts';
-import { UNKNOWN_WAIT_MS, WAIT_SLACK_MS, backAt, blockedUntil, limitWhy, isBackup, loginOk, nextLogin, pickInPool, pickLogin, poolAccounts, poolForFolder, poolProviders, readPools, roomWait, validatePools } from '../pools.ts';
+import { UNKNOWN_WAIT_MS, WAIT_SLACK_MS, backAt, blockedUntil, limitWhy, isBackup, loginOk, nextLogin, parseResetIn, pickInPool, pickLogin, poolAccounts, poolForFolder, poolProviders, readPools, roomWait, validatePools } from '../pools.ts';
 import { combineHandoff, HANDOFF_BUDGET, HANDOFF_IMAGE_LIMIT, historyItems, selectHistory } from '../handoff-history.ts';
 import { CODEX_CLEARED_NOTE } from '../slash-commands.ts';
 import { MAX_IMAGES_PER_SEND } from '../media-quota.ts';
 import type { ThreadState } from '../runner.ts';
 import type { ThreadRecord } from '../store.ts';
 import { CARRY_ON_BACK, CARRY_ON_MOVED, CARRY_ON_SIGNED_OUT } from './carry-on.ts';
-import { exhaustedModelWindow, isExhaustedModelWindow, modelAccounts, modelRow, modelTitle, ModelListsPending, nativeModelProvider, pickerModelRow } from './models.ts';
+import { antigravityBestGroupRoom, antigravityGroupWindows, antigravityModelGroup, antigravityRunsBothGroups, exhaustedModelWindow, isExhaustedModelWindow, modelAccounts, modelLoginOk, modelRow, modelTitle, ModelListsPending, nativeModelProvider, pickerModelRow, viewForModel, type AntigravityModelGroup } from './models.ts';
 import { providerName } from '../providers.ts';
 import { refusalHoldMs } from '../sign-in-state.ts';
 
@@ -32,6 +32,46 @@ function claudeFiveHourLimit(account: Account, now: number, message: string): { 
   const end = Date.parse(fiveHour?.resetsAt ?? '');
   if (Number.isFinite(end) && end > now) return { until: end, resetsAt: fiveHour!.resetsAt };
   return { until: now + UNKNOWN_WAIT_MS };
+}
+
+// On a login running both of Antigravity's groups, a turn that ran out spent
+// its own model's group, whatever the other's state: the window to record at
+// 0% for that group (its tightest, the 5-hour on a tie), until the reset the
+// message names, else the window's own, else UNKNOWN_WAIT_MS. Undefined
+// anywhere else, where the whole login ran dry (markRanDry).
+function antigravityGroupLimit(account: Account, model: string | undefined, now: number, message: string): { group: AntigravityModelGroup; window: UsageWindow; room: number } | undefined {
+  const group = antigravityModelGroup(account, model);
+  if (!group) return undefined;
+  const windows = antigravityGroupWindows(account, group);
+  const effective = (w: UsageWindow) => (w.resetsAt && Date.parse(w.resetsAt) <= now ? 100 : w.remainingPercent);
+  const isFiveHour = (w: UsageWindow) => w.kind === 'five_hour' || /^5-hour\b/i.test(w.title);
+  const target = [...windows].sort((a, b) => effective(a) - effective(b) || Number(isFiveHour(b)) - Number(isFiveHour(a)))[0] ?? {
+    kind: group === 'gemini' ? ('five_hour' as const) : ('other' as const),
+    title: group === 'gemini' ? '5-hour' : '5-hour Claude and GPT',
+    remainingPercent: 0,
+  };
+  const resetIn = message ? parseResetIn(message) : undefined;
+  const targetEnd = target.resetsAt ? Date.parse(target.resetsAt) : NaN;
+  const resetsAt = resetIn !== undefined
+    ? new Date(now + resetIn).toISOString()
+    : Number.isFinite(targetEnd) && targetEnd > now ? target.resetsAt! : new Date(now + UNKNOWN_WAIT_MS).toISOString();
+  // The room it had, from the reading: none, and only the reset ends the hold.
+  const room = windows.length ? Math.min(...windows.map(effective)) : Infinity;
+  return { group, window: { kind: target.kind, title: target.title, remainingPercent: 0, resetsAt }, room };
+}
+
+function overlayWindow(account: Account, dry: UsageWindow): Account {
+  const existing = account.usage?.windows ?? [];
+  const match = (w: UsageWindow) => w.kind === dry.kind && (w.kind !== 'weekly_model' && w.kind !== 'other' ? true : w.title === dry.title);
+  const i = existing.findIndex(match);
+  const windows = i >= 0 ? existing.map((w, idx) => (idx === i ? dry : w)) : [...existing, dry];
+  return {
+    ...account,
+    usage: {
+      ...(account.usage ?? { readAt: new Date().toISOString(), source: 'live' as const }),
+      windows,
+    },
+  };
 }
 
 export const poolsPart = {
@@ -202,21 +242,24 @@ export const poolsPart = {
       const pooled = matches.filter((a) => pooledIds.has(a.id));
       const known = pooled.length ? pooled : matches;
       if (p.modelFallback && pool) preferredWithoutRoom = poolAccounts(pool, known).find((a) => !a.signedOut && !a.planEnded)?.id;
-      const candidates = p.modelFallback ? known.filter((a) => loginOk(a) && !exhaustedModelWindow(a, model, now)) : known;
+      const candidates = p.modelFallback ? known.filter((a) => modelLoginOk(a, model) && !exhaustedModelWindow(a, model, now)) : known;
       // Both remote pickers show duplicate ids once, with Claude and
       // Codex first. A Mac picker can name its provider.
       const first = candidates.find((a) => a.provider === 'claude') ?? candidates.find((a) => a.provider === 'codex') ?? candidates[0];
       if (first) {
         const eligible = candidates.filter((a) => a.provider === first.provider);
+        // Each judged by the room its model's turns have (an `agy` login's
+        // Claude and GPT group for a Claude model).
+        const seen = eligible.map((a) => viewForModel(a, model));
         let withoutRoom: { poolId: string; accountId: string } | undefined;
         for (const candidate of search) {
-          const accountId = pickInPool(candidate, eligible, { provider: first.provider, prefer, now });
+          const accountId = pickInPool(candidate, seen, { provider: first.provider, prefer, now });
           if (accountId) return { poolId: candidate.id, accountId };
           const member = poolAccounts(candidate, eligible)[0];
           if (member) withoutRoom ??= { poolId: candidate.id, accountId: member.id };
         }
         if (withoutRoom) return withoutRoom;
-        return { accountId: pickLogin(eligible, { provider: first.provider, prefer, now }) ?? first.id };
+        return { accountId: pickLogin(seen, { provider: first.provider, prefer, now }) ?? first.id };
       }
 
       // Prefixes are a cold native fallback only once ACP lists are known.
@@ -238,9 +281,12 @@ export const poolsPart = {
     const mainProviders = poolProviders(pool, accounts.filter((a) => !isBackup(pool, a)));
     const provider = !p.modelFallback && hint && providers.includes(hint) ? hint : mainProviders[0] ?? providers[0];
     const fallback = p.modelFallback ? accounts.filter((a) => this.scheduleFallbackModel(a, now) !== null) : accounts;
-    let accountId = pickInPool(pool, fallback, { provider, prefer, now });
+    // Each as the model a new thread there runs sees it (an `agy` login by
+    // that model's group).
+    const seen = fallback.map((a) => viewForModel(a, this.newThreadModel(a, now, Boolean(p.modelFallback))));
+    let accountId = pickInPool(pool, seen, { provider, prefer, now });
     if (!accountId && (p.modelFallback || !(p.model && hint === provider))) {
-      const next = nextLogin(pool, fallback, { accountId: '', provider }, now);
+      const next = nextLogin(pool, seen, { accountId: '', provider }, now);
       if (!('waitUntil' in next)) accountId = next.accountId;
     }
     // If there is nothing to fall back to yet, keep the preferred model
@@ -261,10 +307,38 @@ export const poolsPart = {
     const canRun = (model: string) => !exhaustedModelWindow(account, model, now);
     if (configured && this.modelFits(account, configured) && canRun(configured)) return configured;
     if (account.defaultModel && canRun(account.defaultModel)) return undefined;
+    // An `agy` login whose default's group is out: a model from the other.
+    if (antigravityRunsBothGroups(account) && account.models?.some((m) => !canRun(m.id))) return account.models.find((m) => canRun(m.id))?.id ?? null;
     const hasModelLimits = account.usage?.windows.some((w) => isExhaustedModelWindow(w, now));
     if (account.provider !== 'claude' || !hasModelLimits) return undefined;
     if (this.modelFits(account, 'opus') && canRun('opus')) return 'opus';
     return account.models?.find((m) => canRun(m.id))?.id ?? null;
+  },
+
+  // The model a turn of this thread would run on a login: its own on its
+  // provider's (unless a schedule's fallback must change it), else what a
+  // move there gives it (moveLogin).
+  turnModel(this: Runner, rec: ThreadRecord, account: Account, now: number): string | undefined {
+    if (account.provider === rec.provider) {
+      const model = rec.model ?? account.defaultModel;
+      if (!rec.modelFallback || !model || !exhaustedModelWindow(account, model, now)) return model;
+    }
+    return this.newThreadModel(account, now, Boolean(rec.modelFallback));
+  },
+
+  // The model a thread new to this login runs there (a new thread naming
+  // none, or moveLogin): the schedule's fallback, else the runner's default
+  // for the provider, either dropped for the login's own when the login
+  // doesn't offer it (checkSettings).
+  newThreadModel(this: Runner, account: Account, now: number, fallback: boolean): string | undefined {
+    const model = fallback ? this.scheduleFallbackModel(account, now) ?? undefined : this.defaultModelFor(account.provider);
+    return (model && this.modelFits(account, model) ? model : undefined) ?? account.defaultModel;
+  },
+
+  // The logins as this thread's turns on each would see them (viewForModel),
+  // for the pickers and waits: an `agy` login by its model's group.
+  modelViews(this: Runner, rec: ThreadRecord, accounts: Account[], now: number): Account[] {
+    return accounts.map((a) => viewForModel(a, this.turnModel(rec, a, now)));
   },
 
   needsScheduledFallback(this: Runner, rec: ThreadRecord, account: Account): boolean {
@@ -307,7 +381,7 @@ export const poolsPart = {
     if (!rec.modelFallback && !deferred) return matches;
     const now = this.clock.now();
     const preferred = matches.filter(a => this.poolSelectedModelHasRoom(rec, a, now));
-    if (!rec.modelFallback || (rec.explicitModel && preferred.some(loginOk))) return preferred;
+    if (!rec.modelFallback || (rec.explicitModel && preferred.some((a) => modelLoginOk(a, rec.model ?? a.defaultModel)))) return preferred;
     return accounts.filter(a => (a.provider === rec.provider && preferred.includes(a) && !this.needsScheduledFallback(rec, a))
       || this.scheduleFallbackModel(a, now) !== null);
   },
@@ -316,16 +390,21 @@ export const poolsPart = {
   // has general room. Both quotas have to be ready on the same login.
   poolRoomWait(this: Runner, rec: ThreadRecord, pool: Pool, accounts: Account[] = this.usableAccounts(), now: number = this.clock.now(), deferred = false): ReturnType<typeof roomWait> {
     const matches = this.poolModelMatches(rec, pool, accounts);
-    if (!rec.modelFallback && !deferred) return roomWait(pool, matches, now, (id) => this.dryUntil(id));
+    if (!rec.modelFallback && !deferred) return roomWait(pool, this.modelViews(rec, matches, now), now, (id) => this.dryUntil(id));
     const hasModel = (a: Account, at: number) => (matches.includes(a) && this.poolSelectedModelHasRoom(rec, a, at))
       || (rec.modelFallback && this.scheduleFallbackModel(a, at) !== null);
     let first = Infinity;
     let accountId: string | undefined;
     for (const account of poolAccounts(pool, accounts)) {
       if (account.signedOut || account.planEnded) continue;
-      const generalReset = loginOk(account) ? now : backAt(account, now, this.dryUntil(account.id));
-      if (generalReset === undefined) continue;
-      let reset = generalReset;
+      // A schedule's fallback can run either of an `agy` login's groups: the
+      // first back counts.
+      const models = rec.modelFallback && antigravityRunsBothGroups(account)
+        ? [...new Map((account.models ?? []).map((m) => [antigravityModelGroup(account, m.id), m.id])).values()]
+        : [this.turnModel(rec, account, now)];
+      const backs = models.map((m) => viewForModel(account, m)).map((seen) => (loginOk(seen) ? now : backAt(seen, now, this.dryUntil(account.id)))).filter((t): t is number => t !== undefined);
+      if (!backs.length) continue;
+      let reset = Math.min(...backs);
       if (!hasModel(account, reset)) {
         const resets = (account.usage?.windows ?? [])
           .filter((w) => isExhaustedModelWindow(w, reset))
@@ -358,7 +437,12 @@ export const poolsPart = {
     const ranOn = st.rt.sessionAccountId ?? rec.accountId;
     if (ranOn !== rec.accountId) {
       const old = this.usableAccounts().find((a) => a.id === ranOn);
-      if (old) this.markRanDry(old, limitMessage);
+      if (old) {
+        const oldModel = (st.rt.ranWith ? st.rt.ranWith.model : rec.model) ?? st.rt.sessionModel ?? old.defaultModel;
+        const groupDry = antigravityGroupLimit(old, oldModel, this.clock.now(), limitMessage);
+        if (groupDry) this.recordAntigravityGroupDry(old.id, groupDry);
+        else this.markRanDry(old, limitMessage);
+      }
       return;
     }
     rec.limitHitTurn = turnId;
@@ -374,42 +458,55 @@ export const poolsPart = {
       // Grok review thread (pinned) found grok-main out of its balance (a
       // 402 while its reading showed room) and the next review went to it
       // again, all afternoon (4 Dec 2026).
-      const model = rec.model ?? st.rt.sessionModel ?? own?.defaultModel;
+      // The model the turn ran on, not one picked since.
+      const model = (st.rt.ranWith ? st.rt.ranWith.model : rec.model) ?? st.rt.sessionModel ?? own?.defaultModel;
       const now = this.clock.now();
-      if (own && !(model && loginOk(own) && exhaustedModelWindow(own, model, now))) {
-        this.markRanDry(own, limitMessage);
+      const agyGroupDry = own ? antigravityGroupLimit(own, model, now, limitMessage) : undefined;
+      if (own && agyGroupDry) {
+        this.recordAntigravityGroupDry(own.id, agyGroupDry);
         this.armRoomTimer();
+      } else {
+        const ownModelOnly = Boolean(own && model && loginOk(own) && exhaustedModelWindow(own, model, now));
+        if (own && !ownModelOnly) {
+          this.markRanDry(own, limitMessage);
+          this.armRoomTimer();
+        }
       }
       if (this.bucket(rec) !== 'inbox' || rec.queue.length || rec.carryOnAtReset === false) return;
-      this.waitForOwnLogin(st, 'hit its usage limit.', limitMessage);
+      this.waitForOwnLogin(st, 'hit its usage limit.', limitMessage, agyGroupDry?.window, agyGroupDry?.group);
       return;
     }
     const now = this.clock.now();
     const was = own;
-    const model = rec.model ?? st.rt.sessionModel ?? was?.defaultModel;
-    const modelLimit = rec.modelFallback && model && was && loginOk(was) ? exhaustedModelWindow(was, model, now) : undefined;
+    const model = (st.rt.ranWith ? st.rt.ranWith.model : rec.model) ?? st.rt.sessionModel ?? was?.defaultModel;
+    const agyGroupDry = was ? antigravityGroupLimit(was, model, now, limitMessage) : undefined;
+    if (was && agyGroupDry) this.recordAntigravityGroupDry(was.id, agyGroupDry);
+    const modelLimit = agyGroupDry?.window ?? (rec.modelFallback && model && was && loginOk(was) ? exhaustedModelWindow(was, model, now) : undefined);
     if (was && !modelLimit) this.markRanDry(was, limitMessage);
     if (this.bucket(rec) !== 'inbox') return;
     // A message sent meanwhile goes next; the before-a-turn check moves it.
     if (rec.queue.length) return;
-    const accounts = this.poolTurnAccounts(rec, pool);
+    const rawAccounts = agyGroupDry && was
+      ? this.usableAccounts().map((a) => (a.id === was.id ? overlayWindow(a, agyGroupDry.window) : a))
+      : this.usableAccounts();
+    const accounts = this.poolTurnAccounts(rec, pool, rawAccounts);
     const after = accounts.find((a) => a.id === rec.accountId) ?? was;
     const title = was?.title ?? rec.accountId;
     const waits = rec.carryOnAtReset !== false;
     // A carry-on that runs dry too moves on again while another login has
     // room (Mike, 12 Nov: it should just carry on). It can't loop: each
     // login that runs dry is marked blocked until its window resets.
-    const next = nextLogin(pool, accounts, modelLimit ? { ...rec, accountId: '' } : rec, now, (id) => this.dryUntil(id));
+    const next = nextLogin(pool, this.modelViews(rec, accounts, now), modelLimit && rec.modelFallback ? { ...rec, accountId: '' } : rec, now, (id) => this.dryUntil(id));
     if ('waitUntil' in next) {
       if (waits) {
         const lead = rec.explicitModel && rec.model && !rec.modelFallback
           ? `No login in ${pool.title} has room for ${was ? modelTitle(was, rec.model) : rec.model}.`
           : `Every login in ${pool.title} is out of room.`;
-        this.startWait(st, rec.modelFallback ? this.poolRoomWait(rec, pool) : next, lead);
+        this.startWait(st, rec.modelFallback || modelLimit ? this.poolRoomWait(rec, pool, rawAccounts, now, Boolean(modelLimit && !rec.modelFallback)) : next, lead);
       }
       return;
     }
-    this.moveLogin(st, accounts.find((a) => a.id === next.accountId)!, `${title} ${modelLimit ? `hit its ${modelLimit.title} limit` : after ? limitWhy(after, now, true) : 'hit its usage limit'}`);
+    this.moveLogin(st, accounts.find((a) => a.id === next.accountId)!, `${title} ${modelLimit ? `hit its ${modelLimit.title} limit` : after ? limitWhy(viewForModel(after, model), now, true) : 'hit its usage limit'}`);
     this.carryOn(st, CARRY_ON_MOVED);
   },
 
@@ -429,9 +526,9 @@ export const poolsPart = {
     if (!pool || this.bucket(rec) !== 'inbox' || rec.queue.length) return;
     const accounts = this.usableAccounts();
     const was = accounts.find((a) => a.id === rec.accountId);
-    // Claude and Codex refusals are remembered by SignInState so a pool can't
-    // bounce between two refused logins.
-    if (was?.provider !== 'claude' && was?.provider !== 'codex') return;
+    // Claude, Codex and Antigravity refusals are remembered by SignInState so a
+    // pool can't bounce between two refused logins.
+    if (was?.provider !== 'claude' && was?.provider !== 'codex' && was?.provider !== 'antigravity') return;
     // Remember every refused login on this failover chain so even a Runner
     // without SignInState (tests, forks) can never bounce between two refused
     // logins indefinitely.
@@ -439,7 +536,8 @@ export const poolsPart = {
     refused.add(rec.accountId);
     const signedIn = accounts.map((a) => (refused.has(a.id) ? { ...a, signedOut: true } : a));
     const eligible = this.poolTurnAccounts(rec, pool, signedIn);
-    const next = nextLogin(pool, eligible, rec, this.clock.now(), (id) => this.dryUntil(id));
+    const now = this.clock.now();
+    const next = nextLogin(pool, this.modelViews(rec, eligible, now), rec, now, (id) => this.dryUntil(id));
     if ('waitUntil' in next) {
       if (rec.modelFallback && rec.carryOnAtReset !== false && poolAccounts(pool, signedIn).some((a) => !a.signedOut && !a.planEnded)) {
         this.startWait(st, this.poolRoomWait(rec, pool, signedIn), `${was.title} is signed out and the pool's other available logins are out of room.`);
@@ -448,6 +546,87 @@ export const poolsPart = {
     }
     this.moveLogin(st, accounts.find((a) => a.id === next.accountId)!, `${was?.title ?? rec.accountId} is signed out`);
     this.carryOn(st, CARRY_ON_SIGNED_OUT);
+  },
+
+  // An `agy` group a turn ran out of: its window at 0% now, and held there
+  // until its reset or a reading with more room in that group than it had
+  // when it ran out (holdAntigravityGroups), as markRanDry holds a login: the
+  // next reading, taken moments later, can still show the room it refused.
+  // A refusal while it's held keeps the hold's room (the 0% the window shows
+  // then is the hold's own), and its end only moves later.
+  recordAntigravityGroupDry(this: Runner, accountId: string, dry: { group: AntigravityModelGroup; window: UsageWindow; room: number }): void {
+    let window = dry.window;
+    const until = Date.parse(window.resetsAt ?? '');
+    if (Number.isFinite(until)) {
+      const holds = this.groupDry.get(accountId) ?? new Map();
+      const prev = holds.get(dry.group);
+      const held = prev && prev.until > this.clock.now() ? prev : undefined;
+      if (held && held.until > until) window = { ...window, resetsAt: held.window.resetsAt };
+      holds.set(dry.group, { window, until: Math.max(until, held?.until ?? 0), room: held?.room ?? dry.room });
+      this.groupDry.set(accountId, holds);
+    }
+    try {
+      this.usage?.record(accountId, { windows: [window] });
+    } catch (e) {
+      this.log.warn('could not record an Antigravity group usage limit', { accountId, error: String(e) });
+    }
+  },
+
+  // A reading of an `agy` login, with each group a turn ran out of still at
+  // 0% (recordAntigravityGroupDry) unless the reading has more room in it now
+  // than then, or its reset has passed. A reading that shows any of the
+  // group's windows out gives the hold its end, earlier or later than the
+  // one it had (often a guess): the last of those windows' resets, as the
+  // group is back only when each is. One showing room leaves it.
+  holdAntigravityGroups(this: Runner, accountId: string, reading: UsageReading): UsageReading {
+    const holds = this.groupDry.get(accountId);
+    if (!holds?.size) return reading;
+    const now = this.clock.now();
+    const account: Account = { id: accountId, provider: 'antigravity', title: '', configDir: '', usage: { readAt: new Date(now).toISOString(), source: 'live', windows: reading.windows } };
+    let windows = reading.windows;
+    for (const [group, hold] of holds) {
+      const own = antigravityGroupWindows(account, group);
+      const was = hold.until;
+      const ends = own.filter((w) => w.remainingPercent < MIN_ROOM_PERCENT).map((w) => Date.parse(w.resetsAt ?? '')).filter(Number.isFinite);
+      if (ends.length) {
+        hold.until = Math.max(...ends);
+        hold.window = { ...hold.window, resetsAt: new Date(hold.until).toISOString() };
+      }
+      const room = own.length ? Math.min(...own.map((w) => w.remainingPercent)) : undefined;
+      // A reading that shows it out is its room from now on (as dryRoom),
+      // so the next one with more counts it back, reset named or not.
+      // Back means room to work in again, not just a little less spent.
+      if (room !== undefined && room < MIN_ROOM_PERCENT) hold.room = Math.min(hold.room, room);
+      if (hold.until <= now || (room !== undefined && room > hold.room && room >= MIN_ROOM_PERCENT)) {
+        holds.delete(group);
+        this.shortenOwnWaits(accountId, group, now);
+        continue;
+      }
+      if (hold.until < was) this.shortenOwnWaits(accountId, group, hold.until);
+      const at = windows.findIndex((w) => w.kind === hold.window.kind && w.title === hold.window.title);
+      windows = at >= 0 ? windows.map((w, i) => (i === at ? { ...w, remainingPercent: 0, resetsAt: hold.window.resetsAt } : w)) : [...windows, hold.window];
+    }
+    if (!holds.size) this.groupDry.delete(accountId);
+    return windows === reading.windows ? reading : { ...reading, windows };
+  },
+
+  // Pinned threads waiting on this login for this `agy` group: a wait
+  // longer than `at` (the group's hold ending earlier, or now, back) ends
+  // then, when endWait looks again (armRoomTimer, which recordReading runs).
+  shortenOwnWaits(this: Runner, accountId: string, group: AntigravityModelGroup, at: number): void {
+    const account = this.safeAccounts().find((a) => a.id === accountId);
+    if (!account) return;
+    const now = this.clock.now();
+    for (const st of this.threads.values()) {
+      const { rec } = st;
+      const w = rec.waitingForRoom;
+      if (!w || rec.accountId !== accountId || this.poolById(rec.poolId)) continue;
+      if (st.rt.waitGroup !== group && antigravityModelGroup(account, this.turnModel(rec, account, now)) !== group) continue;
+      const until = at + (at > now ? WAIT_SLACK_MS : 0);
+      if (Date.parse(w.until) <= until) continue;
+      rec.waitingForRoom = { ...w, until: new Date(until).toISOString() };
+      this.markDirty(st);
+    }
   },
 
   // A login a turn or small job found at its limit counts as blocked until its
@@ -477,7 +656,8 @@ export const poolsPart = {
     // (Runner.onOutput, limits); none at all, and only the block's own end
     // lets it back.
     if (!stillDry) {
-      this.dryRoom.set(account.id, account.usage?.blocked ? 0 : (accountRoom(account) ?? Infinity));
+      const multiRoom = antigravityRunsBothGroups(account) ? antigravityBestGroupRoom(account.usage?.windows ?? []) : undefined;
+      this.dryRoom.set(account.id, account.usage?.blocked ? 0 : (multiRoom ?? accountRoom(account) ?? Infinity));
       if (account.email) this.dryEmail?.set(account.id, account.email.toLowerCase());
       else this.dryEmail?.delete(account.id);
     }
@@ -551,7 +731,7 @@ export const poolsPart = {
   // at its limit resets plus a minute, or UNKNOWN_WAIT_MS when no reading
   // says when. The login was marked ran-dry before this (onUsageLimit), as
   // a pool thread's is: a reading can show room a refusal says isn't there.
-  waitForOwnLogin(this: Runner, st: ThreadState, why: string, limitMessage = ''): void {
+  waitForOwnLogin(this: Runner, st: ThreadState, why: string, limitMessage = '', groupDry?: UsageWindow, dryGroup?: AntigravityModelGroup): void {
     const { rec } = st;
     const now = this.clock.now();
     const account = this.usableAccounts().find((a) => a.id === rec.accountId);
@@ -562,10 +742,18 @@ export const poolsPart = {
     // first) the named 5-hour reset or the tightest window's reset, or UNKNOWN_WAIT_MS.
     const shortMsg = limitMessage || (rec.limitHitKind === 'five_hour' ? '5-hour limit' : '');
     const shortLimit = account ? claudeFiveHourLimit(account, now, shortMsg) : undefined;
-    const at = account
-      ? (backAt(account, now, this.dryUntil(account.id)) ?? (shortLimit ? shortLimit.until : blockedUntil(account, now, limitMessage)))
+    // As the turn's model sees it: an `agy` login's own group, with the
+    // window the turn just ran out of (groupDry) if it isn't recorded yet.
+    // In a turn, the model it ran with; else the one picked, then the
+    // login's default (what the next turn sends).
+    const model = (st.rt.ranWith ? st.rt.ranWith.model : rec.model) ?? account?.defaultModel;
+    const seen = account ? viewForModel(groupDry ? overlayWindow(account, groupDry) : account, model) : undefined;
+    const at = seen
+      ? (backAt(seen, now, this.dryUntil(seen.id)) ?? (shortLimit ? shortLimit.until : blockedUntil(seen, now, limitMessage)))
       : now + UNKNOWN_WAIT_MS;
     this.startWait(st, { waitUntil: new Date(at + WAIT_SLACK_MS).toISOString(), accountId: rec.accountId }, `${account?.title ?? rec.accountId} ${why}`);
+    const group = dryGroup ?? (account ? antigravityModelGroup(account, model) : undefined);
+    if (group) st.rt.waitGroup = group;
   },
 
   // Mike's choice on the limit box: off ends any wait for room, with a
@@ -611,6 +799,7 @@ export const poolsPart = {
     // waitingForRoom so a failed write does not strand the queued schedule.
     this.emit(st, { type: 'system.note', text: `${lead} Carrying on at ${at}${who ? ` when ${who} is back` : ''}.`, login: true });
     rec.waitingForRoom = { until: w.waitUntil, ...(w.accountId ? { accountId: w.accountId } : {}) };
+    delete st.rt.waitGroup;
     this.markDirty(st);
     this.armRoomTimer();
   },
@@ -629,9 +818,11 @@ export const poolsPart = {
     const now = this.clock.now();
     const accounts = this.usableAccounts();
     const current = accounts.find((a) => a.id === rec.accountId);
-    // A pinned thread waits on its own login and nothing else.
+    // A pinned thread waits on its own login and nothing else. Its login is
+    // judged by the model its next turn there runs (a schedule's fallback).
+    const threadModel = current ? this.turnModel(rec, current, now) : rec.model;
     if (!pool) {
-      if (current && !loginOk(current)) {
+      if (current && !modelLoginOk(current, threadModel)) {
         this.waitForOwnLogin(st, 'is still at its limit.');
         return;
       }
@@ -641,17 +832,17 @@ export const poolsPart = {
     }
     let moved = false;
     const eligible = this.poolTurnAccounts(rec, pool, accounts, deferredSchedule === 'reset');
-    const to = early === undefined ? undefined : eligible.find((a) => a.id === early && loginOk(a) && pool.accountIds.includes(a.id));
+    const to = early === undefined ? undefined : eligible.find((a) => a.id === early && modelLoginOk(a, this.turnModel(rec, a, now)) && pool.accountIds.includes(a.id));
     if (to) {
-      this.moveLogin(st, to, current ? `${current.title} ${limitWhy(current, now, true)}` : `${rec.accountId} isn't on this Mac`);
+      this.moveLogin(st, to, current ? `${current.title} ${limitWhy(viewForModel(current, threadModel), now, true)}` : `${rec.accountId} isn't on this Mac`);
       moved = true;
-    } else if (!current || !eligible.includes(current) || !pool.accountIds.includes(current.id) || !loginOk(current)) {
-      const next = nextLogin(pool, eligible, rec, now, (id) => this.dryUntil(id));
+    } else if (!current || !eligible.includes(current) || !pool.accountIds.includes(current.id) || !modelLoginOk(current, threadModel)) {
+      const next = nextLogin(pool, this.modelViews(rec, eligible, now), rec, now, (id) => this.dryUntil(id));
       if ('waitUntil' in next) {
         this.startWait(st, this.poolRoomWait(rec, pool, accounts, now, deferredSchedule === 'reset'), `Still no room in ${pool.title}.`);
         return;
       }
-      const why = current ? `${current.title} ${pool.accountIds.includes(current.id) ? limitWhy(current, now) : `isn't in ${pool.title}`}` : `${rec.accountId} isn't on this Mac`;
+      const why = current ? `${current.title} ${pool.accountIds.includes(current.id) ? limitWhy(viewForModel(current, threadModel), now) : `isn't in ${pool.title}`}` : `${rec.accountId} isn't on this Mac`;
       this.moveLogin(st, accounts.find((a) => a.id === next.accountId)!, why);
       moved = true;
     }
@@ -697,7 +888,7 @@ export const poolsPart = {
     // Another login: never the one it ran dry on, whose block a reading
     // from another of its sessions can clear (a model's own limit).
     const accounts = this.poolTurnAccounts(rec, pool, this.usableAccounts(), rec.queue[0]?.waitForRoom === 'reset');
-    const next = nextLogin(pool, accounts, rec, now, (id) => this.dryUntil(id));
+    const next = nextLogin(pool, this.modelViews(rec, accounts, now), rec, now, (id) => this.dryUntil(id));
     if ('waitUntil' in next) return undefined;
     // The login the wait is for is back at its reset, a minute before
     // `until`. That's the timer's, with its minute of grace, as a provider
@@ -715,9 +906,15 @@ export const poolsPart = {
     const w = rec.waitingForRoom;
     if (!w || rt.deleted || rt.turn || (rec.queue.length && !rec.queue[0]?.waitForRoom) || this.bucket(rec) !== 'inbox' || rec.carryOnAtReset === false) return false;
     const pool = this.poolById(rec.poolId);
-    if (!pool?.accountIds.includes(rec.accountId) || !this.readBack.has(rec.accountId)) return false;
+    if (!pool?.accountIds.includes(rec.accountId)) return false;
+    // Read back with room, or a schedule's fallback that would run another
+    // `agy` group than the one that ran out, whose room a reading shows.
+    const own = this.usableAccounts().find((a) => a.id === rec.accountId);
+    const otherGroup = Boolean(own && rec.modelFallback && antigravityModelGroup(own, this.turnModel(rec, own, this.clock.now())) !== antigravityModelGroup(own, rec.model ?? own.defaultModel));
+    if (!this.readBack.has(rec.accountId) && !otherGroup) return false;
     const current = this.poolTurnAccounts(rec, pool, this.usableAccounts(), rec.queue[0]?.waitForRoom === 'reset').find((a) => a.id === rec.accountId);
-    return !!current && loginOk(current);
+    // By the model its next turn there runs (a schedule's fallback).
+    return !!current && modelLoginOk(current, this.turnModel(rec, current, this.clock.now()));
   },
 
   // One timer for every thread waiting for room, at the earliest `until`

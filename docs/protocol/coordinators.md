@@ -92,7 +92,7 @@ updatedAt, closedAt? }`. Older coordinators without `loops` default to `[]`.
 - `coordinators.replyLoop` sends the user's reply to the coordinator thread
   referencing the loop's title (refused while paused). For `waiting_on_user`
   (default `close: true`) it records the answer and closes the loop. A Not now
-  reply postpones it until tomorrow at 9 a.m. local time. For `user_question`
+  reply closes it with the answer Not now and no wake, so it isn't asked again. For `user_question`
   (`close: false`, follow-up) it moves the loop back to `open`.
 
 The runner stores briefs, helper sessions and checkpoints outside model context.
@@ -240,8 +240,8 @@ when it matches a choice on one active ask. Convex continues to mirror the
 legacy card fields. Only a reply to the current card can resolve a task through
 the legacy card route. Include new or changed decisions that are ready to ask.
 The runner keeps omitted decisions on the card and in Tasks. Ask new questions
-when a job finishes if they would hold that card back. Not now postpones until
-9 a.m. tomorrow. Linked comparisons stay open across unrelated turns.
+when a job finishes if they would hold that card back. Not now closes the decision
+for good (answer Not now, no wake); Postpone in Tasks puts it off to a date. Linked comparisons stay open across unrelated turns.
 
 `markTaskDone` marks a user-owned action done. `closeTask` confirms an
 agent-owned action that is ready to close, including a substantive question

@@ -910,7 +910,7 @@ impl Threadbear {
                 "today": card.today.as_ref().map(|t| &t.0),
                 "logins": card.sections.iter().flat_map(|section| section.logins.iter().map(move |l| json!({
                     "name": l.name,
-                    "open": self.usage.open.contains(&row_key(&card.id, &l.id)),
+                    "open": self.usage.open.contains(&row_key(&card.id, l)),
                     "provider": section.title,
                     "note": l.note,
                     "today": l.today.as_ref().map(|t| &t.0),
@@ -1701,7 +1701,7 @@ fn pool_card(
     let mut rows = v_flex().w_full().gap(px(2.)).p(px(4.));
     for (s, section) in card.sections.iter().enumerate() {
         for login in &section.logins {
-            let key = row_key(&card.id, &login.id);
+            let key = row_key(&card.id, login);
             rows = rows.child(login_row(
                 &format!("{}-{s}", card.id),
                 &key,
@@ -1727,8 +1727,16 @@ fn pool_card(
 
 /// A login's row in a pool's card, for remembering it's open: a login can
 /// be in more than one pool.
-fn row_key(card: &str, login: &str) -> String {
-    format!("{card}/{login}")
+/// A login's row, or one of its quotas' rows (`LoginRow.part`).
+fn row_key(card: &str, login: &LoginRow) -> String {
+    row_key_of(card, &login.id, login.part.as_deref())
+}
+
+fn row_key_of(card: &str, login: &str, part: Option<&str>) -> String {
+    match part {
+        Some(part) => format!("{card}/{login}#{part}"),
+        None => format!("{card}/{login}"),
+    }
 }
 
 fn icon(symbol: &str, size: f32, colour: Hsla) -> Icon {
@@ -1796,7 +1804,11 @@ fn login_row(
     cx: &mut Context<Threadbear>,
 ) -> AnyElement {
     let colour = login_colour(&login.id, accounts, dark);
-    let id = |part: &str| SharedString::from(format!("usage-{key}-{}-{part}", login.id));
+    let row_id = match &login.part {
+        Some(quota) => format!("{}#{quota}", login.id),
+        None => login.id.clone(),
+    };
+    let id = |part: &str| SharedString::from(format!("usage-{key}-{row_id}-{part}"));
     let name = crate::highlights::tipped_as(
         h_flex().id(id("name")).gap(px(6.)).items_center().min_w_0(),
         login.tip.clone(),
@@ -5183,8 +5195,23 @@ pub(crate) fn automation(
             let t = app.read(cx);
             rules::groups(&t.logins.pools, &t.logins.accounts)
                 .iter()
-                .filter(|g| g.accounts().iter().any(|a| a.id == account))
-                .map(|g| row_key(&g.id, account))
+                .flat_map(|g| {
+                    g.accounts()
+                        .into_iter()
+                        .filter(|a| a.id == account)
+                        .flat_map(|a| {
+                            let quotas = rules::quotas(a);
+                            if quotas.is_empty() {
+                                vec![row_key_of(&g.id, account, None)]
+                            } else {
+                                quotas
+                                    .iter()
+                                    .map(|q| row_key_of(&g.id, account, Some(&q.name)))
+                                    .collect()
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
                 .collect()
         };
         if keys.is_empty() {

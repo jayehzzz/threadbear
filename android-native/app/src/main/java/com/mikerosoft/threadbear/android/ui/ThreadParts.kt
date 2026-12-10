@@ -631,11 +631,13 @@ fun GapView(gap: TurnGap) {
 
 /**
  * "Bear with me · 12s" while a turn runs, or what it's doing. The seconds
- * count from when the phone first saw it working.
+ * count from the turn's start (`Turns.liveStart`), or else from when the
+ * phone first saw it working.
  */
 @Composable
-fun WorkingLine(text: String?) {
-    val started = remember { System.currentTimeMillis() }
+fun WorkingLine(text: String?, since: java.time.Instant? = null) {
+    val seen = remember { System.currentTimeMillis() }
+    val started = since?.toEpochMilli() ?: seen
     val now = rememberNow(1000)
     val seconds = maxOf(0L, (now.toEpochMilli() - started) / 1000)
     val elapsed = if (seconds < 60) "${seconds}s" else "${seconds / 60}m ${seconds % 60}s"

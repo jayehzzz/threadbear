@@ -1,4 +1,5 @@
 import mikecannLint from "mikecann-lint";
+import oracles from "@tanstack/eslint-plugin-oracles";
 
 // This repo's TypeScript, for the rules below the pack's.
 const TS = ["{runner,relay,convex,web}/**/*.{ts,tsx,mts,cts}"];
@@ -57,5 +58,15 @@ export default [
       "web/src/link-policy.ts",
     ],
     linterOptions: { reportUnusedDisableDirectives: "off" },
+  },
+  oracles.configs.recommended,
+  oracles.configs.production,
+  {
+    files: ["runner/src/**/*.{ts,tsx,js,jsx,mjs}"],
+    plugins: { oracle: oracles },
+    rules: {
+      "oracle/no-oracle-disable": "error",
+      "oracle/probe-form": "error",
+    },
   },
 ];

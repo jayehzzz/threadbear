@@ -31,8 +31,16 @@ When('I size the preview window to {int} by {int}', async function (this: Thread
 });
 
 Then('the script reports a window id and size {int} by {int}', async function (this: ThreadbearWorld, width: number, height: number) {
-  const result = await this.app.do({ cmd: 'window' });
-  assert.match(String(result), new RegExp('^ok [0-9]+ ' + width + 'x' + height + '$'));
+  // GPUI's Mac resize lands on a later turn of the main loop, so a read
+  // straight after can still see the old size (once in 40 runs, 9 Dec).
+  const want = new RegExp('^ok [0-9]+ ' + width + 'x' + height + '$');
+  const deadline = Date.now() + 5_000;
+  let result = String(await this.app.do({ cmd: 'window' }));
+  while (!want.test(result) && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 120));
+    result = String(await this.app.do({ cmd: 'window' }));
+  }
+  assert.match(result, want);
 });
 
 When('I click Librarian by its coordinates', async function (this: ThreadbearWorld) {

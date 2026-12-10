@@ -1464,6 +1464,18 @@ fn step(
             click_at(window, at, button, count, cx);
             Ok(json!(clicked("click-at ok", &before, window, cx)))
         }
+        // The pointer moves to (x, y) with no click, as a person's would
+        // (hovers and tooltips follow it): for clips, so a click's tooltip
+        // goes when the pointer moves on.
+        "pointer-move" => {
+            let (Some(x), Some(y)) = (cmd["x"].as_f64(), cmd["y"].as_f64()) else {
+                return Err("needs x and y".into());
+            };
+            window.render_frame(cx);
+            window.pointer_move(point(px(x as f32), px(y as f32)), None, cx);
+            window.refresh();
+            Ok(json!("pointer-move ok"))
+        }
         "expand" | "collapse" => {
             let open = text(cmd, "cmd") == "expand";
             let row = text(cmd, "row").to_string();

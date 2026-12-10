@@ -58,7 +58,7 @@ export function historyItems(events: PersistedEvent[], skipTurnId?: string, skip
       if (skipSeqs?.has(e.seq)) continue;
       // An agent's message (another thread's, or a move's `then`) isn't
       // Mike's, though it came in as one.
-      const who = !e.origin && sentByAgent(e.text) ? 'Agent message' : 'User';
+      const who = !e.origin && (e.notOwner || sentByAgent(e.text)) ? 'Agent message' : 'User';
       const prefix = `${who}: `;
       const body = clip(e.text, MESSAGE_CHARS);
       const images = e.images?.length ? e.images : undefined;

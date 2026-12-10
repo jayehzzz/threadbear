@@ -412,6 +412,18 @@ export function pickTests(reach: Map<string, number> | undefined, times: Map<str
   return { tests, covering: all.length, tooSlow: all.filter((t) => nearest(t) && t.ms > slowest(t)).map((t) => t.test).sort() };
 }
 
+// How long each test file takes: the smaller of check.sh's time and what a
+// run here last measured. Not this tool's own alone: a test left out as too
+// slow is never run here again, so one slow measurement would leave it out
+// for good (on 9 Dec 2026 a busy machine gave thread-keys.test.ts 160 s
+// against check.sh's 45 s, and rpc-gate.ts and rpc-auth.ts were scored
+// without the tests of the gate).
+export function mergeTimes(check: Map<string, number>, mine: Record<string, number>): Map<string, number> {
+  const times = new Map(check);
+  for (const [test, ms] of Object.entries(mine)) times.set(test, Math.min(ms, times.get(test) ?? Infinity));
+  return times;
+}
+
 // ---- what to mutate, in what order ------------------------------------------
 
 // First the modules where a bug nobody notices costs the most, and where a
@@ -617,6 +629,14 @@ type TestRun = { outcome: 'passed' | 'failed' | 'timeout'; ms: number; tail: str
 
 // The switches check.sh and the workflows give the unit tests, and none of
 // what names the live runner or the thread this was started from.
+// Every folder under `dir` made one its owner can empty.
+function makeWritable(dir: string): void {
+  fs.chmodSync(dir, 0o700);
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (e.isDirectory()) makeWritable(path.join(dir, e.name));
+  }
+}
+
 function makeTestEnv(tmp: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, THREADBEAR_JOB_PRIORITY: 'normal', THREADBEAR_CLI_UPDATES: 'off', THREADBEAR_SYNC: 'off', THREADBEAR_NODE: process.execPath, NSUnbufferedIO: 'YES', TMPDIR: tmp };
   env.PATH = `${path.dirname(process.execPath)}${path.delimiter}${env.PATH ?? ''}`;
@@ -704,7 +724,7 @@ export async function runMutation(options: Options): Promise<Night> {
   const graph = buildReverseGraph(runnerDir, fs.globSync('test/unit/**/*.test.ts', { cwd: runnerDir }).map(slashed).sort());
   const state = readState(options.results);
   const before = structuredClone(state);
-  const times = new Map<string, number>([...readTimes(options.times), ...Object.entries(state.times)]);
+  const times = mergeTimes(readTimes(options.times), state.times);
   const save = () => writeJson(path.join(options.results, 'state.json'), state);
 
   // Tests leave their temp folders behind when they're stopped, and a night
@@ -713,12 +733,24 @@ export async function runMutation(options: Options): Promise<Night> {
   // name, as some tests make sockets under it and a socket's path can't be
   // long.
   const tmp = path.join(fs.realpathSync(os.tmpdir()), `tbm${process.pid.toString(36)}`);
-  const emptyTmp = () => {
-    try {
-      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 2 });
-    } catch {
-      // something a stopped test left running is still writing there: next time
+  const removeTmp = () => {
+    // The second go is for folders a stopped test left read-only (the
+    // plugin snapshots are, and the test that makes them never got to
+    // take them away): rmSync says ENOTEMPTY of those.
+    for (const unlock of [false, true]) {
+      try {
+        if (unlock) makeWritable(tmp);
+        fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 2 });
+        return;
+      } catch {
+        // or something a stopped test left running is still writing there:
+        // next time, or never. Not worth the night: thrown at the end of a
+        // run, it once cost the night its record (9 Dec 2026).
+      }
     }
+  };
+  const emptyTmp = () => {
+    removeTmp();
     fs.mkdirSync(tmp, { recursive: true });
   };
   const env = makeTestEnv(tmp);
@@ -782,13 +814,17 @@ export async function runMutation(options: Options): Promise<Night> {
       const closest = Math.min(...(reach?.values() ?? []));
       const nearest = [...(reach ?? [])].filter(([, hops]) => hops === closest).map(([test]) => test);
       const prior = state.files[file];
-      const priorHolds = prior !== undefined && !options.redo && prior.tests.every((t) => reach?.has(t) && isFile(path.join(runnerDir, t))) && prior.key === getFileKey(runnerDir, file, prior.tests, settings, nearest);
+      const fresh = pickTests(reach, times, settings);
+      // A test of its own that was too slow to run and now isn't: its
+      // survivors may be that test's to catch, so it's all run again.
+      const regained = (prior?.tooSlow ?? []).some((t) => fresh.tests.includes(t));
+      const priorHolds = prior !== undefined && !options.redo && !regained && prior.tests.every((t) => reach?.has(t) && isFile(path.join(runnerDir, t))) && prior.key === getFileKey(runnerDir, file, prior.tests, settings, nearest);
       if (priorHolds && (prior.status === 'done' || prior.status === 'uncovered')) {
         carried++;
         continue;
       }
       // Carrying on a module the last run left partway: with the tests it had.
-      const picked = priorHolds && prior.status === 'partial' ? { ...pickTests(reach, times, settings), tests: prior.tests } : pickTests(reach, times, settings);
+      const picked = priorHolds && prior.status === 'partial' ? { ...fresh, tests: prior.tests } : fresh;
       const entry: FileResult = priorHolds && prior.status === 'partial' ? prior
         : { key: getFileKey(runnerDir, file, picked.tests, settings, nearest), at: '', status: 'partial', covering: picked.covering, tests: picked.tests, ...(picked.tooSlow.length > 0 ? { tooSlow: picked.tooSlow } : {}), mutants: sampled.length, results: [] };
       state.files[file] = entry;
@@ -870,7 +906,7 @@ export async function runMutation(options: Options): Promise<Night> {
   } finally {
     process.off('SIGINT', interrupt);
     process.off('SIGTERM', interrupt);
-    fs.rmSync(tmp, { recursive: true, force: true });
+    removeTmp();
   }
   if (interrupted) stopped = 'interrupted';
   save();

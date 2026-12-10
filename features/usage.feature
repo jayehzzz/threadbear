@@ -42,15 +42,18 @@ Feature: The Usage panel and its honey pot
     Then in the "Not in a pool" card, "Cursor" says why: "Needs a Cursor API key"
 
   # Mike's Gemini login showed no figures (23 Nov 2026). The runner reads its
-  # Google plan with antigravity-acp's own /usage: the Gemini models' 5-hour
-  # and weekly windows decide its room, and the Claude and GPT group's week
-  # gets a meter of its own that never does.
+  # Google plan with antigravity-acp's own /usage. The Gemini models and the
+  # Claude and GPT models have separate 5-hour and weekly limits, so each
+  # gets a row of its own (9 Dec 2026): one running out leaves the other's
+  # models running.
   @usage.pools
   Scenario: A Gemini login shows how much of its Google plan is left
     When I click the honey pot in the activity bar
     And a Gemini login with its plan's usage is added
-    Then in the "Not in a pool" card, "Gemini" has the "antigravity" logo and a ring at 55%
-    And in the "Not in a pool" card, "Gemini" has "5-hour 91% left, Weekly 55% left, Weekly Claude and GPT 100% left"
+    Then in the "Not in a pool" card, "Gemini models" has the "antigravity" logo and a ring at 55%
+    And in the "Not in a pool" card, "Gemini models" has "5-hour 91% left, Weekly 55% left"
+    And in the "Not in a pool" card, "Claude and GPT models" has the "antigravity" logo and a ring at 100%
+    And in the "Not in a pool" card, "Claude and GPT models" has "5-hour 100% left, Weekly 100% left"
 
   # Option A of Mike's 27 Nov 2026 review: OpenCode has no weekly quota for
   # pay-as-you-go API keys, so its row shows today's spend badge, today/week

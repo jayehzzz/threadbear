@@ -351,6 +351,37 @@ object Turns {
      * rows, nor a note (the done card and the reply's buttons go by the
      * reply before it).
      */
+    /**
+     * When the turn still going started, for "Bear with me · 12s": its first
+     * row, back past its own messages and Mike's steers (rows of one turn
+     * share its `turn`), stopping at Mike's message that started it. Null
+     * when the last row (past a note) is a reply (a turn the agent started by
+     * itself that has written nothing yet) or the time can't be right, so the
+     * line counts from when the phone saw it (Turns.swift, liveStart). Only
+     * the live history will do: phone:thread's rows have no `summary` or `turn`.
+     */
+    fun liveStart(messages: List<PhoneMessage>, now: Instant = Instant.now()): Instant? {
+        var i = messages.indexOfLast { it.role != Role.NOTE }
+        if (i < 0 || messages[i].summary) return null
+        while (i > 0) {
+            val cur = messages[i]
+            val prev = messages[i - 1]
+            val a = cur.turn
+            val b = prev.turn
+            if (a != null && b != null) {
+                if (a != b) break
+            } else if ((cur.role == Role.USER && cur.origin != "runner") || prev.summary) {
+                break
+            }
+            i--
+        }
+        val start = messages[i].at
+        // Not a week old, as the Mac's juice::turn_start, nor ahead of this
+        // phone's clock (a runner's ahead would hold the count at 0s).
+        if (start.isAfter(now) || start.isBefore(now.minusSeconds(7 * 24 * 3600))) return null
+        return start
+    }
+
     fun lastShown(messages: List<PhoneMessage>): PhoneMessage? = messages.lastOrNull { it.role != Role.NOTE && (it.role != Role.TOOL || isStep(it)) }
 
     internal fun isStep(m: PhoneMessage): Boolean = when (m.role) {

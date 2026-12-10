@@ -7,6 +7,7 @@
 // WKWebView + WKURLSchemeHandler wrapper.
 #![cfg(target_os = "macos")]
 
+use super::card_watch::{self, Ended, Queues, Step, Usage, Watchdog, Why, MAX_QUEUES};
 use futures::channel::mpsc;
 use serde_json::{json, Value};
 use std::cell::Cell;
@@ -15,12 +16,16 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::fs::File;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use threadbear_core::local_preview::Site;
 use threadbear_core::reducer::DesignReview;
 
 const PANE_HTML: &str = include_str!("../../assets/review-pane.html");
+/// Run in every card's frame before its own scripts: how many workers it may
+/// run (card_watch.rs keeps what they do within the pane's budget).
+const CARD_WORKERS_GUARD: &str = include_str!("../../native/card_workers.js");
 
 /// Maximum bytes read per HTTP Range slice (keeps scrubbing fast and memory low).
 const RANGE_CHUNK_MAX: u64 = 4 * 1024 * 1024;
@@ -69,6 +74,7 @@ extern "C" {
         parent_nsview: *mut c_void,
         instance_id: u64,
         session_token: *const c_char,
+        card_guard: *const c_char,
     ) -> *mut c_void;
     fn tb_canvas_place(handle: *mut c_void, x: f64, y: f64, w: f64, h: f64);
     fn tb_canvas_set_hidden(handle: *mut c_void, hidden: bool);
@@ -77,6 +83,20 @@ extern "C" {
     fn tb_canvas_has_keyboard(handle: *mut c_void) -> bool;
     fn tb_canvas_edit(handle: *mut c_void, command: *const c_char) -> bool;
     fn tb_canvas_close(handle: *mut c_void);
+    fn tb_canvas_ping(handle: *mut c_void, seq: u64);
+    fn tb_canvas_usage(
+        handle: *mut c_void,
+        pids: *mut i32,
+        cpu_ns: *mut u64,
+        footprint: *mut u64,
+        gpu_ns: *mut u64,
+        gpu_cap: usize,
+        gpu_len: *mut usize,
+    ) -> bool;
+    fn tb_canvas_stop(handle: *mut c_void) -> bool;
+    fn tb_canvas_reload(handle: *mut c_void);
+    fn tb_canvas_visible(handle: *mut c_void) -> bool;
+    fn tb_canvas_stop_network(handle: *mut c_void, min_bytes: u64) -> bool;
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +114,9 @@ pub(super) enum CanvasEvent {
 #[derive(Clone)]
 struct CardEntry {
     site: Arc<Site>,
+    /// Its page's digest: a page stopped for taking a pane past its budget
+    /// isn't served again.
+    digest: String,
     /// The data: pictures taken out of its page, answered only as the app
     /// made them (Daybreak 236 review: a card is an agent's html too).
     pictures: Arc<threadbear_web::pictures::Shelf>,
@@ -137,6 +160,100 @@ static REGISTRY: LazyLock<Mutex<HashMap<u64, Arc<ServeData>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static SENDERS: LazyLock<Mutex<HashMap<u64, mpsc::UnboundedSender<CanvasEvent>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// What each pane's web view has told its watchdog since the last tick: the
+/// page's answers, the cards served, and whether WebKit ended its process.
+#[derive(Default)]
+struct Inbox {
+    answers: Vec<Answered>,
+    served: HashMap<String, Instant>,
+    /// WebKit ended its process, and why if it said.
+    ended: Option<Ended>,
+}
+
+/// The page's answer to the watchdog's ask `seq`, at `at`: the cards it's
+/// running, and how long its main thread was held up since the last.
+struct Answered {
+    seq: u64,
+    live: Option<Vec<String>>,
+    held: Option<Duration>,
+    at: Instant,
+}
+
+/// The most held-up time an answer may say (more is the page's word for a
+/// minute).
+const MAX_HELD_MS: u64 = 60_000;
+
+static INBOX: LazyLock<Mutex<HashMap<u64, Inbox>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn to_inbox(instance_id: u64, f: impl FnOnce(&mut Inbox)) {
+    if let Ok(mut inbox) = INBOX.lock() {
+        if let Some(inbox) = inbox.get_mut(&instance_id) {
+            f(inbox);
+        }
+    }
+}
+
+/// The pages stopped for taking a review pane past its budget, by their
+/// digest, and why: shown as their stills from then on while the app runs,
+/// in any review (a new copy of the page with other bytes runs again).
+static HELD: LazyLock<Mutex<HashMap<String, Why>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Enough for every page a long session's reviews could stop.
+const MAX_HELD: usize = 4096;
+
+fn held(digest: &str) -> Option<Why> {
+    HELD.lock().ok()?.get(digest).copied()
+}
+
+fn hold(digest: &str, why: Why) {
+    if let Ok(mut held) = HELD.lock() {
+        if held.len() < MAX_HELD || held.contains_key(digest) {
+            held.entry(digest.to_owned()).or_insert(why);
+        }
+    }
+}
+
+/// How often each review has had its pages stopped, by its id, and whether
+/// it was held up too long once already (card_watch.rs's warning), for any
+/// pane that shows it while the app runs.
+static REVIEW_STOPS: LazyLock<Mutex<HashMap<String, (u32, bool)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The networking process's memory at which a stop ends it too.
+const NETWORK_STOP_BYTES: u64 = 256 << 20;
+
+/// Stops in all the app's reviews since it started (card_watch.rs's
+/// `SESSION_NO_LIVE_AFTER`).
+static SESSION_STOPS: AtomicU32 = AtomicU32::new(0);
+
+fn review_stops(review_id: &str) -> (u32, bool) {
+    REVIEW_STOPS
+        .lock()
+        .ok()
+        .and_then(|stops| stops.get(review_id).copied())
+        .unwrap_or((0, false))
+}
+
+fn set_review_stops(review_id: &str, count: u32, warned: bool) {
+    if let Ok(mut stops) = REVIEW_STOPS.lock() {
+        if stops.len() < MAX_HELD || stops.contains_key(review_id) {
+            stops.insert(review_id.to_owned(), (count, warned));
+        }
+    }
+}
+
+/// A card page's policy. Pictures only from its own pictures' folder, which
+/// answers with what the app made of the data: pictures written into the
+/// page, never one as written, nor the page itself taken for a picture
+/// (WebKit decodes what an `<img>` is given whatever its type: Gemini,
+/// Daybreak 236 review). No clips or sounds of its own: they'd play at once
+/// and keep the Mac's media decoders busy outside the budget card_watch.rs
+/// holds (a card is one file, so any would be ones it made itself).
+fn card_csp(token: &str) -> String {
+    format!(
+        "default-src tb-card://{token} 'unsafe-inline' 'unsafe-eval' data: blob:; img-src tb-card://{token}/{CARD_PICTURES}; connect-src tb-card://{token} data: blob:; frame-src tb-card://{token}; worker-src blob:; media-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'"
+    )
+}
 
 fn random_token() -> String {
     use std::hash::{BuildHasher as _, Hasher as _};
@@ -458,20 +575,21 @@ extern "C" fn tb_canvas_serve(
         fill_not_found(out);
         return;
     };
+    if held(&card.digest).is_some() {
+        fill_not_found(out);
+        return;
+    }
     let asked = path_and_q.split('#').next().unwrap_or("");
     let rel_path = asked.split('?').next().unwrap_or("");
-    // Pictures only from its own pictures' folder, which answers with what
-    // the app made of the data: pictures written into the page, never one as
-    // written, nor the page itself taken for a picture (WebKit decodes what
-    // an `<img>` is given whatever its type: Gemini, Daybreak 236 review).
-    let csp = format!(
-        "default-src tb-card://{token} 'unsafe-inline' 'unsafe-eval' data: blob:; img-src tb-card://{token}/{CARD_PICTURES}; connect-src tb-card://{token} data: blob:; frame-src tb-card://{token}; worker-src blob:; form-action 'none'; base-uri 'none'; object-src 'none'"
-    );
+    let csp = card_csp(token);
     if let Some(n) = rel_path.strip_prefix(CARD_PICTURES) {
-        let made = (asked == rel_path)
+        // Each ask charged to the page's budget like any other request, and
+        // what's sent too (a page asking for its pictures in a loop runs out).
+        let made = (asked == rel_path && card.site.charge(1, 0))
             .then(|| threadbear_web::pictures::index(n))
             .flatten()
-            .and_then(|n| card.pictures.made(n).ok());
+            .and_then(|n| card.pictures.made(n).ok())
+            .filter(|made| card.site.charge(0, made.png.len() as u64));
         match made {
             Some(made) => fill_response(
                 out,
@@ -499,6 +617,11 @@ extern "C" fn tb_canvas_serve(
         return;
     };
     if served.mime.starts_with("text/html") {
+        // A page of the card is loading: the watchdog lays a freeze first on
+        // the cards that just started.
+        to_inbox(instance_id, |inbox| {
+            inbox.served.insert(token.to_owned(), Instant::now());
+        });
         if let Ok(text) = std::str::from_utf8(&served.data) {
             served.data = Arc::from(card.pictures.take_from(text).into_bytes());
         }
@@ -569,6 +692,55 @@ extern "C" fn tb_canvas_on_message(instance_id: u64, json_ptr: *const c_char) {
 #[no_mangle]
 extern "C" fn tb_canvas_on_focus(_instance_id: u64, _focused: bool) {}
 
+/// The pane's page answered the watchdog's ask `seq`: the tokens of the
+/// cards it's running, space-separated, or NULL when the answer said
+/// nothing of them, and how many milliseconds its main thread was held up
+/// since the last answer (negative when it didn't say).
+#[no_mangle]
+extern "C" fn tb_canvas_on_pong(instance_id: u64, seq: u64, live_ptr: *const c_char, held_ms: i64) {
+    let held = u64::try_from(held_ms)
+        .ok()
+        .map(|ms| Duration::from_millis(ms.min(MAX_HELD_MS)));
+    let live = (!live_ptr.is_null())
+        // SAFETY: Obj-C passes a valid NUL-terminated UTF-8 string on the main thread.
+        .then(|| unsafe { CStr::from_ptr(live_ptr) }.to_str().ok())
+        .flatten()
+        .map(|live| {
+            live.split(' ')
+                .filter(|t| !t.is_empty() && t.len() <= 64)
+                .take(64)
+                .map(str::to_owned)
+                .collect::<Vec<String>>()
+        });
+    to_inbox(instance_id, |inbox| {
+        if inbox.answers.len() < 16 {
+            inbox.answers.push(Answered {
+                seq,
+                live,
+                held,
+                at: Instant::now(),
+            });
+        }
+    });
+}
+
+/// WebKit ended the pane's web content process (canvas_webkit.m loads the
+/// pane again in a new one).
+#[no_mangle]
+extern "C" fn tb_canvas_on_terminated(instance_id: u64, reason: i32) {
+    // WebKit's _WKProcessTerminationReason: 0 over its memory limit, 1 over
+    // its processor limit, 2 asked for by the app, 3 a crash (-1: it didn't
+    // say).
+    let ended = match reason {
+        0 => Ended::Memory,
+        1 => Ended::Cpu,
+        2 => Ended::Asked,
+        3 => Ended::Crash,
+        _ => Ended::Unknown,
+    };
+    to_inbox(instance_id, |inbox| inbox.ended = Some(ended));
+}
+
 /// Whether this Mac can run the sealed WKWebView review pane (macOS 14+ with WebRTC lock).
 pub(super) fn supported() -> bool {
     // SAFETY: Pure capability query on AppKit/WebKit.
@@ -623,10 +795,19 @@ fn carry_made_stills(old: &ServeData, new: &mut ServeData) {
     }
 }
 
+/// A card on the pane: where it's served, and its page's digest, which a
+/// stop holds it to its still by.
+#[derive(Clone, Debug)]
+struct CardAt {
+    url: String,
+    token: String,
+    digest: String,
+}
+
 fn build_serve_data(
     session_token: &str,
     review: &DesignReview,
-) -> (ServeData, HashMap<(usize, usize), String>) {
+) -> (ServeData, HashMap<(usize, usize), CardAt>) {
     let mut stills = HashMap::new();
     let mut media = HashMap::new();
     let mut cards = HashMap::new();
@@ -647,11 +828,18 @@ fn build_serve_data(
                         .map(|m| m.is_file() && m.len() <= MAX_CARD_HTML_BYTES)
                         .unwrap_or(false);
                     if within_cap {
-                        if let Some(site) = Site::page_only(&real_path, digest) {
+                        if let Some(site) = Site::page_only(&real_path, digest.clone()) {
                             let token = random_token();
                             let encoded = threadbear_web::preview_rules::encode_path(&site.page);
                             let card_url = format!("tb-card://{token}/{encoded}");
-                            card_urls.insert((oi, si), card_url);
+                            card_urls.insert(
+                                (oi, si),
+                                CardAt {
+                                    url: card_url,
+                                    token: token.clone(),
+                                    digest: digest.clone(),
+                                },
+                            );
                             let pictures = threadbear_web::pictures::Shelf::at(format!(
                                 "tb-card://{token}/{}",
                                 CARD_PICTURES.trim_end_matches('/')
@@ -661,6 +849,7 @@ fn build_serve_data(
                                 CardEntry {
                                     pictures,
                                     site: Arc::new(site),
+                                    digest,
                                 },
                             );
                         }
@@ -707,10 +896,42 @@ pub(super) struct HtmlCanvas {
     frame: Cell<(f32, f32, f32, f32)>,
     hidden: Cell<bool>,
     review_key: String,
-    card_urls: HashMap<(usize, usize), String>,
+    card_urls: HashMap<(usize, usize), CardAt>,
     last_sync: String,
     pending_commands: Vec<Value>,
+    watch: Watchdog,
+    /// Every card address this pane has served, by token, with its page's
+    /// digest: a stop can blame a card of a revision the pane has since
+    /// moved on from (its frozen page never got the new one).
+    known: HashMap<String, String>,
+    review_id: String,
+    /// Since when the pane's been out of sight, and whether that's been long
+    /// enough that its pages are taken down (their workers ending with them).
+    hidden_since: Option<Instant>,
+    parked: bool,
+    /// Whether its pages could run at its last tick (another pane's stop can
+    /// change it too: `SESSION_NO_LIVE_AFTER`).
+    was_live: bool,
 }
+
+/// How long the pane may be out of sight before its pages are taken down.
+const PARK_AFTER: Duration = Duration::from_secs(10);
+/// The most card addresses a pane remembers (it starts again past this).
+const MAX_KNOWN: usize = 1024;
+
+/// What the watchdog's tick came to, for the pane.
+pub(super) enum Watch {
+    Fine,
+    /// A page was stopped and the pane is loading again: draw and sync it
+    /// again once it's ready.
+    Redraw,
+    /// The pane's web view has been stopped too often: the pane draws the
+    /// review itself.
+    GaveUp,
+}
+
+/// How often the pane ticks its page's watchdog.
+pub(super) const WATCH_EVERY: Duration = card_watch::PING_EVERY;
 
 impl HtmlCanvas {
     /// The view for a review beside the thread: the pane's document, which
@@ -726,46 +947,206 @@ impl HtmlCanvas {
         let session_token = random_token();
         let (serve_data, card_urls) = build_serve_data(&session_token, review);
         let (tx, rx) = mpsc::unbounded();
+        let token_c = CString::new(session_token.as_str()).ok()?;
+        let guard_c = CString::new(CARD_WORKERS_GUARD).ok()?;
         if let Ok(mut reg) = REGISTRY.lock() {
             reg.insert(instance_id, Arc::new(serve_data));
         }
         if let Ok(mut senders) = SENDERS.lock() {
             senders.insert(instance_id, tx);
         }
-        let token_c = CString::new(session_token.as_str()).ok()?;
-        // SAFETY: `parent` is the window's NSView on the main thread; `token_c` is valid UTF-8.
-        let handle = unsafe { tb_canvas_create(parent, instance_id, token_c.as_ptr()) };
+        if let Ok(mut inbox) = INBOX.lock() {
+            inbox.insert(instance_id, Inbox::default());
+        }
+        // SAFETY: `parent` is the window's NSView on the main thread; both strings are valid UTF-8.
+        let handle =
+            unsafe { tb_canvas_create(parent, instance_id, token_c.as_ptr(), guard_c.as_ptr()) };
         if handle.is_null() {
-            if let Ok(mut reg) = REGISTRY.lock() {
-                reg.remove(&instance_id);
-            }
-            if let Ok(mut senders) = SENDERS.lock() {
-                senders.remove(&instance_id);
-            }
+            forget_instance(instance_id);
             return None;
         }
         // SAFETY: the handle was made just now, on the main thread.
         unsafe { tb_canvas_set_plain_scroll(handle, true) };
-        Some((
-            HtmlCanvas {
-                instance_id,
-                session_token,
-                handle,
-                ready: false,
-                frame: Cell::new((0., 0., 0., 0.)),
-                hidden: Cell::new(true),
-                review_key: pane_key(review),
-                card_urls,
-                last_sync: String::new(),
-                pending_commands: Vec::new(),
-            },
-            rx,
-        ))
+        let mut canvas = HtmlCanvas {
+            instance_id,
+            session_token,
+            handle,
+            ready: false,
+            frame: Cell::new((0., 0., 0., 0.)),
+            hidden: Cell::new(true),
+            review_key: pane_key(review),
+            card_urls,
+            last_sync: String::new(),
+            pending_commands: Vec::new(),
+            watch: Watchdog::default(),
+            known: HashMap::new(),
+            review_id: review.id.clone(),
+            hidden_since: None,
+            parked: false,
+            was_live: true,
+        };
+        canvas.remember_cards();
+        canvas.watch.share_session(&SESSION_STOPS);
+        let (stops, warned) = review_stops(&review.id);
+        canvas.watch.review_stops(stops, warned);
+        Some((canvas, rx))
+    }
+
+    fn remember_cards(&mut self) {
+        if self.known.len() + self.card_urls.len() > MAX_KNOWN {
+            self.known.clear();
+        }
+        for card in self.card_urls.values() {
+            self.known.insert(card.token.clone(), card.digest.clone());
+        }
+    }
+
+    /// The watchdog's tick (card_watch.rs), once every `WATCH_EVERY`.
+    pub(super) fn watch(&mut self) -> Watch {
+        if self.watch.given_up() {
+            return Watch::GaveUp;
+        }
+        let now = Instant::now();
+        let inbox = INBOX
+            .lock()
+            .ok()
+            .and_then(|mut inbox| inbox.get_mut(&self.instance_id).map(std::mem::take))
+            .unwrap_or_default();
+        for (token, at) in &inbox.served {
+            self.watch.served(token, *at);
+        }
+        for answer in inbox.answers {
+            self.watch
+                .answered(answer.seq, answer.live, answer.held, answer.at);
+        }
+        // Out of sight: its dock tab not shown, or its window minimised,
+        // covered or hidden with the app.
+        // SAFETY: `self.handle` is owned by `self` on the main thread.
+        let hidden = self.hidden.get() || !unsafe { tb_canvas_visible(self.handle) };
+        let step = if let Some(ended) = inbox.ended {
+            // Nothing goes to a page that's gone.
+            self.ready = false;
+            self.last_sync.clear();
+            self.watch.terminated(now, !hidden, ended)
+        } else {
+            let usage = self.usage();
+            self.watch.tick(now, !hidden, usage)
+        };
+        let mut redraw = match step {
+            Step::Nothing => false,
+            Step::Ping(seq) => {
+                // SAFETY: `self.handle` is owned by `self` on the main thread.
+                unsafe { tb_canvas_ping(self.handle, seq) };
+                false
+            }
+            Step::Stop { why, blame, gone } => {
+                set_review_stops(&self.review_id, self.watch.stops(), self.watch.lag_warned());
+                // Its pages' Blobs are held in WebKit's networking process,
+                // which ending theirs only partly lets go of: that's ended
+                // too if they left much there.
+                // SAFETY: `self.handle` is owned by `self` on the main thread.
+                unsafe { tb_canvas_stop_network(self.handle, NETWORK_STOP_BYTES) };
+                for token in &blame {
+                    if let Some(digest) = self.known.get(token) {
+                        hold(digest, why);
+                    }
+                }
+                if self.watch.given_up() {
+                    // Its page is stopped all the same: the pane drawn
+                    // natively doesn't end it.
+                    // SAFETY: `self.handle` is owned by `self` on the main thread.
+                    unsafe { tb_canvas_stop(self.handle) };
+                    return Watch::GaveUp;
+                }
+                // Nothing goes to the page until it's loaded again and says
+                // it's ready, when it's sent the review with those cards held.
+                self.ready = false;
+                self.last_sync.clear();
+                if gone {
+                    // SAFETY: `self.handle` is owned by `self` on the main thread.
+                    unsafe { tb_canvas_reload(self.handle) };
+                } else {
+                    // Loaded again once it has ended (or after a moment, if
+                    // that never comes: the watchdog's Reload).
+                    // SAFETY: `self.handle` is owned by `self` on the main thread.
+                    unsafe { tb_canvas_stop(self.handle) };
+                }
+                true
+            }
+            Step::Reload => {
+                self.ready = false;
+                self.last_sync.clear();
+                // SAFETY: `self.handle` is owned by `self` on the main thread.
+                unsafe { tb_canvas_reload(self.handle) };
+                true
+            }
+        };
+        // Out of sight a while, its pages are taken down, and their workers
+        // end with them; back in sight, they load again.
+        let since = if hidden {
+            *self.hidden_since.get_or_insert(now)
+        } else {
+            self.hidden_since = None;
+            now
+        };
+        let parked = hidden && now.saturating_duration_since(since) >= PARK_AFTER;
+        // Its pages allowed to run or not since its last tick (a stop, here
+        // or in another pane, or its process read again): the pane's next
+        // sync says so.
+        let live = self.watch.live_pages();
+        redraw |= live != self.was_live;
+        self.was_live = live;
+        if parked != self.parked {
+            self.parked = parked;
+            // Straight to the page: out of sight, the pane may not be drawn.
+            // And drawn again, so its next sync says so too.
+            self.command(json!({ "kind": "park", "on": parked }));
+            redraw = true;
+        }
+        if redraw {
+            Watch::Redraw
+        } else {
+            Watch::Fine
+        }
+    }
+
+    /// What the pane's web content process has used, if it can be read.
+    fn usage(&self) -> Option<Usage> {
+        let (mut pids, mut cpu_ns, mut footprint) = ([0i32; 3], [0u64; 3], 0u64);
+        let (mut gpu_ns, mut gpu_len) = ([0u64; MAX_QUEUES], 0usize);
+        // SAFETY: `self.handle` is owned by `self` on the main thread; the
+        // outs are valid (`pids` and `cpu_ns` have the three it writes, and
+        // `gpu_ns` the `MAX_QUEUES` it's told it may).
+        let read = unsafe {
+            tb_canvas_usage(
+                self.handle,
+                pids.as_mut_ptr(),
+                cpu_ns.as_mut_ptr(),
+                &mut footprint,
+                gpu_ns.as_mut_ptr(),
+                MAX_QUEUES,
+                &mut gpu_len,
+            )
+        };
+        let queues = gpu_ns.map(Duration::from_nanos);
+        read.then(|| Usage {
+            pids,
+            cpus: cpu_ns.map(Duration::from_nanos),
+            footprint,
+            gpu: (gpu_len <= MAX_QUEUES).then(|| Queues::of(&queues[..gpu_len])),
+        })
     }
 
     pub(super) fn mark_ready(&mut self) {
         self.ready = true;
         self.last_sync.clear();
+        // A page loaded again while out of sight keeps its pages down.
+        if self.parked {
+            self.pending_commands
+                .retain(|c| c.get("kind").and_then(Value::as_str) != Some("park"));
+            self.pending_commands
+                .push(json!({ "kind": "park", "on": true }));
+        }
     }
 
     pub(super) fn place(&self, x: f32, y: f32, w: f32, h: f32, hidden: bool) {
@@ -846,6 +1227,12 @@ impl HtmlCanvas {
             self.card_urls = card_urls;
             self.review_key = next_key;
             self.last_sync.clear();
+            self.remember_cards();
+        }
+        if review.id != self.review_id {
+            self.review_id = review.id.clone();
+            let (stops, warned) = review_stops(&review.id);
+            self.watch.review_stops(stops, warned);
         }
     }
 
@@ -864,6 +1251,12 @@ impl HtmlCanvas {
     }
 
     pub(super) fn command(&mut self, cmd: Value) {
+        // A newer park says it all: one still queued from before mustn't
+        // follow it in (Gemini's and Opus's reviews).
+        if cmd.get("kind").and_then(Value::as_str) == Some("park") {
+            self.pending_commands
+                .retain(|c| c.get("kind").and_then(Value::as_str) != Some("park"));
+        }
         if !self.ready {
             self.pending_commands.push(cmd);
             return;
@@ -880,14 +1273,21 @@ impl HtmlCanvas {
     }
 }
 
+fn forget_instance(instance_id: u64) {
+    if let Ok(mut reg) = REGISTRY.lock() {
+        reg.remove(&instance_id);
+    }
+    if let Ok(mut senders) = SENDERS.lock() {
+        senders.remove(&instance_id);
+    }
+    if let Ok(mut inbox) = INBOX.lock() {
+        inbox.remove(&instance_id);
+    }
+}
+
 impl Drop for HtmlCanvas {
     fn drop(&mut self) {
-        if let Ok(mut reg) = REGISTRY.lock() {
-            reg.remove(&self.instance_id);
-        }
-        if let Ok(mut senders) = SENDERS.lock() {
-            senders.remove(&self.instance_id);
-        }
+        forget_instance(self.instance_id);
         if !self.handle.is_null() {
             // SAFETY: `self.handle` was created by `tb_canvas_create` and is released once here.
             unsafe { tb_canvas_close(self.handle) };
@@ -905,150 +1305,177 @@ impl HtmlCanvas {
         dark: bool,
         colors: &Value,
     ) -> Value {
-        let session_token = &self.session_token;
-        let card_urls = &self.card_urls;
-        let mut pictures: Vec<Value> = Vec::new();
-        let options: Vec<Value> = review
-            .options
-            .iter()
-            .enumerate()
-            .map(|(oi, opt)| {
-                let shots: Vec<Value> = opt
-                    .all_shots()
-                    .into_iter()
-                    .enumerate()
-                    .map(|(si, shot)| {
-                        let still_src = format!("still:{oi}:{si}");
-                        let has_still = !shot.image.path.is_empty();
-                        let still_url = if has_still {
-                            format!("tb-canvas://{session_token}/still/{oi}/{si}")
-                        } else {
-                            String::new()
-                        };
-                        let mut pic_entry = json!({
-                            "src": still_src,
-                            "url": still_url,
-                        });
-                        if let (Some(w), Some(h)) = (shot.image.width, shot.image.height) {
-                            if w > 0 && h > 0 {
-                                pic_entry["width"] = json!(w);
-                                pic_entry["height"] = json!(h);
-                            }
-                        }
-                        if let Some(card_url) = card_urls.get(&(oi, si)) {
-                            pic_entry["cardUrl"] = json!(card_url);
-                        }
-                        pictures.push(pic_entry);
-
-                        let kind = if shot.page().is_some() {
-                            "page"
-                        } else if shot.video().is_some() {
-                            "video"
-                        } else if shot.audio().is_some() {
-                            "audio"
-                        } else {
-                            "image"
-                        };
-
-                        let media_src = if shot.video().is_some() || shot.audio().is_some() {
-                            let m_src = format!("media:{oi}:{si}");
-                            pictures.push(json!({
-                                "src": m_src,
-                                "url": format!("tb-canvas://{session_token}/media/{oi}/{si}"),
-                            }));
-                            Some(m_src)
-                        } else {
-                            None
-                        };
-
-                        let marks_json: Vec<Value> = shot
-                            .marks
-                            .iter()
-                            .map(|m| {
-                                let mut obj = json!({
-                                    "kind": match m.kind {
-                                        threadbear_core::reducer::MarkKind::Circle => "circle",
-                                        threadbear_core::reducer::MarkKind::Underline => "underline",
-                                        threadbear_core::reducer::MarkKind::Highlight => "highlight",
-                                        threadbear_core::reducer::MarkKind::Arrow => "arrow",
-                                    },
-                                    "box": m.bbox,
-                                });
-                                if let Some(note) = &m.note {
-                                    obj["note"] = json!(note);
-                                }
-                                obj["ink"] = json!(match m.ink {
-                                    threadbear_core::reducer::MarkInk::Yellow => "yellow",
-                                    threadbear_core::reducer::MarkInk::Green => "green",
-                                    threadbear_core::reducer::MarkInk::Rose => "rose",
-                                });
-                                obj
-                            })
-                            .collect();
-
-                        let mut shot_obj = json!({
-                            "src": still_src,
-                            "kind": kind,
-                            "preview": has_still,
-                            "marks": marks_json,
-                        });
-                        if let Some(title) = &shot.title {
-                            shot_obj["title"] = json!(title);
-                        }
-                        if let Some(note) = &shot.note {
-                            shot_obj["note"] = json!(note);
-                        }
-                        if let Some(m_src) = media_src {
-                            shot_obj["media"] = json!(m_src);
-                        }
-                        shot_obj
-                    })
-                    .collect();
-
-                let mut opt_obj = json!({
-                    "id": opt.id,
-                    "title": opt.title,
-                    "reference": opt.reference,
-                    "shots": shots,
-                });
-                if let Some(note) = &opt.note {
-                    opt_obj["note"] = json!(note);
-                }
-                opt_obj
-            })
-            .collect();
-
-        let mut review_obj = json!({
-            "id": review.id,
-            "title": review.title,
-            "status": review.status,
-            "revision": review.revision,
-            "options": options,
-            "draft": { "notes": {} },
-        });
-        if let Some(note) = &review.note {
-            review_obj["note"] = json!(note);
-        }
-        if let Some(rec) = &review.recommended {
-            review_obj["recommended"] = json!(rec);
-        }
-
-        json!({
-            "review": review_obj,
-            "pictures": pictures,
-            "theme": if dark { "dark" } else { "light" },
-            "colors": colors,
-            "option": option,
-            "marks": marks,
-            "liveHtml": true,
-        })
+        let mut payload = pane_payload(&self.session_token, &self.card_urls, review);
+        payload["theme"] = json!(if dark { "dark" } else { "light" });
+        payload["colors"] = colors.clone();
+        payload["option"] = json!(option);
+        payload["marks"] = json!(marks);
+        // After a few stops none of the review's pages run (card_watch.rs),
+        // and none while the pane's long out of sight.
+        payload["liveHtml"] = json!(self.watch.live_pages() && !self.parked);
+        payload["stoppedAll"] = json!(self.watch.stopped_all());
+        payload
     }
+}
+
+/// The review and its pictures as the pane's document is sent them: each
+/// card's address, unless its page was stopped for taking a pane past its
+/// budget, when it's only its still, with why.
+fn pane_payload(
+    session_token: &str,
+    card_urls: &HashMap<(usize, usize), CardAt>,
+    review: &DesignReview,
+) -> Value {
+    let mut pictures: Vec<Value> = Vec::new();
+    let options: Vec<Value> = review
+        .options
+        .iter()
+        .enumerate()
+        .map(|(oi, opt)| {
+            let shots: Vec<Value> = opt
+                .all_shots()
+                .into_iter()
+                .enumerate()
+                .map(|(si, shot)| {
+                    let still_src = format!("still:{oi}:{si}");
+                    let has_still = !shot.image.path.is_empty();
+                    let still_url = if has_still {
+                        format!("tb-canvas://{session_token}/still/{oi}/{si}")
+                    } else {
+                        String::new()
+                    };
+                    let mut pic_entry = json!({
+                        "src": still_src,
+                        "url": still_url,
+                    });
+                    if let (Some(w), Some(h)) = (shot.image.width, shot.image.height) {
+                        if w > 0 && h > 0 {
+                            pic_entry["width"] = json!(w);
+                            pic_entry["height"] = json!(h);
+                        }
+                    }
+                    if let Some(card) = card_urls.get(&(oi, si)) {
+                        match held(&card.digest) {
+                            Some(why) => pic_entry["stopped"] = json!(why.as_str()),
+                            None => pic_entry["cardUrl"] = json!(card.url),
+                        }
+                    }
+                    pictures.push(pic_entry);
+
+                    let kind = if shot.page().is_some() {
+                        "page"
+                    } else if shot.video().is_some() {
+                        "video"
+                    } else if shot.audio().is_some() {
+                        "audio"
+                    } else {
+                        "image"
+                    };
+
+                    let media_src = if shot.video().is_some() || shot.audio().is_some() {
+                        let m_src = format!("media:{oi}:{si}");
+                        pictures.push(json!({
+                            "src": m_src,
+                            "url": format!("tb-canvas://{session_token}/media/{oi}/{si}"),
+                        }));
+                        Some(m_src)
+                    } else {
+                        None
+                    };
+
+                    let marks_json: Vec<Value> = shot
+                        .marks
+                        .iter()
+                        .map(|m| {
+                            let mut obj = json!({
+                                "kind": match m.kind {
+                                    threadbear_core::reducer::MarkKind::Circle => "circle",
+                                    threadbear_core::reducer::MarkKind::Underline => "underline",
+                                    threadbear_core::reducer::MarkKind::Highlight => "highlight",
+                                    threadbear_core::reducer::MarkKind::Arrow => "arrow",
+                                },
+                                "box": m.bbox,
+                            });
+                            if let Some(note) = &m.note {
+                                obj["note"] = json!(note);
+                            }
+                            obj["ink"] = json!(match m.ink {
+                                threadbear_core::reducer::MarkInk::Yellow => "yellow",
+                                threadbear_core::reducer::MarkInk::Green => "green",
+                                threadbear_core::reducer::MarkInk::Rose => "rose",
+                            });
+                            obj
+                        })
+                        .collect();
+
+                    let mut shot_obj = json!({
+                        "src": still_src,
+                        "kind": kind,
+                        "preview": has_still,
+                        "marks": marks_json,
+                    });
+                    if let Some(title) = &shot.title {
+                        shot_obj["title"] = json!(title);
+                    }
+                    if let Some(note) = &shot.note {
+                        shot_obj["note"] = json!(note);
+                    }
+                    if let Some(m_src) = media_src {
+                        shot_obj["media"] = json!(m_src);
+                    }
+                    shot_obj
+                })
+                .collect();
+
+            let mut opt_obj = json!({
+                "id": opt.id,
+                "title": opt.title,
+                "reference": opt.reference,
+                "shots": shots,
+            });
+            if let Some(note) = &opt.note {
+                opt_obj["note"] = json!(note);
+            }
+            opt_obj
+        })
+        .collect();
+
+    let mut review_obj = json!({
+        "id": review.id,
+        "title": review.title,
+        "status": review.status,
+        "revision": review.revision,
+        "options": options,
+        "draft": { "notes": {} },
+    });
+    if let Some(note) = &review.note {
+        review_obj["note"] = json!(note);
+    }
+    if let Some(rec) = &review.recommended {
+        review_obj["recommended"] = json!(rec);
+    }
+
+    json!({
+        "review": review_obj,
+        "pictures": pictures,
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_event, parse_range, CanvasEvent, RANGE_CHUNK_MAX};
+    use super::{card_csp, parse_event, parse_range, CanvasEvent, RANGE_CHUNK_MAX};
     use serde_json::json;
+
+    // A card can't play clips or sounds of its own (they'd start at once and
+    // keep the Mac's media decoders busy outside the watchdog's budget), and
+    // its workers come only from blob: addresses.
+    #[test]
+    fn a_card_has_no_media_of_its_own() {
+        let csp = card_csp("tok");
+        assert!(csp.contains("media-src 'none'"), "{csp}");
+        assert!(csp.contains("worker-src blob:;"), "{csp}");
+        assert!(csp.contains("object-src 'none'"), "{csp}");
+    }
 
     #[test]
     fn parses_standard_and_suffix_byte_ranges() {
@@ -1176,7 +1603,8 @@ mod tests {
         let source = include_str!("html_canvas.rs");
         let card = &source[source.find("// Sealed HTML option card").unwrap()..];
         let card = &card[..card.find("fn parse_event").unwrap()];
-        assert!(card.contains("img-src tb-card://{token}/{CARD_PICTURES};"));
+        assert!(card.contains("let csp = card_csp(token);"));
+        assert!(super::card_csp("tok").contains("img-src tb-card://tok/__threadbear_picture/;"));
         assert!(card.contains("threadbear_web::pictures::index(n)"));
         assert!(
             card.contains("card.pictures.made(n)")
@@ -1187,6 +1615,61 @@ mod tests {
         let page = shelf.take_from("<img src=\"data:image/png;base64,iVBORw0KGgo=\">");
         assert_eq!(page, "<img src=\"tb-card://abc/__threadbear_picture/0\">");
         assert_eq!(super::CARD_PICTURES, "__threadbear_picture/");
+    }
+
+    // Remediation test 1, the pane's half (card_watch.rs has the
+    // watchdog's): a card stopped for freezing the pane is sent as its still
+    // with why, never its address again, in this review or another with the
+    // same page; the other cards keep running, and after a few stops none do.
+    #[test]
+    fn a_stopped_card_shows_its_still_with_why() {
+        use super::{hold, pane_payload, CardAt, Why};
+        use threadbear_core::reducer::DesignReview;
+        let page = |path: &str| {
+            json!({ "image": { "path": format!("/tmp/{path}.png"), "mediaType": "image/png" },
+                    "media": { "path": format!("/tmp/{path}.html"), "mediaType": "text/html" } })
+        };
+        let review = DesignReview::decode(&json!({
+            "id": "r1", "title": "Pages", "status": "pending", "revision": 1,
+            "createdAt": "2026-12-09T00:00:00Z", "updatedAt": "2026-12-09T00:00:00Z",
+            "draft": { "notes": {} },
+            "options": [{ "id": "A", "title": "A", "image": { "path": "/tmp/loop.png", "mediaType": "image/png" },
+                          "shots": [page("loop"), page("calm")] }]
+        }))
+        .expect("a review");
+        let card = |token: &str, digest: &str| CardAt {
+            url: format!("tb-card://{token}/page.html"),
+            token: token.to_owned(),
+            digest: digest.to_owned(),
+        };
+        let digest = format!("loop-{:?}", std::time::Instant::now());
+        let cards: std::collections::HashMap<_, _> = [
+            ((0, 0), card("t-loop", &digest)),
+            ((0, 1), card("t-calm", "calm-digest-248")),
+        ]
+        .into();
+        let pictures =
+            |payload: &serde_json::Value| payload["pictures"].as_array().unwrap().clone();
+        let before = pictures(&pane_payload("s", &cards, &review));
+        assert_eq!(before[0]["cardUrl"], "tb-card://t-loop/page.html");
+
+        hold(&digest, Why::Froze);
+        let after = pictures(&pane_payload("s", &cards, &review));
+        assert!(after[0].get("cardUrl").is_none(), "{:?}", after[0]);
+        assert_eq!(after[0]["stopped"], "froze");
+        assert_eq!(after[0]["url"], "tb-canvas://s/still/0/0", "its still");
+        assert_eq!(after[1]["cardUrl"], "tb-card://t-calm/page.html");
+        assert!(after[1].get("stopped").is_none());
+        // The same page under a new address (the review's next revision, or
+        // another review) is still held.
+        let again: std::collections::HashMap<_, _> = [((0, 0), card("t-new", &digest))].into();
+        let again = pictures(&pane_payload("s", &again, &review));
+        assert!(again[0].get("cardUrl").is_none());
+        assert_eq!(again[0]["stopped"], "froze");
+        // The pane's own payload: no live pages at all after a few stops.
+        let source = include_str!("html_canvas.rs");
+        assert!(source
+            .contains("payload[\"liveHtml\"] = json!(self.watch.live_pages() && !self.parked);"));
     }
 
     #[test]

@@ -212,6 +212,9 @@ export class SignInState {
       if (this.codexAuthUpdated(account, refusal)) return {};
       return { signedOut: true };
     }
+    // Antigravity's `agy` keeps its token in the Keychain, never read: a
+    // refused turn or usage read is all that says it's signed out.
+    if (account.provider === 'antigravity') return refusal && holding(refusal, now) ? { signedOut: true } : {};
     if (account.provider !== 'claude') return {};
     return viewOf(this.reading(account), !!refusal && holding(refusal, now) && (!account.yearToken || refusal.endsAt === this.reading(account)?.endsAt), now);
   }
@@ -301,7 +304,11 @@ export class SignInState {
   // run Terminal on a login's sign-in (accounts.recheck), and the setup
   // card spins until the runner sees it. One login, or every Claude/Codex one.
   async checkNow(accountId?: string): Promise<void> {
-    const pruned = this.pruneCodexRefusals(accountId);
+    let pruned = this.pruneCodexRefusals(accountId);
+    // Antigravity's sign-in can't be asked about: Sign in… takes its word.
+    const agy = this.o.accounts().filter((a) => a.provider === 'antigravity' && (accountId === undefined || a.id === accountId) && this.refused.delete(a.id));
+    if (agy.length) this.save();
+    pruned ||= agy.length > 0;
     if (pruned) this.changed();
     const list = this.o.accounts().filter((a) => a.provider === 'claude' && (accountId === undefined || a.id === accountId));
     await this.queue(async () => {

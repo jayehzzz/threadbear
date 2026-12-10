@@ -91,6 +91,19 @@ if [ "${THREADBEAR_SYNC_LOCKED:-}" != 1 ]; then
   fi
 fi
 
+# After main moves here, its node_modules catches up with a package-lock.json
+# that moved with it, as tb land does (runner/src/main-installs.ts): every
+# worktree links to them. Only where one is behind, and never a reason to
+# fail the sync.
+refresh_installs() {
+  local m root node
+  root="$(dirname "$SELF")/.."
+  m="$root/runner/src/main-installs.ts"
+  [ -f "$m" ] && [ -f "$root/runner/scripts/find-node.sh" ] || return 0
+  node="$(. "$root/runner/scripts/find-node.sh" && threadbear_find_node)" || return 0
+  "$node" "$m" "$MAIN" || echo "main moved, but its node_modules couldn't all be brought up to its lock (above)." >&2
+}
+
 cd "$MAIN"
 [ "$(git symbolic-ref -q HEAD || true)" = refs/heads/main ] || die "$MAIN isn't on main; nothing synced."
 GITDIR="$(git rev-parse --absolute-git-dir)"
@@ -108,6 +121,7 @@ fi
 if git merge-base --is-ancestor main origin/main; then
   git merge -q --ff-only origin/main
   echo "main fast-forwarded to GitHub's ($(git log --oneline "$here..main" | wc -l | tr -d ' ') commits)."
+  refresh_installs
   exit 0
 fi
 if git merge-base --is-ancestor origin/main main; then
@@ -187,5 +201,6 @@ git diff --cached --quiet || die "$MAIN has staged changes, which moving main wo
 git reset -q --keep "$new" || die "main's checkout has changes in files this would change; nothing synced."
 [ "$(git rev-parse main)" = "$new" ] && [ "$(git reflog -1 --format=%H refs/heads/main)" = "$new" ] &&
   [ "$(git symbolic-ref -q HEAD || true)" = refs/heads/main ] || die "main didn't end up at the checked $new; look at git reflog in $MAIN. Not pushed."
+refresh_installs
 git push -q origin main:main
 echo "main is now GitHub's with this Mac's $(git log --oneline "$there..main" | wc -l | tr -d ' ') commits on top, checked and pushed."

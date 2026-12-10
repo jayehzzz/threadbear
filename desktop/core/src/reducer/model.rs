@@ -2704,6 +2704,27 @@ impl TranscriptModel {
     /// it came in: it stays open across turns, so that spot can be folded
     /// into a finished turn or scrolled far above the latest reply. Once
     /// answered it goes back to its place.
+    /// The open card (Needs you or Done) when only notes came after it: it
+    /// goes under them, at the end, as the iPhone, Android and the website
+    /// draw it. The runner's lines about where the thread went once the turn
+    /// ended ("Moved to Hibernating …", "Moved to the default folder …") come
+    /// after the card's event, and drew above it on the iPhone but below it
+    /// here (the nightly parity run, 8 Dec 2026, once the Done card left the
+    /// composer for the transcript).
+    fn trailing_card(&self) -> Option<usize> {
+        let k = self.open_asks_index()?;
+        let after = &self.items[k + 1..];
+        (!after.is_empty()
+            && after
+                .iter()
+                .all(|i| matches!(i.content, RowContent::Note(_))))
+        .then_some(k)
+    }
+
+    fn open_asks_index(&self) -> Option<usize> {
+        self.item_index.get(self.open_asks_row.as_deref()?).copied()
+    }
+
     fn is_floating_card(&self, k: usize) -> bool {
         let item = &self.items[k];
         if !self.pending_cards.contains_key(&item.id) {
@@ -2962,6 +2983,13 @@ impl TranscriptModel {
                 start = start.min(k);
             }
         }
+        // An open card with items after it may be drawn under them, out of
+        // its items' order (trailing_card): a change rebuilds from it to the
+        // end, so it's drawn once, in the right place.
+        if let Some(k) = self.open_asks_index().filter(|&k| k + 1 < self.items.len()) {
+            start = start.min(k);
+            self.tail_dirty = true;
+        }
         // Rebuild from where both the new runs and the rows on show begin:
         // a row from before `start` that stood for items from `start` on
         // (a finished stretch's rows all start at its first item) would be
@@ -3068,6 +3096,7 @@ impl TranscriptModel {
             row
         };
 
+        let trailing = self.trailing_card();
         let mut i = start;
         while i < end {
             let item = &self.items[i];
@@ -3080,6 +3109,7 @@ impl TranscriptModel {
                     .filter(|&k| {
                         !self.stays_out(k, &folds)
                             && !self.is_floating_card(k)
+                            && Some(k) != trailing
                             && !self.is_unshown(k)
                     })
                     .collect();
@@ -3144,7 +3174,7 @@ impl TranscriptModel {
                 let turn_rows_from = out.len();
                 for k in turn.clone() {
                     let row = &self.items[k];
-                    if self.is_floating_card(k) || self.is_unshown(k) {
+                    if self.is_floating_card(k) || Some(k) == trailing || self.is_unshown(k) {
                         continue;
                     }
                     if Some(k) == review_at && Some(k) != group_at {
@@ -3266,7 +3296,7 @@ impl TranscriptModel {
                 i = turn.end;
                 continue;
             }
-            if self.is_floating_card(i) {
+            if self.is_floating_card(i) || Some(i) == trailing {
                 i += 1;
                 continue;
             }
@@ -3330,6 +3360,10 @@ impl TranscriptModel {
         } else {
             Vec::new()
         };
+        if let Some(k) = trailing.filter(|_| working_line) {
+            out.push(self.items[k].clone());
+            starts.push(self.items.len());
+        }
         for &k in &floating {
             out.push(self.items[k].clone());
             starts.push(self.items.len());

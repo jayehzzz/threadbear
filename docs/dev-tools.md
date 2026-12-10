@@ -464,7 +464,11 @@ are `runner/test/unit/mutate.test.ts`.
   times the budget and may be three times as slow: they are often its slowest,
   and the ones that matter. The line
   for each module says how many that was ("34 of 234 test files"), and names
-  any of its own tests that were still too slow to run. A module only a started process
+  any of its own tests that were still too slow to run. A test's time is the
+  smaller of `check.sh`'s and the one a run here last measured, and a module is
+  run again when a test left out as too slow no longer is: one slow
+  measurement on a busy night would otherwise leave a test out for good, as
+  nothing would run it again. A module only a started process
   reaches (`bin/tb`, a script run by name) reads as reached by fewer tests than
   it is.
 - **Reading a survivor:** `survived  src/secure-url.ts:48:32  early-exit  throw

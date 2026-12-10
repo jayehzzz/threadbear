@@ -917,6 +917,7 @@ test('threadless notifications reach the session; config problems get one runner
   // that used to let the older reading win).
   const readAnswer = h.conn.auto.get('account/rateLimits/read')!;
   h.conn.auto.delete('account/rateLimits/read');
+  const multiAgentDeprecation = '`[features].multi_agent` is deprecated. It still controls the V1 fallback.';
   h.conn.notify('configWarning', { summary: 'bad key in config.toml', details: 'line 3' });
   h.conn.notify('configWarning', { summary: multiAgentDeprecation, details: null });
   await started(h);

@@ -329,6 +329,13 @@ let pools = [
   { id: 'personal', title: 'Personal', accountIds: ['codex-main', 'claude-3'], icon: 'hammer' },
   { id: 'weekends', title: 'Weekends', accountIds: ['claude-4'], icon: 'moon' },
 ];
+// TB_MOCK_REVIEWERS's Grok and OpenCode logins get their built-in pools too,
+// one per provider, as the runner works them out.
+if (process.env.TB_MOCK_REVIEWERS) {
+  pools.splice(3, 0,
+    { id: 'grok', title: 'Grok', accountIds: ['grok-main'], builtIn: true },
+    { id: 'opencode', title: 'OpenCode', accountIds: ['opencode-main'], builtIn: true });
+}
 const poolOf = (id) => pools.find((pool) => pool.id === id);
 if (process.env.TB_MOCK_ANTIGRAVITY) pools.push({ id: 'antigravity', title: 'Gemini', accountIds: ['antigravity-main'], builtIn: true });
 // The room a login has: the tighter of its 5-hour and weekly windows; none

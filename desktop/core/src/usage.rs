@@ -786,8 +786,8 @@ impl Pace {
             now,
             (100. - left).max(0.),
         ));
-        // Early in the week, use the last stretch of the previous week
-        // long enough to measure a pace.
+        // Early in the week, use the last stretch of the previous week long
+        // enough to measure a pace (so an early refill doesn't erase it).
         let week_before = week
             .then(|| previous_week_measure(samples, start))
             .flatten();
@@ -841,17 +841,19 @@ impl Pace {
 
 fn previous_week_measure(samples: &[Sample], current_start: i64) -> Option<(i64, i64, f64)> {
     let previous_start = current_start - WEEK;
+    let mut prev: Vec<&Sample> = samples
+        .iter()
+        .filter(|s| s.at >= previous_start && s.at < current_start)
+        .collect();
+    prev.sort_by_key(|s| s.at);
     let mut from = previous_start;
     let mut initial = 100.;
     let mut previous = initial;
     let mut measured = None;
-    for sample in samples
-        .iter()
-        .filter(|s| s.at >= previous_start && s.at < current_start)
-    {
+    for sample in prev {
         if sample.remaining - previous >= RESET_RISE {
-            // A refill begins a new stretch. Keep the earlier measurement
-            // until there is enough history to measure again.
+            // A refill starts a new stretch; keep the earlier measurement
+            // until the new stretch has enough history.
             from = sample.at;
             initial = sample.remaining;
         } else if sample.at - from >= 12 * HOUR {
@@ -2466,6 +2468,10 @@ pub struct WeekChart {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LoginRow {
     pub id: String,
+    /// One of a login's separate quotas (Google's "Claude and GPT" beside its
+    /// Gemini one), shown as a row of its own: None for a login's only row.
+    /// `id` stays the login's, for its actions.
+    pub part: Option<String>,
     /// Its email, or its title.
     pub name: String,
     pub note: Option<String>,
@@ -3242,17 +3248,28 @@ pub fn cards_named<Tz: TimeZone>(
                         logins: section
                             .accounts
                             .iter()
-                            .map(|a| LoginRow {
-                                reset: reset_line(a, accounts, now, zone),
-                                ..login_row(
-                                    a,
-                                    &name(&section.provider),
-                                    own.get(&a.id).map(String::as_str),
-                                    stats,
-                                    show_model_weeks,
-                                    now,
-                                    zone,
-                                )
+                            .flat_map(|a| {
+                                let row = |quota: Option<&Quota>| {
+                                    login_row(
+                                        (a, quota),
+                                        &name(&section.provider),
+                                        own.get(&a.id).map(String::as_str),
+                                        stats,
+                                        show_model_weeks,
+                                        now,
+                                        zone,
+                                    )
+                                };
+                                let quotas = quotas(a);
+                                let mut rows: Vec<LoginRow> = if quotas.is_empty() {
+                                    vec![row(None)]
+                                } else {
+                                    quotas.iter().map(|q| row(Some(q))).collect()
+                                };
+                                if let Some(first) = rows.first_mut() {
+                                    first.reset = reset_line(a, accounts, now, zone);
+                                }
+                                rows
                             })
                             .collect(),
                     })
@@ -3262,8 +3279,10 @@ pub fn cards_named<Tz: TimeZone>(
         .collect()
 }
 
+/// `login`: the account, and which of its quotas this row is (None for its
+/// only row).
 fn login_row<Tz: TimeZone>(
-    account: &Account,
+    (account, quota): (&Account, Option<&Quota>),
     provider_name: &str,
     notice: Option<&str>,
     stats: Option<&Stats>,
@@ -3271,7 +3290,12 @@ fn login_row<Tz: TimeZone>(
     now: i64,
     zone: &Tz,
 ) -> LoginRow {
-    let usage = usage(account);
+    let usage = match quota {
+        Some(q) => Some(q.usage.clone()),
+        None => usage(account),
+    };
+    // A quota after the first: the sign-in's own lines stay on the first.
+    let later = quota.is_some_and(|q| !q.first);
     let status = match &usage {
         _ if account.plan_ended => Some(LoginStatus::PlanEnded),
         _ if account.signed_out => Some(LoginStatus::SignedOut),
@@ -3290,9 +3314,12 @@ fn login_row<Tz: TimeZone>(
         // Whether this login keeps its weekends quiet, from its tokens.
         let weekends = stats.and_then(|s| quiet_weekends(s.hours(&account.id), now, zone));
         for window in main_windows(u).into_iter().chain(model_weeks) {
-            let samples = stats.map_or(&[][..], |s| {
-                s.samples(&account.id, &window.kind, Some(&window.title))
-            });
+            // A quota's windows keep their readings under the names the
+            // runner sent them by.
+            let (kind, title) = quota
+                .and_then(|q| q.history(window))
+                .unwrap_or((&window.kind, &window.title));
+            let samples = stats.map_or(&[][..], |s| s.samples(&account.id, kind, Some(title)));
             meters.push(Meter::new(window, samples, weekends, u.stale, now, zone));
         }
         // When the numbers are old, since when. Check the clock as well as
@@ -3306,9 +3333,16 @@ fn login_row<Tz: TimeZone>(
     let spend = (status == Some(LoginStatus::NothingKnown))
         .then(|| spend_summary(stats, &account.id, now, zone))
         .flatten();
-    let name = account.name();
-    LoginRow {
+    let name = match quota {
+        // "Gemini" is the provider's own name, which says nothing a quota's
+        // doesn't; an email tells two Google logins apart.
+        Some(q) if account.name().contains('@') => format!("{} · {}", account.name(), q.name),
+        Some(q) => q.name.clone(),
+        None => account.name(),
+    };
+    let row = LoginRow {
         id: account.id.clone(),
+        part: quota.map(|q| q.name.clone()),
         tip: [
             Some(name.clone()),
             account.plan.clone().filter(|_| !account.plan_ended),
@@ -3343,7 +3377,124 @@ fn login_row<Tz: TimeZone>(
         meters,
         more,
         reset: None,
+    };
+    if later {
+        LoginRow {
+            today: None,
+            sign_in_ends: None,
+            can_token: false,
+            year_token: None,
+            ..row
+        }
+    } else {
+        row
     }
+}
+
+/// One of a login's separate quotas: Google's plan gives its Gemini models
+/// and its Claude and GPT models a 5-hour and a weekly limit each, and one
+/// running out leaves the other's models running (Mike, 9 Dec 2026: "its
+/// almost like they are entirely separate accounts within one. As unlike
+/// fable they dont contribute to the same quota"). Each gets a row of its own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Quota {
+    /// "Gemini models", "Claude and GPT models".
+    pub name: String,
+    /// Its windows as a login's own: "5-hour" and "Weekly".
+    pub usage: Usage,
+    /// The kind and title each window came under, for its readings.
+    sent: Vec<(String, String)>,
+    /// The login's first quota, which keeps its sign-in's lines.
+    first: bool,
+}
+
+impl Quota {
+    /// A quota has one window of each kind, so its kind says which.
+    fn history(&self, window: &Window) -> Option<(&String, &String)> {
+        let i = self
+            .usage
+            .windows
+            .iter()
+            .position(|w| w.kind == window.kind)?;
+        self.sent.get(i).map(|(k, t)| (k, t))
+    }
+}
+
+/// A Gemini login's quotas, from the windows the runner sends it
+/// (agy-usage.ts): its main 5-hour and weekly are the Gemini models', and
+/// each other group's come as "Weekly Claude and GPT" and "5-hour Claude and
+/// GPT". Empty for any other login, or a Gemini one with only the one group:
+/// a Claude login's "Weekly Fable" counts against its week, so it's no quota
+/// of its own.
+pub fn quotas(account: &Account) -> Vec<Quota> {
+    if account.provider_id() != "antigravity" {
+        return Vec::new();
+    }
+    let Some(u) = usage(account) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = Vec::new();
+    let mut groups: Vec<Vec<(&Window, &str)>> = Vec::new();
+    for w in &u.windows {
+        let (name, kind) = match (w.kind.as_str(), w.title.as_str()) {
+            ("five_hour" | "weekly", _) => ("Gemini".to_owned(), w.kind.as_str()),
+            ("weekly_model", t) if t.starts_with("Weekly ") => {
+                (t["Weekly ".len()..].to_owned(), "weekly")
+            }
+            ("other", t) if t.starts_with("5-hour ") => {
+                (t["5-hour ".len()..].to_owned(), "five_hour")
+            }
+            _ => continue,
+        };
+        let i = names.iter().position(|n| *n == name).unwrap_or_else(|| {
+            names.push(name);
+            groups.push(Vec::new());
+            names.len() - 1
+        });
+        groups[i].push((w, kind));
+    }
+    if names.len() < 2 {
+        return Vec::new();
+    }
+    names
+        .into_iter()
+        .zip(groups)
+        .enumerate()
+        .map(|(i, (name, windows))| {
+            let blocked = windows.iter().any(|(w, _)| w.remaining < 1.);
+            Quota {
+                name: if name.to_lowercase().ends_with("models") {
+                    name
+                } else {
+                    format!("{name} models")
+                },
+                usage: Usage {
+                    windows: windows
+                        .iter()
+                        .map(|(w, kind)| Window {
+                            kind: (*kind).to_owned(),
+                            title: if *kind == "weekly" {
+                                "Weekly"
+                            } else {
+                                "5-hour"
+                            }
+                            .to_owned(),
+                            ..(*w).clone()
+                        })
+                        .collect(),
+                    blocked,
+                    // The login's notes and money lines stay on its first row.
+                    notice: if i == 0 { u.notice.clone() } else { None },
+                    ..u.clone()
+                },
+                sent: windows
+                    .iter()
+                    .map(|(w, _)| (w.kind.clone(), w.title.clone()))
+                    .collect(),
+                first: i == 0,
+            }
+        })
+        .collect()
 }
 
 /// The line at the foot of the panel: where the numbers came from, and what
@@ -5133,7 +5284,7 @@ mod tests {
     }
 
     #[test]
-    fn an_early_refill_does_not_erase_the_previous_weeks_usage() {
+    fn an_early_refill_does_not_erase_previous_week_pace() {
         let now = at(12, 0);
         let start = now - 9 * HOUR;
         let window = weekly(65., start + WEEK);
@@ -5155,6 +5306,9 @@ mod tests {
                 remaining: 100.,
             },
         ];
+        let pace = Pace::of(&window, &samples, now).unwrap();
+        assert!((pace.rate - 48.).abs() < 0.01);
+        assert_eq!(pace.runs_out_at, Some(now + 32 * HOUR + 30 * 60_000));
 
         let meter = Meter::new(&window, &samples, None, false, now, &zone());
         assert!((meter.pace.unwrap().rate - 48.).abs() < 0.01);
@@ -6046,6 +6200,67 @@ mod tests {
             now,
         );
         assert!(!codex.can_token);
+    }
+
+    /// Google's plan: the Gemini models' and the Claude and GPT models'
+    /// limits are separate, so each gets a row of its own (Mike, 9 Dec 2026).
+    #[test]
+    fn a_gemini_logins_quotas_get_rows_of_their_own() {
+        let now = at(13, 0);
+        let gemini = Account {
+            id: "antigravity-main".into(),
+            provider: "antigravity".into(),
+            title: "Gemini".into(),
+            usage: Some(json!({ "windows": [
+                { "kind": "five_hour", "title": "5-hour", "remainingPercent": 91 },
+                { "kind": "weekly", "title": "Weekly", "remainingPercent": 9 },
+                { "kind": "weekly_model", "title": "Weekly Claude and GPT", "remainingPercent": 100 },
+                { "kind": "other", "title": "5-hour Claude and GPT", "remainingPercent": 0 },
+            ] })),
+            ..Default::default()
+        };
+        let accounts = [gemini];
+        let rows = cards(&[], &accounts, None, true, now, &zone())
+            .remove(0)
+            .sections
+            .remove(0)
+            .logins;
+        let seen: Vec<_> = rows
+            .iter()
+            .map(|r| (r.name.as_str(), r.part.as_deref(), r.ring, r.status))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("Gemini models", Some("Gemini models"), Some(9.), None),
+                (
+                    "Claude and GPT models",
+                    Some("Claude and GPT models"),
+                    Some(100.),
+                    Some(LoginStatus::LimitReached)
+                ),
+            ]
+        );
+        assert!(rows.iter().all(|r| r.id == "antigravity-main"));
+        assert_eq!(
+            rows[1].five_hour.as_ref().map(|c| c.text.as_str()),
+            Some("5-hour 0%")
+        );
+        assert!(
+            rows[1].more.is_empty(),
+            "the other quota's windows aren't extra lines: {:?}",
+            rows[1].more
+        );
+
+        // A Claude login's Weekly Fable counts against its week: one row.
+        let mut claude = login("claude-1", "claude", Some(80.), 70., false, None);
+        claude.usage = Some(json!({ "windows": [
+            { "kind": "weekly", "title": "Weekly", "remainingPercent": 70 },
+            { "kind": "weekly_model", "title": "Weekly Fable", "remainingPercent": 40 },
+        ] }));
+        assert!(quotas(&claude).is_empty());
+        let row = row_for(claude, now);
+        assert_eq!(row.part, None);
     }
 
     fn row_for(account: Account, now: i64) -> LoginRow {

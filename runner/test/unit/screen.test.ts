@@ -115,9 +115,12 @@ function fakeMac(opts: MacOpts = {}) {
   const tarball = Buffer.from('a voxl tarball');
   const calls: string[][] = [];
   const mac = { loaded: false, stuck: false, statusDown: false, serving: opts.serving ?? ({} as Record<string, unknown>) };
-  const exec: Exec = async (file, args) => {
+  const exec: Exec = async (file, args, o) => {
     calls.push([file, ...args]);
     const ok = (stdout = '') => ({ code: 0, stdout, stderr: '' });
+    // Tailscale's app binary, started from an app like the runner's
+    // launcher, tries to be the app unless told to be the CLI.
+    if (file === tsCli && o?.env?.TAILSCALE_BE_CLI !== '1') return { code: 1, stdout: 'The Tailscale GUI failed to start: Cannot run Tailscale GUI. Another instance is already running.\n', stderr: '' };
     if (file === tsCli && args[0] === 'status') {
       return opts.tailscale === 'stopped' ? { code: 1, stdout: '', stderr: 'stopped' } : ok(JSON.stringify({ BackendState: 'Running', Self: { DNSName: 'studio.example.ts.net.' }, Peer: { a: { DNSName: 'laptop.example.ts.net.' } } }));
     }

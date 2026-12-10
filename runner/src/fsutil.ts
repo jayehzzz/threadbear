@@ -231,16 +231,18 @@ export function inRunnerHome(file: string): boolean {
 // for a named pipe (the open would block the runner) or /dev/zero (a read
 // that never ends), so the open doesn't block and the checks are on the
 // open file itself (R15). Null when it isn't one; the caller closes fd.
-export function openRegular(file: string, max = Number.MAX_SAFE_INTEGER): { fd: number; size: number } | null {
+// noFollow: refused when the file itself is a link (where the system can say);
+// oneLink: refused when it has other hard links (another name elsewhere).
+export function openRegular(file: string, max = Number.MAX_SAFE_INTEGER, opts: { noFollow?: boolean; oneLink?: boolean } = {}): { fd: number; size: number } | null {
   let fd: number;
   try {
-    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (opts.noFollow ? (fs.constants.O_NOFOLLOW ?? 0) : 0));
   } catch {
     return null;
   }
   try {
     const st = fs.fstatSync(fd);
-    if (st.isFile() && st.size <= max && !isRunnerSecret(st)) return { fd, size: st.size };
+    if (st.isFile() && st.size <= max && !isRunnerSecret(st) && (!opts.oneLink || st.nlink === 1)) return { fd, size: st.size };
   } catch {
     // not one
   }
@@ -249,8 +251,8 @@ export function openRegular(file: string, max = Number.MAX_SAFE_INTEGER): { fd: 
 }
 
 // A plain file's bytes (openRegular), at most the size it had when opened.
-export function readRegular(file: string, max?: number): Buffer | null {
-  const r = openRegular(file, max);
+export function readRegular(file: string, max?: number, opts: { noFollow?: boolean; oneLink?: boolean } = {}): Buffer | null {
+  const r = openRegular(file, max, opts);
   if (!r) return null;
   try {
     const buf = Buffer.alloc(r.size);

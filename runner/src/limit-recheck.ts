@@ -236,6 +236,8 @@ export class LimitRecheck {
           windows: l.windows,
           full: true,
           ...(l.blocked !== undefined ? { blocked: l.blocked } : {}),
+          // When the block ends if no deciding window says (agy-usage.ts).
+          ...(l.blockedUntil !== undefined ? { blockedUntil: l.blockedUntil } : {}),
           ...(l.plan ? { plan: l.plan } : {}),
           // The account's own email (Cursor's GetMe), which names its row.
           ...(l.email ? { email: l.email } : {}),

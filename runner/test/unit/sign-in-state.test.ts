@@ -482,3 +482,26 @@ test('realExec never resolves a bare binary name from cwd even when PATH include
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('antigravity refusals mark the login signedOut until noteWorked, checkNow, or hold expiry', async () => {
+  const clock = new FakeClock(NOW);
+  const agy: Account = { id: 'antigravity-main', provider: 'antigravity', title: 'Gemini', configDir: '/tmp/agy' };
+  const state = new SignInState({ claudePath: 'c', accounts: () => [agy], env: () => ({}), clock, log: nullLogger });
+  assert.equal(state.view(agy).signedOut, undefined);
+
+  state.noteRefused(agy.id);
+  assert.equal(state.view(agy).signedOut, true, 'auth refusal marks antigravity signedOut');
+
+  await state.checkNow(agy.id);
+  assert.equal(state.view(agy).signedOut, undefined, 'explicit recheck clears antigravity refusal');
+
+  state.noteRefused(agy.id);
+  assert.equal(state.view(agy).signedOut, true);
+  state.noteWorked(agy.id);
+  assert.equal(state.view(agy).signedOut, undefined, 'successful turn or limit probe clears refusal');
+
+  state.noteRefused(agy.id);
+  clock.advance(REFUSAL_HOLD_MS + 1);
+  assert.equal(state.view(agy).signedOut, undefined, 'hold expires after REFUSAL_HOLD_MS');
+  state.stop();
+});

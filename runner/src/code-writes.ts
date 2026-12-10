@@ -77,6 +77,30 @@ export function inPatchFolder(file: string): boolean {
   return asked.flatMap((f) => [path.resolve(f), canonicalPath(f)]).some((p) => p.split(/[\\/]/).some((part) => part.toLowerCase() === '.threadbear'));
 }
 
+// A path as the disk reads it opened as written: each link followed where
+// it comes, before a `..` after it (as open(2) does, where path.resolve
+// would drop `link/..` first), and the part not there yet kept as written.
+export function physicalPath(cwd: string, p: string, home: string = os.homedir()): string {
+  const whole = p === '~' || p.startsWith('~/') || (IS_WINDOWS && p.startsWith('~\\')) ? home + p.slice(1) : path.isAbsolute(p) ? p : cwd + path.sep + p;
+  const parts = whole.split(/[\\/]+/);
+  let cur = path.parse(path.resolve(whole)).root;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (!part || part === '.' || (i === 0 && /^[a-z]:$/i.test(part))) continue;
+    if (part === '..') {
+      cur = path.dirname(cur);
+      continue;
+    }
+    const next = path.join(cur, part);
+    try {
+      cur = fs.realpathSync(next);
+    } catch {
+      return path.join(next, ...parts.slice(i + 1));
+    }
+  }
+  return cur;
+}
+
 // A path an agent named, absolute: a leading `~` is home, as the agents'
 // own tools read it, so `~/x` isn't taken as a folder named `~` in `cwd`.
 export function agentPath(cwd: string, p: string, home: string = os.homedir()): string {

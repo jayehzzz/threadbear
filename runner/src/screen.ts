@@ -306,12 +306,12 @@ export function servedOn(statusJson: string, port: number, local: string): Serve
 
 // ------------------------------------------------------------ the manager
 
-export type Exec = (file: string, args: string[], opts?: { timeoutMs?: number; signal?: AbortSignal }) => Promise<{ code: number; stdout: string; stderr: string }>;
+export type Exec = (file: string, args: string[], opts?: { timeoutMs?: number; signal?: AbortSignal; env?: Record<string, string> }) => Promise<{ code: number; stdout: string; stderr: string }>;
 
 /** execFile, never through a shell, answering with the exit code rather than throwing. */
 const realExec: Exec = (file, args, opts = {}) =>
   new Promise((resolve) => {
-    execFile(file, args, { encoding: 'utf8', timeout: opts.timeoutMs ?? 60_000, maxBuffer: 8 * 1024 * 1024, ...(opts.signal ? { signal: opts.signal } : {}) }, (err, stdout, stderr) => {
+    execFile(file, args, { encoding: 'utf8', timeout: opts.timeoutMs ?? 60_000, maxBuffer: 8 * 1024 * 1024, ...(opts.signal ? { signal: opts.signal } : {}), ...(opts.env ? { env: { ...process.env, ...opts.env } } : {}) }, (err, stdout, stderr) => {
       const code = err ? (typeof (err as { code?: unknown }).code === 'number' ? (err as { code: number }).code : -1) : 0;
       resolve({ code, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') || (err && code === -1 ? err.message : '') });
     });
@@ -587,7 +587,7 @@ export class ScreenManager {
   async tailnetPeers(): Promise<Set<string> | undefined> {
     const cli = this.findTailscale();
     if (!cli) return undefined;
-    const r = await this.exec(cli, ['status', '--json'], { timeoutMs: 15_000 });
+    const r = await this.tailscaleRun(cli, ['status', '--json'], { timeoutMs: 15_000 });
     if (r.code !== 0) return undefined;
     try {
       const st = JSON.parse(r.stdout) as { Peer?: Record<string, { DNSName?: unknown }> };
@@ -640,6 +640,13 @@ export class ScreenManager {
     }
   }
 
+  // The app's binary acts as the app, not the CLI ("Another instance is
+  // already running"), when its parent is an app like the runner's
+  // launcher: TAILSCALE_BE_CLI makes it the CLI wherever it's started from.
+  private tailscaleRun(cli: string, args: string[], opts: { timeoutMs: number; signal?: AbortSignal }) {
+    return this.exec(cli, args, { ...opts, env: { TAILSCALE_BE_CLI: '1' } });
+  }
+
   private findTailscale(): string | undefined {
     for (const p of this.deps.tailscale ?? TAILSCALE_PATHS) {
       try {
@@ -656,7 +663,7 @@ export class ScreenManager {
     const cli = this.findTailscale();
     const down = new SetupError("Tailscale isn't running on this Mac.");
     if (!cli) throw down;
-    const r = await this.exec(cli, ['status', '--json'], { timeoutMs: 15_000, ...(signal ? { signal } : {}) });
+    const r = await this.tailscaleRun(cli, ['status', '--json'], { timeoutMs: 15_000, ...(signal ? { signal } : {}) });
     let st: { BackendState?: unknown; Self?: { DNSName?: unknown } } | undefined;
     try {
       st = JSON.parse(r.stdout);
@@ -664,7 +671,10 @@ export class ScreenManager {
       st = undefined;
     }
     const host = typeof st?.Self?.DNSName === 'string' ? st.Self.DNSName.replace(/\.$/, '') : '';
-    if (r.code !== 0 || st?.BackendState !== 'Running' || !isDnsName(host)) throw down;
+    if (r.code !== 0 || st?.BackendState !== 'Running' || !isDnsName(host)) {
+      this.deps.log.warn('screen: tailscale status said no', { code: r.code, state: st?.BackendState, said: st ? undefined : (r.stderr || r.stdout).slice(0, 200) });
+      throw down;
+    }
     return { cli, host };
   }
 
@@ -860,7 +870,7 @@ export class ScreenManager {
 
   // What `tailscale serve` has on the screen's port: undefined when it couldn't say.
   private async servedNow(cli: string): Promise<Served | undefined> {
-    const r = await this.exec(cli, ['serve', 'status', '--json'], { timeoutMs: 15_000 });
+    const r = await this.tailscaleRun(cli, ['serve', 'status', '--json'], { timeoutMs: 15_000 });
     if (r.code !== 0) return undefined;
     return servedOn(r.stdout, this.port, this.local);
   }
@@ -882,7 +892,7 @@ export class ScreenManager {
     if (there.funnel) return fail(`Tailscale Funnel is on for port ${this.port} of this Mac, which would put the screen on the internet. Give the screen another port (screen.port in runner.json), then switch it off and on.`);
     if (there.other) return fail(`Tailscale already serves something else on port ${this.port} of this Mac. Give the screen another port (screen.port in runner.json), then switch it off and on.`);
     if (!there.ours) {
-      const r = await this.exec(cli, ['serve', '--bg', `--https=${this.port}`, this.local], { timeoutMs: 60_000 });
+      const r = await this.tailscaleRun(cli, ['serve', '--bg', `--https=${this.port}`, this.local], { timeoutMs: 60_000 });
       if (r.code !== 0) return fail("tailscale serve didn't take the screen. If it asks for HTTPS, turn on HTTPS certificates in the Tailscale admin console (DNS).");
     }
     this.served = true;
@@ -898,7 +908,7 @@ export class ScreenManager {
     if (!there) return "Tailscale couldn't say whether the screen is still on the tailnet.";
     // A Funnel's, or anyone else's, is left alone.
     if (there.ours && !there.funnel && !there.other) {
-      const r = await this.exec(cli, ['serve', `--https=${this.port}`, 'off'], { timeoutMs: 30_000 });
+      const r = await this.tailscaleRun(cli, ['serve', `--https=${this.port}`, 'off'], { timeoutMs: 30_000 });
       if (r.code !== 0) return "tailscale serve wouldn't take the screen off the tailnet.";
     }
     this.served = false;
@@ -1004,11 +1014,11 @@ export function approvePrompt(p: { name: string; host: string }): string {
 
 Don't take my pointer: no Screen Sharing.app, nothing that moves this Mac's mouse or presses its keys. Do it all over ssh and a headless VNC connection from a script, only ever to ${host}.
 
-1. Find that Mac's login user: \`ssh ${host} whoami\` (if ssh doesn't get in, ask me). Check VNC is open there: \`nc -z -G 5 ${host} 5900\`. If it's closed, Screen Sharing is off on that Mac: tell me to turn it on in its System Settings > General > Sharing, and stop.
+1. Find that Mac's login user: \`ssh ${host} whoami\`. If that's refused, look in ~/.ssh/config for a Host whose HostName is ${host} and use that alias (or its User and IdentityFile); only if that fails too, ask me. Check VNC is open there: \`nc -z -G 5 ${host} 5900\`. If it's closed, Screen Sharing is off on that Mac: tell me to turn it on in its System Settings > General > Sharing, and stop.
 2. Ask me for its login password with ask_secret, label "${name}'s Mac login password (user <user>)". Read it from the secret's file in your scripts, never on a command line or in your messages, and delete the file when you're done.
 3. In a Python venv in a temp folder, install \`asyncvnc\` and \`pillow\`. Connect with \`asyncvnc.connect('${host}', 5900, username=<user>, password=<password>)\`. Take screenshots to see the screen, click by full-size pixel coordinates, type, and press keys.
 4. A sleeping display gives no screenshot: press Shift first. The screen is usually locked: click the password field, type the password, press Return. Reconnecting locks it again.
-5. Over ssh, open Screen Recording's pane: \`open "${SCREEN_RECORDING_PANE}"\`, and turn on "Threadbear Screen". The first switch asks for the password (Modify Settings). Then the same in \`open "${ACCESSIBILITY_PANE}"\`. Dismiss any other app's dialog in the way.
+5. Over ssh, open Screen Recording's pane: \`open "${SCREEN_RECORDING_PANE}"\`, and turn on "Threadbear Screen". If it isn't listed, click + under the list, give the password at Modify Settings, and pick ~/Applications/${SCREEN_APP} in the file picker. A "voxl" entry is a different program (~/.local/bin/voxl), not this one. The first switch asks for the password (Modify Settings). Then the same in \`open "${ACCESSIBILITY_PANE}"\`. If macOS asks whether Threadbear Screen may "bypass the system private window picker", click Allow. Dismiss a stale '"voxl" would like to control this Mac' with Open System Settings, not Deny, and any other app's dialog in the way.
 6. Restart it over ssh: \`launchctl kickstart -k gui/$(id -u)/${SCREEN_LABEL}\`, then check \`~/Library/Logs/Threadbear/screen.log\` there says "capturing display" and "listening on" after the restart, with no "video init failed" after them, and that the Runners panel here shows that runner's screen on.
 
 Delete the venv when you're done, and tell me how it went.`;

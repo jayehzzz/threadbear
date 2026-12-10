@@ -7,7 +7,8 @@
 // - Dead CONNECT proxy (127.0.0.1:9) on the store (macOS 14+), stopping DNS
 //   and network connections before navigation or rule lists even run.
 // - WebRTC AND DNS prefetching disabled via private WKPreferences switches
-//   (_setPeerConnectionEnabled: and _setDNSPrefetchingEnabled:, fail-closed).
+//   (_setPeerConnectionEnabled: and _setDNSPrefetchingEnabled:, fail-closed),
+//   and MediaRecorder and WebCodecs (_setEnabled:forFeature:).
 // - WKContentRuleList blocking every URL except tb-canvas:, tb-card:, about:,
 //   data:, and blob: — compiled and attached before the canvas ever loads.
 // - Main frame locked to tb-canvas://<sessionToken>/index.html; subframes
@@ -19,18 +20,32 @@
 //   natively against `frame.isMainFrame && tb-canvas://<sessionToken>`.
 // - Subframe-only user scripts (in .defaultClientWorld and .pageWorld) block
 //   external links, clipboard read/write/paste, drag-out, context menus, file
-//   pickers, printing, share sheets, and WebRTC APIs inside untrusted cards.
+//   pickers, printing, share sheets, WebRTC and media encoder APIs inside
+//   untrusted cards.
 // - Native context menus are emptied on the WebView (blocks Copy Link / Share
 //   pasteboard bypasses), and native edit forwarding excludes copy/cut/paste.
 // - Scheme serving is concurrency- and queue-bounded (max 4 active, max 32
 //   queued) with thread-safe early cancellation checks before disk I/O.
+// - Cards run within a budget the app holds (card_watch.rs): the pane's page
+//   is asked every second which cards are running and how long its main
+//   thread was held up (tb_canvas_ping), whether it can be seen
+//   (tb_canvas_visible), its processes' processor, memory and graphics
+//   chip use read (tb_canvas_usage), and a frozen or
+//   over-budget process killed (tb_canvas_stop); any ending of the process
+//   is told to the app, which holds the cards to blame and only then loads
+//   the pane again (tb_canvas_reload). A guard in every card frame
+//   (card_workers.js, handed over by the app) caps its workers.
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
+#import <IOKit/IOKitLib.h>
 #import <Network/Network.h>
 #import <WebKit/WebKit.h>
 #import <objc/message.h>
 #import <os/lock.h>
+#include <libproc.h>
+#include <mach/mach_time.h>
 #include <math.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -59,6 +74,55 @@ extern void tb_canvas_serve(
 
 extern void tb_canvas_on_message(uint64_t instance_id, const char *json);
 extern void tb_canvas_on_focus(uint64_t instance_id, bool focused);
+extern void tb_canvas_on_pong(uint64_t instance_id, uint64_t seq, const char *live, int64_t blocked_ms);
+extern void tb_canvas_on_terminated(uint64_t instance_id, int32_t reason);
+
+// The watchdog's ask, in the client world (the pane's page and its cards
+// can't reach it): the tokens of the cards the pane is running, then `|` and
+// how many milliseconds its main thread was held up since the last ask. A
+// beat every 50 ms, started by the first ask, counts each time it's late by
+// more than 25 ms (a script holding the thread), up to five seconds at a
+// time (a longer hold is the ask's own wait), so a page that freezes in
+// bursts is measured whenever the watchdog asks. Only while WebKit has the
+// page in sight: out of it, WebKit holds its timers back, so the beat starts
+// again from when it's back.
+static NSString *const TBCanvasPing =
+    @"(() => {"
+     "  const seen = () => document.visibilityState === 'visible';"
+     "  let beat = window.__tbBeat;"
+     "  if (!beat) {"
+     "    beat = window.__tbBeat = { held: 0, next: performance.now() + 50, seen: seen() };"
+     "    const tick = () => {"
+     "      const now = performance.now();"
+     "      const late = now - beat.next;"
+     "      const was = beat.seen;"
+     "      beat.seen = seen();"
+     "      if (late > 25 && was && beat.seen) beat.held += Math.min(late, 5000);"
+     "      beat.next = now + 50;"
+     "      setTimeout(tick, 50);"
+     "    };"
+     "    setTimeout(tick, 50);"
+     "    document.addEventListener('visibilitychange', () => {"
+     "      beat.seen = seen();"
+     "      beat.next = performance.now() + 50;"
+     "    });"
+     "  }"
+     "  const now = performance.now();"
+     "  const late = now - beat.next;"
+     "  if (late > 25) {"
+     "    if (beat.seen && seen()) beat.held += Math.min(late, 5000);"
+     "    beat.next = now;"
+     "  }"
+     "  beat.seen = seen();"
+     "  const held = Math.round(beat.held);"
+     "  beat.held = 0;"
+     "  const out = [];"
+     "  for (const f of document.querySelectorAll('iframe')) {"
+     "    const src = f.getAttribute('src') || '';"
+     "    if (src.startsWith('tb-card://')) out.push(src.slice(10).split('/')[0]);"
+     "  }"
+     "  return out.join(' ') + '|' + held;"
+     "})()";
 
 static const int32_t TBMaxPendingSchemeTasks = 32;
 static const long TBMaxConcurrentSchemeServes = 4;
@@ -191,7 +255,9 @@ static NSString *const TBSubframeClientGuard =
      "})();";
 
 // Subframe-only guard in .pageWorld (runs before the card's own scripts):
-// locks down Clipboard API, execCommand('copy'/'cut'/'paste'), print, share, file pickers, and WebRTC.
+// locks down Clipboard API, execCommand('copy'/'cut'/'paste'), print, share, file pickers, WebRTC,
+// the video and audio encoders (MediaRecorder, WebCodecs; also off in the web view's settings), and
+// speech (spoken by the app's own process, outside the budget card_watch.rs holds).
 static NSString *const TBSubframePageGuard =
     @"(() => {"
      "  if (window.top === window) return;"
@@ -215,7 +281,9 @@ static NSString *const TBSubframePageGuard =
      "  lock(Navigator.prototype, 'share', no);"
      "  lock(Navigator.prototype, 'canShare', () => false);"
      "  lock(HTMLInputElement.prototype, 'showPicker', () => {});"
-     "  for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'RTCDataChannel']) {"
+     "  for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'RTCDataChannel',"
+     "      'MediaRecorder', 'VideoEncoder', 'AudioEncoder', 'VideoDecoder', 'AudioDecoder',"
+     "      'speechSynthesis', 'SpeechSynthesisUtterance']) {"
      "    lock(window, name, undefined);"
      "  }"
      "})();";
@@ -571,11 +639,48 @@ static const NSTimeInterval TBFlickMinAge = 0.18;
 @property(nonatomic, weak) TBCanvasHost *host;
 @end
 
+// Turns off the WebKit features no review page needs that would make work
+// outside the budget the app holds (MediaRecorder and WebCodecs drive the
+// Mac's media encoders, and media sources its decoders without an address
+// a card's policy could refuse; WebGPU drives the graphics chip, whose time
+// can't be read reliably enough to budget). The pane's own clips play from
+// addresses. False if WebKit doesn't offer them all by these names.
+static bool tb_canvas_features_off(WKPreferences *prefs) {
+  SEL featuresSel = NSSelectorFromString(@"_features");
+  SEL setFeatureSel = NSSelectorFromString(@"_setEnabled:forFeature:");
+  if (![WKPreferences respondsToSelector:featuresSel] || ![prefs respondsToSelector:setFeatureSel]) {
+    return false;
+  }
+  NSArray<NSString *> *needed = @[
+    @"MediaRecorderEnabled", @"WebCodecsVideoEnabled", @"WebCodecsAudioEnabled", @"WebGPUEnabled",
+    @"MediaSourceEnabled", @"ManagedMediaSourceEnabled"
+  ];
+  NSSet *off = [NSSet setWithArray:[needed arrayByAddingObjectsFromArray:@[
+    @"MediaRecorderEnabledWebM", @"MediaSourceInWorkerEnabled"
+  ]]];
+  NSMutableSet *done = [NSMutableSet set];
+  NSArray *features = ((id (*)(id, SEL))objc_msgSend)(WKPreferences.class, featuresSel);
+  for (id feature in features) {
+    id key = [feature respondsToSelector:NSSelectorFromString(@"key")] ? [feature valueForKey:@"key"] : nil;
+    if ([key isKindOfClass:NSString.class] && [off containsObject:key]) {
+      ((void (*)(id, SEL, BOOL, id))objc_msgSend)(prefs, setFeatureSel, NO, feature);
+      [done addObject:key];
+    }
+  }
+  return [[NSSet setWithArray:needed] isSubsetOfSet:done];
+}
+
 @interface TBCanvasHost : NSObject <WKURLSchemeHandler, WKNavigationDelegate, WKUIDelegate> {
  @public
   os_unfair_lock _tasksLock;
   _Atomic int32_t _pendingTasks;
   _Atomic bool _closedFlag;
+  // The pane's content rules are on: until then nothing is loaded.
+  BOOL _rulesOn;
+  // Its web content, GPU and networking processes as last read, and each
+  // one's most memory then.
+  pid_t _peakPid[3];
+  uint64_t _peak[3];
 }
 @property(nonatomic, strong) TBCanvasWebView *webView;
 @property(nonatomic, assign) uint64_t instanceId;
@@ -584,6 +689,8 @@ static const NSTimeInterval TBFlickMinAge = 0.18;
 @property(nonatomic, strong) dispatch_semaphore_t serveGate;
 @property(nonatomic, strong) NSHashTable<id<WKURLSchemeTask>> *activeTasks;
 - (void)handleMessage:(WKScriptMessage *)message;
+- (void)loadPane;
+- (void)processEnded:(int32_t)reason;
 @end
 
 @implementation TBCanvasMessageProxy
@@ -621,7 +728,8 @@ static const NSTimeInterval TBFlickMinAge = 0.18;
 
 - (instancetype)initWithParent:(NSView *)parent
                     instanceId:(uint64_t)instanceId
-                  sessionToken:(NSString *)sessionToken {
+                  sessionToken:(NSString *)sessionToken
+                     cardGuard:(NSString *)cardGuard {
   if ((self = [super init])) {
     _instanceId = instanceId;
     _sessionToken = [sessionToken copy];
@@ -653,6 +761,11 @@ static const NSTimeInterval TBFlickMinAge = 0.18;
     if ([config.preferences respondsToSelector:dnsSel]) {
       ((void (*)(id, SEL, BOOL))objc_msgSend)(config.preferences, dnsSel, NO);
     }
+    // No page here needs to record or encode video or sound, which would keep
+    // the Mac's media encoders busy outside any budget the app holds (in
+    // workers too), nor WebGPU, whose devices each get a queue of their own
+    // on the graphics chip (tb_canvas_supported checks they can be).
+    tb_canvas_features_off(config.preferences);
 
     WKUserContentController *ucc = config.userContentController;
     TBCanvasMessageProxy *proxy = [[TBCanvasMessageProxy alloc] init];
@@ -670,6 +783,10 @@ static const NSTimeInterval TBFlickMinAge = 0.18;
                                            forMainFrameOnly:NO
                                              inContentWorld:WKContentWorld.defaultClientWorld]];
     [ucc addUserScript:[[WKUserScript alloc] initWithSource:TBSubframePageGuard
+                                              injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                           forMainFrameOnly:NO
+                                             inContentWorld:WKContentWorld.pageWorld]];
+    [ucc addUserScript:[[WKUserScript alloc] initWithSource:cardGuard
                                               injectionTime:WKUserScriptInjectionTimeAtDocumentStart
                                            forMainFrameOnly:NO
                                              inContentWorld:WKContentWorld.pageWorld]];
@@ -700,14 +817,23 @@ static const NSTimeInterval TBFlickMinAge = 0.18;
         return;
       }
       [me.webView.configuration.userContentController addContentRuleList:rules];
-      NSString *urlStr = [NSString stringWithFormat:@"tb-canvas://%@/index.html", me.sessionToken];
-      NSURL *url = [NSURL URLWithString:urlStr];
-      if (url) {
-        [me.webView loadRequest:[NSURLRequest requestWithURL:url]];
-      }
+      me->_rulesOn = YES;
+      [me loadPane];
     });
   }
   return self;
+}
+
+- (void)loadPane {
+  // Never without its content rules (a reload asked for before they're on).
+  if (!_rulesOn) {
+    return;
+  }
+  NSString *urlStr = [NSString stringWithFormat:@"tb-canvas://%@/index.html", self.sessionToken];
+  NSURL *url = [NSURL URLWithString:urlStr];
+  if (url) {
+    [self.webView loadRequest:[NSURLRequest requestWithURL:url]];
+  }
 }
 
 - (void)handleMessage:(WKScriptMessage *)message {
@@ -1009,6 +1135,35 @@ static const NSTimeInterval TBFlickMinAge = 0.18;
   decisionHandler(ok ? WKNavigationResponsePolicyAllow : WKNavigationResponsePolicyCancel);
 }
 
+// The process ended (killed by tb_canvas_stop, a crash, or WebKit's own
+// memory limit): the app is told, holds the cards to blame, and then loads
+// the pane again in a new one (tb_canvas_reload), never before, so the new
+// page's ready can't be answered with them still running.
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
+  (void)webView;
+  [self processEnded:-1];
+}
+
+// WebKit's own (WKNavigationDelegatePrivate), called in place of the one
+// above where it's there: why the process ended (_WKProcessTerminationReason:
+// 0 over its memory limit, 1 over its processor limit, 2 asked for by the
+// app, 3 a crash), so a crash out of sight still counts (card_watch.rs).
+- (void)_webView:(WKWebView *)webView webContentProcessDidTerminateWithReason:(NSInteger)reason {
+  (void)webView;
+  [self processEnded:(reason >= 0 && reason <= 3) ? (int32_t)reason : -1];
+}
+
+- (void)processEnded:(int32_t)reason {
+  if (atomic_load(&_closedFlag)) {
+    return;
+  }
+  [self.webView.scrollableCards removeAllObjects];
+  [self.webView.cardFrames removeAllObjects];
+  [self.webView.cardScrolls removeAllObjects];
+  self.webView.scrollZones = @[];
+  tb_canvas_on_terminated(self.instanceId, reason);
+}
+
 #pragma mark - WKUIDelegate
 
 - (WKWebView *)webView:(WKWebView *)webView
@@ -1077,25 +1232,340 @@ static const NSTimeInterval TBFlickMinAge = 0.18;
 // ---------------------------------------------------------------- C FFI
 
 bool tb_canvas_supported(void) {
-  if (@available(macOS 14.0, *)) {
-    WKPreferences *prefs = [[WKPreferences alloc] init];
-    return [prefs respondsToSelector:NSSelectorFromString(@"_setPeerConnectionEnabled:")] &&
-           [prefs respondsToSelector:NSSelectorFromString(@"_setDNSPrefetchingEnabled:")];
-  }
-  return false;
+  // Asked on every draw of a pane: worked out once.
+  static dispatch_once_t once;
+  static bool supported = false;
+  dispatch_once(&once, ^{
+    if (@available(macOS 14.0, *)) {
+      WKPreferences *prefs = [[WKPreferences alloc] init];
+      // And WebKit says which processes are the pane's, or its pages would
+      // run unmeasured (tb_canvas_usage).
+      supported = [prefs respondsToSelector:NSSelectorFromString(@"_setPeerConnectionEnabled:")] &&
+                  [prefs respondsToSelector:NSSelectorFromString(@"_setDNSPrefetchingEnabled:")] &&
+                  [WKWebView instancesRespondToSelector:NSSelectorFromString(@"_webProcessIdentifier")] &&
+                  [WKWebView instancesRespondToSelector:NSSelectorFromString(@"_gpuProcessIdentifier")] &&
+                  [WKWebView instancesRespondToSelector:NSSelectorFromString(@"_networkProcessIdentifier")] &&
+                  tb_canvas_features_off(prefs);
+    }
+  });
+  return supported;
 }
 
-void *tb_canvas_create(void *parent_nsview, uint64_t instance_id, const char *session_token) {
-  if (!parent_nsview || !session_token || !tb_canvas_supported()) {
+void *tb_canvas_create(void *parent_nsview, uint64_t instance_id, const char *session_token, const char *card_guard) {
+  if (!parent_nsview || !session_token || !card_guard || !tb_canvas_supported()) {
     return NULL;
   }
   NSView *parent = (__bridge NSView *)parent_nsview;
   NSString *token = [NSString stringWithUTF8String:session_token];
-  if (!token.length) {
+  NSString *guard = [NSString stringWithUTF8String:card_guard];
+  if (!token.length || !guard.length) {
     return NULL;
   }
-  TBCanvasHost *host = [[TBCanvasHost alloc] initWithParent:parent instanceId:instance_id sessionToken:token];
+  TBCanvasHost *host = [[TBCanvasHost alloc] initWithParent:parent
+                                                 instanceId:instance_id
+                                               sessionToken:token
+                                                  cardGuard:guard];
   return (__bridge_retained void *)host;
+}
+
+// The watchdog's ask (card_watch.rs): answered through tb_canvas_on_pong
+// unless the page is stuck (an error is an answer too, saying nothing of the
+// cards: the process heard it; one that's gone ends as well).
+void tb_canvas_ping(void *handle, uint64_t seq) {
+  if (!handle) {
+    return;
+  }
+  TBCanvasHost *host = (__bridge TBCanvasHost *)handle;
+  if (!host.webView || atomic_load(&host->_closedFlag)) {
+    return;
+  }
+  uint64_t instanceId = host.instanceId;
+  [host.webView evaluateJavaScript:TBCanvasPing
+                           inFrame:nil
+                    inContentWorld:WKContentWorld.defaultClientWorld
+                 completionHandler:^(id result, NSError *error) {
+                   NSString *answer = !error && [result isKindOfClass:[NSString class]] ? (NSString *)result : nil;
+                   NSString *live = nil;
+                   int64_t held = -1;
+                   NSRange bar = answer ? [answer rangeOfString:@"|" options:NSBackwardsSearch] : NSMakeRange(NSNotFound, 0);
+                   if (bar.location != NSNotFound && bar.location <= 64 * 65) {
+                     live = [answer substringToIndex:bar.location];
+                     NSString *tail = [answer substringFromIndex:bar.location + 1];
+                     if (tail.length > 0 && tail.length <= 9 &&
+                         [tail rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet].location == NSNotFound) {
+                       held = tail.longLongValue;
+                     }
+                   }
+                   tb_canvas_on_pong(instanceId, seq, live ? live.UTF8String : NULL, held);
+                 }];
+}
+
+// One of WebKit's processes behind the pane (`selector` names it, and
+// `name` is its executable's), if WebKit says which and it's really one
+// (never another process that took a dead one's number): 0 if there's none,
+// -1 if the one WebKit names can't be checked or isn't (a number taken
+// again, or WebKit's processes renamed), which counts as not read.
+static pid_t tb_canvas_helper_pid(TBCanvasHost *host, NSString *selector, const char *name) {
+  WKWebView *wv = host.webView;
+  SEL sel = NSSelectorFromString(selector);
+  if (!wv || ![wv respondsToSelector:sel]) {
+    return 0;
+  }
+  pid_t pid = ((pid_t (*)(id, SEL))objc_msgSend)(wv, sel);
+  if (pid <= 0 || pid == getpid()) {
+    return 0;
+  }
+  char path[PROC_PIDPATHINFO_MAXSIZE];
+  if (proc_pidpath(pid, path, sizeof(path)) <= 0) {
+    return -1;
+  }
+  const char *base = strrchr(path, '/');
+  base = base ? base + 1 : path;
+  if (strncmp(base, name, strlen(name)) != 0) {
+    return -1;
+  }
+  return pid;
+}
+
+// The web content process behind the pane: the one its pages run in.
+static pid_t tb_canvas_content_pid(TBCanvasHost *host) {
+  return tb_canvas_helper_pid(host, @"_webProcessIdentifier", "com.apple.WebKit.WebContent");
+}
+
+// A process's processor time in nanoseconds and its footprint in bytes now,
+// and (if `peak` isn't NULL) the most it has had so far.
+static bool tb_canvas_read(pid_t pid, uint64_t *cpu_ns, uint64_t *footprint, uint64_t *peak) {
+  struct rusage_info_v4 info;
+  if (pid <= 0 || proc_pid_rusage(pid, RUSAGE_INFO_V4, (rusage_info_t *)&info) != 0) {
+    return false;
+  }
+  // The times are in Mach ticks, not nanoseconds, on Apple silicon.
+  static mach_timebase_info_data_t timebase;
+  if (timebase.denom == 0) {
+    mach_timebase_info(&timebase);
+  }
+  __uint128_t ticks = (__uint128_t)info.ri_user_time + info.ri_system_time;
+  *cpu_ns = (uint64_t)(ticks * timebase.numer / (timebase.denom ? timebase.denom : 1));
+  *footprint = info.ri_phys_footprint;
+  if (peak) {
+    *peak = MAX(info.ri_lifetime_max_phys_footprint, info.ri_phys_footprint);
+  }
+  return true;
+}
+
+// The graphics chip time, in nanoseconds, of each queue of work the process
+// `pid` has (WebKit's GPU process: what the pane's pages draw), from what the
+// GPU driver keeps for each process that uses it, readable by any app: up
+// to `cap` of them in `times` (any more added to the last), how many in
+// `len`. None for no process. False if it can't be read whole: the driver's
+// list changed as it was read (a process opening or closing its connection
+// to the chip), three times over.
+static bool tb_canvas_gpu_time(pid_t pid, uint64_t *times, size_t cap, size_t *len) {
+  *len = 0;
+  if (pid <= 0 || cap == 0) {
+    return pid == 0;
+  }
+  char want[32];
+  snprintf(want, sizeof(want), "pid %d,", (int)pid);
+  for (int attempt = 0; attempt < 3; attempt++) {
+    io_iterator_t gpus = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &gpus) != KERN_SUCCESS) {
+      return false;
+    }
+    size_t count = 0;
+    bool whole = true;
+    io_object_t gpu;
+    while ((gpu = IOIteratorNext(gpus))) {
+      io_iterator_t clients = IO_OBJECT_NULL;
+      if (IORegistryEntryGetChildIterator(gpu, kIOServicePlane, &clients) != KERN_SUCCESS) {
+        whole = false;
+        IOObjectRelease(gpu);
+        continue;
+      }
+      io_object_t client;
+      while ((client = IOIteratorNext(clients))) {
+        CFTypeRef who = IORegistryEntryCreateCFProperty(client, CFSTR("IOUserClientCreator"), kCFAllocatorDefault, 0);
+        char name[64] = "";
+        if (who && CFGetTypeID(who) == CFStringGetTypeID()) {
+          CFStringGetCString((CFStringRef)who, name, sizeof(name), kCFStringEncodingUTF8);
+        }
+        if (strncmp(name, want, strlen(want)) == 0) {
+          CFTypeRef uses = IORegistryEntryCreateCFProperty(client, CFSTR("AppUsage"), kCFAllocatorDefault, 0);
+          if (uses && CFGetTypeID(uses) == CFArrayGetTypeID()) {
+            for (CFIndex i = 0; i < CFArrayGetCount((CFArrayRef)uses); i++) {
+              CFTypeRef use = CFArrayGetValueAtIndex((CFArrayRef)uses, i);
+              if (!use || CFGetTypeID(use) != CFDictionaryGetTypeID()) {
+                continue;
+              }
+              CFTypeRef time = CFDictionaryGetValue((CFDictionaryRef)use, CFSTR("accumulatedGPUTime"));
+              int64_t ns = 0;
+              if (time && CFGetTypeID(time) == CFNumberGetTypeID() &&
+                  CFNumberGetValue((CFNumberRef)time, kCFNumberSInt64Type, &ns) && ns > 0) {
+                if (count < cap) {
+                  times[count++] = (uint64_t)ns;
+                } else {
+                  times[cap - 1] += (uint64_t)ns;
+                }
+              }
+            }
+          }
+          if (uses) {
+            CFRelease(uses);
+          }
+        }
+        if (who) {
+          CFRelease(who);
+        }
+        IOObjectRelease(client);
+      }
+      if (!IOIteratorIsValid(clients)) {
+        whole = false;
+      }
+      IOObjectRelease(clients);
+      IOObjectRelease(gpu);
+    }
+    if (!IOIteratorIsValid(gpus)) {
+      whole = false;
+    }
+    IOObjectRelease(gpus);
+    if (whole) {
+      *len = count;
+      return true;
+    }
+  }
+  return false;
+}
+
+// What the pane's pages have used, in the processes they make work: its web
+// content process (their scripts), WebKit's GPU process (what they draw) and
+// its networking process (which holds their Blobs' bytes). Only review panes
+// use WebKit in the app, so the last two are theirs alone. `pids` and
+// `cpu_ns` get the three's numbers (0 for a helper not started) and
+// processor times, and `footprint` their memory together: each one's most
+// since it was last read if that rose (a spike between reads counts), else
+// its memory now. `gpu_ns` gets the
+// graphics chip time of each of the GPU process's queues, up to `gpu_cap`,
+// and `gpu_len` how many (SIZE_MAX if it can't be read). False if any of
+// them can't be read, or a process WebKit names isn't its.
+bool tb_canvas_usage(void *handle, int32_t *pids, uint64_t *cpu_ns, uint64_t *footprint, uint64_t *gpu_ns,
+                     size_t gpu_cap, size_t *gpu_len) {
+  if (!handle || !pids || !cpu_ns || !footprint || !gpu_ns || !gpu_len) {
+    return false;
+  }
+  TBCanvasHost *host = (__bridge TBCanvasHost *)handle;
+  if (atomic_load(&host->_closedFlag)) {
+    return false;
+  }
+  // WebKit no longer saying which its GPU or networking process is counts as
+  // not read at all: the pages would run with only part of their use seen.
+  WKWebView *wv = host.webView;
+  if (![wv respondsToSelector:NSSelectorFromString(@"_gpuProcessIdentifier")] ||
+      ![wv respondsToSelector:NSSelectorFromString(@"_networkProcessIdentifier")]) {
+    return false;
+  }
+  pid_t all[3] = {
+      tb_canvas_content_pid(host),
+      tb_canvas_helper_pid(host, @"_gpuProcessIdentifier", "com.apple.WebKit.GPU"),
+      tb_canvas_helper_pid(host, @"_networkProcessIdentifier", "com.apple.WebKit.Networking"),
+  };
+  if (all[0] <= 0 || all[1] < 0 || all[2] < 0) {
+    return false;
+  }
+  uint64_t cpus[3] = {0}, now[3] = {0}, most[3] = {0};
+  for (int i = 0; i < 3; i++) {
+    // A helper not started yet is read as nothing; one that can't be read
+    // is not read at all.
+    if (all[i] > 0 && !tb_canvas_read(all[i], &cpus[i], &now[i], &most[i])) {
+      return false;
+    }
+  }
+  *footprint = 0;
+  for (int i = 0; i < 3; i++) {
+    uint64_t bytes = now[i];
+    // Its most since the last read, if that rose (a spike between reads
+    // counts). The first time this pane reads it, its memory now: its most
+    // so far may be from before (the GPU and networking processes serve
+    // every pane, and WebKit may hand a pane a process used before).
+    if (all[i] > 0 && all[i] != host->_peakPid[i]) {
+      host->_peakPid[i] = all[i];
+      host->_peak[i] = most[i];
+    } else if (all[i] > 0 && most[i] > host->_peak[i]) {
+      host->_peak[i] = most[i];
+      bytes = most[i];
+    }
+    pids[i] = all[i];
+    cpu_ns[i] = cpus[i];
+    *footprint += bytes;
+  }
+  pid_t helpers[1] = {all[1]};
+  if (!tb_canvas_gpu_time(helpers[0], gpu_ns, gpu_cap, gpu_len)) {
+    *gpu_len = SIZE_MAX;
+  }
+  return true;
+}
+
+// Whether the pane can be seen: its window on screen, not minimised or
+// covered, and the app not hidden. Out of sight WebKit may hold its page
+// back or end its process.
+bool tb_canvas_visible(void *handle) {
+  if (!handle) {
+    return false;
+  }
+  TBCanvasHost *host = (__bridge TBCanvasHost *)handle;
+  WKWebView *wv = host.webView;
+  NSWindow *window = wv.window;
+  if (!wv || !window || NSApp.isHidden || wv.isHiddenOrHasHiddenAncestor) {
+    return false;
+  }
+  return window.isVisible && !window.isMiniaturized &&
+         (window.occlusionState & NSWindowOcclusionStateVisible) != 0;
+}
+
+// Loads the pane again, in a new process if its last one has ended.
+void tb_canvas_reload(void *handle) {
+  if (!handle) {
+    return;
+  }
+  TBCanvasHost *host = (__bridge TBCanvasHost *)handle;
+  if (!host.webView || atomic_load(&host->_closedFlag)) {
+    return;
+  }
+  [host loadPane];
+}
+
+// Ends the pane's web content process, stuck or over its budget (WebKit's own
+// _killWebContentProcess leaves a stuck one running). Its ending loads the
+// pane again (webViewWebContentProcessDidTerminate:).
+bool tb_canvas_stop(void *handle) {
+  if (!handle) {
+    return false;
+  }
+  TBCanvasHost *host = (__bridge TBCanvasHost *)handle;
+  if (atomic_load(&host->_closedFlag)) {
+    return false;
+  }
+  pid_t pid = tb_canvas_content_pid(host);
+  return pid > 0 && kill(pid, SIGKILL) == 0;
+}
+
+// Ends WebKit's networking process too, when a stopped pane's pages left at
+// least `min_bytes` in it: ending their process lets go of only some of the
+// Blobs' bytes it holds for them. Only the review pane uses WebKit in the
+// app, and WebKit starts another when it's next needed.
+bool tb_canvas_stop_network(void *handle, uint64_t min_bytes) {
+  if (!handle) {
+    return false;
+  }
+  TBCanvasHost *host = (__bridge TBCanvasHost *)handle;
+  if (atomic_load(&host->_closedFlag)) {
+    return false;
+  }
+  pid_t pid = tb_canvas_helper_pid(host, @"_networkProcessIdentifier", "com.apple.WebKit.Networking");
+  uint64_t cpu = 0, bytes = 0;
+  if (pid <= 0 || !tb_canvas_read(pid, &cpu, &bytes, NULL) || bytes < min_bytes) {
+    return false;
+  }
+  return kill(pid, SIGKILL) == 0;
 }
 
 void tb_canvas_place(void *handle, double x, double y, double w, double h) {

@@ -245,6 +245,16 @@ test('wrapsMcpCalls unwraps Cursor MCP arguments and substitutes ownResult for t
   assert.equal(resEv.text, 'Pinned a.txt.');
 });
 
+test("callsMcpTool unwraps agy's call_mcp_tool; another agent's tool of that name stays itself", () => {
+  const frame = { sessionUpdate: 'tool_call', toolCallId: 'agy1', name: 'call_mcp_tool', kind: 'execute', status: 'pending', rawInput: { ServerName: 'threadbear', ToolName: 'pin', Arguments: { path: 'a.txt' } } };
+  const agy = new AcpNormalizer(ctx, { callsMcpTool: true }).handle(frame);
+  const agyEv = (agy[0] as { event: { name: string; input: unknown } }).event;
+  assert.equal(agyEv.name, 'mcp__threadbear__pin');
+  assert.deepEqual(agyEv.input, { path: 'a.txt' });
+  const other = new AcpNormalizer(ctx).handle(frame);
+  assert.equal((other[0] as { event: { name: string } }).event.name, 'call_mcp_tool');
+});
+
 test('the plan, and what it does not know about', () => {
   const n = new AcpNormalizer(ctx);
   const plan = n.handle({ sessionUpdate: 'plan', entries: [{ content: 'a', status: 'completed', priority: 'high' }, { content: 'b', status: 'weird' }] });

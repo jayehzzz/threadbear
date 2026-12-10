@@ -521,7 +521,7 @@ private fun Transcript(
             ) {
                 items(rows, key = { it.key }) { row ->
                     when (row) {
-                        Row_.Card -> StatusCard(vm, thread, messages, pendingLocals.isEmpty() && shown.isEmpty(), leave)
+                        Row_.Card -> StatusCard(vm, thread, messages, pendingLocals.isEmpty() && shown.isEmpty(), h != null, leave)
                         is Row_.Local -> WaitingMessageView(row.send.text, null, offline, says = true, cancelling = false, cancel = null)
                         is Row_.Waiting -> WaitingMessageView(
                             WaitingSends.mirrored(row.send), row.send, offline, says = row.says,
@@ -571,7 +571,7 @@ private fun Transcript(
 
 /** Below the newest message: what the thread is doing, or the card waiting on Mike. */
 @Composable
-private fun StatusCard(vm: ThreadViewModel, thread: PhoneThread, messages: List<PhoneMessage>, nothingOnItsWay: Boolean, leave: () -> Unit) {
+private fun StatusCard(vm: ThreadViewModel, thread: PhoneThread, messages: List<PhoneMessage>, nothingOnItsWay: Boolean, live: Boolean, leave: () -> Unit) {
     val model = LocalModel.current
     val signals = LocalSignals.current
     val colors = MaterialTheme.colorScheme
@@ -627,7 +627,7 @@ private fun StatusCard(vm: ThreadViewModel, thread: PhoneThread, messages: List<
             }
         }
         // Its own id per status, so the seconds start again when a stopped one runs.
-        thread.isBusy || (thread.jobGoing && !showsAsks) -> androidx.compose.runtime.key(thread.status == ThreadStatus.RUNNING) { WorkingLine(thread.working) }
+        thread.isBusy || (thread.jobGoing && !showsAsks) -> androidx.compose.runtime.key(thread.status == ThreadStatus.RUNNING) { WorkingLine(thread.working, if (thread.isBusy && live) Turns.liveStart(messages) else null) }
         // A finished turn's card shows while its sub-agents still work, with
         // their line above it (the working line alone hid it, ThreadView.swift).
         showsAsks -> Column {

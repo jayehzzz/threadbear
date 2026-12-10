@@ -15,7 +15,18 @@ import remarkGfm from 'remark-gfm';
 import { markStrokes, part, pathData, seedOf, type AgentMark, type DesignReview, type ReviewOption, type ReviewShot } from './review-model';
 import './review-pane.css';
 
-type HostPicture = { src: string; url: string; width?: number; height?: number; cardUrl?: string };
+/** Why the app stopped a page (html_canvas.rs, card_watch.rs): it's sent as its still from then on. */
+type Stopped = 'froze' | 'cpu' | 'memory' | 'crashed';
+type HostPicture = { src: string; url: string; width?: number; height?: number; cardUrl?: string; stopped?: Stopped };
+
+/** What a stopped page's still says. The pages running when it happened are all stopped, as the app can't tell which did it. */
+const STOPPED: Record<Stopped, string> = {
+  froze: 'This page was stopped because the review froze while it ran.',
+  cpu: 'This page was stopped because the review used too much of the processor while it ran.',
+  memory: 'This page was stopped because the review used too much memory while it ran.',
+  crashed: 'This page was stopped because the review crashed while it ran.',
+};
+const STOPPED_ALL = "This review's pages were stopped because reviews froze or overran several times.";
 
 type PaneSync = {
   review: DesignReview;
@@ -28,6 +39,8 @@ type PaneSync = {
   /** Whether the agent's marks are drawn all the time, or only for a note pointed at. */
   marks: boolean;
   liveHtml: boolean;
+  /** No page runs: the review was stopped too often (card_watch.rs). */
+  stoppedAll?: boolean;
 };
 
 type NativeBridge = {
@@ -102,6 +115,7 @@ function Shot(props: {
   pictures: Map<string, HostPicture>;
   marksOn: boolean;
   liveHtml: boolean;
+  stoppedAll?: boolean;
   /** The option's own note, under its first shot's. */
   lead?: string;
   onTime: (shot: number, time: number | undefined) => void;
@@ -136,6 +150,9 @@ function Shot(props: {
   const marks: AgentMark[] = shot.marks ?? [];
   const pointing = marks.flatMap((m, i) => (m.note ? [{ m, i }] : []));
   const live = isPage && liveHtml && !!pic?.cardUrl;
+  // Taken down (parked, stopped), it shows its still until it has loaded again.
+  if (!live && frameLoaded) setFrameLoaded(false);
+  const stopped = isPage ? (pic?.stopped ? STOPPED[pic.stopped] : props.stoppedAll && pic?.cardUrl ? STOPPED_ALL : undefined) : undefined;
   // A sound's still is its waveform: a strip, not a picture's height.
   const aspect = isAudio ? 5 : (natural ?? 16 / 10);
   const frameHeight = Math.max(320, Math.round(PAGE_WIDTH / aspect));
@@ -209,6 +226,7 @@ function Shot(props: {
             onLoad={() => setFrameLoaded(true)}
           />
         ) : null}
+        {stopped ? <div className="rp-stopped">{stopped}</div> : null}
         {isVideo && mediaUrl && started ? (
           <video
             ref={take}
@@ -450,6 +468,7 @@ function Pane({ state }: { state: PaneSync }) {
       pictures={pictures}
       marksOn={state.marks}
       liveHtml={state.liveHtml}
+      stoppedAll={state.stoppedAll}
       lead={i === 0 ? option.note : undefined}
       onTime={onTime}
       onStart={onStart}
@@ -464,6 +483,7 @@ function Pane({ state }: { state: PaneSync }) {
 
 function App() {
   const [state, setState] = useState<PaneSync | null>(null);
+  const [parked, setParked] = useState(false);
   useEffect(() => {
     host.__tbCanvas = {
       sync(payload: PaneSync) {
@@ -473,7 +493,11 @@ function App() {
         setState(payload);
       },
       command(cmd: unknown) {
-        if ((cmd as { kind?: string } | null)?.kind === 'pause') stopPlaying();
+        const c = cmd as { kind?: string; on?: boolean } | null;
+        if (c?.kind === 'pause') stopPlaying();
+        // Out of sight a while: its pages come down (their workers end with
+        // them) and load again once it's back.
+        if (c?.kind === 'park') setParked(c.on === true);
       },
     };
     postToHost({ type: 'ready' });
@@ -481,7 +505,7 @@ function App() {
       delete host.__tbCanvas;
     };
   }, []);
-  return state ? <Pane state={state} /> : null;
+  return state ? <Pane state={parked ? { ...state, liveHtml: false } : state} /> : null;
 }
 
 const root = document.getElementById('root');

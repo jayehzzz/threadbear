@@ -238,3 +238,64 @@ fn random_walks_never_draw_a_row_twice() {
         assert!(result.is_ok(), "seed {seed}");
     }
 }
+
+fn done_nothing(seq: i64, turn: &str) -> Event {
+    event_turn(
+        seq,
+        "turn.completed",
+        json!({"turnId": turn, "outcome": "completed", "durationMs": 1000, "needs": "nothing"}),
+        Some(turn),
+    )
+}
+
+fn needs_you(seq: i64, turn: &str) -> Event {
+    event_turn(
+        seq,
+        "turn.completed",
+        json!({"turnId": turn, "outcome": "completed", "durationMs": 1000, "needs": "you",
+            "asks": [{"action": "Same thread or new?"}]}),
+        Some(turn),
+    )
+}
+
+fn note(seq: i64, words: &str) -> Event {
+    event_no_turn(seq, "system.note", json!({"text": words}))
+}
+
+const MOVED: &str = "Moved to Hibernating on Mon 26 Oct, 8:00 pm: nothing needs you, and a schedule brings it back on Sun 15 Nov, 9:30 am.";
+const FOLDER: &str =
+    "Moved to the default folder, /tmp/work: this thread's folder /tmp/gone wasn't there.";
+
+/// The runner's lines about where a thread went once its turn ended come
+/// after the open card's event; the card still goes last, under them, as
+/// the iPhone, Android and the website draw it (the nightly parity run,
+/// 8 Dec 2026, once the Done card moved from the composer into the
+/// transcript). Built bit by bit, as a fresh load, and once Mike replies.
+#[test]
+fn an_open_card_stays_under_the_notes_after_its_turn() {
+    for end in [done_nothing(4, "t1"), needs_you(4, "t1")] {
+        let turn = vec![
+            user(1, "Start").with_turn("t1"),
+            started_turn(2, "t1"),
+            text(3, "m1", "Checked it in.").with_turn("t1"),
+            end,
+        ];
+        walk(&[
+            turn.clone(),
+            vec![note(5, MOVED)],
+            vec![note(6, FOLDER)],
+            vec![
+                user(7, "One more thing").with_turn("t2"),
+                started_turn(8, "t2"),
+            ],
+        ]);
+        let mut model = TranscriptModel::new(None);
+        model.load([turn, vec![note(5, MOVED), note(6, FOLDER)]].concat(), &[]);
+        let rows = ids(&model);
+        assert_eq!(rows.last().map(String::as_str), Some("ak:4"), "{rows:?}");
+        assert!(
+            rows.contains(&"n:5".to_owned()) && rows.contains(&"n:6".to_owned()),
+            "{rows:?}"
+        );
+    }
+}

@@ -144,7 +144,7 @@ export function latestMessages(runner: Runner, st: ThreadState): { mike?: string
     for (let i = page.length - 1; i >= 0; i--) {
       const e = page[i];
       if (e.type !== 'user.message' || cutOut(st.rec, e.seq)) continue;
-      if (fromMike(e.text, { origin: e.origin })) return { mike: e.text, ...(other ? { other } : {}), ...(runnerWake ? { runnerWake } : {}) };
+      if (fromMike(e.text, e)) return { mike: e.text, ...(other ? { other } : {}), ...(runnerWake ? { runnerWake } : {}) };
       const wake = runnerLifecycleWake(e);
       if (wake) {
         runnerWake ??= wake;

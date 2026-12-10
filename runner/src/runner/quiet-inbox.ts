@@ -87,7 +87,7 @@ export const quietInboxPart = {
     // makes it his.
     const log = this.store.log(rec.id);
     const said = log.read(1, log.lastSeq).filter((e) => e.type === 'user.message');
-    return !said.slice(1).some((m) => (!m.origin || m.origin === 'phone') && !sentByAgent(m.text));
+    return !said.slice(1).some((m) => (!m.origin || m.origin === 'phone') && !m.notOwner && !sentByAgent(m.text));
   },
 };
 

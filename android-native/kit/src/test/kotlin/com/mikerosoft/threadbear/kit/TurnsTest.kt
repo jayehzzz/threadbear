@@ -175,4 +175,30 @@ class TurnsTest {
             assertEquals(o.strings("expect"), Turns.fold(rows, input.bool("busy")!!).map { shown(it) }, o.str("name"))
         }
     }
+
+    /** Opened 5 minutes into a turn, the working line counts from the turn's start, not from opening it (9 Dec). */
+    @Test fun theLiveTurnStartsAtTheMessageThatStartedIt() {
+        val now = T0.plusSeconds(400)
+        val rows = listOf(
+            msg(1, USER, "Make an event", 0.0, turn = "a"),
+            msg(2, TOOL, "Read Slack", 5.0, turn = "a"),
+            msg(3, ASSISTANT, "- Made it", 60.0, summary = true, turn = "a"),
+            msg(4, USER, "Maybe 3pm?", 100.0, turn = "b"),
+            msg(5, TOOL, "List events", 110.0, turn = "b"),
+            msg(6, USER, "or 10:15", 200.0, turn = "b"),
+            msg(7, TOOL, "Check calendars", 210.0, turn = "b"),
+        )
+        assertEquals(T0.plusSeconds(100), Turns.liveStart(rows, now))
+        // Rows from before turn ids: Mike's last message starts it.
+        assertEquals(T0.plusSeconds(200), Turns.liveStart(rows.map { it.copy(turn = null) }, now))
+        // A turn the agent started that has written nothing yet: the phone's own count.
+        assertEquals(null, Turns.liveStart(rows.take(3), now))
+        // A week-old start is no start.
+        assertEquals(null, Turns.liveStart(rows, T0.plusSeconds(8L * 24 * 3600)))
+        // Nor does a hibernation note after the reply start one.
+        val noted = rows.take(3) + msg(8, Role.NOTE, "Hibernating until 9am", 3600.0)
+        assertEquals(null, Turns.liveStart(noted, T0.plusSeconds(7200)))
+        // A runner clock ahead of the phone's: the phone's own count, not 0s.
+        assertEquals(null, Turns.liveStart(rows, T0.plusSeconds(50)))
+    }
 }

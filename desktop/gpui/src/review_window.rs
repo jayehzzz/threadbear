@@ -28,6 +28,8 @@ use threadbear_core::reducer::DesignReview;
 use threadbear_core::review::{self as rules, DraftCache, SharedDraftCache};
 
 #[cfg(target_os = "macos")]
+mod card_watch;
+#[cfg(target_os = "macos")]
 mod html_canvas;
 mod pane;
 pub(crate) use pane::{

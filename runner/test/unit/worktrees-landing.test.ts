@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { makeHarness, tmpDir } from '../helpers/fakes.ts';
 import { land, overwrittenFiles, preflightLand } from '../../src/worktrees.ts';
+import { behindLock } from '../../src/main-installs.ts';
 import { isInsideMacSandbox } from '../../src/sandbox-ready.ts';
 import { CallerGate } from '../../src/rpc-gate.ts';
 import { RpcServer } from '../../src/rpc.ts';
@@ -169,6 +170,36 @@ test('tb land refuses a check patch that cannot load after rebasing', async () =
   assert.equal(result.code, 1, result.out);
   assert.match(result.out, /Couldn't read the repo's patches for its check/);
   assert.equal(sh(main, 'git rev-parse main'), before);
+});
+
+// Worktrees link node_modules to the main checkout's, so one a landing's
+// package-lock.json left behind broke typecheck in all of them (8 Dec). A
+// real npm, offline: the new package is a tarball in the repo.
+test("tb land brings the main checkout's node_modules up to a package-lock.json it moved", async () => {
+  const { root, main } = makeRepo(PATCH(`{ check: "true" }`));
+  const empty = { name: 'proj', version: '1.0.0', lockfileVersion: 3, requires: true, packages: { '': { name: 'proj', version: '1.0.0' } } };
+  commit(main, { 'package.json': JSON.stringify({ name: 'proj', version: '1.0.0' }), 'package-lock.json': JSON.stringify(empty) }, 'npm');
+  write(main, { 'node_modules/.package-lock.json': JSON.stringify(empty) });
+  // Mike's uncommitted doc in the main checkout, as on 8 Dec, doesn't stop it.
+  write(main, { 'README.md': 'being edited\n' });
+  const t = makeBranch(main);
+  fs.symlinkSync(path.join(main, 'node_modules'), path.join(t.path, 'node_modules'));
+  // The branch's package.json, lock and tarball, made by npm in a scratch folder.
+  const scratch = tmpDir('tb-npm-scratch-');
+  write(scratch, { 'x/package.json': JSON.stringify({ name: 'x', version: '1.0.0' }), 'x/index.js': 'module.exports = 1;\n', 'p/package.json': JSON.stringify({ name: 'proj', version: '1.0.0' }) });
+  sh(scratch, 'mkdir -p p/vendor && cd x && npm pack -q --pack-destination ../p/vendor >/dev/null && cd ../p && npm install -q --package-lock-only --no-audit --no-fund file:vendor/x-1.0.0.tgz >/dev/null');
+  const files: Record<string, string> = {};
+  for (const f of ['package.json', 'package-lock.json']) files[f] = fs.readFileSync(path.join(scratch, 'p', f), 'utf8');
+  fs.mkdirSync(path.join(t.path, 'vendor'));
+  fs.copyFileSync(path.join(scratch, 'p/vendor/x-1.0.0.tgz'), path.join(t.path, 'vendor/x-1.0.0.tgz'));
+  commit(t.path, files, 'Add x');
+  const home = path.join(root, 'no-runner');
+  const result = await runTb(['land'], t.path, { THREADBEAR_HOME: home, THREADBEAR_THREAD_ID: undefined });
+  assert.equal(result.code, 0, result.out);
+  assert.match(result.out, /behind its lock \(x isn't installed\); npm ci of [0-9a-f]{9} in the runner's data dir, then swapped in/);
+  assert.equal(fs.readFileSync(path.join(main, 'node_modules', 'x', 'index.js'), 'utf8'), 'module.exports = 1;\n');
+  assert.equal(behindLock(main), undefined);
+  assert.deepEqual(fs.readdirSync(path.join(home, 'runner', 'npm-builds')).filter((f) => !f.endsWith('.lock')).flatMap((f) => fs.readdirSync(path.join(home, 'runner', 'npm-builds', f))), [], 'no build left');
 });
 
 test('land refuses untracked inputs created during validation', async () => {

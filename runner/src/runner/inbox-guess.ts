@@ -160,7 +160,7 @@ export function earlierAnswer(runner: Runner, st: ThreadState, seq: number): Ear
     for (let i = page.length - 1; i >= 0; i--) {
       const e = page[i];
       if (cutOut(rec, e.seq)) continue;
-      if (e.type === 'user.message' && e.seq !== opening && fromMike(e.text, { origin: e.origin })) return last && { last: last.seq, reply, putAway };
+      if (e.type === 'user.message' && e.seq !== opening && fromMike(e.text, e)) return last && { last: last.seq, reply, putAway };
       if (e.type === 'turn.completed' && e.outcome === 'completed' && e.needs && !last) last = { seq: e.seq, turnId: e.turnId };
       // Its own last words, not a Codex sub-agent's (`<child>/<id>`) or a blank block.
       else if (e.type === 'assistant.text' && e.turnId === last?.turnId && !reply && !e.itemId?.includes('/') && e.text.trim()) reply = e.text;

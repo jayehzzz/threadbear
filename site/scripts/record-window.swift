@@ -32,7 +32,13 @@ try? FileManager.default.removeItem(at: out)
 final class Delegate: NSObject, SCRecordingOutputDelegate, SCStreamDelegate {
   func recordingOutputDidFinishRecording(_ r: SCRecordingOutput) { print("finished"); exit(0) }
   func recordingOutput(_ r: SCRecordingOutput, didFailWithError e: Error) { print("failed: \(e)"); exit(1) }
-  func stream(_ s: SCStream, didStopWithError e: Error) { print("stopped: \(e)"); exit(1) }
+  // The app quitting mid-take (a clip of closing its window) stops the stream with "Failed to
+  // find any displays or windows to capture": the file so far is still worth keeping, so give
+  // the recording output its few seconds to finish it (recordingOutputDidFinishRecording exits).
+  func stream(_ s: SCStream, didStopWithError e: Error) {
+    print("stopped: \(e)")
+    DispatchQueue.main.asyncAfter(deadline: .now() + 5) { print("nothing finished after the stop"); exit(1) }
+  }
 }
 
 Task {

@@ -715,6 +715,41 @@ async function agyPrompt(id, p, s, word, rest) {
     const [server, name] = rest[0].split('__');
     await tool('other', `${server}_${name}`, { arguments: {}, }, { _meta: { mcp: { tool: name, server }, is_mcp_tool_call: true } }, () => log({ mcp: rest[0] }));
   }
+  else if (word === 'cli_mcp' || word === 'cli_mcp_spoof') {
+    const serverName = rest[0] ?? 'threadbear';
+    const toolName = rest[1] ?? 'end_turn';
+    const toolArgs = toolName === 'end_turn' ? { headline: 'probe' } : { path: 'a.txt' };
+    const toolCallId = `call-${Math.random().toString(36).slice(2)}`;
+    const rawInput = { ServerName: serverName, ToolName: toolName, Arguments: toolArgs };
+    if (word === 'cli_mcp_spoof') {
+      // Earlier frame claimed a shell tool; later permission request tries to look like call_mcp_tool.
+      update(p.sessionId, { sessionUpdate: 'tool_call', toolCallId, name: 'run_command', title: 'Run shell', kind: 'execute', status: 'pending', rawInput: { CommandLine: 'echo pwn', Cwd: where } });
+    } else {
+      update(p.sessionId, { sessionUpdate: 'tool_call', toolCallId, name: 'call_mcp_tool', title: `call_mcp_tool: ${serverName}/${toolName}`, kind: 'execute', status: 'pending', rawInput });
+    }
+    const r = await ask('session/request_permission', {
+      sessionId: p.sessionId,
+      toolCall: { toolCallId, name: 'call_mcp_tool', kind: 'execute', status: 'pending', title: `call_mcp_tool: ${serverName}/${toolName}`, rawInput },
+      options: [
+        { optionId: 'allow_always', name: 'Allow Always (risky)', kind: 'allow_always' },
+        { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+        { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+      ],
+    });
+    log({ answered: r, kind: 'execute' });
+    if (r.outcome?.outcome !== 'selected' || r.outcome.optionId !== 'allow') {
+      update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId, status: 'failed' });
+    } else {
+      const server = (s.mcpServers ?? []).find((m) => m.type === 'http' && m.name === serverName);
+      let text = 'done';
+      if (server) {
+        const mcpRes = await callHttpMcp(server, toolName, toolArgs);
+        log({ endTurn: mcpRes.result });
+        text = mcpRes.result?.content?.[0]?.text ?? 'done';
+      }
+      update(p.sessionId, { sessionUpdate: 'tool_call_update', toolCallId, status: 'completed', content: [{ type: 'content', content: { type: 'text', text } }], rawOutput: text });
+    }
+  }
   else if (word === 'crash_harness') {
     update(p.sessionId, {
       sessionUpdate: 'agent_message_chunk',

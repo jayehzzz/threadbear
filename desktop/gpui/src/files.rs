@@ -19,6 +19,7 @@ use crate::file_edit::{FileEdit, SaveFile};
 use crate::file_find::{FindBar, FindNext, FindPrevious};
 use crate::file_watch::FolderWatch;
 use crate::files_store::FilePrefs;
+use crate::folders::Move;
 use crate::highlights::{
     icon, palette, tipped, with_scroll_bar, Palette, PanePreview, SidePane, Target, FILES,
 };
@@ -77,6 +78,9 @@ pub(crate) struct FilePanelMeta {
     pub editing: bool,
     pub live: bool,
     pub lines: Option<(usize, usize)>,
+    /// What Back goes through: the folders it came from by its path bar
+    /// and Back and Forward, nearest last. Not kept over a relaunch.
+    pub back: Vec<PanePreview>,
 }
 
 /// What a file panel is reading, keyed by panel id (`threadbear.file:<path>`).
@@ -660,6 +664,7 @@ impl SidePane {
                 editing,
                 live,
                 lines,
+                back: vec![],
             },
         );
         self.menu = None;
@@ -698,6 +703,7 @@ impl SidePane {
                     editing: !remote && editing,
                     live: false,
                     lines: None,
+                    back: vec![],
                 },
             );
         }
@@ -762,6 +768,7 @@ impl SidePane {
             }
         }
         self.file_panels.remove(panel_id);
+        self.navs.remove(panel_id);
         self.files.reads.remove(panel_id);
         if self
             .menu
@@ -3390,8 +3397,7 @@ impl Threadbear {
 
     /// A folder in a file panel's path bar, clicked: the panel becomes that
     /// folder's, with the file (or the folder below on the way to it) picked
-    /// and Back to the file. A tab already open on that folder is brought
-    /// forward instead, browsing it, and the file's tab stays.
+    /// and Back to the file.
     pub(crate) fn file_panel_to_folder(
         &mut self,
         file_panel: &str,
@@ -3399,6 +3405,41 @@ impl Threadbear {
         selecting: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let Some(meta) = self.side.read(cx).file_panels.get(file_panel).cloned() else {
+            return;
+        };
+        let picked = selecting.unwrap_or_else(|| meta.path.clone());
+        let picked = threadbear_core::folders::join(folder, core::last_component(&picked));
+        let folder_panel = core::folder_panel(folder);
+        let step = PanePreview::new(
+            Target::Folder(folder.to_owned()),
+            crate::folders::core_folders_name(folder).to_owned(),
+            folder_panel,
+        );
+        let mut back = meta.back;
+        back.push(PanePreview::new(
+            Target::File(meta.path),
+            meta.title,
+            file_panel.to_owned(),
+        ));
+        self.file_panel_to_folder_step(file_panel, step, back, Move::New, Some(picked), cx);
+    }
+
+    /// A file panel becomes the folder `step`'s, `back` behind it: its path
+    /// bar, Back or Forward. A tab already open on that folder is brought
+    /// forward instead, browsing it, and the file's tab stays.
+    pub(crate) fn file_panel_to_folder_step(
+        &mut self,
+        file_panel: &str,
+        step: PanePreview,
+        back: Vec<PanePreview>,
+        how: Move,
+        picked: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Target::Folder(folder) = step.target.clone() else {
+            return;
+        };
         let Some(meta) = self.side.read(cx).file_panels.get(file_panel).cloned() else {
             return;
         };
@@ -3410,47 +3451,67 @@ impl Threadbear {
         else {
             return;
         };
-        let picked = selecting.unwrap_or_else(|| meta.path.clone());
-        let picked = threadbear_core::folders::join(folder, core::last_component(&picked));
-        let folder_panel = core::folder_panel(folder);
+        let file = PanePreview::new(
+            Target::File(meta.path.clone()),
+            meta.title.clone(),
+            file_panel.to_owned(),
+        );
+        let folder_panel = core::folder_panel(&folder);
+        let picked = picked.or_else(|| step.memory.selected.first().cloned());
         if self.dock.read(cx).layout().contains(&folder_panel) {
+            let picked = picked.unwrap_or_else(|| meta.path.clone());
             self.side.update(cx, |s, cx| {
-                s.browse_folder_panel(&folder_panel, folder, picked, cx);
+                s.browse_folder_panel(&folder_panel, &folder, picked, &file, cx);
             });
             self.dock.update(cx, |m, cx| m.select(&folder_panel, cx));
             return;
         }
-        let file = PanePreview::new(Target::File(meta.path), meta.title, folder_panel.clone());
         self.side.update(cx, |s, cx| {
-            s.open_folder_panel_state(&folder_panel, folder, None, &thread, cx);
+            s.note_move(file_panel, &file, &folder, how);
+            s.open_folder_panel_state(
+                &folder_panel,
+                &folder,
+                Some(step.title.clone()),
+                &thread,
+                cx,
+            );
             if let Some(m) = s.folder_panels.get_mut(&folder_panel) {
-                m.current.back = vec![file];
+                m.current.back = back;
+                m.current.memory = step.memory.clone();
             }
-            s.pick_in_folder_panel(&folder_panel, picked);
+            if let Some(picked) = picked {
+                s.pick_in_folder_panel(&folder_panel, picked);
+            }
         });
         self.swap_preview_panel(file_panel, &folder_panel, cx);
     }
 
-    /// Back in a folder panel that came from a file's path bar, at the
-    /// file: the panel is the file's again. Already open in a tab of its
-    /// own, that tab comes forward and the folder stays.
+    /// A folder panel becomes the file `file`'s, `back` behind it: Back to
+    /// the file it was made from, Forward to it again, or the file at the
+    /// end of its grey trail. Already open in a tab of its own, that tab
+    /// comes forward and the folder stays.
     pub(crate) fn folder_panel_to_file(
         &mut self,
         folder_panel: &str,
         file: PanePreview,
+        back: Vec<PanePreview>,
+        how: Move,
         cx: &mut Context<Self>,
     ) {
         let Target::File(path) = &file.target else {
             return;
         };
-        let thread_id = self
-            .side
-            .read(cx)
-            .folder_panels
-            .get(folder_panel)
-            .map(|m| m.thread_id.clone());
-        let Some(thread) = thread_id
-            .and_then(|id| self.threads.get(&id).map(|t| (**t).clone()))
+        let (thread_id, current) = {
+            let side = self.side.read(cx);
+            let Some(meta) = side.folder_panels.get(folder_panel) else {
+                return;
+            };
+            (meta.thread_id.clone(), meta.current.clone())
+        };
+        let Some(thread) = self
+            .threads
+            .get(&thread_id)
+            .map(|t| (**t).clone())
             .or_else(|| self.pane_thread())
         else {
             return;
@@ -3461,20 +3522,30 @@ impl Threadbear {
             return;
         }
         self.side.update(cx, |s, cx| {
+            s.note_move(folder_panel, &current, path, how);
             s.open_file_state(path, Some(file.title.clone()), None, false, &thread, cx);
+            if let Some(m) = s.file_panels.get_mut(&file_panel) {
+                m.back = back;
+            }
         });
         self.swap_preview_panel(folder_panel, &file_panel, cx);
     }
 
     /// One file or folder panel's tab becomes another's, in the same place
-    /// and still following its thread. The old one's state goes when the
-    /// dock no longer has it (`thread_tabs_layout_changed`).
+    /// and still following its thread, its Forward steps and trail with it.
+    /// The old one's state goes when the dock no longer has it
+    /// (`thread_tabs_layout_changed`).
     fn swap_preview_panel(&mut self, old_panel: &str, new_panel: &str, cx: &mut Context<Self>) {
         if let Some(home) = self.thread_panels.thread_tabs.remove(old_panel) {
             self.thread_panels
                 .thread_tabs
                 .insert(new_panel.to_owned(), home);
         }
+        self.side.update(cx, |s, _| {
+            if let Some(nav) = s.navs.remove(old_panel) {
+                s.navs.insert(new_panel.to_owned(), nav);
+            }
+        });
         self.dock
             .update(cx, |m, cx| m.rename(old_panel, new_panel, cx));
         let layout = self.dock.read(cx).layout().clone();
@@ -3803,7 +3874,7 @@ impl Threadbear {
 /// of the file being worked on, "save" is ⌘S, and "resolve" ("file" or
 /// "mine") is the conflict bar's button, each saying how the editor and the
 /// file end. "pathBar" is what the file's path bar says, and "crumb" a
-/// folder in it clicked.
+/// folder in it clicked; "back" and "forward" are its arrows.
 #[cfg(feature = "automation")]
 pub(crate) fn preview_command(
     app: &Entity<Threadbear>,
@@ -4140,19 +4211,47 @@ pub(crate) fn preview_command(
         }
     } else if cmd["back"].as_bool() == Some(true) {
         if let Some(panel) = active_panel(side, cx) {
-            let has_folder_back = side
-                .read(cx)
-                .folder_panels
-                .get(&panel)
-                .is_some_and(|m| !m.current.back.is_empty());
+            let (has_folder_back, has_file_back) = {
+                let pane = side.read(cx);
+                (
+                    pane.folder_panels
+                        .get(&panel)
+                        .is_some_and(|m| !m.current.back.is_empty()),
+                    pane.file_panels
+                        .get(&panel)
+                        .is_some_and(|m| !m.back.is_empty()),
+                )
+            };
             if has_folder_back {
                 side.update(cx, |pane, cx| pane.folder_panel_back(&panel, cx));
+            } else if has_file_back {
+                let pick = crate::folders::CrumbPick::File { panel };
+                side.update(cx, |pane, cx| pane.go_back(&pick, cx));
             } else {
                 app.update(cx, |t, cx| t.close_preview_panel(&panel, cx));
             }
         } else {
             side.update(cx, |pane, cx| pane.preview_back(&thread.id, cx));
         }
+    } else if cmd["forward"].as_bool() == Some(true) {
+        // The path bar's Forward, in the panel showing.
+        let panel = active_panel(side, cx).ok_or("no file or folder panel is showing")?;
+        let pick = if core::file_panel_path(&panel).is_some() {
+            crate::folders::CrumbPick::File { panel }
+        } else {
+            let preview = side
+                .read(cx)
+                .folder_panels
+                .get(&panel)
+                .map(|m| m.current.clone())
+                .ok_or("no folder panel is showing")?;
+            crate::folders::CrumbPick::Folder {
+                key: String::new(),
+                thread: thread.clone(),
+                preview,
+            }
+        };
+        side.update(cx, |pane, cx| pane.go_forward(&pick, cx));
     } else if let Some(path) = cmd["path"].as_str() {
         app.update(cx, |t, cx| {
             t.open_preview_panel(path, None, None, false, None, thread, cx)

@@ -6,7 +6,7 @@ import { FakeAccounts, FakeAdapter, makeHarness, tick, tmpDir, withCodex } from 
 import { checkSequence, checkSummary } from '../helpers/protocol-check.ts';
 import { makePng } from '../helpers/png.ts';
 import { AGENT_MESSAGE_PREFIX, RpcError, type ModelChoice } from '../../src/protocol.ts';
-import { MODEL_LIST_TIMEOUT_MS, SessionNotFoundError } from '../../src/adapters/types.ts';
+import { MODEL_LIST_RETRY_MS, MODEL_LIST_TIMEOUT_MS, SessionNotFoundError } from '../../src/adapters/types.ts';
 import { askedLine, onMissingDisk, UNTIL_RESTART, WROTE_INSTEAD } from '../../src/runner.ts';
 import { PATIENCE_MS } from '../helpers/patience.ts';
 
@@ -1123,6 +1123,46 @@ test('model probes run independently, release a hung login at the deadline, and 
   late.resolve([]);
   await tick();
   assert.deepEqual(h.runner.hello().accounts.find((a) => a.id === 'claude-main')?.models, [opus]);
+});
+
+test("a model list that couldn't be read is read again a while later, and again when the login's install changes", async () => {
+  const h = makeHarness(undefined, {}, { accounts: new FakeAccounts([{ id: 'claude-main', provider: 'claude', title: 'Claude', configDir: '/tmp/claude' }]) });
+  const opus = { id: 'opus', model: 'claude-opus-4-6', title: 'Opus' };
+  const sonnet = { id: 'sonnet', model: 'claude-sonnet-5-5', title: 'Sonnet' };
+  let calls = 0;
+  let fail = true;
+  let list = [opus];
+  let key = '/a/agy_acp_server.par';
+  Object.assign(h.adapter, { binaryKey: () => key });
+  h.adapter.models = async () => {
+    calls++;
+    if (fail) throw new Error('cold start');
+    return list;
+  };
+  const models = () => h.runner.hello().accounts.find((a) => a.id === 'claude-main')?.models;
+  await h.runner.probeModels();
+  assert.equal(calls, 1);
+  assert.equal(models(), undefined);
+  fail = false;
+  h.runner.rescanAccounts();
+  await tick();
+  assert.equal(calls, 1, 'not straight away');
+  h.clock.advance(MODEL_LIST_RETRY_MS);
+  h.runner.rescanAccounts();
+  await tick();
+  await tick();
+  assert.equal(calls, 2);
+  assert.deepEqual(models(), [opus]);
+  h.runner.rescanAccounts();
+  await tick();
+  assert.equal(calls, 2, 'read once it has a list');
+  key = '/home/me/.local/bin/agy';
+  list = [opus, sonnet];
+  h.runner.rescanAccounts();
+  await tick();
+  await tick();
+  assert.equal(calls, 3, 'its install changed');
+  assert.deepEqual(models(), [opus, sonnet]);
 });
 
 test('a CLI that dies mid-turn fails the turn with an error event', () => {

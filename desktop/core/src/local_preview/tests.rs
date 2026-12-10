@@ -755,6 +755,21 @@ fn a_preview_has_a_request_budget() {
     assert!(site.serve("/index.html").is_none(), "the page too");
 }
 
+// What's answered without reading the folder (a review card's pictures the
+// app made) comes out of the same budget, and is refused past it.
+#[cfg(unix)]
+#[test]
+fn what_the_app_answers_itself_is_charged_too() {
+    let f = Folder::new();
+    f.write("index.html", "<img src=pic.png>");
+    let site = f.site();
+    assert!(site.charge(MAX_REQUESTS - 2, 0));
+    assert!(site.charge(1, MAX_SERVED_BYTES - 1000));
+    assert!(!site.charge(0, 1000), "over the bytes");
+    assert!(!site.charge(1, 0), "over the requests");
+    assert!(site.serve("/index.html").is_none(), "the page too");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_preview_has_a_byte_budget() {
