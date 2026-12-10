@@ -66,6 +66,7 @@ export type Play = {
   /** The agent proposes a standing rule (propose_rule), which the runner
    * puts on the card the turn ends with as an Add or Skip ask (rule-cards.ts). */
   proposeRule(line: string): void;
+  finishWithText(): void;
   /** The agent calls end_turn with these args, and the turn ends. */
   endTurn(input: Record<string, unknown>, answerAll?: true, carriesPreviousAsk?: true): void;
   /** Alex sends a message, with pictures (paths of real files) if any. */
@@ -256,6 +257,7 @@ export async function playInto(post: Post, runner: { key: string; runnerId: stri
         h.runner.approvePlan({ threadId: thread.id, itemId: lastPlan });
         h.adapter.last.init();
       },
+      finishWithText: () => s.result('completed', undefined, undefined, { plainTextDone: true }),
       endTurn: (input, answerAll, carriesPreviousAsk) => {
         const id = `e${++n}`;
         s.out({ kind: 'event', event: { type: 'tool.call', itemId: id, name: END_TURN, kind: 'mcp', title: 'threadbear: end_turn', input } });

@@ -3980,6 +3980,10 @@ export class Runner {
     }
     const gen = rt.generation;
     const sink: SessionSink = {
+      canFinishWithText: () => Boolean(rt.turn?.byMike && !rt.turn.command && !rt.turn.part &&
+        !rt.turn.interruptRequested && !rt.turn.shellsStarted?.size && !rt.tasks.length && !rt.awaitedShells?.length &&
+        !rt.approvals.size && rec.needs?.needs !== 'you' && !rec.needs?.afterJobs && !rec.reviews?.some(r => r.status === 'pending') &&
+        !this.hasPendingReview(rec) && !this.reviewOwes(rec.id)),
       output: (o) => {
         if (cliHears(rt, gen) === 'stale') return;
         rt.lastOutputAt = this.clock.now();
@@ -4669,7 +4673,9 @@ export class Runner {
       rec.needs?.needs === 'nothing' && rec.needs.seq === rec.lastTurnCompletedSeq && rec.needs.next?.length
         ? { next: rec.needs.next, ...(rec.needs.nextPick ? { nextPick: rec.needs.nextPick } : {}), ...(rec.needs.nextSuggested !== undefined ? { nextSuggested: rec.needs.nextSuggested } : {}) }
         : undefined;
-    const agentSaid = outcome === 'completed' ? turnNeeds(turn) : undefined;
+    const agentSaid = outcome === 'completed'
+      ? turnNeeds(turn) ?? (r.plainTextDone ? { needs: 'nothing' as const, from: 'text' as const } : undefined)
+      : undefined;
     // The rules it proposed this turn, as asks the runner writes (rule-cards.ts).
     const rules = outcome === 'completed' && !turn.local ? this.withRuleAsks(st, turn, agentSaid) : undefined;
     const said = rules?.said ?? agentSaid;

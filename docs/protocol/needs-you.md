@@ -761,7 +761,10 @@ sub-agents above. `HELD_NUDGE` keeps the next turn from dropping the asks. No sa
   no heading. Either way, a list after the "nothing" (with at most a line
   of lead-in, like "Two follow-ups are worth doing:") is the turn's
   `next`, each item's first sentence, three at most. `needsFrom` says which
-  it was. Neither found: no `needs`, and the turn counts as today.
+  it was. With neither, the turn has no `needs`, except for an ordinary
+  OpenCode reply on a confirmed `ollama/` model. When it finishes normally
+  with text alone, the runner sets `needs: "nothing"` from the text. Tools,
+  questions, pending work and explicit cards keep their usual handling.
 - **Ending without it.** The Claude adapter's Stop hook sends a thread's
   own turn back once when it ends with no `end_turn` taken, asking for the
   call alone, as its message is already the reply. Not while background

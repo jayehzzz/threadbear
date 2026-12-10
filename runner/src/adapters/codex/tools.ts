@@ -64,7 +64,8 @@ export const ONE_REPLY_TOOL_GUIDANCE =
 
 // Which guidance a thread's tools call for: one reply's end_turn has its
 // own description.
-export function toolGuidance(tools: ToolDefinition[]): string {
+export function toolGuidance(tools: ToolDefinition[], ending?: string): string {
+  if (ending) return GUIDANCE_HEAD + ending;
   return tools.some((t) => t.name === END_TURN_TOOL && t.description === CODEX_ONE_REPLY_DESCRIPTION) ? ONE_REPLY_TOOL_GUIDANCE : TOOL_GUIDANCE;
 }
 

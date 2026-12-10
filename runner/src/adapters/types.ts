@@ -91,6 +91,8 @@ export type StartSessionOptions = {
 
 export type TurnResult = {
   outcome: TurnOutcome;
+  // A confirmed local OpenCode model finished an ordinary text reply in one pass.
+  plainTextDone?: true;
   // The CLI ran this turn by itself (a background task or subagent
   // finished) rather than to answer a message the runner sent.
   own?: boolean;
@@ -258,6 +260,8 @@ export type QuestionRequest = {
 export type QuestionAnswer = { answers: Record<string, string> | null; message?: string; stopped?: boolean };
 
 export interface SessionSink {
+  // Runner-owned cards and jobs can still require an explicit end_turn.
+  canFinishWithText?(): boolean;
   output(o: AdapterOutput): void;
   requestApproval(req: ToolApprovalRequest): Promise<ToolApprovalAnswer>;
   requestQuestion(req: QuestionRequest): Promise<QuestionAnswer>;

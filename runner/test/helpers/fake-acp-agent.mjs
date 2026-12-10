@@ -312,6 +312,11 @@ async function prompt(id, p) {
   log({ prompt: text, blocks: p.prompt.map((b) => b.type) });
   const last = text.split('\n').at(-1).trim();
   const [word, ...rest] = last.split(' ');
+  if (word === 'reply' || (word === 'hi' && env.FAKE_ACP_GREETING_REPLY)) {
+    const text = word === 'hi' ? env.FAKE_ACP_GREETING_REPLY : rest.join(' ');
+    update(p.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+    return send({ id, result: { stopReason: env.FAKE_ACP_STOP_REASON ?? 'end_turn' } });
+  }
   if (word === 'hang') return; // answers only session/cancel
   // Cursor's words when its API can't be reached after its own retries (3 Dec).
   if (word === 'netdrop') return send({ id, error: { code: -32603, message: 'RetriableError: [unavailable] getaddrinfo ENOTFOUND agentn.global.api5.cursor.sh' } });

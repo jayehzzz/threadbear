@@ -18,7 +18,7 @@ import { IS_WINDOWS, isLocalPath } from '../../platform.ts';
 import { cardInput, displayPath, tooLongForCard, truncateInput } from '../../tools.ts';
 import { agentPaths, codeWriteNote, inPatchFolder, PATCH_FOLDER_REFUSED, physicalPath, runsAsCodeByName, type CodeWrite } from '../../code-writes.ts';
 import { exposure } from '../../patch-exposure.ts';
-import { ACP_END_TURN_NUDGE, END_TURN_FULL_NAME, END_TURN_TOOL, endTurnRefusedUnreadNextPrompt, endTurnTaken, endTurnWantsReply } from '../../needs.ts';
+import { ACP_END_TURN_NUDGE, END_TURN_FULL_NAME, END_TURN_TOOL, endTurnRefusedUnreadNextPrompt, endTurnTaken, endTurnWantsReply, needsFromText, replyAsks } from '../../needs.ts';
 import { placePictures } from '../../pictures.ts';
 import { providerInfo, providerName } from '../../providers.ts';
 import { firstLineSafely } from '../../safe-cut.ts';
@@ -669,6 +669,8 @@ type Turn = {
   // Opened for an agent-initiated turn (OpenCode waking for a background shell)
   // that has no session/prompt request in flight.
   unsolicited?: boolean;
+  // Set at dispatch for a confirmed local model, cleared by any direct MCP attempt.
+  plainTextAllowed?: boolean;
   endTurnAccepted?: boolean;
   // Whether this turn's end_turn was taken (mcpToolResult), so a turn that
   // ended without it is sent back once (runTurn), as Claude's Stop hook does.
@@ -693,6 +695,13 @@ type Turn = {
   assistantText?: string;
   assistantTextOverflow?: boolean;
 };
+// A greeting can get a stock offer of help even when asked to answer briefly.
+// Match the whole reply and only on a bare greeting. A real decision still
+// needs its card, including one raised while answering a greeting.
+const GREETING = /^(?:hi|hey|hello)(?: there)?[.!]*$/i;
+const COURTESY_REPLY = /^(?:(?:hi|hey|hello)(?:[, ]+[\p{L}'’-]+)?[!. ,—–-]+)?(?:how can I (?:help|assist)(?: you)?(?: today)?|what would you like to (?:do|work on)(?: today| next)?|quick question on what you[’']d like to do next)\?$/iu;
+
+const LOCAL_END_TURN = 'After using any tool, or for asks, follow-ups, waits or other cards, call the Threadbear end_turn tool (in Code Mode use execute with await tools.threadbear.end_turn(args)) and follow its result.';
 // How long a newly spawned OpenCode sub-agent may be absent from `session_v2`
 // before we assume it never started or was removed (WAL visibility grace).
 const SUBAGENT_MISSING_GRACE_MS = 5_000;
@@ -793,7 +802,7 @@ export class AcpSession implements AgentSession {
   private currentMode?: string;
   private cliCommands: SlashCommand[] = [];
   // Said once, before the first message of a new session.
-  private preamble?: string;
+  private preamble?: (ending?: string) => string;
   private replaying = false;
   private exitedCalled = false;
   // The empty folder the agent's session opens in (AcpAgent.ownSessionFolder).
@@ -930,6 +939,9 @@ export class AcpSession implements AgentSession {
         mode: () => this.mode,
         rules: () => this.rules,
         addRules: (rules) => this.addRules(rules),
+        onCallAttempt: () => {
+          if (this.turn) this.turn.plainTextAllowed = false;
+        },
         onCallStart: () => {
           this.activeOwnMcpCalls++;
           this.watch.send({ kind: 'changed' });
@@ -1012,7 +1024,7 @@ export class AcpSession implements AgentSession {
     this.ownEfforts = modelEfforts(res.models, res.configOptions, !opts.resume);
     if (!opts.resume) {
       const isHelper = opts.coordinator?.role === 'helper';
-      this.preamble = [!isHelper && defs.length ? toolGuidance(defs) : '', !isHelper && defs.length ? (deps.extraGuidance?.() ?? '') : '', deps.agent.folderNote?.(opts.cwd) ?? '', opts.instructions ?? ''].filter(Boolean).join('\n\n') || undefined;
+      this.preamble = (ending) => [!isHelper && defs.length ? toolGuidance(defs, ending) : '', !isHelper && defs.length ? (deps.extraGuidance?.() ?? '') : '', deps.agent.folderNote?.(opts.cwd) ?? '', opts.instructions ?? ''].filter(Boolean).join('\n\n');
     }
     await this.applyMode();
     if (!opts.resume) this.agentDefaultModel = this.modelNow();
@@ -1223,6 +1235,7 @@ export class AcpSession implements AgentSession {
     }
     this.emit(outputs);
     if (this.turn && !this.turn.unsolicited && this.turn.dispatched) {
+      if (updateKind === 'agent_message_chunk' && isPlainObject(update) && isPlainObject(update.content) && update.content.type !== 'text') this.turn.plainTextAllowed = false;
       if (updateKind === 'tool_call' || updateKind === 'tool_call_update' || updateKind === 'plan') {
         this.turn.hadToolActivity = true;
       }
@@ -2588,12 +2601,11 @@ export class AcpSession implements AgentSession {
     void this.runTurn(input);
   }
 
-  private promptBlocks(input: UserInput): unknown[] {
+  private promptBlocks(input: UserInput, ending?: string): unknown[] {
     const blocks: unknown[] = [];
-    if (this.preamble) {
-      blocks.push({ type: 'text', text: this.preamble });
-      this.preamble = undefined;
-    }
+    const preamble = this.preamble ? this.preamble(ending) : ending;
+    this.preamble = undefined;
+    if (preamble) blocks.push({ type: 'text', text: preamble });
     // ACP cannot tell the agent why a permission was refused. Explain the
     // route before every turn, including in a resumed coordinator session.
     if (this.deps.agent.provider === 'antigravity' && this.opts.coordinator?.role === 'coordinator') {
@@ -2607,6 +2619,24 @@ export class AcpSession implements AgentSession {
       else blocks.push(imageBlock(part.image, canSee));
     }
     return blocks;
+  }
+
+  private localEnding(turn: Turn, input: UserInput): string | undefined {
+    if (this.deps.agent.provider !== 'opencode' || !/^ollama\/\S+$/.test(this.modelNow() ?? '') ||
+      !this.ownTools.has('threadbear__end_turn') || this.opts.coordinator || this.mode === 'plan') return undefined;
+    turn.plainTextAllowed = !input.images.length && !input.text.trimStart().startsWith('/') && this.sink.canFinishWithText?.() !== false;
+    if (!turn.plainTextAllowed) return `Call end_turn before your final reply. ${LOCAL_END_TURN}`;
+    const greeting = GREETING.test(input.text.trim()) ? ' For this greeting, answer only “Hi!”' : '';
+    return `On this turn, give an ordinary text-only answer once and stop.${greeting} ${LOCAL_END_TURN}`;
+  }
+
+  private ordinaryTextReply(turn: Turn, input: UserInput, stop?: string): boolean {
+    if (!turn.plainTextAllowed || stop !== 'end_turn' || turn.hadToolActivity ||
+      this.pending.size || this.activeOwnMcpCalls || this.sink.canFinishWithText?.() === false) return false;
+    // A thought-only or empty stop must never reuse a previous turn's text.
+    const text = this.normalizer.pendingAssistantText().trim();
+    if (!text || needsFromText(text)) return false;
+    return !replyAsks(text) || (GREETING.test(input.text.trim()) && COURTESY_REPLY.test(text));
   }
 
   private async runTurn(input: UserInput): Promise<void> {
@@ -2640,7 +2670,8 @@ export class AcpSession implements AgentSession {
       this.sink.output({ kind: 'promptModel', model: this.modelNow() ?? this.model ?? this.agentDefaultModel });
       this.ownResults.clear();
       this.watch.send({ kind: 'dispatch' });
-      let r = await this.proc.request<{ stopReason?: string }>('session/prompt', { sessionId: this.sessionId, prompt: this.promptBlocks(input) }, null).catch((e: unknown) => {
+      const ending = this.localEnding(turn, input);
+      let r = await this.proc.request<{ stopReason?: string }>('session/prompt', { sessionId: this.sessionId, prompt: this.promptBlocks(input, ending) }, null).catch((e: unknown) => {
         // Never written (its input closed with the agent still running):
         // not dispatched after all, so the exit names it as unread.
         if (e instanceof AcpExitedError && this.proc.alive) {
@@ -2656,7 +2687,9 @@ export class AcpSession implements AgentSession {
       // so the adapter asks in one more prompt, in the same turn. Flush the
       // reply written so far and tell the runner first, so words from here are
       // dropped like any after end_turn and the reply already written stands.
-      if (this.owesEndTurn(turn, r?.stopReason)) {
+      const owes = this.owesEndTurn(turn, r?.stopReason);
+      const plainTextDone = owes && this.ordinaryTextReply(turn, input, r?.stopReason);
+      if (owes && !plainTextDone) {
         this.closeOpenMcpCalls('Stopped');
         this.emit(this.normalizer.closeOpen('Stopped'));
         this.suppressedToolIds.clear();
@@ -2674,6 +2707,7 @@ export class AcpSession implements AgentSession {
       this.emit(this.normalizer.closeOpen('Stopped'));
       this.suppressedToolIds.clear();
       result = this.resultFor(turn, r?.stopReason);
+      if (plainTextDone && result.outcome === 'completed') result.plainTextDone = true;
       const effort = this.effortNow();
       if (effort) this.sink.output({ kind: 'effort', level: effort });
     } catch (e) {

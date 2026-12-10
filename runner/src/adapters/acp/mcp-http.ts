@@ -93,6 +93,7 @@ function droppedNestedNullHint(raw: Record<string, unknown>, issues: readonly z.
 export type AcpMcpDeps = ToolGateDeps & {
   log: Logger;
   label: string;
+  onCallAttempt?: () => void; // includes unknown tools and malformed arguments
   onCallStart?: () => void;
   onCallEnd?: () => void;
   onToolStart?: (name: string, args: Record<string, unknown>) => string | undefined;
@@ -266,6 +267,7 @@ export class AcpMcpServer {
   }
 
   private async call(params: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
+    this.deps.onCallAttempt?.();
     const name = typeof params.name === 'string' ? params.name : '';
     const known = this.byName.get(name);
     if (!known) return this.text(`Threadbear has no tool called ${name || '(unnamed)'}. The threadbear tools it has are: ${[...this.byName.keys()].join(', ') || 'none'}.`, true);

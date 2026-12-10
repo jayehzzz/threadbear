@@ -2919,7 +2919,7 @@ test('Runner + OpenCode Code Mode: end_turn inside execute produces Needs you ca
     sessions.push(s);
     return s;
   };
-  const opencodeAccount: Account = { id: 'opencode-main', provider: 'opencode', title: 'OpenCode', configDir: root };
+  const opencodeAccount: Account = { id: 'opencode-main', provider: 'opencode', title: 'OpenCode', configDir: root, models: [{ id: 'ollama/local', model: 'ollama/local', title: 'Local' }] };
   const h = makeHarness(
     path.join(root, 'home'),
     { oneReply: true },
@@ -2941,11 +2941,22 @@ test('Runner + OpenCode Code Mode: end_turn inside execute produces Needs you ca
       asks: [{ question: 'How should Publish handle large and interactive HTML pages?', suggested: 0, options: [{ label: '10 MB + scripts', does: 'Allow 10 MB with offline scripts' }, { label: '10 MB static', does: 'Allow 10 MB without scripts' }] }],
     };
     const { thread } = h.runner.create({
-      text: `codemode_end_turn_retry ${JSON.stringify(first)} || ${JSON.stringify(second)}`,
+      text: 'hello',
+      model: 'ollama/local',
       accountId: 'opencode-main',
       permissionMode: 'full',
     });
     await until(() => h.runner.get(thread.id).status === 'idle', 5000);
+    const ordinary = h.events(thread.id);
+    assert.equal(h.runner.get(thread.id).needs, 'nothing');
+    assert.equal(ordinary.filter(e => e.type === 'assistant.text').length, 1);
+    assert.ok(!ordinary.some(e => e.type === 'tool.call'));
+    const prompts = fs.readFileSync(logFile, 'utf8').trim().split('\n').map(l => JSON.parse(l)).filter(l => l.prompt);
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0].prompt, /tools\.threadbear\.end_turn/);
+    assert.doesNotMatch(prompts[0].prompt, /End every turn by calling end_turn/);
+    h.runner.send(thread.id, `codemode_end_turn_retry ${JSON.stringify(first)} || ${JSON.stringify(second)}`);
+    await until(() => h.events(thread.id).filter(e => e.type === 'turn.completed').length === 2, 5000);
     const updated = h.runner.get(thread.id);
     const evs = h.events(thread.id);
     assert.equal(updated.needs, 'you');
@@ -2959,6 +2970,11 @@ test('Runner + OpenCode Code Mode: end_turn inside execute produces Needs you ca
     assert.equal(completed?.asks?.length, 1);
     const reply = evs.findLast((e) => e.type === 'assistant.text');
     assert.equal(reply?.final, true);
+
+    h.runner.send(thread.id, 'hi');
+    await until(() => h.events(thread.id).filter(e => e.type === 'turn.completed').length === 3, 5000);
+    const afterAsk = fs.readFileSync(logFile, 'utf8').trim().split('\n').map(l => JSON.parse(l)).filter(l => l.prompt);
+    assert.equal(afterAsk.at(-1).prompt, ACP_END_TURN_NUDGE, 'an outstanding ask still requires the usual explicit card');
   } finally {
     await h.runner.shutdown();
     await registry.killAll(200);
@@ -3379,6 +3395,65 @@ test('ACP: a turn that ends without end_turn is sent back once to call it, in th
   assert.ok(textIdx >= 0 && textIdx < kinds.indexOf('endTurnNudge'), 'first prompt text is flushed before the nudge');
   assert.ok(kinds.indexOf('endTurnNudge') >= 0 && kinds.indexOf('endTurnNudge') < kinds.indexOf('result'), 'the runner hears of the nudge before the result');
   assert.equal(results(r.outputs).length, 1, 'one turn, one result');
+});
+
+test('OpenCode Ollama uses one prompt for ordinary text, including after resume and model switches', async () => {
+  const r = rig({ opts: { model: 'ollama/local', resume: true }, toolsFor: () => [takenEndTurnTool()] });
+  const s = r.start();
+  await turn(r, s, 'hello');
+  const prompts = () => r.log().flatMap(l => typeof l.prompt === 'string' ? [l.prompt] : []);
+  assert.equal(prompts().length, 1);
+  assert.match(prompts()[0], /text.*once/i);
+  assert.match(prompts()[0], /tools\.threadbear\.end_turn/);
+  assert.equal(results(r.outputs)[0].plainTextDone, true);
+
+  await s.setModel('other/local');
+  await turn(r, s, 'hello again');
+  assert.deepEqual(prompts().slice(1), ['hello again', ACP_END_TURN_NUDGE]);
+  assert.equal(results(r.outputs)[1].plainTextDone, undefined);
+});
+
+test('OpenCode Ollama distinguishes a courtesy greeting from a decision', async () => {
+  for (const [reply, expected] of [
+    ['Hi Jayden—quick question on what you’d like to do next?', true],
+    ['Hi Jayden! How can I help you today?', true],
+    ['Hi Jayden! Should I publish the draft?', false],
+    ['Should I publish the draft? How can I help?', false],
+  ] as const) {
+    const r = rig({ opts: { model: 'ollama/local' }, toolsFor: () => [takenEndTurnTool()], env: { FAKE_ACP_GREETING_REPLY: reply } });
+    await turn(r, r.start(), 'hi');
+    assert.equal(Boolean(results(r.outputs)[0].plainTextDone), expected, reply);
+    assert.match(String(r.log().find(l => l.prompt)?.prompt), /answer only “Hi!”/);
+  }
+});
+
+test('OpenCode Ollama leaves an empty reply, failed stop and malformed direct MCP call on their existing paths', async () => {
+  const r = rig({ opts: { model: 'ollama/local' }, toolsFor: () => [{ ...takenEndTurnTool(), inputSchema: { headline: z.string() } }] });
+  const s = r.start();
+  await turn(r, s, 'hello');
+  await turn(r, s, 'reply');
+  await turn(r, s, 'endturn');
+  assert.deepEqual(results(r.outputs).map(result => Boolean(result.plainTextDone)), [true, false, false]);
+  assert.equal(r.outputs.filter(o => o.kind === 'endTurnNudge').length, 2);
+  assert.equal((r.log().find(l => l.endTurn)?.endTurn as { isError: boolean }).isError, true);
+
+  const failed = rig({ opts: { model: 'ollama/local' }, env: { FAKE_ACP_STOP_REASON: 'max_tokens' }, toolsFor: () => [takenEndTurnTool()] });
+  await turn(failed, failed.start(), 'reply Some text');
+  assert.equal(results(failed.outputs)[0].outcome, 'failed');
+  assert.equal(results(failed.outputs)[0].plainTextDone, undefined);
+  assert.ok(!failed.outputs.some(o => o.kind === 'endTurnNudge'));
+});
+
+test('OpenCode Ollama still asks for end_turn after a refused edit or a question in text', async () => {
+  const r = rig({ deny: true, opts: { model: 'ollama/local' }, toolsFor: () => [takenEndTurnTool()] });
+  const s = r.start();
+  const file = path.join(r.cwd, 'denied.txt');
+  await turn(r, s, `write ${file} hi`);
+  assert.equal(r.cards.length, 1);
+  assert.equal(fs.existsSync(file), false);
+  await turn(r, s, 'reply Which one would you like?');
+  assert.equal(r.outputs.filter(o => o.kind === 'endTurnNudge').length, 2);
+  assert.ok(results(r.outputs).every(result => !result.plainTextDone));
 });
 
 test('ACP: a turn that took end_turn, was never offered it, is in plan mode, or is a helper is not sent back', async () => {

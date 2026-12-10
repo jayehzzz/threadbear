@@ -495,6 +495,10 @@ export class AcpNormalizer {
     this.now = o.now ?? Date.now;
   }
 
+  pendingAssistantText(): string {
+    return this.text?.text ?? '';
+  }
+
   // The last reply's words, for a Plan first thread's plan card.
   takeLastAssistantText(): string {
     const t = this.lastAssistant;

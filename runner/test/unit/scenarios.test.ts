@@ -59,6 +59,18 @@ for (const s of SCENARIOS) {
   });
 }
 
+test('an ordinary local text reply shows Done on every route with one assistant message', async () => {
+  const { views, refused } = await threeWays(p => {
+    p.say('Hello.');
+    p.finishWithText();
+  });
+  assert.deepEqual(refused, []);
+  for (const view of Object.values(views)) {
+    assert.equal(view.needs, 'nothing');
+    assert.deepEqual(view.messages.filter(m => m.role === 'assistant').map(m => m.text), ['Hello.']);
+  }
+});
+
 test('each known difference is still a difference, and says why', async () => {
   const all = await Promise.all(SCENARIOS.map((s) => threeWays(s.play)));
   for (const k of KNOWN) {

@@ -2015,7 +2015,9 @@ shown past the card reviewer first, and Full access goes ahead without them. A f
 read in these threads. These threads end with the same Done and Needs you
 cards as Claude's: a turn that finishes without calling `end_turn` is sent
 back once, in the same turn, to call it, so its follow-ups and task list
-reach the card. Codex threads get the same follow-up (not after `/compact`
+reach the card. OpenCode with a confirmed `ollama/` model can finish an
+ordinary text reply in one pass and show Done. Turns using tools or asking
+you for a decision still use the usual cards. Codex threads get the same follow-up (not after `/compact`
 or `/review`). An agent that doesn't take MCP servers over HTTP never gets `end_turn`, so
 its card is still read from the reply. Cursor can't be told to always ask, so its Ask, Auto
 and Plan first threads run in its read-only modes and can't change
