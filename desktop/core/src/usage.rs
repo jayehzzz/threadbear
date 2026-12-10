@@ -5814,7 +5814,7 @@ mod tests {
             ..Default::default()
         };
         let row = login_row(
-            &account,
+            (&account, None),
             "Antigravity",
             None,
             Some(&stats),
