@@ -2,6 +2,15 @@
 // release asset digests, never from npm metadata. New versions require a
 // reviewed repository update. Sources: https://github.com/openai/codex/releases
 export const CODEX_PINS: Record<string, Record<string, string>> = {
+  "0.177.4": {
+    "launcher": "875d72c9480526b60ddbce70c969fef8c6c81dbc890b9d23483bdb8ca96ffa41",
+    "darwin-arm64": "38ebfe0d774a57c9daa20db059291349f08ed8ef703497140551bd125da59131",
+    "darwin-x64": "611796f783b8c66ed467ad425b8afc4829b2fdd41be8f9e08d2f5ba1ca7c707a",
+    "linux-arm64": "bdc7e9f5645badfaac5af26f147e7c885bab95e98662c4d4d49fccffb0f90b1c",
+    "linux-x64": "59e1a39c26fefa79dc757aaaa0bdcb5416d68b0cb27f0f810b63f653c3709182",
+    "win32-arm64": "fcfff83753a886b7b067bff3ef9d7ce7d93e48060bf411c9266d1731eb5b9aa6",
+    "win32-x64": "1974a4c0f4d21b92f01a957c4f98b638abf82c98232c66830743048e4dcbffb1"
+  },
   "0.172.0": {
     "launcher": "40777b4155e19f2625bc39a74a94d7d24f84efe006dbdcc4a83fab25de8d7e79",
     "darwin-arm64": "49db4f169ecb69222b4bc20748e3b71eb8d8310dc497560b4ee3262cb076de51",

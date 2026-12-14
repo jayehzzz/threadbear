@@ -240,7 +240,7 @@ test('codex: managed checks select an approved pin and reject an explicit unpinn
   const t = setup({ productionPins: true, latest: { codex: '9.9.9' }, cfg: { cliUpdates: { claude: 'notify', codex: 'notify', checkMinutes: 60, keepCodexVersions: 2 } } });
   t.u.check('codex');
   await t.u.settled();
-  assert.equal(of(t.u.list(), 'codex').latestVersion, '0.172.0');
+  assert.equal(of(t.u.list(), 'codex').latestVersion, '0.177.4');
   assert.deepEqual(t.npm.installs(), []);
   t.u.update('codex', { version: '9.9.9' });
   await t.u.settled();
