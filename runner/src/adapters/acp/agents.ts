@@ -37,7 +37,8 @@ export type AcpAgent = {
   accountId: string;
   title: string;
   // Where the agent keeps its login and settings. Never opened by Threadbear.
-  configDir(home: string): string;
+  // binary: the selected program, when different installs use different dirs.
+  configDir(home: string, binary?: string): string;
   // Whether it looks signed in, without reading what the login holds.
   // binary: the program that would run, when different installs keep separate
   // sign-in state (Antigravity CLI vs PAR server).
@@ -47,7 +48,7 @@ export type AcpAgent = {
   // Read for every process it starts.
   args(run?: AgentRun): string[];
   // Runs the agent's own updater, when Update is pressed. Empty: it has none.
-  updateArgs: string[];
+  updateArgs: string[] | ((binary?: string) => string[]);
   // Set on every process it starts. What stops a thread running tools
   // unguarded is here, so it applies whatever mode the thread starts in and
   // whatever it changes to later: the runner answers each request (AcpSession).
@@ -74,6 +75,10 @@ export type AcpAgent = {
   // Gets the runner's extra MCP servers (Agent Archive) as stdio servers in
   // session/new. Tried on Antigravity 1.4.5 and Grok 1.0.92 (26 Nov 2026).
   takesMcpServers?: boolean;
+  // Older `agy acp` builds (e.g. 1.5.14) omit `agentCapabilities.mcpCapabilities`
+  // in `initialize` while still accepting HTTP `mcpServers` in `session/new`.
+  // Only applies when `mcpCapabilities` is absent (never overrides explicit `http: false`).
+  assumesHttpMcpWhenOmitted?: boolean;
   // Where the agent's own MCP servers can be set up, its user config and
   // the folder's: one that names a runner server (agent-archive) could stand
   // in for it, so the runner's isn't given or trusted there.
@@ -390,11 +395,26 @@ function geminiHome(home: string): string {
 
 const SAFE_SESSION_ID = /^[A-Za-z0-9_-]+$/;
 
-// Where antigravity-acp writes this session's lazy MCP tool schemas:
-// <GEMINI_HOME or ~/.gemini>/antigravity-acp/brain/<sessionId>/mcp.
+// Where Antigravity writes lazy MCP tool schemas:
+// - `agy_acp_server.par`: <GEMINI_HOME or ~/.gemini>/antigravity-acp/brain/<sessionId>/mcp
+// - `agy acp` (CLI):      <GEMINI_HOME or ~/.gemini>/antigravity-cli/mcp
 // Returns the resolved path only when the directory exists directly under
-// brain/<sessionId>/mcp with no symlink redirection out of it.
-export function antigravityMcpSchemaDir(sessionId: string | undefined, home = os.homedir()): string | undefined {
+// its expected root with no symlink redirection out of it.
+export function antigravityMcpSchemaDir(sessionId: string | undefined, home = os.homedir(), opts: { cli?: boolean } = {}): string | undefined {
+  if (opts.cli) {
+    const configDir = path.join(geminiHome(home), 'antigravity-cli');
+    const mcpDir = path.join(configDir, 'mcp');
+    try {
+      const realConfig = fs.realpathSync.native(configDir);
+      const realMcp = fs.realpathSync.native(mcpDir);
+      if (realMcp !== path.join(realConfig, 'mcp')) return undefined;
+      if (!fs.lstatSync(realMcp).isDirectory()) return undefined;
+      if (/[\r\n]/.test(realMcp)) return undefined;
+      return realMcp;
+    } catch {
+      return undefined;
+    }
+  }
   if (!sessionId || !SAFE_SESSION_ID.test(sessionId)) return undefined;
   const configDir = path.join(geminiHome(home), 'antigravity-acp');
   const brainDir = path.join(configDir, 'brain');
@@ -699,7 +719,7 @@ const ANTIGRAVITY: AcpAgent = {
   lowerAfterInit: true,
   accountId: 'antigravity-main',
   title: 'Gemini',
-  configDir: (home) => path.join(geminiHome(home), 'antigravity-acp'),
+  configDir: (home, binary) => path.join(geminiHome(home), binary && isAntigravityCli(binary) ? 'antigravity-cli' : 'antigravity-acp'),
   // Only whether a file exists, never opened: the .par's sign-in, kept as a
   // file (AGY_ACP_FORCE_FILE_STORAGE), or for `agy`, which keeps its token in
   // the Keychain, the file it writes once it's set up. A sign-out after that
@@ -737,9 +757,9 @@ const ANTIGRAVITY: AcpAgent = {
     return firstSignedIn(found, (f) => ANTIGRAVITY.loggedIn(home, f));
   },
   args: (run) => (run?.binary && isAntigravityCli(run.binary) ? ['acp'] : []),
-  // `agy` updates itself; the .par has no updater (a new version is a new
-  // download). Either way Update does nothing here.
-  updateArgs: [],
+  // `agy` has `agy update` (its built-in auto-updater doesn't run under headless
+  // `agy acp`); the .par has no updater (a new version is a new download).
+  updateArgs: (binary) => (binary && isAntigravityCli(binary) ? ['update'] : []),
   // A key in the runner's environment would be used instead of the Google
   // sign-in, so they're taken out. The harness is the one beside the PAR server.
   env: (o = {}) => ({
@@ -762,6 +782,7 @@ const ANTIGRAVITY: AcpAgent = {
   toolInput: antigravityInput,
   readsInFolderGoAhead: ANTIGRAVITY_READ_KEYS,
   takesMcpServers: true,
+  assumesHttpMcpWhenOmitted: true,
   trustsRunnerMcp: true,
   mcpConfigFiles: (home, cwd, scan = newConfigScan(home)) => {
     const gHome = geminiHome(home);
@@ -773,6 +794,7 @@ const ANTIGRAVITY: AcpAgent = {
       ...pluginsJsonMcpConfigs(path.join(config, 'plugins.json'), [config, gHome], home, { manifests: new Set(), paths: new Set(), visits: 0, scan }),
       path.join(gHome, 'antigravity', 'mcp_config.json'),
       path.join(gHome, 'antigravity-acp', 'settings.json'),
+      path.join(gHome, 'antigravity-cli', 'settings.json'),
       path.join(gHome, 'settings.json'),
     ];
     // A repository's: only its mcp_config.json files, each read where it
@@ -1005,7 +1027,7 @@ export function acpAccounts(o: { paths?: Partial<Record<AcpProvider, string>>; h
     const agent = ACP_AGENTS[p];
     const binary = agent.findBinary({ explicit: o.paths?.[p], home, pathEnv });
     if (!binary || !agent.loggedIn(home, binary)) continue;
-    out.push({ id: agent.accountId, provider: p, title: agent.title, configDir: agent.configDir(home) });
+    out.push({ id: agent.accountId, provider: p, title: agent.title, configDir: agent.configDir(home, binary) });
   }
   return out;
 }

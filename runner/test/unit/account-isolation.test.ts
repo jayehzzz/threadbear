@@ -218,3 +218,50 @@ test('unit-test guard follows a fixture symlink back to a real account', () => {
     assert.match(result.stderr, /Unit tests accessed real account folders/);
   }
 });
+
+test('unit-test preload strips Antigravity shim PATH, proxy, and MITM CA vars without dropping fixture PATH bins', () => {
+  const dir = tmpDir();
+  const shimByEnv = path.join(dir, 'custom-shim');
+  const shimByName = path.join(dir, 'agy-plugin-cli-42');
+  const fixtureBin = path.join(dir, 'fixture-bin');
+  for (const d of [shimByEnv, shimByName, fixtureBin]) fs.mkdirSync(d, { recursive: true });
+  const inAgy = child(`
+    import assert from 'node:assert/strict';
+    import path from 'node:path';
+    const entries = (process.env.PATH ?? '').split(path.delimiter);
+    assert.equal(entries.includes(${JSON.stringify(shimByEnv)}), false, 'ANTIGRAVITY_PLUGIN_SHIM_DIR stripped from PATH');
+    assert.equal(entries.includes(${JSON.stringify(shimByName)}), false, 'agy-plugin-cli-* stripped from PATH');
+    assert.equal(entries.includes(${JSON.stringify(fixtureBin)}), true, 'intentional fixture temp bin kept on PATH');
+    for (const k of ['ANTIGRAVITY_AGENT', 'ANTIGRAVITY_PLUGIN_SHIM_DIR', 'AGY_FOO', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'GIT_SSL_CAINFO']) {
+      assert.equal(process.env[k], undefined, k);
+    }
+  `, {
+    PATH: [shimByEnv, shimByName, fixtureBin, '/usr/bin'].join(path.delimiter),
+    ANTIGRAVITY_AGENT: '1',
+    ANTIGRAVITY_PLUGIN_SHIM_DIR: shimByEnv,
+    AGY_FOO: 'bar',
+    HTTP_PROXY: 'http://127.0.0.1:61860',
+    HTTPS_PROXY: 'http://127.0.0.1:61860',
+    ALL_PROXY: 'http://127.0.0.1:61860',
+    NO_PROXY: 'localhost',
+    http_proxy: 'http://127.0.0.1:61860',
+    https_proxy: 'http://127.0.0.1:61860',
+    NODE_EXTRA_CA_CERTS: '/tmp/proxy_cert_123.pem',
+    SSL_CERT_FILE: '/etc/ssl/cert.pem',
+    GIT_SSL_CAINFO: '/tmp/proxy_cert_123.pem',
+  });
+  assert.equal(inAgy.status, 0, inAgy.stderr);
+
+  // Outside Antigravity, proxy_cert_*.pem CA overrides are still stripped, while a normal SSL_CERT_FILE stays.
+  const outsideAgy = child(`
+    import assert from 'node:assert/strict';
+    assert.equal(process.env.NODE_EXTRA_CA_CERTS, undefined, 'proxy_cert_*.pem stripped even without ANTIGRAVITY_AGENT');
+    assert.equal(process.env.SSL_CERT_FILE, '/etc/ssl/cert.pem', 'normal SSL_CERT_FILE preserved outside Antigravity');
+  `, {
+    ANTIGRAVITY_AGENT: '',
+    ANTIGRAVITY_PLUGIN_SHIM_DIR: '',
+    NODE_EXTRA_CA_CERTS: '/tmp/proxy_cert_999.pem',
+    SSL_CERT_FILE: '/etc/ssl/cert.pem',
+  });
+  assert.equal(outsideAgy.status, 0, outsideAgy.stderr);
+});

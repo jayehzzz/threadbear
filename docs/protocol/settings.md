@@ -110,8 +110,9 @@ where it installs (Antigravity: `~/.local/bin/agy`, `agy` on the PATH on a Mac, 
   (`antigravity-acp`) or run through `call_mcp_tool` with `rawInput: {
   ServerName, ToolName, Arguments }` (`agy acp`), which the normalizer
   unwraps to `mcp__<ServerName>__<ToolName>`. Keys for Google's API in the
-  runner's environment are blanked, so its Google sign-in is what's used. It
-  has no updater, so Update does nothing for it.
+  runner's environment are blanked, so its Google sign-in is what's used. The
+  `agy` CLI updates itself with `agy update`; a legacy `.par` has no updater,
+  so Update does nothing for it.
 - **Gemini's plan usage** (since 23 Nov 2026). Antigravity's turns carry no
   usage reading, so the runner reads the Google plan's quota itself, with no
   model turn and no quota spent, in an empty temp folder. With `agy`, it runs

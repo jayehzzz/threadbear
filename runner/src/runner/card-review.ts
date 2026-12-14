@@ -18,6 +18,7 @@
 // or can't run for (no pool, a private folder, a timeout) goes to Mike as
 // before. Ask before edits is left alone: that mode means a person looks.
 import crypto from 'node:crypto';
+import path from 'node:path';
 import { antigravityMcpSchemaDir } from '../adapters/acp/agents.ts';
 import type { Runner, ThreadState } from '../runner.ts';
 import { cutOut } from '../store.ts';
@@ -75,7 +76,9 @@ export function reviewPrompt(runner: Runner, st: ThreadState, card: CardForRevie
   // Too long to show whole, and what's cut might be what forbids this.
   if ([opening, mike ?? '', other?.text ?? ''].some((t) => t.length > BRIEF_CHARS)) return undefined;
   const started = rec.startedBy ? `${rec.startedBy.kind}${rec.startedBy.label ? ` (${rec.startedBy.label})` : ''}` : 'the user';
-  const mcpDir = rec.provider === 'antigravity' && rec.sessionUsed ? antigravityMcpSchemaDir(rec.nativeSessionId) : undefined;
+  const account = rec.provider === 'antigravity' ? runner.safeAccounts().find((a) => a.id === rec.accountId) : undefined;
+  const cli = Boolean(account?.configDir && path.basename(account.configDir) === 'antigravity-cli');
+  const mcpDir = rec.provider === 'antigravity' && rec.sessionUsed ? antigravityMcpSchemaDir(rec.nativeSessionId, undefined, { cli }) : undefined;
   const piece = (label: string, text: string) => `${label}\nBEGIN ${tag}\n${text}\nEND ${tag}`;
   return [
     `The thread is on Auto. Started by: ${started}.`,

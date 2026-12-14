@@ -10,11 +10,20 @@ import './private-home.ts';
 // as they were when the test process exits.
 // Tests start runners with their own keys. A key inherited from the live
 // thread would authenticate their tb subprocesses as a different thread.
-const SESSION_VAR = /^(CLAUDECODE$|CLAUDE_|ANTHROPIC_|THREADBEAR_THREAD_KEY$)/;
+// Antigravity threads also inherit ANTIGRAVITY_*/AGY_* session vars, local
+// loopback proxy settings (HTTP(S)_PROXY, which break local 127.0.0.1 git/TLS
+// tests), and temp MITM CA bundle paths pointing at proxy_cert_*.pem.
+const SESSION_VAR = /^(CLAUDECODE$|CLAUDE_|ANTHROPIC_|ANTIGRAVITY_|AGY_|THREADBEAR_THREAD_KEY$|(?:HTTP|HTTPS|ALL|NO)_PROXY$|(?:http|https|all|no)_proxy$)/;
+const PROXY_CA_VAR = /^(NODE_EXTRA_CA_CERTS|SSL_CERT_FILE|CURL_CA_BUNDLE|GIT_SSL_CAINFO|AWS_CA_BUNDLE|PIP_CERT|REQUESTS_CA_BUNDLE|GRPC_DEFAULT_SSL_ROOTS_FILE_PATH|npm_config_cafile)$/;
+const inAntigravity = Boolean(process.env.ANTIGRAVITY_AGENT || process.env.ANTIGRAVITY_PLUGIN_SHIM_DIR);
 
 const saved: Record<string, string> = {};
 for (const [name, value] of Object.entries(process.env)) {
-  if (value === undefined || !SESSION_VAR.test(name)) continue;
+  if (value === undefined) continue;
+  const strip =
+    SESSION_VAR.test(name) ||
+    (PROXY_CA_VAR.test(name) && (inAntigravity || /(?:^|[\\/])proxy_cert_[^\\/]+\.pem$/.test(value)));
+  if (!strip) continue;
   saved[name] = value;
   delete process.env[name];
 }

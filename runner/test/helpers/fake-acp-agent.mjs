@@ -958,7 +958,12 @@ const handlers = {
     (clientForms = Boolean(p?.clientCapabilities?.elicitation?.form)),
     {
     ...(env.FAKE_ACP_VERSION === 'none' ? {} : { protocolVersion: env.FAKE_ACP_VERSION ? Number(env.FAKE_ACP_VERSION) : 1 }),
-    agentCapabilities: { loadSession: true, mcpCapabilities: { http: true }, promptCapabilities: { image: true }, sessionCapabilities: env.FAKE_ACP_NO_RESUME ? { close: {} } : { resume: {}, close: {} } },
+    agentCapabilities: {
+      loadSession: true,
+      ...(env.FAKE_ACP_OMIT_MCP_CAPABILITIES ? {} : { mcpCapabilities: { http: env.FAKE_ACP_HTTP_MCP_FALSE ? false : true } }),
+      promptCapabilities: { image: true },
+      sessionCapabilities: env.FAKE_ACP_NO_RESUME ? { close: {} } : { resume: {}, close: {} },
+    },
     ...(AGY
       ? { authMethods: [{ id: 'oauth-personal', name: 'Log in with Google' }], agentInfo: { name: 'antigravity-acp', title: 'Google Antigravity', version: '1.4.5' } }
       : GROK

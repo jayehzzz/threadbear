@@ -910,15 +910,17 @@ function normalizeAntigravityModel(raw: string): string {
   return slug || 'antigravity';
 }
 
-// Keep counting transcripts from the old Threadbear CLI profile after
-// discovering the same account through Google's standalone ACP server.
+// Keep counting transcripts across Antigravity's profile folders (the `agy`
+// CLI's antigravity-cli, the standalone PAR's antigravity-acp, the older
+// threadbear-acp profile, and standalone antigravity).
 function legacyAntigravityRoots(configDir: string): string[] {
   const profile = path.basename(configDir);
-  if (profile !== 'antigravity-acp' && profile !== 'threadbear-acp') return [];
+  if (profile !== 'antigravity-cli' && profile !== 'antigravity-acp' && profile !== 'threadbear-acp') return [];
   const parent = path.dirname(configDir);
   return [
     path.join(parent, 'antigravity', 'brain'),
-    ...(profile === 'antigravity-acp' ? [path.join(parent, 'threadbear-acp', 'brain')] : []),
+    ...(profile === 'antigravity-cli' ? [path.join(parent, 'antigravity-acp', 'brain'), path.join(parent, 'threadbear-acp', 'brain')] : []),
+    ...(profile === 'antigravity-acp' ? [path.join(parent, 'antigravity-cli', 'brain'), path.join(parent, 'threadbear-acp', 'brain')] : []),
   ];
 }
 

@@ -500,6 +500,31 @@ test('tally: Gemini keeps older Antigravity token counts and ignores transcript_
   );
 });
 
+test('tally: Antigravity CLI account counts transcripts across antigravity-cli and legacy profile folders', async () => {
+  const s = setup();
+  const writeTranscript = (profile: string, conv: string, at: string, input: number, output: number) => {
+    const dir = path.join(s.home, profile, 'brain', conv, '.system_generated', 'logs');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'transcript.jsonl'),
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', created_at: at, model: 'gemini-4-neon-high', input_tokens: input, output_tokens: output }) + '\n',
+    );
+  };
+  writeTranscript('antigravity-cli', 'c-cli', '2026-10-29T08:05:00Z', 100, 10);
+  writeTranscript('antigravity-acp', 'c-acp', '2026-10-29T09:05:00Z', 200, 20);
+  writeTranscript('threadbear-acp', 'c-tb', '2026-10-29T10:05:00Z', 300, 30);
+  writeTranscript('antigravity', 'c-app', '2026-10-29T11:05:00Z', 400, 40);
+  s.accounts.push({ id: 'antigravity-main', provider: 'antigravity', configDir: path.join(s.home, 'antigravity-cli') });
+  const t = s.make();
+  await t.pass();
+  assert.deepEqual(hoursOf(t, 'antigravity-main'), [
+    [H('2026-10-29T08:00:00Z'), 100, 10, 0, 0],
+    [H('2026-10-29T09:00:00Z'), 200, 20, 0, 0],
+    [H('2026-10-29T10:00:00Z'), 300, 30, 0, 0],
+    [H('2026-10-29T11:00:00Z'), 400, 40, 0, 0],
+  ]);
+});
+
 test('tally: versioned Antigravity settings names survive a v3 cache rebuild without duplicating other providers', async () => {
   const s = setup();
   const agyDir = path.join(s.home, 'threadbear-acp');

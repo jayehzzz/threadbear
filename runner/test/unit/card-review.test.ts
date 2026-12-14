@@ -18,7 +18,7 @@ import type { GenerateParams, ModelResult } from '../../src/models/index.ts';
 
 type Ask = GenerateParams;
 
-function setup(o: { answer?: string | ModelResult<string> | (() => Promise<ModelResult<string>>) } = {}) {
+function setup(o: { answer?: string | ModelResult<string> | (() => Promise<ModelResult<string>>); agyConfigDir?: string } = {}) {
   const home = tmpDir();
   const asked: Ask[] = [];
   const models = {
@@ -35,7 +35,7 @@ function setup(o: { answer?: string | ModelResult<string> | (() => Promise<Model
   const opencode = new FakeAdapter('opencode');
   const accounts = [
     ...withCodex(),
-    { id: 'antigravity-main', provider: 'antigravity' as const, title: 'Gemini', configDir: '/tmp/no-such/agy' },
+    { id: 'antigravity-main', provider: 'antigravity' as const, title: 'Gemini', configDir: o.agyConfigDir ?? '/tmp/no-such/agy' },
     { id: 'grok-main', provider: 'grok' as const, title: 'Grok', configDir: '/tmp/no-such/grok' },
     { id: 'opencode-main', provider: 'opencode' as const, title: 'OpenCode', configDir: '/tmp/no-such/oc' },
   ];
@@ -763,6 +763,49 @@ test("cardReviewer: reviewPrompt notes Antigravity's own verified lazy MCP schem
     assert.equal(h.asked.length, 3);
     assert.doesNotMatch(h.asked[2].prompt, /lazy MCP tool schema/i);
     assert.ok(tEsc.id);
+
+    // 4. Antigravity CLI account (configDir ending in antigravity-cli) notes <GEMINI_HOME>/antigravity-cli/mcp.
+    const cliDir = path.join(ghome, 'antigravity-cli');
+    const cliMcp = path.join(cliDir, 'mcp');
+    fs.mkdirSync(path.join(cliMcp, 'threadbear'), { recursive: true });
+    const realCliMcp = fs.realpathSync.native(cliMcp);
+    const hCli = setup({ agyConfigDir: cliDir, answer: '{"verdict":"allow","why":"Lists agy CLI MCP schemas."}' });
+    const { thread: tCli } = hCli.runner.create({ text: 'Triage Sentry', accountId: 'antigravity-main', permissionMode: 'auto' });
+    const sCli = hCli.antigravity.last;
+    sCli.init(sid);
+    await sCli.sink.requestApproval({
+      toolUseId: 'tu-4',
+      name: 'shell',
+      title: `ls -la ${realCliMcp}`,
+      input: { command: `ls -la ${realCliMcp}` },
+      canAlwaysAllow: true,
+      fullAllows: true,
+      signal: new AbortController().signal,
+    });
+    assert.equal(hCli.asked.length, 1);
+    const cliTag = /BEGIN ([0-9a-f]{18})\n/.exec(hCli.asked[0].prompt)![1];
+    assert.match(hCli.asked[0].prompt, new RegExp(`BEGIN ${cliTag}\\n${realCliMcp.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\nEND ${cliTag}`));
+    assert.match(hCli.asked[0].prompt, /lazy MCP tool schema/i);
+    assert.ok(tCli.id);
+
+    // 5. Symlinked antigravity-cli/mcp pointing outside does NOT get the Antigravity note.
+    fs.rmSync(cliMcp, { recursive: true, force: true });
+    fs.symlinkSync(outsideDir, cliMcp);
+    const { thread: tCliEsc } = hCli.runner.create({ text: 'Triage Sentry', accountId: 'antigravity-main', permissionMode: 'auto' });
+    const sCliEsc = hCli.antigravity.last;
+    sCliEsc.init(sid);
+    await sCliEsc.sink.requestApproval({
+      toolUseId: 'tu-5',
+      name: 'shell',
+      title: 'ls -la',
+      input: { command: 'ls -la' },
+      canAlwaysAllow: true,
+      fullAllows: true,
+      signal: new AbortController().signal,
+    });
+    assert.equal(hCli.asked.length, 2);
+    assert.doesNotMatch(hCli.asked[1].prompt, /lazy MCP tool schema/i);
+    assert.ok(tCliEsc.id);
   } finally {
     if (prevGeminiHome === undefined) delete process.env.GEMINI_HOME;
     else process.env.GEMINI_HOME = prevGeminiHome;

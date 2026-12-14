@@ -332,6 +332,34 @@ unset THREADBEAR_HOME THREADBEAR_DATA_DIR THREADBEAR_PORT THREADBEAR_URL THREADB
   THREADBEAR_CHECK_PREFER THREADBEAR_CHECK_GROUP THREADBEAR_CHECK_ONLY THREADBEAR_CHECK_HOST_ONLY THREADBEAR_CHECK_PASSES
 # And their old names, which the runner and tb would otherwise take for these.
 for v in $(compgen -e | grep '^THREADBARE_' || true); do unset "$v"; done
+# Inside an Antigravity thread, strip its temp plugin-shim PATH entry (which
+# script-trust rejects as a temp PATH folder) and loopback MITM proxy / temp
+# proxy_cert_*.pem CA overrides so local test servers and tools behave cleanly.
+if [ -n "${ANTIGRAVITY_AGENT:-}${ANTIGRAVITY_PLUGIN_SHIM_DIR:-}" ] || printf '%s' ":$PATH:" | grep -q '/agy-plugin-cli-'; then
+  CLEAN_PATH=""
+  OLD_IFS="$IFS"
+  IFS=':'
+  set -f
+  for entry in $PATH; do
+    base="${entry##*/}"
+    if [ "$entry" = "${ANTIGRAVITY_PLUGIN_SHIM_DIR:-__none__}" ] || [ "${base#agy-plugin-cli-}" != "$base" ]; then
+      continue
+    fi
+    CLEAN_PATH="${CLEAN_PATH:+$CLEAN_PATH:}$entry"
+  done
+  set +f
+  IFS="$OLD_IFS"
+  export PATH="$CLEAN_PATH"
+  unset HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
+  for v in NODE_EXTRA_CA_CERTS SSL_CERT_FILE CURL_CA_BUNDLE GIT_SSL_CAINFO AWS_CA_BUNDLE PIP_CERT REQUESTS_CA_BUNDLE GRPC_DEFAULT_SSL_ROOTS_FILE_PATH npm_config_cafile; do
+    val="$(printenv "$v" 2>/dev/null || true)"
+    vbase="${val##*/}"
+    if [ -n "$val" ] && [ "${vbase#proxy_cert_}" != "$vbase" ] && [ "${vbase%.pem}" != "$vbase" ]; then
+      unset "$v"
+    fi
+  done
+  for v in $(compgen -e | grep -E '^(ANTIGRAVITY_|AGY_)' || true); do unset "$v"; done
+fi
 # The jobs the tests' runners start get no lower than the check itself
 # already is, and no test reads the real runner.json for it.
 export THREADBEAR_JOB_PRIORITY=normal

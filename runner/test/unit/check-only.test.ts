@@ -218,3 +218,39 @@ test('a run that is for a check host or nowhere never runs on this Mac', () => {
     fs.rmSync(c.root, { recursive: true, force: true });
   }
 });
+
+test('check.sh strips Antigravity plugin-shim PATH, proxy, and proxy_cert_*.pem CA env before running steps', () => {
+  const c = checkout();
+  try {
+    c.put(
+      'runner/test/unit/ok.test.ts',
+      [
+        "import { test } from 'node:test';",
+        "import assert from 'node:assert/strict';",
+        "test('env sanitized by check.sh', () => {",
+        "  assert.equal((process.env.PATH ?? '').includes('agy-plugin-cli-999'), false, 'shim removed from PATH');",
+        "  for (const k of ['ANTIGRAVITY_AGENT', 'ANTIGRAVITY_PLUGIN_SHIM_DIR', 'AGY_SESSION', 'HTTPS_PROXY', 'http_proxy', 'NODE_EXTRA_CA_CERTS']) {",
+        "    assert.equal(process.env[k], undefined, k);",
+        "  }",
+        "  assert.equal(process.env.SSL_CERT_FILE, '/etc/ssl/cert.pem', 'non-proxy CA preserved');",
+        '});',
+      ].join('\n') + '\n',
+    );
+    const shim = path.join(c.root, 'agy-plugin-cli-999');
+    fs.mkdirSync(shim, { recursive: true });
+    const r = run(c.root, ['--quick', '--only', 'runner unit tests'], {
+      PATH: `${shim}:${path.join(c.root, 'bin')}:${process.env.PATH}`,
+      ANTIGRAVITY_AGENT: '1',
+      ANTIGRAVITY_PLUGIN_SHIM_DIR: shim,
+      AGY_SESSION: '1',
+      HTTPS_PROXY: 'http://127.0.0.1:61860',
+      http_proxy: 'http://127.0.0.1:61860',
+      NODE_EXTRA_CA_CERTS: '/tmp/proxy_cert_999.pem',
+      SSL_CERT_FILE: '/etc/ssl/cert.pem',
+    });
+    assert.equal(r.status, 0, r.out);
+    assert.match(step(r.out, 'runner unit tests') ?? '', /^ok/, r.out);
+  } finally {
+    fs.rmSync(c.root, { recursive: true, force: true });
+  }
+});

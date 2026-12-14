@@ -99,13 +99,28 @@ function linksIntoAccounts(dir: string): boolean {
     try { return forbidden(path.resolve(dir, fs.readlinkSync(path.join(dir, entry.name)))); } catch { return false; }
   });
 }
+// Antigravity prepends a temp shim directory (`ANTIGRAVITY_PLUGIN_SHIM_DIR`,
+// `<tmpdir>/agy-plugin-cli-<digits>`) to PATH, which trips script-trust's
+// temporary-PATH rejection without matching real account folders. Drop only
+// that specific shim so tests that intentionally prepend fixture temp bin/
+// folders still keep them.
+const agyShimDirs = new Set<string>();
+if (process.env.ANTIGRAVITY_PLUGIN_SHIM_DIR) {
+  const shim = path.resolve(process.env.ANTIGRAVITY_PLUGIN_SHIM_DIR);
+  agyShimDirs.add(shim);
+  agyShimDirs.add(canonicalPath(shim));
+}
+function isAgyPluginShim(resolved: string, canonical: string): boolean {
+  if (agyShimDirs.has(resolved) || agyShimDirs.has(canonical)) return true;
+  return /^agy-plugin-cli-[A-Za-z0-9_-]+$/.test(path.basename(canonical));
+}
 // A thread inherits the installed release's bin directory. Probing every
 // PATH entry must not probe that release or accidentally invoke its tb.
 process.env.PATH = (process.env.PATH ?? '').split(path.delimiter).filter((p) => {
   if (!p) return true;
   const resolved = path.resolve(p);
   const dir = canonicalPath(resolved);
-  return !forbidden(resolved) && !forbidden(dir) && !linksIntoAccounts(dir);
+  return !forbidden(resolved) && !forbidden(dir) && !isAgyPluginShim(resolved, dir) && !linksIntoAccounts(dir);
 }).join(path.delimiter);
 
 // readlink and lstat read a link itself, not where it points, so only its

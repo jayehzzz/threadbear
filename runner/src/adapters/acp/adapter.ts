@@ -32,7 +32,7 @@ import { acpCoordinatorTool, archiveReadTool, HELPER_REPORT, isHelperQuestionToo
 import type { Reachable } from '../../net-probe.ts';
 import type { AdapterOutput, AgentAdapter, AgentSession, BackgroundTask, QuestionAnswer, SessionSink, StartSessionOptions, SubagentUpdate, ToolApprovalAnswer, TurnResult, UserInput } from '../types.ts';
 import { SessionNetworkError, SessionNotFoundError, SessionUsageLimitError } from '../types.ts';
-import { antigravityMcpSchemaDir, newConfigScan, readScannedConfig, type AcpAgent, type ConfigScan } from './agents.ts';
+import { antigravityMcpSchemaDir, isAntigravityCli, newConfigScan, readScannedConfig, type AcpAgent, type ConfigScan } from './agents.ts';
 import { agyPlan, isAgyAuthError } from './agy-usage.ts';
 import { AcpExitedError, AcpProcess, AcpRpcError, AUTH_REQUIRED, DEFAULT_ACP_TIMINGS, failureNote, genericRpcMessage, isFatalExecutionError, laterFailure, outOfUsage, textFromUpdate, USAGE_LIMIT_REPLY_MAX, usageLimitReply, type AcpTimings, type InitializeResult, type RequestId } from './connection.ts';
 import { AcpMcpServer } from './mcp-http.ts';
@@ -331,6 +331,8 @@ export class AcpAdapter implements AgentAdapter {
   readonly limitsPollMs?: number;
   private deps: AcpAdapterDeps;
   private lastPlan?: string;
+  // Binary key for which `agy usage --json` already failed as an unsupported subcommand.
+  private unsupportedCliUsageKey?: string;
 
   constructor(deps: AcpAdapterDeps) {
     this.deps = deps;
@@ -484,6 +486,8 @@ export class AcpAdapter implements AgentAdapter {
   // after, so its folder always goes. Signed out, it throws with what agy
   // said, which the runner counts as a refused sign-in (isAgyAuthError).
   private async cliUsageNow(account: Account, binary: string, cli: { args: string[]; read(stdout: string, plan?: string): Limits | undefined }): Promise<Limits | null> {
+    const key = this.binaryKey() ?? binary;
+    if (this.unsupportedCliUsageKey === key) return null;
     const env: NodeJS.ProcessEnv = {};
     for (const [k, v] of Object.entries(this.env(account, binary))) if (v !== undefined) env[k] = v;
     const cwd = jobFolder();
@@ -497,7 +501,15 @@ export class AcpAdapter implements AgentAdapter {
     if (read) return read;
     const said = `${r.stderr}\n${r.stdout}`.trim();
     if (isAgyAuthError(said)) throw new Error(`agy usage: ${said.slice(0, 300)}`);
-    if (r.err) throw r.err;
+    if (r.err && /\b(?:unexpected argument|unknown (?:sub)?command)\b[^\n]*["']?usage["']?/i.test(said)) {
+      this.unsupportedCliUsageKey = key;
+      this.deps.log.warn('agy does not support `agy usage --json`; update with `agy update` to restore quota polling', { provider: this.provider, binary, detail: said.slice(0, 200) });
+      return null;
+    }
+    if (r.err) {
+      const detail = said ? `: ${said.split(/\r?\n/, 1)[0]!.slice(0, 200)}` : '';
+      throw new Error(`${r.err.message}${detail}`);
+    }
     if (said) this.deps.log.info("the agent's usage answer didn't read", { provider: this.provider, chars: r.stdout.length });
     return null;
   }
@@ -929,7 +941,12 @@ export class AcpSession implements AgentSession {
     let files: string[] | undefined;
     const scan = newConfigScan(os.homedir());
     const configFiles = (): string[] => (files ??= deps.agent.mcpConfigFiles?.(os.homedir(), opts.cwd, scan) ?? []);
-    if (defs.length && this.init.agentCapabilities?.mcpCapabilities?.http) {
+    const mcpCaps = this.init.agentCapabilities?.mcpCapabilities;
+    const supportsHttpMcp = Boolean(mcpCaps?.http) || (deps.agent.assumesHttpMcpWhenOmitted === true && mcpCaps === undefined);
+    if (defs.length && !supportsHttpMcp) {
+      deps.log.warn('acp: agent did not advertise HTTP MCP support; threadbear tools disabled for this session', { threadId: opts.threadId, provider: deps.agent.provider, version: this.init.agentInfo?.version });
+    }
+    if (defs.length && supportsHttpMcp) {
       this.mcpOwnsEndTurn = defs.some((d) => d.name === END_TURN_TOOL);
       this.mcp = new AcpMcpServer(defs, {
         log: deps.log,
@@ -983,7 +1000,7 @@ export class AcpSession implements AgentSession {
           continue;
         }
         if ('url' in s) {
-          if (s.kind === 'http' && !this.init.agentCapabilities?.mcpCapabilities?.http) continue;
+          if (s.kind === 'http' && !supportsHttpMcp) continue;
           if (s.kind === 'sse' && !this.init.agentCapabilities?.mcpCapabilities?.sse) continue;
           mcpServers.push({
             type: s.kind,
@@ -1024,7 +1041,7 @@ export class AcpSession implements AgentSession {
     this.ownEfforts = modelEfforts(res.models, res.configOptions, !opts.resume);
     if (!opts.resume) {
       const isHelper = opts.coordinator?.role === 'helper';
-      this.preamble = (ending) => [!isHelper && defs.length ? toolGuidance(defs, ending) : '', !isHelper && defs.length ? (deps.extraGuidance?.() ?? '') : '', deps.agent.folderNote?.(opts.cwd) ?? '', opts.instructions ?? ''].filter(Boolean).join('\n\n');
+      this.preamble = (ending) => [!isHelper && this.mcp ? toolGuidance(defs, ending) : '', !isHelper && this.mcp ? (deps.extraGuidance?.() ?? '') : '', deps.agent.folderNote?.(opts.cwd) ?? '', opts.instructions ?? ''].filter(Boolean).join('\n\n');
     }
     await this.applyMode();
     if (!opts.resume) this.agentDefaultModel = this.modelNow();
@@ -1670,7 +1687,7 @@ export class AcpSession implements AgentSession {
     const paths = [...new Set([...earlier, ...frames.paths, ...requestPaths(call)])];
     const folder = realFolder(this.opts.cwd);
     if (!folder || !paths.length) return false;
-    const mcpDir = this.deps.agent.provider === 'antigravity' ? antigravityMcpSchemaDir(this.sessionId) : undefined;
+    const mcpDir = this.deps.agent.provider === 'antigravity' ? antigravityMcpSchemaDir(this.sessionId, undefined, { cli: isAntigravityCli(this.binary) }) : undefined;
     return paths.every((p) => {
       if (!path.isAbsolute(p) || p.split(/[\\/]/).includes('..')) return false;
       const real = realFolder(p);

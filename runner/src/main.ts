@@ -416,7 +416,14 @@ async function main(): Promise<void> {
     },
     codex: { resolve: (start) => resolveCodexBinary(start), checkSurface, testedVersion },
     notice: (level, message) => runner.notice(level, message),
-    acp: { providers: ACP_PROVIDERS, binary: (p) => acpBinary(p as AcpProvider)(), updateArgs: (p) => ACP_AGENTS[p as AcpProvider].updateArgs },
+    acp: {
+      providers: ACP_PROVIDERS,
+      binary: (p) => acpBinary(p as AcpProvider)(),
+      updateArgs: (p) => {
+        const u = ACP_AGENTS[p as AcpProvider].updateArgs;
+        return typeof u === 'function' ? u(acpBinary(p as AcpProvider)()) : u;
+      },
+    },
   });
   // Other CLIs you use alongside Threadbear (Grok, Muse...), from runner.json.
   const extraUpdates = new ExtraUpdates({ home: cfg.home, log, clock: realClock, extra: cfg.cliUpdates.extra ?? [] });

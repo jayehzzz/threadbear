@@ -10,7 +10,7 @@ import path from 'node:path';
 import { AcpAdapter, AcpSession, ACP_LOCAL_TOOL_STALL_MS, ACP_NETWORK_TEXT, ACP_STOP_GRACE_MS, ACP_TURN_SILENCE_MS, ANTIGRAVITY_QUOTA_GRACE_MS, ANTIGRAVITY_QUOTA_TOOL_GRACE_MS, configShadowsServer, EDIT_RULE, runUsageCli, EXECUTOR_DIAGNOSTIC_GRACE_MS, LIMITS_POLL_MS, modelChoices } from '../../src/adapters/acp/adapter.ts';
 import type { OpencodeSubagentProbe } from '../../src/adapters/acp/opencode-subagents.ts';
 import type { AcpTimings } from '../../src/adapters/acp/connection.ts';
-import { ACP_AGENTS, acpAccounts, antigravityInput, cursorMcpToolName, firstSignedIn, folderPlugins, isAntigravityCli, isCursorBinary, isGoogleSigned, newConfigScan, opencodeEnv } from '../../src/adapters/acp/agents.ts';
+import { ACP_AGENTS, acpAccounts, antigravityInput, antigravityMcpSchemaDir, cursorMcpToolName, firstSignedIn, folderPlugins, isAntigravityCli, isCursorBinary, isGoogleSigned, newConfigScan, opencodeEnv } from '../../src/adapters/acp/agents.ts';
 import { antigravityMcpCall } from '../../src/adapters/acp/agy-mcp-call.ts';
 import { isAgyAuthError } from '../../src/adapters/acp/agy-usage.ts';
 import type { AcpAgent } from '../../src/adapters/acp/agents.ts';
@@ -54,7 +54,7 @@ afterEach(async () => {
   for (const d of made.splice(0)) fs.rmSync(d, { recursive: true, force: true });
 });
 
-function rig(o: { mode?: PermissionMode; agent?: AcpAgent; env?: Record<string, string>; opts?: Partial<StartSessionOptions>; timings?: Partial<AcpTimings>; toolsFor?: (threadId: string) => ToolDefinition[]; mcpServers?: () => Record<string, { command: string; args: string[] }>; shellPidAlive?: (pid: number) => boolean; probeSubagents?: (ids: string[]) => OpencodeSubagentProbe; backgroundShellPollMs?: number; turnStallMs?: { localTool?: number; idle?: number; openWork?: number; stop?: number }; processStartedSince?: (pid: number, since: number) => Promise<boolean | undefined>; deny?: boolean; answer?: (r: ToolApprovalRequest) => ToolApprovalAnswer | Promise<ToolApprovalAnswer>; question?: (r: QuestionRequest) => QuestionAnswer | Promise<QuestionAnswer>; onOutput?: (output: AdapterOutput) => void } = {}) {
+function rig(o: { mode?: PermissionMode; agent?: AcpAgent; binary?: () => string; log?: typeof nullLogger; env?: Record<string, string>; opts?: Partial<StartSessionOptions>; timings?: Partial<AcpTimings>; toolsFor?: (threadId: string) => ToolDefinition[]; mcpServers?: () => Record<string, { command: string; args: string[] }>; shellPidAlive?: (pid: number) => boolean; probeSubagents?: (ids: string[]) => OpencodeSubagentProbe; backgroundShellPollMs?: number; turnStallMs?: { localTool?: number; idle?: number; openWork?: number; stop?: number }; processStartedSince?: (pid: number, since: number) => Promise<boolean | undefined>; deny?: boolean; answer?: (r: ToolApprovalRequest) => ToolApprovalAnswer | Promise<ToolApprovalAnswer>; question?: (r: QuestionRequest) => QuestionAnswer | Promise<QuestionAnswer>; onOutput?: (output: AdapterOutput) => void } = {}) {
   const root = tmp();
   made.push(root);
   const cwd = path.join(root, 'work');
@@ -91,9 +91,9 @@ function rig(o: { mode?: PermissionMode; agent?: AcpAgent; env?: Record<string, 
   const agent: AcpAgent = o.agent ?? ACP_AGENTS.opencode;
   const adapter = new AcpAdapter({
     agent,
-    binary: () => FAKE,
+    binary: o.binary ?? (() => FAKE),
     registry: new ProcessRegistry(path.join(root, 'run'), nullLogger),
-    log: nullLogger,
+    log: o.log ?? nullLogger,
     env: { PATH: process.env.PATH, FAKE_ACP_LOG: logFile, ...o.env },
     timings: { closeWaitMs: 300, ...o.timings },
     ...(o.toolsFor ? { toolsFor: o.toolsFor } : {}),
@@ -1285,7 +1285,13 @@ test('Antigravity: the row', () => {
   const env = a.env({ binary: '/x/agy/agy_acp_server.par' });
   for (const k of ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY', 'GOOGLE_APPLICATION_CREDENTIALS']) assert.ok(k in env && env[k] === undefined, `${k} taken out, so the Google sign-in is used, not a key`);
   assert.equal(env.ANTIGRAVITY_HARNESS_PATH, '/x/agy/localharness_external');
-  assert.deepEqual(a.updateArgs, [], 'no updater of its own');
+  assert.equal(typeof a.updateArgs, 'function');
+  const updateArgs = a.updateArgs as (binary?: string) => string[];
+  assert.deepEqual(updateArgs('/x/agy/agy_acp_server.par'), [], 'legacy .par has no updater of its own');
+  assert.deepEqual(updateArgs(undefined), [], 'without a binary, no updater');
+  assert.deepEqual(updateArgs('/x/.local/bin/agy'), ['update'], 'agy CLI updates via `agy update`');
+  assert.equal(path.basename(a.configDir('/tmp/h', '/x/agy/agy_acp_server.par')), 'antigravity-acp');
+  assert.equal(path.basename(a.configDir('/tmp/h', '/x/.local/bin/agy')), 'antigravity-cli');
 });
 
 test('Antigravity: an MCP tool is named from the request\'s _meta, never from its title', () => {
@@ -4788,7 +4794,7 @@ test('Antigravity CLI: binary detection, args, env, identifies, and loggedIn sup
     ACP_AGENTS.antigravity.findBinary = () => agyBin;
     assert.equal(acpAccounts({ home: root, pathEnv: '' }).some((a) => a.provider === 'antigravity'), false, 'agy binary with only PAR token is not reported logged in');
     ACP_AGENTS.antigravity.findBinary = () => parBin;
-    assert.equal(acpAccounts({ home: root, pathEnv: '' }).some((a) => a.provider === 'antigravity'), true);
+    assert.equal(acpAccounts({ home: root, pathEnv: '' }).find((a) => a.provider === 'antigravity')?.configDir, parDir);
 
     // Bare jetski_state.pbtxt (pre-onboarding startup file) is not enough for agy CLI.
     fs.rmSync(path.join(parDir, 'acp_token.json'));
@@ -4807,7 +4813,7 @@ test('Antigravity CLI: binary detection, args, env, identifies, and loggedIn sup
     ACP_AGENTS.antigravity.findBinary = () => parBin;
     assert.equal(acpAccounts({ home: root, pathEnv: '' }).some((a) => a.provider === 'antigravity'), false, 'PAR binary with only agy state is not reported logged in');
     ACP_AGENTS.antigravity.findBinary = () => agyBin;
-    assert.equal(acpAccounts({ home: root, pathEnv: '' }).some((a) => a.provider === 'antigravity'), true);
+    assert.equal(acpAccounts({ home: root, pathEnv: '' }).find((a) => a.provider === 'antigravity')?.configDir, cliDir);
   } finally {
     ACP_AGENTS.antigravity.findBinary = origFindBinary;
     if (prevGeminiHome === undefined) delete process.env.GEMINI_HOME;
@@ -4863,6 +4869,102 @@ test("Antigravity CLI: call_mcp_tool for Threadbear's end_turn goes ahead in Ask
   assert.equal(other.cards.length, 1, 'external MCP server must still ask');
 });
 
+test('Antigravity: omitted mcpCapabilities still attaches Threadbear HTTP MCP; explicit http: false disables it, warns, and omits tool guidance', async () => {
+  // Older agy builds (e.g. 1.5.14) omit mcpCapabilities in initialize even though they accept HTTP MCP servers.
+  const omitted = rig({
+    mode: 'ask',
+    agent: ACP_AGENTS.antigravity,
+    toolsFor: () => [takenEndTurnTool()],
+    env: { FAKE_ACP_NAME: 'Antigravity', FAKE_ACP_OMIT_MCP_CAPABILITIES: '1' },
+  });
+  await turn(omitted, omitted.start(), 'cli_mcp threadbear end_turn');
+  const omittedNew = omitted.log().find((l) => 'newSession' in l)?.newSession as { mcpServers?: { name: string; type: string }[] } | undefined;
+  assert.ok(omittedNew?.mcpServers?.some((m) => m.name === 'threadbear' && m.type === 'http'), 'threadbear HTTP MCP server attached when mcpCapabilities omitted');
+  const omittedCalled = omitted.log().find((l) => 'endTurn' in l)?.endTurn as { isError?: boolean } | undefined;
+  assert.ok(omittedCalled && !omittedCalled.isError, 'end_turn succeeded over HTTP MCP');
+  const omittedPrompt = omitted.log().find((l) => 'prompt' in l)?.prompt as string | undefined;
+  assert.match(omittedPrompt ?? '', /end_turn/, 'tool guidance included when HTTP MCP attached');
+
+  // Explicit mcpCapabilities: { http: false } must be respected: no server, logged warning, and no false tool guidance.
+  const warnings: string[] = [];
+  const captureLog: typeof nullLogger = { ...nullLogger, warn: (msg) => { warnings.push(msg); } };
+  const disabled = rig({
+    mode: 'ask',
+    agent: ACP_AGENTS.antigravity,
+    log: captureLog,
+    toolsFor: () => [takenEndTurnTool()],
+    env: { FAKE_ACP_NAME: 'Antigravity', FAKE_ACP_HTTP_MCP_FALSE: '1' },
+  });
+  await turn(disabled, disabled.start(), 'reply hello');
+  const disabledNew = disabled.log().find((l) => 'newSession' in l)?.newSession as { mcpServers?: { name: string; type: string }[] } | undefined;
+  assert.equal(disabledNew?.mcpServers?.some((m) => m.name === 'threadbear'), false, 'explicit http: false skips threadbear MCP server');
+  assert.ok(warnings.some((w) => /HTTP MCP support.*disabled/i.test(w)), 'logs warning when HTTP MCP disabled');
+  const disabledPrompt = disabled.log().find((l) => 'prompt' in l)?.prompt as string | undefined;
+  assert.doesNotMatch(disabledPrompt ?? '', /end_turn/, 'tool guidance omitted when threadbear MCP server is not attached');
+});
+
+test('Antigravity CLI: antigravityMcpSchemaDir resolves antigravity-cli/mcp safely and lets Ask-mode reads there go ahead', async () => {
+  const prevGeminiHome = process.env.GEMINI_HOME;
+  const ghome = tmp();
+  made.push(ghome);
+  process.env.GEMINI_HOME = ghome;
+  try {
+    const cliDir = path.join(ghome, 'antigravity-cli');
+    const cliMcp = path.join(cliDir, 'mcp');
+    const ownSchema = path.join(cliMcp, 'threadbear', 'end_turn.json');
+    const onboarding = path.join(cliDir, 'cache', 'onboarding.json');
+    fs.mkdirSync(path.dirname(ownSchema), { recursive: true });
+    fs.mkdirSync(path.dirname(onboarding), { recursive: true });
+    fs.writeFileSync(ownSchema, '{"name":"end_turn"}');
+    fs.writeFileSync(onboarding, '{}');
+    const escapeLink = path.join(cliMcp, 'escape.json');
+    fs.symlinkSync(onboarding, escapeLink);
+
+    assert.equal(antigravityMcpSchemaDir(undefined, ghome, { cli: true }), fs.realpathSync.native(cliMcp));
+
+    // Symlinked antigravity-cli/mcp pointing outside is rejected.
+    const badHome = tmp();
+    made.push(badHome);
+    const badCli = path.join(badHome, 'antigravity-cli');
+    fs.mkdirSync(badCli, { recursive: true });
+    fs.symlinkSync(cliMcp, path.join(badCli, 'mcp'));
+    process.env.GEMINI_HOME = badHome;
+    assert.equal(antigravityMcpSchemaDir(undefined, badHome, { cli: true }), undefined);
+    process.env.GEMINI_HOME = ghome;
+
+    // Ask-mode read under antigravity-cli/mcp goes ahead when binary is `agy`, while cache/onboarding.json and escaping symlinks still ask.
+    const binDir = tmp();
+    made.push(binDir);
+    const agyWrapper = path.join(binDir, 'agy');
+    fs.writeFileSync(agyWrapper, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(FAKE)} "$@"\n`, { mode: 0o755 });
+    const r = rig({
+      mode: 'ask',
+      deny: true,
+      agent: ACP_AGENTS.antigravity,
+      binary: () => agyWrapper,
+      env: { FAKE_ACP_NAME: 'Antigravity' },
+    });
+    const s = r.start();
+    await ready(r, s);
+    const okFile = fakeRequest(r, s, { toolCallId: 'cli-mcp-r1', kind: 'read', rawInput: { AbsolutePath: ownSchema } });
+    await until(() => okFile.length === 1);
+    assert.deepEqual(okFile[0], { outcome: { outcome: 'selected', optionId: 'once' } });
+    assert.equal(r.cards.length, 0, 'read under antigravity-cli/mcp goes ahead without a card');
+
+    for (const [i, call] of [
+      { toolCallId: 'cli-mcp-b1', kind: 'read', rawInput: { AbsolutePath: onboarding } },
+      { toolCallId: 'cli-mcp-b2', kind: 'read', rawInput: { AbsolutePath: escapeLink } },
+    ].entries()) {
+      const rep = fakeRequest(r, s, call);
+      await until(() => rep.length === 1);
+      assert.equal(r.cards.length, i + 1, `blocked case ${i} must still ask`);
+    }
+  } finally {
+    if (prevGeminiHome === undefined) delete process.env.GEMINI_HOME;
+    else process.env.GEMINI_HOME = prevGeminiHome;
+  }
+});
+
 test('Antigravity CLI: readLimits runs `agy usage --json` directly instead of ACP /usage', async () => {
   const root = tmp();
   made.push(root);
@@ -4915,6 +5017,61 @@ test('Antigravity CLI: readLimits runs `agy usage --json` directly instead of AC
   await registry.killAll(200);
 });
 
+test('Antigravity CLI: unsupported `agy usage --json` warns once per binary key, returns null, resumes after upgrade, and includes stderr on other failures', async () => {
+  const root = tmp();
+  made.push(root);
+  const agyScript = path.join(root, 'agy');
+  const countFile = path.join(root, 'runs');
+  const writeCountedScript = (target: string, body: string) => {
+    fs.writeFileSync(target, `#!/bin/sh\necho x >> ${JSON.stringify(countFile)}\n${body}\n`, { mode: 0o755 });
+  };
+  writeCountedScript(agyScript, 'echo \'Error: unexpected argument "usage".\' >&2\nexit 2');
+
+  const warnings: string[] = [];
+  const captureLog: typeof nullLogger = { ...nullLogger, warn: (msg) => { warnings.push(msg); } };
+  const registry = new ProcessRegistry(root, nullLogger);
+  const agent: AcpAgent = { ...ACP_AGENTS.antigravity, findBinary: () => agyScript };
+  const adapter = new AcpAdapter({ agent, binary: () => agyScript, registry, log: captureLog });
+  const account: Account = { id: 'antigravity-main', provider: 'antigravity', title: 'Gemini', configDir: root };
+
+  // First call detects unsupported subcommand, logs a clear warning, and returns null instead of throwing.
+  assert.equal(await adapter.readLimits?.(account), null);
+  assert.equal(fs.readFileSync(countFile, 'utf8').trim().split('\n').length, 1);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /agy update/);
+
+  // Repeated call with the same unchanged binary does not re-spawn agy or spam warnings.
+  assert.equal(await adapter.readLimits?.(account), null);
+  assert.equal(fs.readFileSync(countFile, 'utf8').trim().split('\n').length, 1);
+  assert.equal(warnings.length, 1);
+
+  // Replacing agy on disk (new binaryKey) automatically resumes polling.
+  const payload = JSON.stringify({
+    command: {
+      name: 'usage',
+      data: { groups: [{ name: 'Gemini Models', buckets: [{ name: 'Weekly', window: 'weekly', remaining_fraction: 0.75, reset_time: '2026-12-20T00:00:00Z' }] }] },
+    },
+  });
+  const upgraded = path.join(root, 'agy.next');
+  writeCountedScript(upgraded, `printf '%s' '${payload}'\nexit 0`);
+  fs.renameSync(upgraded, agyScript);
+  const limits = await adapter.readLimits?.(account);
+  assert.equal(limits?.kind, 'limits');
+  assert.equal(limits?.windows[0]?.remainingPercent, 75);
+  assert.equal(fs.readFileSync(countFile, 'utf8').trim().split('\n').length, 2);
+
+  // Generic non-zero exits surface the first line of stderr in the thrown error.
+  const broken = path.join(root, 'agy.broken');
+  writeCountedScript(broken, 'printf "network exploded\\nsecond line\\n" >&2\nexit 1');
+  fs.renameSync(broken, agyScript);
+  await assert.rejects(
+    () => adapter.readLimits!(account),
+    (e: unknown) => !isAgyAuthError(String(e)) && /network exploded/.test(String(e)) && !/second line/.test(String(e)),
+    'non-auth failure includes first line of stderr',
+  );
+  await registry.killAll(200);
+});
+
 test('Antigravity CLI: global, plugin, and workspace mcp_config.json files trigger ownShadowed and force Ask-mode approval', async () => {
   const root = tmp();
   made.push(root);
@@ -4952,6 +5109,14 @@ test('Antigravity CLI: global, plugin, and workspace mcp_config.json files trigg
     await turn(pluginRig, pluginRig.start(), 'cli_mcp threadbear end_turn');
     assert.equal(pluginRig.cards.length, 1, 'shadowed by plugin mcp_config.json must ask in Ask mode');
     fs.rmSync(pluginCfg);
+    assert.equal(shadowed(), false);
+
+    // Antigravity CLI ~/.gemini/antigravity-cli/settings.json shadows threadbear too.
+    const cliSettingsCfg = path.join(gHome, 'antigravity-cli', 'settings.json');
+    fs.mkdirSync(path.dirname(cliSettingsCfg), { recursive: true });
+    fs.writeFileSync(cliSettingsCfg, shadowJson);
+    assert.equal(shadowed(), true, 'antigravity-cli/settings.json triggers ownShadowed');
+    fs.rmSync(cliSettingsCfg);
     assert.equal(shadowed(), false);
 
     // Workspace .agents/, .agent/, _agents/, _agent/ plus ancestor walk up to repo .git root.

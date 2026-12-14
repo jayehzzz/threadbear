@@ -711,8 +711,9 @@ output cannot renew image work. Rejected oversized output imports no images.
   beside a `.par`), and runs it with `--version` when the runner starts.
   Each session opens in an empty folder under your temp folder
   (`threadbear-acp-session-*`), removed when it ends, as the `.par` writes a
-  `skills/` folder into the folder its session opens in. Threadbear never
-  updates or downloads it (`agy` updates itself).
+  `skills/` folder into the folder its session opens in. When you click Update
+  in Settings, Threadbear runs `agy update` for `agy`; the `.par` has no
+  updater and is never updated or downloaded by Threadbear.
   To show how much of your Google plan is left, it also reads it a minute
   after the runner starts, every 10 minutes after that and shortly after each
   Gemini turn (at most every 2 minutes), in an empty folder under your temp
@@ -1232,8 +1233,9 @@ output cannot renew image work. Rejected oversized output imports no images.
   still asks before running: `~/.cursor/mcp.json`,
   `~/.config/opencode/opencode.json` (or `.jsonc`), `~/.grok/config.toml`,
   and `$GEMINI_HOME`'s `settings.json`, `config/mcp_config.json`,
-  `config/plugins/*/mcp_config.json`, `antigravity/mcp_config.json` and
-  `antigravity-acp/settings.json`, plus `.gemini/settings.json` in the
+  `config/plugins/*/mcp_config.json`, `antigravity/mcp_config.json`,
+  `antigravity-acp/settings.json` and `antigravity-cli/settings.json`, plus
+  `.gemini/settings.json` in the
   thread's folder, and `mcp_config.json` in `.agents/`, `.agent/`,
   `_agents/` and `_agent/` in the thread's folder and each folder above it
   up to its git repository's top, a linked folder's too (each other tool's
@@ -1275,10 +1277,11 @@ output cannot renew image work. Rejected oversized output imports no images.
   `$GEMINI_HOME/antigravity-cli/cache/onboarding.json` (for `agy`) or
   `$GEMINI_HOME/antigravity-acp/acp_token.json` (for a `.par`; `~/.gemini` by
   default) exists (never opened), and on an Antigravity thread whether its
-  own `$GEMINI_HOME/antigravity-acp/brain/<sessionId>/mcp` directory exists
-  (never opened, so Antigravity can read its lazy MCP tool schemas without
-  tripping an outside-folder approval). Antigravity itself reads and writes
-  its own folder there (its sign-in, conversations and settings).
+  `$GEMINI_HOME/antigravity-cli/mcp` (for `agy`) or
+  `$GEMINI_HOME/antigravity-acp/brain/<sessionId>/mcp` (for a `.par`) directory
+  exists (never opened, so Antigravity can read its lazy MCP tool schemas
+  without tripping an outside-folder approval). Antigravity itself reads and
+  writes its own folder there (its sign-in, conversations and settings).
 - With the Shared memory experiment on (off unless you turn it on): on your
   main Mac, each Claude login's `CLAUDE.md` and the memory files under
   `projects/*/memory/` for folders in your home folder, once a minute, which
