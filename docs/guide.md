@@ -201,7 +201,7 @@ out, as they're often the answer. When the agent carries on by itself
 after that (to check its change once the app restarts, say), the
 follow-up joins the same line, so there's still one reply to read. When
 it picks up again because a sub-agent or a background job finished, a
-pill with a sun between its messages says how long it waited and what
+pill with a clock between its messages says how long it waited and what
 finished ("6 min later · Mine the repo finished"), or what Threadbear told
 it when its own message started the turn ("5 min later · Codex answered");
 on the desktop, click it to see everything that finished.
@@ -230,7 +230,8 @@ the line opens into a box with the whole sentence, what it names (when,
 who asked, which login) and buttons for what you can do about it now, such
 as Wake now while the thread is still asleep or Should've shown me while
 Quiet inbox still has it archived. The iPhone and Android apps and the
-website draw the same pills and boxes. On the website a box has Wake now,
+website draw the same pills and boxes, except that on the phones a pill
+that opens leaves its time out, to fit more words, and shows it in the box. On the website a box has Wake now,
 Should've shown me, Show schedules (on a schedule's note or message) and Open
 Usage (on a login's note) too, and on the iPhone and Android Wake now and
 Should've shown me. They show only the notes that sync (a login or folder move, a saved message,
@@ -1188,7 +1189,12 @@ with a slash, such as a file path, goes to the agent as words.
 To put a thread away for a while, hibernate it: hover its row and press
 the moon, or use the Thread menu or the ... menu. Pick when it should
 come back: in an hour, this evening, tomorrow, next Monday, or a day on a calendar and a
-time of your own. It leaves the list, its agent stops, and it comes back marked unread
+time of your own. Pick a time on the calendar and the desktop app keeps
+it in the Hibernate menu until it passes. You can wake several threads
+together without opening the calendar again. If it matches a fixed
+choice such as Tomorrow, 9 am, that choice appears only once.
+
+A hibernating thread leaves the list, its agent stops, and it comes back marked unread
 when the time comes. Its row says Woke up until you open it, and the
 thread says how long it was away, beside a bear that's only just got up. Hibernating threads wait in the Hibernating section at
 the foot of the list, soonest to wake first. Hibernate the thread you have
@@ -1432,6 +1438,10 @@ Windows and Linux) does it for the thread you're reading: it moves to a tab
 of its own and the main panel comes to the front on a new thread, the
 cursor in its message box. Click a tab to go back to its thread, or drag it
 out to put it beside the others.
+
+Right-click a tab and choose Close Other Tabs to keep that tab and close
+its neighbours, or Close All Tabs to clear the group. Both leave pinned
+panels and the main thread open. You can still close a pinned panel with its ×.
 
 A patch's panel follows the thread you pick, and steps aside for a thread
 that doesn't have it. To keep one in view while you work in another
@@ -1700,16 +1710,25 @@ across projects in one list, the task added last at the top. Under **All
 tasks** on the left are your views, then your projects; the numbers beside
 the bear count what the one you picked shows.
 
-A view is a list you make by saying what it shows. Click **New view**, say
-or type something like "high priority with no due date" and press Return.
-Its conditions come up as chips above the matching tasks: click **is** to
+A view is a list you make by saying what it shows. Click **New view** and
+a box comes up: say or type, in your own words, something like "high
+priority with no due date" and press Return (or click one of the examples
+under the box). If nothing in it could be read, the box stays up and says
+why, so you can say it differently or **Pick filters by hand**. Otherwise
+its conditions come up as chips above the matching tasks: click **is** to
 make it **is not**, click the values to pick others, × to take one away,
-or **＋** to add one. Name it and press **Save**. A line in amber says what
+or **＋** to add one. "Due today or urgent" makes two chips in one outline
+joined by **or**: a task shows if either holds. **Or…** on a chip's menu adds
+another choice beside it. **Say it differently** brings the box back with
+what you said. Name it and press **Save**. A line in amber says what
 couldn't be used. Right-click a view to rename it, change what it shows,
 duplicate or delete it, and drag views up or down to reorder them. While
 a view is open, the sort and grouping you pick are its own. You start with
 **Needs you**, **Pressing**, **Up next**, **Backlog**, **No project** and
-one view for each tag; change or delete them as you like. A view that asks
+one view for each tag; change or delete them as you like. With Threadbear
+connected to Convex your views are kept there too, so your other Macs show
+the same list. Changes you make on your main Mac reach the others; one made
+on another Mac stays there until the next change comes. A view that asks
 for done tasks, or for tasks agents added, shows them whatever the filter
 menu says. In the desktop list, one, two or three bars
 beside the status circle mean low, medium or high priority. A red **!**
@@ -1806,7 +1825,8 @@ when it's Saturday). Ideas stay undated.
 Open a task to read its changes and comments together. On desktop, each
 entry shows how long ago it happened. Hover over the time for the exact
 date and time. Status changes show the icon for the new status. A comment stays on
-the task without waking a thread. On desktop, a task an agent names in a reply
+the task without waking a thread. Return posts it, as in the message box;
+Shift-Return starts a new line. On desktop, a task an agent names in a reply
 (#12) is a pill with its status and the first words of its title, so it
 isn't taken for a pull request. Click it to open the task or drag it into
 the message box to reference it where you drop it. A task the reply changed
@@ -1831,13 +1851,16 @@ it to Backlog, its history links back to the thread, and the row then says
 **Saved as #N** while the card is open. It works while the Mac sleeps. Under a task you already have, agents add milestones and
 research as subtasks, each with a line on why. When an agent
 finishes a task you added, or any top-level task, it doesn't close it: the
-Done card lists it under **Tasks** as **Close #N**, already ticked, and it
-closes when you archive the thread. Untick it to keep it open. Ask the
-agent to close a task ("tick those off") and it closes it there and then,
-with no wait for the archive. The iPhone
+Done card lists it under **Tasks** as **Close #N**, unticked, with "Agent
+says it's finished" beside it. Tick it and the task closes there and then;
+untick it to open it again. Archiving the thread closes nothing, so a task
+you didn't tick stays open, and on the Mac its row in Tasks (and the Status
+column of its project's task table) says **Agent finished** until you mark
+it done or pick a status (pick the one it has to say it isn't finished). Ask the agent to close a task ("tick those
+off") and it closes it straight away. An agent can't drop one of your tasks
+either, unless you ask it to. The iPhone
 app and the website show the same **Tasks** strip on a Done card and their
-ticks do the same, so you can untick a close on your phone before you
-archive there. They can't add a task that
+ticks do the same. They can't add a task that
 is already finished, and routine steps and questions for you stay in the
 thread. An agent can't add a question as a task either: an open question
 it wants to keep goes in as a comment on the task it is about or a note on
@@ -1881,7 +1904,15 @@ On the iPhone, Tasks is a page of its own. The chips under its title are the
 Mac's views, each with its count of open tasks: **All**, **Needs you**,
 **Pressing** (the same tasks the Tasks button's number counts), **Up next**,
 **Backlog**, **No project**, then **Project**, which lists your projects to
-pick one. The search button looks through titles, details and tags. The bar
+pick one. Once your Mac keeps its views in Convex, the chips are **All**,
+then your saved views in the Mac's order, then **Project**, and the
+website's filter menu lists **All tasks**, your saved views, then your
+projects. You make and change views on the Mac; the phone and the website
+show them. A view's own sort and grouping hold while it's picked, and one
+that asks for done tasks, or tasks agents added, shows them whatever the
+filter menu says. The phone and the website only have open tasks and ones
+finished lately, so a view of done tasks shows the recent ones. The search
+button looks through titles, details and tags. The bar
 at the bottom switches between three layouts, and the phone remembers the
 one you last used and the chip you picked:
 
@@ -2936,10 +2967,12 @@ measured, checked by the chair, claimed by a seat or argument only, and
 keeps what the others still disagree with.
 
 While this goes on the thread sits under Running, with the threads that
-are working listed under it and a note in the chat for each stage
-("Council · measuring", "Council · round 2"). Open one to watch it work.
-On the Mac two buttons sit over the message box meanwhile, **Finish now**
-and **Stop council**.
+are working listed under it. Open one to watch it work. Over the message
+box is a stage bar, on the Mac, the iPhone, Android and the website: four
+dots for **Alone**, **Measuring**, **Attacks** and **Chair** with the one
+it's at lit, a line for what each model is doing ("Grok running Evidence
+1"), how many minutes so far, and two buttons, **Finish now** and
+**Stop**.
 
 When the chair is done the thread comes to Needs you with **Council's
 answer**: the decision, what decided it, what is worth taking from the
@@ -2977,7 +3010,7 @@ Or write your own question or instruction on the card, as on any other.
   had a whole answer written keeps it, and the answer says which stages
   were left out. With only one answer in, you get that answer as it
   came. Once the chair is deciding there is nothing left to cut short.
-- **Stopping.** Stop council, `/council stop`, or Stop on the thread
+- **Stopping.** Stop on the stage bar, `/council stop`, or Stop on the thread
   ends it at any stage with no answer and puts its threads away. So does
   archiving or deleting the thread.
 - **Writing to the thread meanwhile.** Your message is kept as a fact

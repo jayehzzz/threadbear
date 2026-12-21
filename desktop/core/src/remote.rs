@@ -322,6 +322,11 @@ fn summary(row: &Value) -> Option<ThreadSummary> {
         pending_reviews: row["pendingReviews"]
             .as_u64()
             .filter(|&n| n > 0 && n <= 100),
+        // A running council's stage bar, overlaid while watched (relay.ts).
+        council: row
+            .get("council")
+            .filter(|v| v.is_object())
+            .and_then(|v| serde_json::from_value(v.clone()).ok()),
         // What it's waiting on, as its runner worked it out (API 99).
         wait_state: row["waitState"]
             .as_str()

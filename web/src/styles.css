@@ -718,6 +718,27 @@ a.task-body:hover { text-decoration: none; }
 .dock > * { max-width: 780px; margin-left: auto; margin-right: auto; }
 .box { background: var(--composer-bg); border: 1px solid var(--card-border); border-radius: 20px; overflow: hidden; }
 .box.asking { border-color: var(--accent); }
+/* A running council's stage bar, over the box (council-bar.ts). */
+.council-bar { background: var(--card-bg); border: 1px solid var(--card-border); border-radius: 12px; padding: 12px 16px; margin-bottom: 8px; font-size: 13px; }
+.council-steps { display: flex; align-items: center; color: var(--faint); }
+.council-step { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; min-width: 0; }
+.council-label { overflow: hidden; text-overflow: ellipsis; }
+.council-step.done { color: var(--muted); }
+.council-step.now { color: var(--text); font-weight: 600; }
+.council-dot { flex: none; width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--faint); box-sizing: border-box; }
+.council-step.done .council-dot { background: var(--added-text); border-color: var(--added-text); }
+.council-step.now .council-dot { background: var(--orange); border-color: var(--orange); }
+.council-line { flex: 1 1 0; min-width: 6px; height: 2px; margin: 0 8px; background: var(--line-strong); }
+.council-line.lit { background: var(--added-text); }
+.council-meta { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+.council-who { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 10px; color: var(--muted); }
+.council-model { display: inline-flex; align-items: center; gap: 6px; }
+.council-mark { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--added-text); }
+.council-mark.run { background: var(--orange); }
+.council-mark.off { background: var(--red); }
+.council-when { flex: 1; min-width: 0; color: var(--faint); }
+.council-btn { padding: 3px 10px; }
+@media (max-width: 640px) { .council-step { font-size: 12px; } .council-line { margin: 0 5px; min-width: 8px; } }
 .card { padding: 14px 16px 12px; border-bottom: 1px solid var(--line); display: flex; flex-direction: column; gap: 10px; max-height: 52vh; overflow-y: auto; }
 .card h2 { display: flex; align-items: center; gap: 7px; font-size: 14px; margin: 0; }
 .card h2 .of { margin-left: auto; font-weight: 400; color: var(--faint); font-size: 12.5px; }

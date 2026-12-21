@@ -1,13 +1,14 @@
 // The Tasks page on sample tasks with no backend (web/tasks-fixture.html), for
 // checking its list, menus and folds with no runner. Ticks and saves go
 // nowhere. ?dark=1 for the dark look, ?activity=1 for a task's activity
-// timeline on its own. Dev only.
+// timeline on its own, ?views=1 for the Mac's synced saved views. Dev only.
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ConvexProvider, ConvexReactClient } from 'convex/react';
 import { TasksPage } from './task-workspace';
 import { ActivityTimeline } from './task-activity-view';
 import type { ProjectTask } from './project-tasks';
+import { readTaskViews } from './task-views';
 import './styles.css';
 
 const HOUR = 3_600_000;
@@ -29,6 +30,14 @@ const tasks: ProjectTask[] = [
   task('Write the release notes', 30, { state: 'done', projectId: 'p_site' }),
   task('Order more compost', 2, { projectId: 'unfiled', tags: ['garden'] }),
 ];
+
+const views = readTaskViews([
+  { id: 'v_needs', name: 'Needs you', filter: { all: [{ field: 'status', op: 'is', values: ['needsYou'] }] } },
+  { id: 'v_pressing', name: 'Pressing', builtin: 'pressing', filter: { all: [] } },
+  { id: 'v_backlog', name: 'Backlog', filter: { all: [{ field: 'status', op: 'is', values: ['todo'] }, { field: 'list', op: 'is', values: ['Backlog'] }] } },
+  { id: 'v_garden', name: 'garden', filter: { all: [{ field: 'tag', op: 'is', values: ['garden'] }] } },
+  { id: 'v_done', name: 'Done this week', sort: 'changed', filter: { all: [{ field: 'status', op: 'is', values: ['done'] }, { field: 'changed', op: 'is', values: ['last7Days'] }] } },
+]);
 
 if (new URLSearchParams(location.search).get('dark') === '1') document.documentElement.dataset.theme = 'dark';
 
@@ -57,7 +66,7 @@ createRoot(document.getElementById('root')!).render(
           <ActivityTimeline items={activity} />
         </aside>
       ) : <main className="workspace">
-        <TasksPage token="fixture" runnerId="mac" live={tasks} names={new Map([['p_app', 'Uploader'], ['p_site', 'Website']])} threads={[]} />
+        <TasksPage token="fixture" runnerId="mac" live={tasks} names={new Map([['p_app', 'Uploader'], ['p_site', 'Website']])} threads={[]} views={new URLSearchParams(location.search).get('views') === '1' ? views : undefined} />
       </main>}
     </ConvexProvider>
   </StrictMode>,

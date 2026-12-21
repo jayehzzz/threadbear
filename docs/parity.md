@@ -87,6 +87,7 @@ pasted (`Desktop only for now.` for all three) is left out of this table.
 | Working indicator | `row.working` | Yes | Yes | Yes |
 | "6 min later" divider before a woken turn | `row.gap` | Yes | Yes | Yes |
 | Plan first card, waiting for approval | `row.planCard` | Yes | Yes | Yes |
+| A running council's stage bar, with Finish now and Stop | `row.councilBar` | Yes | Yes | Yes |
 | Another lab's review of the turn | `row.labReview` | Yes | Yes | Yes |
 | Background jobs still going | `row.background` | Yes | Yes | No: Not drawn yet. |
 | Thinking | `row.reasoning` | No: Not drawn yet. | No: Not drawn yet. | Yes |

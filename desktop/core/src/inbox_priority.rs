@@ -98,7 +98,8 @@ pub fn fingerprint<'a>(tasks: impl IntoIterator<Item = &'a ProjectTask>) -> u64 
 }
 
 /// Each thread's most pressing open task. Done and dropped tasks don't
-/// count, nor one ticked to close with that thread (it's finished there).
+/// count, nor one an agent finished in that thread (it waits there for the
+/// user's tick, not for more work).
 pub fn thread_tasks<'a>(
     tasks: impl IntoIterator<Item = &'a ProjectTask>,
     today: NaiveDate,
@@ -124,7 +125,7 @@ pub fn thread_tasks<'a>(
             let closing_here = task
                 .closing
                 .as_ref()
-                .is_some_and(|c| c.on && &c.thread_id == thread);
+                .is_some_and(|c| &c.thread_id == thread);
             if closing_here {
                 continue;
             }
@@ -268,11 +269,11 @@ mod tests {
     }
 
     #[test]
-    fn a_task_closing_with_the_thread_no_longer_ranks_it() {
+    fn a_task_finished_in_the_thread_no_longer_ranks_it() {
         let today = day("2026-12-18");
         let tasks = [task(json!({
             "id": "a", "priority": "urgent", "threadIds": ["th", "other"],
-            "closing": {"threadId": "th", "on": true},
+            "closing": {"threadId": "th", "on": false},
         }))];
         let index = thread_tasks(&tasks, today);
         assert!(!index.contains_key("th"));

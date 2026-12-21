@@ -261,6 +261,9 @@ final class AppModel {
     /// App-wide accent colour (synced via `userPrefs.accent`).
     var accentChoice: AccentChoice = AccentChoice.fromName(UserDefaults.standard.string(forKey: "accentChoice"))
     var accentColor: Color? { accentChoice.swiftUIColor }
+    /// The Mac's saved task views (`userPrefs.taskViews`, API 158), the Tasks
+    /// page's chips; nil until the Mac has synced any. Kept for the next launch.
+    var taskViews: [SavedTaskView]? = AppModel.loadLocalTaskViews()
 
     @ObservationIgnored private var userPrefsSaveTask: Task<Void, Never>?
     @ObservationIgnored private var userPrefsSeedRetryTask: Task<Void, Never>?
@@ -279,6 +282,18 @@ final class AppModel {
             return LastPickerPrefs()
         }
         return decoded
+    }
+
+    private static func loadLocalTaskViews() -> [SavedTaskView]? {
+        guard let data = UserDefaults.standard.data(forKey: "taskViews") else { return nil }
+        return (try? JSONDecoder().decode(JSONValue.self, from: data)).map(SavedTaskView.listViews)
+    }
+
+    private func setLocalTaskViews(_ views: [SavedTaskView]) {
+        if taskViews != views { taskViews = views }
+        if !isFake, let data = try? JSONEncoder().encode(views) {
+            UserDefaults.standard.set(data, forKey: "taskViews")
+        }
     }
 
     private func capturePendingUserPrefs() -> (patch: UserPrefsPatch, baseline: UserPrefsPatch)? {
@@ -315,6 +330,8 @@ final class AppModel {
         UserDefaults.standard.removeObject(forKey: "recentSlashCommands")
         UserDefaults.standard.removeObject(forKey: "lastPickerPrefs")
         UserDefaults.standard.removeObject(forKey: "accentChoice")
+        UserDefaults.standard.removeObject(forKey: "taskViews")
+        taskViews = nil
         DictationWords.shared.resetForUnpair()
         recentSlashCommands = []
         lastPickerPrefs = LastPickerPrefs()
@@ -365,6 +382,11 @@ final class AppModel {
             if applyUnpending && !userPrefFieldPending("dictationWords") && !isFake {
                 DictationWords.shared.applySynced(words)
             }
+        }
+        // Only the Mac writes these, so nothing here is ever pending.
+        if let views = incoming.taskViews, incoming.rev(for: "taskViews") >= lastServerUserPrefs.rev(for: "taskViews") {
+            lastServerUserPrefs.revs["taskViews"] = incoming.rev(for: "taskViews")
+            setLocalTaskViews(views)
         }
     }
 
@@ -1290,6 +1312,8 @@ final class AppModel {
             if args.contains("-ThreadbearShortInbox") { fake.keepOnly(["a4", "a5", "a6", "a7"]) }
             // -ThreadbearEmptyInbox: nothing in the inbox from the start, one running.
             if args.contains("-ThreadbearEmptyInbox") { fake.keepOnly(["a5", "a6", "a7"]) }
+            // -ThreadbearTaskViews: the Mac's saved task views synced, as the Tasks page's chips.
+            if args.contains("-ThreadbearTaskViews") { fake.showTaskViews() }
             // -ThreadbearFinishSoon: the running thread's turn ends after a while, to see its row move.
             // -ThreadbearSlowAnswers: answers to cards take a few seconds to reach the "runner".
             if args.contains("-ThreadbearSlowAnswers") { fake.answerDelay = .seconds(3) }

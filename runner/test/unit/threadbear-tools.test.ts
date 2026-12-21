@@ -315,6 +315,23 @@ test('move_thread on itself switches folder after the turn and carries on with `
   assert.equal((await t.call('move_thread', { folder: '/definitely/not/here' })).error, true);
 });
 
+test("move_thread's `then` to another thread says which thread sent it, not that its own agent did", async () => {
+  // 20 Dec 2026: a thread moved another with a `then`, and the moved thread's
+  // agent read "Sent by the agent before moving" as its own note to itself.
+  const h = makeHarness();
+  const other = h.runner.create({ text: 'Other work' }).thread;
+  h.adapter.last.init();
+  h.adapter.last.result('completed');
+  const { thread: me } = start(h, 'Mover');
+  await tick();
+  const dest = tmpDir();
+  const r = await tools(h, me.id).call('move_thread', { threadId: other.id, folder: dest, then: 'Send the report' });
+  assert.equal(r.error, false, r.text);
+  await tick();
+  const sent = h.events(other.id).filter((e) => e.type === 'user.message').at(-1)!.text;
+  assert.equal(sent, `[Sent by the agent in the thread "Mover" (${me.id.slice(0, 8)})]\n\nIt moved this thread to ${dest} and sent this with the move:\n\nSend the report`);
+});
+
 test("move_thread's `then` from a thread an email holds back holds the thread it moves back too (runner/outside.ts)", async () => {
   const h = makeHarness();
   const other = h.runner.create({ text: 'Other work', accountId: 'claude-3', permissionMode: 'auto' }).thread;
@@ -435,12 +452,18 @@ test('list_accounts shows each login\'s provider, note, room left and models; cr
   const accounts = withCodex().map((a) =>
     a.id === 'claude-3' ? { ...a, note: 'Work only', email: 'three@example.com', usage } : a.id === 'claude-main' ? { ...a, email: 'main@example.com' } : a,
   );
+  const claude = accounts.find((a) => a.id === 'claude-main')!;
+  claude.models = [
+    { id: 'opus', title: 'Opus', model: 'claude-opus-5-5' },
+    { id: 'sonnet', title: 'Sonnet', model: 'claude-sonnet-5' },
+  ];
   const h = makeHarness(undefined, { defaults: { cwd: '', models: { codex: 'gpt-6-luna' } } }, { accounts: new FakeAccounts(accounts) });
   h.cfg.defaults.cwd = path.join(h.home, 'work');
   const { thread: me } = h.runner.create({ text: 'Boss', accountId: 'claude-main' });
-  h.adapter.last.init();
+  h.adapter.last.init(undefined, 'claude-opus-5-5');
   const t = tools(h, me.id);
   const list = (await t.call('list_accounts')).text;
+  assert.ok(list.includes('models: opus (default) → claude-opus-5-5, sonnet → claude-sonnet-5'), list);
   assert.match(list, /claude-main {2}main@example\.com {2}\[Claude; usage unknown; default for new threads\]/);
   assert.match(list, /claude-3 {2}three@example\.com {2}\[Claude; Work only; 5-hour 89% left, weekly 78% left\]/);
   assert.match(list, /codex-main {2}Codex · main@example\.com {2}\[Codex; usage unknown\]\n {4}models: gpt-6\.1-sol \(default\), gpt-6-luna/);

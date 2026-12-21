@@ -2306,3 +2306,21 @@ test('the Mac still hears a slow cloud wake succeed or fail after a normal send 
   await Promise.all([failure, success]);
   assert.equal(subs.length, 2);
 });
+
+test("a watched remote thread's council stage bar reaches the app as it changes, and goes when it ends", async () => {
+  const h = harness();
+  await h.relay.call(T, 'threads.subscribe', { threadId: T, afterSeq: 119 });
+  const watch = h.subs.get('relay:remoteThread')![0]!;
+  const updates = () => h.published.filter((event) => (event as { method: string }).method === 'thread.updated') as unknown as { params: { thread: { council?: { stage: string } } } }[];
+  const council = { stage: 'alone', startedAt: '2026-12-20T10:00:00.000Z', canFinish: true as const, models: [{ name: 'Claude', status: 'Claude working alone', active: true as const }] };
+  watch.onUpdate({ ...idle, council });
+  assert.equal(updates().at(-1)?.params.thread.council?.stage, 'alone');
+  assert.equal((h.relay.overlay(h.remote).threads[0] as unknown as { council?: unknown }).council, council, 'the sidebar list keeps it');
+  const before = updates().length;
+  watch.onUpdate({ ...idle, council });
+  assert.equal(updates().length, before, 'said once');
+  watch.onUpdate({ ...idle, council: { ...council, stage: 'chair' } });
+  assert.equal(updates().at(-1)?.params.thread.council?.stage, 'chair');
+  watch.onUpdate({ ...idle });
+  assert.equal(updates().at(-1)?.params.thread.council, undefined);
+});

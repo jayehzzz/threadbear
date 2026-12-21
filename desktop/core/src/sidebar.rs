@@ -993,7 +993,7 @@ pub fn busy_prompt(t: &ThreadSummary, archive: bool) -> (String, String) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnoozePreset {
     pub id: &'static str,
-    pub title: &'static str,
+    pub title: std::borrow::Cow<'static, str>,
     pub until_ms: i64,
 }
 
@@ -1004,6 +1004,7 @@ impl SnoozePreset {
             "evening" => "sunset",
             "tomorrow" => "sunrise",
             "monday" => "briefcase",
+            "custom" => "calendar",
             _ => "clock",
         }
     }
@@ -1016,9 +1017,11 @@ pub const SNOOZE_UNTIL_RESTART: &str = "Until the runner restarts";
 pub const OR_EMPTY_INBOX_TIP: &str = "Or if inbox empties";
 pub const SNOOZE_PICK_TITLE: &str = "Pick a time…";
 
-/// The snooze menu: 1 hour, this evening 6 pm, tomorrow 9 am, next Monday
-/// 9 am (`Snooze.presets`).
-pub fn snooze_presets<Tz: TimeZone>(now: &DateTime<Tz>) -> Vec<SnoozePreset> {
+/// Built-in choices followed by the last time selected in the calendar.
+pub fn snooze_presets<Tz: TimeZone>(
+    now: &DateTime<Tz>,
+    custom_ms: Option<i64>,
+) -> Vec<SnoozePreset> {
     let tz = now.timezone();
     let now_ms = now.timestamp_millis();
     let at = |day: &DateTime<Tz>, hour: u32| -> Option<i64> {
@@ -1028,14 +1031,14 @@ pub fn snooze_presets<Tz: TimeZone>(now: &DateTime<Tz>) -> Vec<SnoozePreset> {
     };
     let mut presets = vec![SnoozePreset {
         id: "hour",
-        title: "1 hour",
+        title: "1 hour".into(),
         until_ms: now_ms + 3_600_000,
     }];
     if let Some(evening) = at(now, 18).filter(|&e| e - now_ms > 3_600_000) {
         // Hidden within the hour before 6 pm, where it would duplicate "1 hour".
         presets.push(SnoozePreset {
             id: "evening",
-            title: "This evening, 6 pm",
+            title: "This evening, 6 pm".into(),
             until_ms: evening,
         });
     }
@@ -1043,15 +1046,37 @@ pub fn snooze_presets<Tz: TimeZone>(now: &DateTime<Tz>) -> Vec<SnoozePreset> {
     if let Some(nine) = at(&tomorrow, 9) {
         presets.push(SnoozePreset {
             id: "tomorrow",
-            title: "Tomorrow, 9 am",
+            title: "Tomorrow, 9 am".into(),
             until_ms: nine,
         });
     }
     if let Some(monday) = next_monday(now).and_then(|m| at(&m, 9)) {
         presets.push(SnoozePreset {
             id: "monday",
-            title: "Next Monday, 9 am",
+            title: "Next Monday, 9 am".into(),
             until_ms: monday,
+        });
+    }
+    // "1 hour" moves with the clock. Keep an exact time even if the two
+    // happen to coincide when the menu opens.
+    if let Some(date) = custom_ms
+        .filter(|&ms| ms > now_ms && !presets.iter().any(|p| p.id != "hour" && p.until_ms == ms))
+        .and_then(|ms| tz.timestamp_millis_opt(ms).single())
+    {
+        let day = if same_day(&date, now) {
+            "Today".to_owned()
+        } else if now.date_naive().succ_opt() == Some(date.date_naive()) {
+            "Tomorrow".to_owned()
+        } else if date.clone() - now.clone() > Duration::days(300) {
+            date.naive_local().format("%a %-d %b %Y").to_string()
+        } else {
+            date.naive_local().format("%a %-d %b").to_string()
+        };
+        let time = clock(&date).replace(":00", "");
+        presets.push(SnoozePreset {
+            id: "custom",
+            title: format!("{day}, {time}").into(),
+            until_ms: date.timestamp_millis(),
         });
     }
     presets
@@ -1067,7 +1092,7 @@ fn next_monday<Tz: TimeZone>(now: &DateTime<Tz>) -> Option<DateTime<Tz>> {
 /// A preset's date, worked out when it's chosen (`Snooze.date`): "This
 /// evening" chosen too late to make sense falls back to an hour.
 pub fn snooze_date<Tz: TimeZone>(preset_id: &str, now: &DateTime<Tz>) -> i64 {
-    snooze_presets(now)
+    snooze_presets(now, None)
         .into_iter()
         .find(|p| p.id == preset_id)
         .map_or(now.timestamp_millis() + 3_600_000, |p| p.until_ms)
@@ -1898,9 +1923,38 @@ mod tests {
     }
 
     #[test]
+    fn hibernate_reuses_one_exact_time_until_it_passes() {
+        let now = at("2026-12-21T10:00:00+11:00");
+        let chosen = at("2026-12-22T14:00:00+11:00");
+        let last = |when, saved| {
+            snooze_presets(&when, Some(saved))
+                .into_iter()
+                .find(|p| p.id == "custom")
+        };
+        let ms = chosen.timestamp_millis();
+        let shortcut = last(now, ms).unwrap();
+        assert_eq!(shortcut.title, "Tomorrow, 2 pm");
+        assert_eq!(shortcut.until_ms, ms);
+        assert_eq!(
+            last(chosen - Duration::hours(1), ms).unwrap().title,
+            "Today, 2 pm"
+        );
+        assert!(last(chosen, ms).is_none());
+        assert!(last(chosen + Duration::minutes(1), ms).is_none());
+        for preset in snooze_presets(&now, None) {
+            if preset.id != "hour" {
+                assert!(last(now, preset.until_ms).is_none());
+            }
+        }
+        let later = at("2027-01-06T15:05:00+11:00").timestamp_millis();
+        assert_eq!(last(now, later).unwrap().title, "Wed 6 Jan, 3:05 pm");
+        assert!(last(now, i64::MAX).is_none());
+    }
+
+    #[test]
     fn hibernate_presets() {
         let now = at("2026-11-09T14:00:00+11:00"); // a Monday afternoon
-        let presets = snooze_presets(&now);
+        let presets = snooze_presets(&now, None);
         let ids: Vec<&str> = presets.iter().map(|p| p.id).collect();
         assert_eq!(ids, ["hour", "evening", "tomorrow", "monday"]);
         assert_eq!(
@@ -1920,7 +1974,7 @@ mod tests {
         // Within the hour before 6 pm, the evening one goes.
         let late = at("2026-11-09T17:30:00+11:00");
         assert_eq!(
-            snooze_presets(&late)
+            snooze_presets(&late, None)
                 .iter()
                 .map(|p| p.id)
                 .collect::<Vec<_>>(),
@@ -2253,7 +2307,7 @@ mod tests {
         // A fixed zone west of Melbourne, so a day boundary falls differently.
         let tz = FixedOffset::east_opt(-8 * 3600).unwrap();
         let now = tz.with_ymd_and_hms(2026, 11, 9, 20, 0, 0).unwrap();
-        let evening = snooze_presets(&now)
+        let evening = snooze_presets(&now, None)
             .iter()
             .find(|p| p.id == "tomorrow")
             .unwrap()

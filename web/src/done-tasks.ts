@@ -1,7 +1,7 @@
 // The done card's Tasks strip, as the Mac draws it (composer_card.rs
 // render_done_tasks; docs/protocol/task-workspace.md, "On the phone and the
-// website"): the user's tasks an agent finished here, which close when they
-// archive the thread unless unticked. Only a row that carries `doneTasks`
+// website"): the user's tasks an agent finished here, theirs to close with a
+// tick (which closes one at once; an untick opens it again). Only a row that carries `doneTasks`
 // has one: its runner has Tasks on. Every `next` row is a follow-up; an
 // older runner's `offers` are ignored (retired 18 Dec 2026).
 
@@ -25,8 +25,8 @@ export function doneTaskRows(strip: DoneTasks | undefined, pending?: TaskTick): 
       key,
       on,
       words: `Close #${c.number} ${c.title}`,
-      state: on ? 'When you archive' : 'Stays open',
-      tip: on ? 'Closes when you archive this thread. Untick to keep it open' : 'Stays open. Tick to close it when you archive this thread',
+      state: on ? 'Closed' : "Agent says it's finished",
+      tip: on ? 'Closed. Untick to open it again' : 'The agent says this is finished. Tick to close the task now',
     };
   });
 }

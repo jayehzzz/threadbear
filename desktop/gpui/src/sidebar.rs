@@ -1270,6 +1270,34 @@ impl Threadbear {
         );
     }
 
+    pub(crate) fn hibernate_preset(
+        &mut self,
+        id: String,
+        preset: &str,
+        or_empty_inbox: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = rows::local_now();
+        let until = if preset == "custom" {
+            // A menu or a busy-thread confirmation can outlast the shortcut.
+            // Never give an expired calendar time the one-hour fallback.
+            let Some(ms) = self
+                .settings
+                .saved
+                .last_hibernate_at_ms
+                .filter(|&ms| ms > now.timestamp_millis())
+            else {
+                self.open_pick_time(id, window, cx);
+                return;
+            };
+            ms
+        } else {
+            rows::snooze_date(preset, &now)
+        };
+        self.snooze_row(id, until, or_empty_inbox, window, cx);
+    }
+
     /// Snooze until a moment, moving off it if it's open (`AppModel.snooze`).
     pub(crate) fn snooze_row(
         &mut self,
@@ -1627,12 +1655,10 @@ impl Threadbear {
             MenuAction::ShouldHaveShown => self.should_have_shown(&id, cx),
             MenuAction::Wake => self.wake_row(&id, cx),
             MenuAction::Hibernate(preset) => {
-                let until = rows::snooze_date(preset, &rows::local_now());
-                self.snooze_row(id, until, false, window, cx);
+                self.hibernate_preset(id, preset, false, window, cx);
             }
             MenuAction::HibernateOrEmptyInbox(preset) => {
-                let until = rows::snooze_date(preset, &rows::local_now());
-                self.snooze_row(id, until, true, window, cx);
+                self.hibernate_preset(id, preset, true, window, cx);
             }
             MenuAction::HibernateUntilRestart => self.snooze_until_restart(id, window, cx),
             MenuAction::PickTime => self.open_pick_time(id, window, cx),
@@ -1843,21 +1869,23 @@ impl Threadbear {
     /// Inbox empties (another runner's can't yet: hibernation.md, "Or if inbox empties").
     fn snooze_menu_rows(&self, local: bool) -> Vec<MenuRow> {
         let now = rows::local_now();
-        let mut items: Vec<MenuRow> = rows::snooze_presets(&now)
-            .into_iter()
-            .map(|p| {
-                let row = MenuRow::item(p.title, p.symbol(), MenuAction::Hibernate(p.id));
-                if local {
-                    row.with_trailing(
-                        "tray",
-                        rows::OR_EMPTY_INBOX_TIP,
-                        MenuAction::HibernateOrEmptyInbox(p.id),
-                    )
-                } else {
-                    row
-                }
-            })
-            .collect();
+        let mut items: Vec<MenuRow> =
+            rows::snooze_presets(&now, self.settings.saved.last_hibernate_at_ms)
+                .into_iter()
+                .map(|p| {
+                    let row =
+                        MenuRow::item(p.title.as_ref(), p.symbol(), MenuAction::Hibernate(p.id));
+                    if local {
+                        row.with_trailing(
+                            "tray",
+                            rows::OR_EMPTY_INBOX_TIP,
+                            MenuAction::HibernateOrEmptyInbox(p.id),
+                        )
+                    } else {
+                        row
+                    }
+                })
+                .collect();
         // Only while a restart is waiting, so a thread holding it up can go
         // away now and come back after (`app.restartPending`).
         if self.client.restart().is_pending() {
@@ -2280,7 +2308,11 @@ impl Threadbear {
                     };
                     let id = id.clone();
                     entity
-                        .update(cx, |this, cx| this.snooze_row(id, ms, false, window, cx))
+                        .update(cx, |this, cx| {
+                            this.settings.saved.last_hibernate_at_ms = Some(ms);
+                            this.settings.save();
+                            this.snooze_row(id, ms, false, window, cx);
+                        })
                         .ok();
                     true
                 })

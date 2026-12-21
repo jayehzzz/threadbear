@@ -3,7 +3,7 @@
 // through `panel-menu`; the pinned panels are the dump's `pinnedPanels`.
 import { Then, When } from '@cucumber/cucumber';
 import assert from 'node:assert/strict';
-import type { Dump } from '../support/driver.ts';
+import { okValue, type Dump } from '../support/driver.ts';
 import type { ThreadbearWorld } from '../support/world.ts';
 import { pane } from '../support/pane.ts';
 
@@ -58,4 +58,20 @@ Then('the pane is showing {string}', async function (this: ThreadbearWorld, id: 
 
 Then('nothing is pinned', async function (this: ThreadbearWorld) {
   await this.until('no pinned panels', (d) => pins(d).length === 0);
+});
+
+When('I choose {string} by right-clicking the {string} tab', async function (this: ThreadbearWorld, command: string, tab: string) {
+  const findPoint = async (label: string) => {
+    const result = await this.app.do({ cmd: 'label-point', label }, 20);
+    const [x, y] = okValue(result).split(/\s+/).map(Number);
+    return { x, y };
+  };
+  // The tab text sits just to the left of its close button.
+  const { x, y } = await findPoint(`Close ${tab}`);
+  await this.app.do({ cmd: 'click-at', x: x - 20, y, right: true });
+  await this.app.do({ cmd: 'click-at', ...await findPoint(command) });
+});
+
+Then('the {word} tab is gone', async function (this: ThreadbearWorld, tab: string) {
+  await this.until(`the ${tab} tab closed`, (d) => d.dock && !d.dock.includes(tab.toLowerCase()));
 });

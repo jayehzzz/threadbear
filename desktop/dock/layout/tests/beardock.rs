@@ -1166,3 +1166,48 @@ fn widening_to_half_window_works_on_wide_and_ultrawide_docks() {
     assert!(c.restore_width(&w));
     assert!(near(&fractions(&c, "root"), &[0.25, 0.5, 0.25]));
 }
+
+#[test]
+fn close_group_tabs_keeps_the_target_and_ignores_changes_since_the_menu_opened() {
+    let mut dock = layout(h(
+        "root",
+        vec![
+            g("other", &["main", "elsewhere"]),
+            gs("side", &["pin", "file", "pr", "hidden", "moved"], "pr"),
+        ],
+        &[],
+    ));
+    let menu = dock.group_containing("file").unwrap();
+    dock.move_panel("moved", DockDrop::tab("other"));
+    dock.add("new", DockDrop::tab("side"));
+    dock.close_group_tabs(&menu, "file", CloseTabs::Others, |p| {
+        !matches!(p, "pin" | "hidden")
+    });
+    let side = dock.group("side").unwrap();
+    assert_eq!(side.panels, ["pin", "file", "hidden", "new"]);
+    assert_eq!(side.selected, "file");
+    assert_eq!(
+        dock.group("other").unwrap().panels,
+        ["main", "elsewhere", "moved"]
+    );
+
+    dock.close_group_tabs(&side, "file", CloseTabs::All, |p| {
+        !matches!(p, "pin" | "hidden")
+    });
+    assert_eq!(dock.group("side").unwrap().panels, ["pin", "hidden"]);
+    // An old menu can't close what is left after its own tab goes away.
+    dock.close_group_tabs(&side, "file", CloseTabs::All, |_| true);
+    assert_eq!(dock.group("side").unwrap().panels, ["pin", "hidden"]);
+}
+
+#[test]
+fn close_all_tabs_can_remove_a_whole_group() {
+    let mut dock = layout(h(
+        "root",
+        vec![g("keep", &["main"]), g("side", &["one", "two"])],
+        &[],
+    ));
+    let menu = dock.group("side").unwrap();
+    dock.close_group_tabs(&menu, "one", CloseTabs::All, |_| true);
+    assert_eq!(dock.root, g("keep", &["main"]));
+}

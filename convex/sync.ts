@@ -927,6 +927,8 @@ function fitThread<T extends Record<string, any>>(t: T): T | undefined {
   if (typeof out.permissionMode === 'string') out.permissionMode = cutBytes(out.permissionMode, 16);
   // A state's name: anything longer is nothing an app draws.
   if (typeof out.waitState === 'string') out.waitState = cutBytes(out.waitState, 32);
+  // The stage bar's words: a few short lines, never room for more.
+  if (out.council && Array.isArray(out.council.models)) out.council = { ...out.council, stage: cutBytes(String(out.council.stage ?? ''), 16), models: out.council.models.slice(0, 6).map((m: Record<string, unknown>) => ({ ...m, name: cutBytes(String(m.name ?? ''), 40), status: cutBytes(String(m.status ?? ''), 120) })) };
   if (out.startedBy) out.startedBy = { ...out.startedBy, label: cutBytes(String(out.startedBy.label ?? ''), 100), ...(out.startedBy.why !== undefined ? { why: cutBytes(String(out.startedBy.why), 300) } : {}) };
   // The card waiting on Mike is cut, never dropped: the phone shows the
   // thread waiting, and its push goes, with shorter text.

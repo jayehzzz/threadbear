@@ -1,0 +1,174 @@
+{
+  "release": "2026-12-20",
+  "highlights": [
+    {
+      "kind": "added",
+      "audience": "public",
+      "title": "Choose what stays in the left bar",
+      "text": "On desktop, right-click a button to hide it or, if it has alerts, show it only when it needs you. Right-click Threads to bring it back.",
+      "media": {
+        "type": "clip",
+        "src": "bar.mp4",
+        "alt": "Recipes disappears from the left bar. The controls beside Threads let you put it back.",
+        "poster": "bar.webp",
+        "width": 836,
+        "height": 846
+      }
+    },
+    {
+      "kind": "added",
+      "audience": "public",
+      "title": "Did that schedule run?",
+      "text": "Click a schedule on desktop to see the last 100 attempts this computer saw. Open Details to see why a run failed or was skipped, or switch to Settings to edit the schedule.",
+      "media": {
+        "type": "clip",
+        "src": "runs.mp4",
+        "alt": "The weekly dependency check shows a skipped run, a failure and a message that went through.",
+        "poster": "runs.webp",
+        "width": 1050,
+        "height": 922
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "Spot a scheduled message",
+      "text": "Look for the blue envelope in a thread. Open it to read the message and see when the schedule runs.",
+      "media": {
+        "type": "clip",
+        "src": "message.mp4",
+        "alt": "The blue Scheduled message opens to show the instructions and the repeat schedule.",
+        "poster": "message.webp",
+        "width": 1032,
+        "height": 578
+      }
+    },
+    {
+      "kind": "added",
+      "audience": "public",
+      "title": "A preview for shared Live pages",
+      "text": "Set a Live page to “Anyone with link” and paste the link into a chat that supports previews. The picture shows the page title and a short description.",
+      "credit": "Seth Raphael",
+      "media": {
+        "type": "image",
+        "src": "picnic.webp",
+        "alt": "The Threadbear bear beside a Sunday picnic invitation and a request to pick a spot by the river.",
+        "width": 1200,
+        "height": 630
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "Recognise a Chrome window by its tabs",
+      "text": "If you use BrowserBear and Chrome is your default on Mac, right-click a link and choose Open in Chrome. When you have several windows open, a ring marks the active tab in each.",
+      "media": {
+        "type": "clip",
+        "src": "chrome.mp4",
+        "alt": "Chrome windows grouped by profile, with a row of tab icons under each name.",
+        "poster": "chrome.webp",
+        "width": 1032,
+        "height": 448
+      }
+    },
+    {
+      "kind": "added",
+      "audience": "public",
+      "title": "How long ago was that reply?",
+      "text": "Look below a reply on desktop to see how old it is. Hover over the time for the exact date.",
+      "media": {
+        "type": "clip",
+        "src": "time.mp4",
+        "alt": "The time below a reply opens a tooltip with its date and time.",
+        "poster": "time.webp",
+        "width": 1032,
+        "height": 280
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "Which thread brought this back?",
+      "text": "When an agent archives or restores another thread, open the note to see which thread did it and any reason the agent gave.",
+      "media": {
+        "type": "clip",
+        "src": "archive.mp4",
+        "alt": "A note names the thread that brought back the invoice export and explains why.",
+        "poster": "archive.webp",
+        "width": 1032,
+        "height": 438
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "Tell notes apart",
+      "text": "On desktop, a bookmark marks a saved message. A shield shows when an email put a thread on hold and an open padlock shows when the hold ended.",
+      "media": {
+        "type": "image",
+        "src": "icons.webp",
+        "alt": "A shield, an open padlock and a bookmark on three notes.",
+        "width": 1032,
+        "height": 260
+      }
+    },
+    {
+      "kind": "added",
+      "audience": "public",
+      "title": "Act on a note on the web",
+      "text": "Open a login note to go to Usage or a schedule note to see your schedules. If Quiet inbox hid a thread you wanted, choose Should’ve shown me to bring it back.",
+      "media": {
+        "type": "clip",
+        "src": "buttons.mp4",
+        "alt": "A login note offers Open Usage. Opening the Quiet inbox note reveals Should’ve shown me.",
+        "poster": "buttons.webp",
+        "width": 1260,
+        "height": 664
+      }
+    },
+    {
+      "kind": "added",
+      "audience": "public",
+      "title": "Wake a thread from your phone",
+      "text": "On iPhone, Android and the web, open the latest sleep note and choose Wake now. You can also use Should’ve shown me on a Quiet inbox note.",
+      "media": {
+        "type": "image",
+        "src": "wake.webp",
+        "alt": "An open Hibernating note on iPhone shows the store review check and Wake now.",
+        "width": 1320,
+        "height": 668
+      }
+    },
+    {
+      "kind": "changed",
+      "audience": "public",
+      "title": "New has its own button on iPhone",
+      "text": "Tap the round plus to the right of the Inbox bar to start a thread.",
+      "media": {
+        "type": "image",
+        "src": "new.webp",
+        "alt": "The blue plus sits beside Settings and Projects.",
+        "width": 1320,
+        "height": 432
+      }
+    }
+  ],
+  "added": [],
+  "changed": [
+    "Once you trust a folder’s Claude Code settings, its hooks can run in Ask, Auto and Plan first too."
+  ],
+  "fixed": [
+    "Opening a shared Live page could start a download. On the web, choose Save or Dismiss for each file at the bottom of the page.",
+    {
+      "text": "One unreadable repeat rule or time zone no longer stops other schedules from running.",
+      "credit": "Seth Raphael"
+    },
+    "A Codex draft stays visible when the agent has to try again to show a decision card.",
+    {
+      "text": "The welcome tour and page introductions now appear in front of any web panel you have open.",
+      "credit": "Seth Raphael"
+    },
+    "The Back and Forward buttons now name Recipes and Live pages correctly when you hover over them.",
+    "The line through an open note now stops at its rounded corners."
+  ]
+}

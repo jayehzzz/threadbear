@@ -410,13 +410,13 @@ test('Daybreak 252: an Always allow on rm asks again once a folder on the way is
   assert.deepEqual(h.replies.map((r) => r.result), [{ decision: 'decline' }]);
   assert.ok(fs.existsSync(sentinel));
   // A link higher up, or `..` taken after one, the same.
-  fs.rmSync(path.join(dir, 'docs', 'sub'));
+  fs.unlinkSync(path.join(dir, 'docs', 'sub'));
   fs.mkdirSync(path.join(dir, 'docs', 'sub'));
   assert.equal(commandAllowed(req('rm docs/sub/x', { cwd: dir }), [rule], dir), true);
   fs.renameSync(path.join(dir, 'docs'), path.join(dir, 'docs-real'));
   fs.symlinkSync(outside, path.join(dir, 'docs'));
   assert.equal(commandAllowed(req('rm docs/sub/x', { cwd: dir }), [rule], dir), false, 'an ancestor link');
-  fs.rmSync(path.join(dir, 'docs'));
+  fs.unlinkSync(path.join(dir, 'docs'));
   fs.symlinkSync(path.join(outside), path.join(dir, 'link'));
   assert.equal(commandAllowed(req('rm link/../x', { cwd: dir }), [commandRule(['rm', 'link/../x'], dir)], dir), false, '.. after a link');
 });
@@ -648,7 +648,7 @@ test('Daybreak 252: a changed folder, a hard link, a link in an option or behind
   h.a.handle(0, 'item/commandExecution/requestApproval', req('cat summary.txt', { cwd: path.join(dir, 'docs') }), { fromChild: false });
   await flush();
   assert.equal(h.asked.length, 1, 'a changed cwd asks');
-  fs.rmSync(path.join(dir, 'docs'));
+  fs.unlinkSync(path.join(dir, 'docs'));
   fs.renameSync(path.join(dir, 'docs-old'), path.join(dir, 'docs'));
   // A hard link to a file outside, where the file was.
   fs.rmSync(path.join(dir, 'docs', 'summary.txt'));

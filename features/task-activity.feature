@@ -30,8 +30,9 @@ Feature: Task activity inside a thread
     Then the thread has 1 task control named "Open #6 Compare SQLite and plain files · To do"
     When I press the control "Open #6 Compare SQLite and plain files · To do"
     Then the thread has 1 task control named "Close task details (Esc)"
-    When I comment "Keep the files readable" in the task drawer
-    Then the comparison task has one comment from me saying "Keep the files readable"
+    # Return posts, as in the message box; Shift-Return starts a new line.
+    When I comment "Keep the files" then "readable" on a new line in the task drawer, posting with Return
+    Then the comparison task has one comment from me saying "Keep the files" then "readable" on a new line
     # Creation, a minor edit, two status changes, and the reopen with the
     # comment written with it, as one entry.
     And the task drawer has 5 timeline entries linking to their thread

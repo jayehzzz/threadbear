@@ -29,6 +29,8 @@ export type ProjectTask = {
   order: number;
   rev: number;
   priority?: 'urgent' | 'high' | 'medium' | 'low';
+  // The work it is, unlike `type`.
+  kind?: 'feature' | 'bug' | 'chore';
   due?: string;
   // Who added it.
   by?: 'you' | 'agent' | 'librarian';

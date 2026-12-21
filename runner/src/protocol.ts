@@ -264,6 +264,23 @@ export type ContextUsage = {
 // saved permissionMode (e.g. Full access held on Auto).
 export type OutsideMark = { source: string; since: string; savedMode?: PermissionMode };
 
+// Where a running council is up to (ThreadSummary.council): its stage
+// (alone: the seats working on their own; measuring: a measurement being
+// picked, written or run; attacks: the seats reading each other; chair: a
+// fresh chair deciding), when it started (apps tick the time themselves),
+// the attack round when there's a third, whether the user finished it
+// early, whether Finish now still does anything, and a few runner-written
+// words per model ("Codex answered", "Grok running Evidence 1").
+type CouncilStage = 'alone' | 'measuring' | 'attacks' | 'chair';
+export type CouncilProgress = {
+  stage: CouncilStage;
+  startedAt: string;
+  round?: number;
+  finishing?: true;
+  canFinish?: true;
+  models: { name: string; status: string; active?: true; out?: true }[];
+};
+
 export type ThreadSummary = {
   id: string;
   title: string;
@@ -316,6 +333,11 @@ export type ThreadSummary = {
   // (docs/protocol/needs-you.md, "Wait state"; runner/src/wait-state.ts).
   // Absent from runners before 23 Nov: apps fall back to their own rule.
   waitState?: WaitState;
+  // A council under way in this thread (docs/protocol/threads.md, "A
+  // council"), for the stage bar every app draws while it runs: absent
+  // otherwise. The thread is parked idle meanwhile, so apps show the bar on
+  // this, not on the thread being busy.
+  council?: CouncilProgress;
   archivedAt?: string;
   // Who archived it and, from the done card's Archive menu, the user's word
   // on how it went; only while archivedAt is set (Who archived a thread).

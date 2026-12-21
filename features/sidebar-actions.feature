@@ -118,8 +118,17 @@ Feature: Acting on a thread from its sidebar row
     And the "Hibernating" section lists "Morning brief"
     And the runner was asked to wake "Morning brief" when the Inbox empties
 
-  # The calendar and the alert around it have no way in from a script on
-  # either app; the GPUI one is checked by a picture for now.
+  @sidebar.hibernate.presets
+  Scenario: A second thread can wake at the time I picked for the first
+    When I open the Hibernate menu for "Morning brief"
+    And I choose "Pick a time…" in the menu
+    And I confirm the suggested time in the calendar
+    Then the "Hibernating" section lists "Morning brief"
+    When I open the Hibernate menu for "Draft the release notes for 0.4"
+    And I choose the time from the calendar directly in the menu
+    Then "Morning brief" and "Draft the release notes for 0.4" have the same wake time
+
+  # Editing the calendar and time field still needs a person.
   @manual @sidebar.hibernate.pick
   Scenario: Pick a time hibernates the thread until a date and time
     When I open the Hibernate menu for "Morning brief"

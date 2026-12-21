@@ -57,6 +57,11 @@ pub trait DockContent: 'static {
         true
     }
 
+    /// A pin can be closed individually, but stays through group commands.
+    fn is_pinned(&self, _panel: &str) -> bool {
+        false
+    }
+
     /// False for a panel with nothing to show right now (the selected thread
     /// has no such panel): its tab is left out and another of its group's
     /// shows, without changing the layout, so it's back when it has something

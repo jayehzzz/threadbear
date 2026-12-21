@@ -24,7 +24,7 @@ When('I drag the task pill {string} into the composer', async function (this: Th
 
 type Label = { label: string };
 
-When('I comment {string} in the task drawer', async function (this: ThreadbearWorld, text: string) {
+When('I comment {string} then {string} on a new line in the task drawer, posting with Return', async function (this: ThreadbearWorld, first: string, second: string) {
   await this.until('the comment box at the bottom of the task', async () => {
     await this.app.do({ cmd: 'project', scrollTaskToEnd: true });
     // Activity can arrive while the drawer slides in and push the box
@@ -37,11 +37,14 @@ When('I comment {string} in the task drawer', async function (this: ThreadbearWo
       throw error;
     }
   });
-  await this.app.do({ cmd: 'type', here: true, text });
-  await this.app.do({ cmd: 'click', tip: 'Post a task comment' });
+  await this.app.do({ cmd: 'type', here: true, text: first });
+  await this.app.do({ cmd: 'return', shift: true });
+  await this.app.do({ cmd: 'type', here: true, text: second });
+  await this.app.do({ cmd: 'return' });
 });
 
-Then('the comparison task has one comment from me saying {string}', async function (this: ThreadbearWorld, text: string) {
+Then('the comparison task has one comment from me saying {string} then {string} on a new line', async function (this: ThreadbearWorld, first: string, second: string) {
+  const text = `${first}\n${second}`;
   await this.until('one saved comment', async () => {
     const response = await this.app.do({ cmd: 'mock', method: 'taskActivity', params: { taskId: 't_demo0006' } });
     const { items } = JSON.parse(okValue(response)) as { items: { kind: string; by: string; body: string }[] };

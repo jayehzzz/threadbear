@@ -24,11 +24,15 @@ export { TASK_KINDS, TASK_PRIORITIES, TASK_TITLE_MAX };
 // the user's, agents work underneath it. update_tasks enforces the parts a
 // check can (threadbear-mcp.ts); this is the rest.
 export const TASK_GUIDANCE = 'Add milestones and research as subtasks of an existing task, with why in details. No tasks for steps, questions or finished work: keep an open question as a comment on its task or a project note. A top-level task only when the user asks for one (quote them in asked): otherwise offer it in end_turn.next. A check-back is a schedule.';
-// One of the user's tasks an agent has finished: it closes when they archive
-// that thread, unless they untick it on the done card first (`on`). Kept on
-// this runner only (docs/protocol/task-workspace.md, "Closing with the
-// thread").
-export type TaskClosing = { threadId: string; on: boolean };
+// One of the user's tasks an agent says it has finished: it stays open, on
+// that thread's done card as a Close row, until they tick it there (`on`,
+// which closes it at once; `was` is the state an untick puts back). Kept on
+// this runner only (docs/protocol/task-workspace.md, "Closing on the done
+// card"). Until 20 Dec 2026 `on` meant "closes when they archive the thread".
+// `shelved`: they archived that thread without ticking it, so its row is
+// gone from the card and it holds no thread, but the Tasks page still says
+// an agent finished it.
+export type TaskClosing = { threadId: string; on: boolean; was?: OpenTaskState; shelved?: true };
 // The fields the New task box left for the small model to fill in
 // (tasks.create's autoFields, task-autofill.ts), and the ones it has filled:
 // shown on the task as automatic until someone else changes them. Kept on
@@ -83,6 +87,8 @@ export const TASK_TYPES = ['task', 'question'] as const;
 export const TASK_STATES = ['todo', 'doing', 'waiting', 'done', 'dropped'] as const;
 type TaskType = (typeof TASK_TYPES)[number];
 type TaskState = (typeof TASK_STATES)[number];
+type OpenTaskState = Exclude<TaskState, 'done' | 'dropped'>;
+const isOpenState = (s: unknown): s is OpenTaskState => s === 'todo' || s === 'doing' || s === 'waiting';
 type TaskPriority = (typeof TASK_PRIORITIES)[number];
 type TaskKind = (typeof TASK_KINDS)[number];
 type TaskLink = { title?: string; url: string };
@@ -168,8 +174,8 @@ export type TaskEdit = WorkspaceFields & {
   addThread?: string;
   removeThread?: string;
   beforeId?: string | null;
-  // The user asked this turn for the agent to close it (update_tasks'
-  // asked, found in their words): done closes it at once, not with the thread.
+  // The user asked this turn for the agent to close or drop it
+  // (update_tasks' asked, found in their words): it happens at once.
   userAsked?: boolean;
 };
 
@@ -255,7 +261,16 @@ export class ProjectTaskStore {
     for (const t of saved?.tasks ?? []) if (t && typeof t.id === 'string') this.items.set(t.id, { ...withoutAutoFill(t), threadIds: t.threadIds ?? [] });
     for (const [id, rev] of saved?.autoFillHeard ?? []) if (this.items.has(id)) this.fillsHeard.set(id, typeof rev === 'number' ? rev : null);
     for (const [id, entry] of saved?.ready ?? []) if (this.items.has(id)) this.ready.set(id, entry);
-    for (const [id, c] of saved?.closing ?? []) if (this.items.has(id) && typeof c?.threadId === 'string') this.closing.set(id, { threadId: c.threadId, on: c.on !== false });
+    // A tick saved before 20 Dec 2026 meant "closes on archive", on a task
+    // still open: that one waits for a tick again. One saved since (it has
+    // `was`) on a task that isn't done was overtaken elsewhere, and goes.
+    for (const [id, c] of saved?.closing ?? []) {
+      const t = this.items.get(id);
+      if (!t || typeof c?.threadId !== 'string') continue;
+      const on = c.on === true && t.state === 'done';
+      const overtaken = c.on === true && !on && c.was !== undefined;
+      if (on || (!isClosed(t) && !overtaken)) this.closing.set(id, { threadId: c.threadId, on, ...(on && isOpenState(c.was) ? { was: c.was } : {}), ...(!on && c.shelved === true ? { shelved: true } : {}) });
+    }
     for (const [id, fields] of saved?.autoFilled ?? []) {
       const kept = Array.isArray(fields) ? fields.filter((f): f is AutoField => (TASK_AUTO_FIELDS as readonly string[]).includes(f)) : [];
       if (this.items.has(id) && kept.length) this.autoFilled.set(id, kept);
@@ -330,7 +345,7 @@ export class ProjectTaskStore {
   }
 
   forDisplay(task: ProjectTask): ProjectTask & { ready?: ReadyHint; closing?: TaskClosing; autoFilled?: AutoField[]; autoFilling?: AutoField[] } {
-    const closing = isClosed(task) ? undefined : this.closing.get(task.id);
+    const closing = this.closingNote(task);
     const autoFilled = this.autoFilled.get(task.id);
     const autoFilling = this.autoFilling.get(task.id);
     const shown = closing || autoFilled || autoFilling ? { ...task, ...(closing ? { closing } : {}), ...(autoFilled ? { autoFilled } : {}), ...(autoFilling ? { autoFilling } : {}) } : task;
@@ -406,59 +421,77 @@ export class ProjectTaskStore {
   }
 
   // The top level of the list is the user's, and so is anything they added:
-  // an agent that finishes one doesn't close it. It closes when the user
-  // archives the thread that finished it, where the done card shows it ticked,
-  // or at once when they asked the agent to close it (update's userAsked).
-  private closesWithThread(task: ProjectTask): boolean {
+  // an agent that finishes one doesn't close it, and can't drop it. Done
+  // waits on the done card of the thread that finished it for their tick;
+  // either happens at once when they asked the agent for it (update's
+  // userAsked).
+  private isUsersToClose(task: ProjectTask): boolean {
     return this.workspace() && task.type === 'task' && !isClosed(task) && (task.by === 'you' || !task.parentId);
   }
 
-  // The tasks waiting to close with this thread, ticked ones only.
-  pendingCloses(threadId: string): ProjectTask[] {
+  // A task's note while it holds: waiting for a tick on an open task, or
+  // ticked on one that tick closed.
+  private closingNote(task: ProjectTask): TaskClosing | undefined {
+    const c = this.closing.get(task.id);
+    return c && (c.on ? task.state === 'done' : !isClosed(task)) ? c : undefined;
+  }
+
+  // The tasks an agent finished in this thread that wait for the user's tick.
+  awaitingTick(threadId: string): ProjectTask[] {
     const out: ProjectTask[] = [];
     for (const [id, c] of this.closing) {
       const t = this.items.get(id);
-      if (c.on && c.threadId === threadId && t && !isClosed(t)) out.push(t);
+      if (!c.on && !c.shelved && c.threadId === threadId && t && !isClosed(t)) out.push(t);
     }
     return out.sort((a, b) => a.number - b.number);
   }
 
-  // The user's tick on the done card's Close row.
-  // From the phone or the website the thread whose card it was on is named,
-  // and has to be the one the task waits on.
+  // The user's tick on the done card's Close row: on closes the task there
+  // and then, as theirs; off opens it again as it was. From the phone or
+  // the website the thread whose card it was on is named, and has to be the
+  // one the task waits on.
   setClosing(id: string, on: boolean, threadId?: string): ProjectTask {
     const t = this.items.get(id);
-    const c = this.closing.get(id);
-    if (!t || !c || isClosed(t) || (threadId !== undefined && c.threadId !== threadId)) throw bad("That task isn't waiting to close with a thread.");
-    if (c.on !== on) {
-      this.closing.set(id, { ...c, on });
-      this.save();
-      this.publish([t.projectId]);
-    }
-    return t;
+    const c = t && this.closingNote(t);
+    // The row went first (they archived the thread with the tick still on
+    // its way, 20 Dec 2026): the tick is theirs all the same, so it closes.
+    if (t && !c && on) return isClosed(t) ? t : this.update(id, { state: 'done', by: 'you' });
+    if (!t || !c || (threadId !== undefined && c.threadId !== threadId)) throw bad("That task isn't waiting on a thread's done card.");
+    if (c.on === on) return t;
+    return on
+      ? this.update(id, { state: 'done', by: 'you' }, { threadId: c.threadId, on: true, ...(isOpenState(t.state) ? { was: t.state } : {}) })
+      : this.update(id, { state: c.was ?? 'todo', by: 'you' }, { threadId: c.threadId, on: false });
   }
 
-  // The user archived a thread: what was waiting on that is done, as theirs
-  // to close. Whoever else archives it leaves the tasks waiting.
-  closeWith(threadId: string): ProjectTask[] {
-    if (!this.workspace()) return [];
-    const closed: ProjectTask[] = [];
-    for (const t of this.pendingCloses(threadId)) closed.push(this.update(t.id, { state: 'done', by: 'you' }));
-    let dropped = false;
-    for (const [id, c] of this.closing) if (c.threadId === threadId) dropped = this.closing.delete(id) || dropped;
-    if (dropped) this.save();
-    return closed;
+  // The user archived a thread: its done card's rows go with it. Nothing
+  // closes: a task they didn't tick stays open, shelved, so the Tasks page
+  // goes on saying an agent finished it. Whoever else archives it leaves
+  // the rows for them. `gone`: the thread was deleted, and so are its notes.
+  forgetClosingWith(threadId: string, gone = false): void {
+    if (!this.workspace()) return;
+    const projects = new Set<string>();
+    for (const [id, c] of this.closing) {
+      if (c.threadId !== threadId || (c.shelved && !gone)) continue;
+      const t = this.items.get(id);
+      if (gone || c.on || !t || isClosed(t)) this.closing.delete(id);
+      else this.closing.set(id, { threadId, on: false, shelved: true });
+      if (t) projects.add(t.projectId);
+    }
+    if (!projects.size) return;
+    this.save();
+    this.publish([...projects]);
   }
 
   // The done card's Tasks strip for a thread off this Mac (the phone and the
-  // website, through its Convex row): the tasks that close with it, ticked
-  // or not. Undefined with Tasks off or nothing to show.
+  // website, through its Convex row): the tasks an agent finished there,
+  // ticked (closed by that tick) or not. Undefined with Tasks off or nothing
+  // to show.
   doneTasks(threadId: string): DoneTasks | undefined {
     if (!this.workspace()) return undefined;
     const closes: DoneTasks['closes'] = [];
     for (const [id, c] of this.closing) {
       const t = this.items.get(id);
-      if (c.threadId === threadId && t && !isClosed(t)) closes.push({ taskId: id, number: t.number, title: t.title, on: c.on });
+      if (c.threadId === threadId && !c.shelved && t && this.closingNote(t)) closes.push({ taskId: id, number: t.number, title: t.title, on: c.on });
     }
     closes.sort((a, b) => a.number - b.number);
     return closes.length ? { closes } : undefined;
@@ -469,11 +502,11 @@ export class ProjectTaskStore {
     return new Set([...this.closing.values()].map((c) => c.threadId));
   }
 
-  // What keeps a finished thread in the inbox: one of the user's tasks that
-  // closes when they archive it, theirs to decide on there (inbox-guess.ts).
+  // What keeps a finished thread in the inbox: one of the user's tasks an
+  // agent finished there, theirs to tick off or leave (inbox-guess.ts).
   waitingWhy(threadId: string): string | undefined {
     if (!this.workspace()) return undefined;
-    return this.pendingCloses(threadId).length ? 'A task of his closes when he archives this.' : undefined;
+    return this.awaitingTick(threadId).length ? 'A task of his is finished here, for him to tick off.' : undefined;
   }
 
   markReady(shown: ProjectTask, match: TaskMatch): void {
@@ -558,7 +591,7 @@ export class ProjectTaskStore {
   // task's words, so the agent is told which task to read.
   threadBrief(threadId: string, text = ''): string | undefined {
     const open = this.list().filter((t) => !isClosed(t) && t.threadIds.includes(threadId));
-    const refs = open.slice(0, 10).map((t) => t.id + ' (' + (this.closing.get(t.id)?.on ? 'closes when the user archives its thread' : t.state) + ')');
+    const refs = open.slice(0, 10).map((t) => t.id + ' (' + (this.closingNote(t) ? "finished, the user's to tick off" : t.state) + ')');
     const named = [...new Set([...text.matchAll(/\(task:(t_[A-Za-z0-9]{10})\)/g)].map((m) => m[1]))]
       .map((id) => this.items.get(id))
       .filter((t): t is ProjectTask => !!t && !t.threadIds.includes(threadId))
@@ -638,15 +671,22 @@ export class ProjectTaskStore {
     return task;
   }
 
-  update(id: string, e: TaskEdit): ProjectTask {
+  // `note` is setClosing's: the tick's own note, kept where any other state
+  // change would settle it.
+  update(id: string, e: TaskEdit, note?: TaskClosing): ProjectTask {
     this.writable();
     const old = this.items.get(id);
     if (!old) throw bad(`No task ${id}.`);
     // An agent's done on one of the user's tasks waits for the user: the
-    // rest of the edit goes through, and the task closes with the thread.
-    // Unless they asked for it closed, which is them closing it.
-    const withThread = e.state === 'done' && e.by === 'agent' && !e.userAsked && e.addThread && this.closesWithThread(old) ? e.addThread : undefined;
-    if (withThread) e = { ...e, state: undefined };
+    // rest of the edit goes through, and the task waits on the thread's done
+    // card. Its dropped doesn't happen at all. Unless they asked for it,
+    // which is them doing it.
+    // Dropping drops what's under it, so one with a task of theirs beneath
+    // it is theirs to drop too.
+    const theirs = e.by === 'agent' && !e.userAsked && (e.state === 'done' || e.state === 'dropped')
+      && (this.isUsersToClose(old) || (e.state === 'dropped' && this.descendants(id).some((t) => this.isUsersToClose(t))));
+    const withThread = theirs && e.state === 'done' && e.addThread ? e.addThread : undefined;
+    if (theirs) e = { ...e, state: undefined };
     if (e.rev !== undefined && e.rev !== old.rev) throw new RpcError(ErrorCode.other, `Task #${old.number} changed meanwhile. Load it again.`);
     const task: ProjectTask = structuredClone(old);
     if (e.title !== undefined) task.title = cleanTitle(e.title);
@@ -688,12 +728,30 @@ export class ProjectTaskStore {
     }
     this.check(task);
     // Any other state anyone sets settles it: closed, or back to work.
-    let noted = Boolean(withThread);
+    let noted = false;
     if (e.by !== 'librarian') noted = this.forgetAutoFields(id, editedFields(e)) || noted;
-    if (withThread) this.closing.set(id, { threadId: withThread, on: true });
-    else if (e.state) for (const t of changes) noted = this.closing.delete(t.id) || noted;
+    // The notes this edit leaves, written only once it holds up (the checks
+    // below can refuse it). A ticked row stays while its task is still done.
+    const setNotes = (): boolean => {
+      let set = false;
+      if (withThread) {
+        this.closing.set(id, { threadId: withThread, on: false });
+        set = true;
+      } else if (e.state) {
+        for (const t of changes) {
+          const c = this.closing.get(t.id);
+          if (c && !(c.on && t.state === 'done')) set = this.closing.delete(t.id) || set;
+        }
+      }
+      if (note) {
+        this.closing.set(id, note);
+        set = true;
+      }
+      return set;
+    };
     if (!e.comment && JSON.stringify({ ...task, rev: 0, updatedAt: '' }) === JSON.stringify({ ...old, rev: 0, updatedAt: '' })) {
       // Only the note changed: nothing for Convex, but the card should know.
+      noted = setNotes() || noted;
       if (noted) {
         this.save();
         this.publish([old.projectId]);
@@ -706,6 +764,7 @@ export class ProjectTaskStore {
     // subtask gains closedAt): one Convex refuses holds up every later write.
     for (const t of changes) this.check(t);
     this.checkRoom(changes);
+    setNotes();
     for (const t of changes) {
       const before = this.items.get(t.id)!;
       if (this.workspace()) {
@@ -841,6 +900,7 @@ export class ProjectTaskStore {
             // base, a rev of this copy, could match Convex's and overwrite
             // it), as a flush's conflict takes Convex's copy too.
             this.pending.delete(r.id);
+            if (now && now.state !== r.conflict.state) this.closing.delete(r.id);
             this.items.set(r.id, mergeLegacyMeta(withoutAutoFill(r.conflict), now, supportsMeta));
             projects.add(r.conflict.projectId);
             if (this.activityQueue.has(r.id)) this.pending.set(r.id,r.conflict.rev);
@@ -1002,6 +1062,8 @@ export class ProjectTaskStore {
           if (this.activityQueue.has(r.id)) this.pending.set(r.id, r.conflict?.rev ?? r.rev);
           if (r.conflict) {
             this.deps.log.warn('project tasks: changed elsewhere meanwhile; kept that change', { id: r.id });
+            // Its state as Convex has it settles a note, as any change heard does.
+            if (now && now.state !== r.conflict.state) this.closing.delete(r.id);
             this.items.set(r.id, mergeLegacyMeta(withoutAutoFill(r.conflict), now, supportsMeta));
             projects.add(r.conflict.projectId);
           } else if (r.rev !== undefined && now) {
@@ -1410,7 +1472,9 @@ export function drainTaskMethods(store: ProjectTaskStore): Record<string, (p: Re
         case 'update': {
           const id = str((p.args as unknown[])[0], 'id');
           if (!id) throw bad('id is needed.');
-          return { result: store.update(id, {...taskEdit(arg(1)),by:'agent'}) };
+          // userAsked is the old runner's own check of the user's words
+          // (threadbear-mcp.ts), which taskEdit doesn't read.
+          return { result: store.update(id, {...taskEdit(arg(1)),by:'agent',...((arg(1) as { userAsked?: unknown }).userAsked === true ? { userAsked: true } : {})}) };
         }
       }
     },

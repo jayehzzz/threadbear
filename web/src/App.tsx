@@ -18,6 +18,7 @@ import { ReplyButton } from './reply-button';
 import { SharedPreviews } from './shared-previews';
 import { OutLink } from './link-confirm';
 import { CommandNote, useCommand } from './command-state';
+import { CouncilStageBar } from './council-bar-view';
 import { doneTaskRows, type TaskTick } from './done-tasks';
 import { DoneTasksStrip } from './done-tasks-view';
 import { SaveTaskButton, SaveTaskDialog, savedLine, useSaveFollowUp, type Saved } from './save-task-dialog';
@@ -466,6 +467,7 @@ function ThreadView({ token, threadId }: { token: string; threadId: string }) {
 
       <div className="dock">
         <CommandNote command={change} sending />
+        {t.council ? <CouncilStageBar token={token} threadId={threadId} bar={t.council} /> : null}
         <Dock token={token} thread={t} lastSeq={lastSeq} onArchive={() => act({ archive: true })} archiving={change.busy} linkTo={linkTo} />
       </div>
       {reviewShown !== undefined ? (

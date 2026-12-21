@@ -49,7 +49,7 @@ import type { Notification } from './runner.ts';
 import type { RemoteThread, RemoteThreads } from './thread-index.ts';
 import type { Download, Post, Subscribe, Upload } from './sync.ts';
 import { picturesSaid, withoutCountLine } from './pictures.ts';
-import { EFFORT_LEVELS, ErrorCode, MISSING_LOGIN_PREFIX, RpcError, isEffortLevel, isPermissionMode, remoteCreateMode, type Account, type AgentMark, type AskAnswer, type DesignReview, type ImageRef, type LabReviewLedger, type ReviewDraft, type ReviewShot } from './protocol.ts';
+import { EFFORT_LEVELS, ErrorCode, MISSING_LOGIN_PREFIX, RpcError, isEffortLevel, isPermissionMode, remoteCreateMode, type Account, type AgentMark, type AskAnswer, type CouncilProgress, type DesignReview, type ImageRef, type LabReviewLedger, type ReviewDraft, type ReviewShot } from './protocol.ts';
 import { PUT_AWAY, RelayOverrides, UNTIL_RESTART, type OverrideKey, type OverridePatch } from './relay-overrides.ts';
 import { seal } from './secrets.ts';
 
@@ -322,6 +322,8 @@ export type RelayThreadRow = {
   cardTurn?: string;
   // Pending design reviews waiting on this thread (API 15; surfaced in relay summary).
   pendingReviews?: number;
+  // A running council's stage bar (API 157), gone once it ends.
+  council?: CouncilProgress;
   lastActivityAt?: string;
   // Whether it's shared (the threads row's `share`; the sidebar's table has none).
   share?: { access?: string; slug?: unknown };
@@ -369,6 +371,8 @@ type Watch = {
   settingsSaid?: string;
   // Pending design reviews count last told to the app (notePendingReviews).
   pendingReviewsSaid?: number;
+  // The council stage bar last told to the app (noteCouncil), as JSON.
+  councilSaid?: string;
   // A recheckPlans read under way.
   rechecking?: boolean;
   // Pictures pasted into its messages, by row seq, in order (readPictures).
@@ -930,6 +934,7 @@ export class Relay {
     if (ends) thread.looseEnds = ends;
     const pendingReviews = pendingReviewsOf(w?.row);
     if (pendingReviews) thread.pendingReviews = pendingReviews;
+    if (w?.row?.council) thread.council = w.row.council;
     return thread;
   }
 
@@ -1009,6 +1014,18 @@ export class Relay {
     this.deps.publish({ method: 'thread.updated', params: { thread: { ...this.summary(w.threadId), ...(share ? { share } : {}) } } } as unknown as Notification);
   }
 
+  /** A watched thread's council stage bar, said to the app as it changes. */
+  private noteCouncil(w: Watch): void {
+    if (!this.active(w) || !this.find(w.threadId) || !w.row) return;
+    const said = JSON.stringify(w.row.council ?? null);
+    if (said === w.councilSaid) return;
+    const first = w.councilSaid === undefined;
+    w.councilSaid = said;
+    if (first && !w.row.council) return;
+    const share = toShare(w.row.share);
+    this.deps.publish({ method: 'thread.updated', params: { thread: { ...this.summary(w.threadId), ...(share ? { share } : {}) } } } as unknown as Notification);
+  }
+
   /** The row with active pending/settling overrides from here (`overrides`). */
   private withChanges<T extends Partial<RemoteThread>>(threadId: string, row: T, listed = true): T & RowSettings {
     const w = this.watches.get(threadId);
@@ -1034,6 +1051,7 @@ export class Relay {
     // summary from that row, so without them here the next list took them off.
     const ends = new Map<string, unknown>();
     const pendingReviews = new Map<string, number>();
+    const councils = new Map<string, CouncilProgress>();
     const watchedSettings = new Set<string>();
     for (const w of this.watches.values()) {
       if (w.shareDeferred && remote.threads.some((t) => t.threadId === w.threadId)) this.noteShare(w);
@@ -1041,16 +1059,18 @@ export class Relay {
       if (e) ends.set(w.threadId, e);
       const pr = pendingReviewsOf(w.row);
       if (pr) pendingReviews.set(w.threadId, pr);
+      if (w.row?.council) councils.set(w.threadId, w.row.council);
       const rs = this.rowSettingsOf(w);
       if (rs.modelInUse || rs.effort || rs.effortInUse) watchedSettings.add(w.threadId);
     }
-    if (!this.overrides.size && !ends.size && !pendingReviews.size && !watchedSettings.size) return remote;
+    if (!this.overrides.size && !ends.size && !pendingReviews.size && !councils.size && !watchedSettings.size) return remote;
     return {
       ...remote,
       threads: remote.threads.map((t) => {
         let row: Record<string, unknown> = this.overrides.has(t.threadId) || watchedSettings.has(t.threadId) ? this.withChanges(t.threadId, t) : t;
         if (ends.has(t.threadId)) row = { ...row, looseEnds: ends.get(t.threadId) };
         if (pendingReviews.has(t.threadId)) row = { ...row, pendingReviews: pendingReviews.get(t.threadId) };
+        if (councils.has(t.threadId)) row = { ...row, council: councils.get(t.threadId) };
         return row as RemoteThread;
       }),
     };
@@ -1264,6 +1284,7 @@ export class Relay {
     this.noteLooseEnds(w);
     this.noteSettings(w);
     this.notePendingReviews(w);
+    this.noteCouncil(w);
     const running = row ? RUNNING.has(row.status) : true;
     // Ends its turn once its last messages have had a moment to arrive.
     if (!running && wasRunning && live) this.settle(w);
@@ -2035,6 +2056,7 @@ export class Relay {
         const said = w.shareSaid;
         const settingsSaid = w.settingsSaid;
         const pendingReviewsSaid = w.pendingReviewsSaid;
+        const councilSaid = w.councilSaid;
         await this.load(w);
         this.assertActive(w);
         this.retryGap(w);
@@ -2068,6 +2090,10 @@ export class Relay {
         if (w.pendingReviewsSaid === pendingReviewsSaid) {
           w.pendingReviewsSaid = undefined;
           this.notePendingReviews(w);
+        }
+        if (w.councilSaid === councilSaid) {
+          w.councilSaid = undefined;
+          this.noteCouncil(w);
         }
         return { events, inProgress: [] };
       }

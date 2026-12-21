@@ -370,9 +370,11 @@ impl Threadbear {
             &|view| view_counts.get(&view.id).copied().unwrap_or_default(),
             cx,
         );
+        // A new view's draft is what the page shows: its row is the one picked.
+        let new_draft = self.tasks.page.edit.is_drafting_new_view();
         let counted_row = |filter: Filter, icon: &'static str, total: usize| {
             let label = filter.label(self);
-            let active = filter == self.tasks.page.filter;
+            let active = !new_draft && filter == self.tasks.page.filter;
             let icon = if let Filter::Project(id) = &filter {
                 crate::projects::project_icon(self.project(id), &label, 14., cx)
             } else {
@@ -877,6 +879,11 @@ impl Threadbear {
                 };
                 end.min_w(px(56. + extra))
             });
+        // An agent says it finished this task of the user's: the row says so
+        // at its right-hand end, until they close it or set a state.
+        if task.agent_finished() {
+            end = end.child(crate::project_tasks::agent_finished_mark(task, cx));
+        }
         if let Some((done, total)) = line.subtasks {
             end = end.child(faint("arrow.turn.down.right", format!("{done} of {total}")));
         }

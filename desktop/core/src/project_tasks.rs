@@ -14,15 +14,27 @@ pub struct ReadyTask {
     pub expires_at: i64,
 }
 
-/// One of the user's tasks an agent has finished: it closes when they
-/// archive that thread, unless they untick it on the done card first (`on`).
-/// Local to its runner (docs/protocol/task-workspace.md, "Closing with the
-/// thread").
+/// One of the user's tasks an agent says it has finished: it stays open, on
+/// that thread's done card, until they tick it there (`on`, which closes it
+/// at once). Local to its runner (docs/protocol/task-workspace.md, "Closing
+/// on the done card").
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskClosing {
     pub thread_id: String,
     pub on: bool,
+    /// The user archived that thread without ticking it: no row on its done
+    /// card any more, but the Tasks page still says an agent finished it.
+    #[serde(default)]
+    pub shelved: bool,
+}
+
+impl ProjectTask {
+    /// An agent says it has finished this task of the user's, and it waits
+    /// for their tick: what the Tasks page's Status column says.
+    pub fn agent_finished(&self) -> bool {
+        !self.state.closed() && self.closing.as_ref().is_some_and(|c| !c.on)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]

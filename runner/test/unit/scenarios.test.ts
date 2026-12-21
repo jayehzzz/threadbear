@@ -34,7 +34,7 @@ test('phone reads review previews and submits a revision-checked answer through 
 test('phone receives named questions and sends both choices in one review', () => phoneReviewScenario(true));
 
 type Route = 'relay' | 'phone';
-type Field = 'needs' | 'asks' | 'next' | 'nextPick' | 'nextSuggested' | 'looseEnds' | 'review' | 'plans' | 'messages' | 'notes' | 'pictures' | 'failed' | 'origins' | 'waitState';
+type Field = 'needs' | 'asks' | 'next' | 'nextPick' | 'nextSuggested' | 'looseEnds' | 'review' | 'plans' | 'messages' | 'notes' | 'pictures' | 'failed' | 'origins' | 'waitState' | 'council';
 
 // Differences that are meant, each with why. A test below fails once one
 // of these stops being a difference, so the list can't outlive its reason.
@@ -52,10 +52,10 @@ function pick(v: View, field: Field): unknown {
     case 'origins':
       return v.messages.map((m) => m.origin ?? null);
     default:
-      return field === 'needs' || field === 'nextPick' || field === 'nextSuggested' || field === 'review' || field === 'waitState' ? (v[field] ?? null) : v[field];
+      return field === 'needs' || field === 'nextPick' || field === 'nextSuggested' || field === 'review' || field === 'waitState' || field === 'council' ? (v[field] ?? null) : v[field];
   }
 }
-const FIELDS: Field[] = ['needs', 'asks', 'next', 'nextPick', 'nextSuggested', 'looseEnds', 'review', 'plans', 'messages', 'notes', 'pictures', 'failed', 'origins', 'waitState'];
+const FIELDS: Field[] = ['needs', 'asks', 'next', 'nextPick', 'nextSuggested', 'looseEnds', 'review', 'plans', 'messages', 'notes', 'pictures', 'failed', 'origins', 'waitState', 'council'];
 const known = (route: Route, field: Field) => KNOWN.find((k) => k.route === route && k.field === field);
 
 for (const s of SCENARIOS) {
@@ -143,6 +143,18 @@ test("the phone and the website get each note with the card the Mac draws it as"
   assert.equal(page.messages.some((m) => m.role !== 'note' && m.noteCard), false, 'only a note has a card');
   const relayed = (await backendCall(b.ctx, load('relay').remoteMessages!, { key: 'owner-key', threadId, notes: true })) as { messages: { role: string; text: string; noteCard?: unknown }[] };
   assert.deepEqual(relayed.messages.filter((m) => m.role === 'note').map((m) => m.noteCard), views.here.notes.map(noteCard));
+});
+
+// A running council's stage bar (API 157): not only the same on every
+// route, but there at all on each.
+test("a running council's stage bar reaches another Mac, the phones and the website", async () => {
+  const { views, refused } = await threeWays((p) => {
+    p.say('Asking the council.');
+    p.endTurn({ needs: 'nothing' });
+    p.councilMeasuring();
+  });
+  assert.deepEqual(refused, []);
+  for (const v of Object.values(views)) assert.deepEqual(v.council, { stage: 'measuring', models: ['Codex answered', 'Grok running Evidence 1'], canFinish: true });
 });
 
 test('each known difference is still a difference, and says why', async () => {
@@ -467,8 +479,8 @@ test('an agent adds subtasks with a why, and a top-level task only in the words 
   assert.equal((await old.handler({ add: [{ title: 'Logged work', state: 'done' }, { title: 'Its part', parent: '+1' }] }, {})).isError, undefined);
   me = { projects: [] };
   // An agent closes its own subtask at once. The user's task it finishes
-  // waits for them: it closes when they archive the thread, and the agent
-  // is told to say so. Their own form is untouched.
+  // waits for them: it stays open until they tick it on the thread's done
+  // card, and the agent is told to say so. Their own form is untouched.
   const sub = store.list().find((t) => t.title === 'Check what changed since 1.0.3')!;
   assert.match((await call({ edit: [{ task: sub.id, state: 'done' }] })).content[0].text, /: done$/);
   me = { projects: [], provider: 'codex', model: 'gpt-6.2', modelInUse: 'gpt-6.2-sol' };
@@ -478,24 +490,35 @@ test('an agent adds subtasks with a why, and a top-level task only in the words 
   const said = (await store.activity({ taskId: mine.id })).items.findLast((i) => i.kind === 'comment')!;
   assert.deepEqual([said.by, said.provider, said.model], ['agent', 'codex', 'gpt-6.2-sol']);
   me = { projects: [] };
-  assert.match(waits.content[0].text, /closes when they archive this thread/);
+  assert.match(waits.content[0].text, /stays open until they tick it on this thread's done card/);
   assert.equal(store.get(mine.id)!.state, 'todo');
-  assert.deepEqual(store.pendingCloses('source').map((t) => t.id), [mine.id]);
-  assert.deepEqual(store.closeWith('source').map((t) => [t.id, t.state]), [[mine.id, 'done']]);
+  assert.deepEqual(store.awaitingTick('source').map((t) => t.id), [mine.id]);
+  assert.equal(store.setClosing(mine.id, true, 'source').state, 'done');
+  store.forgetClosingWith('source');
   assert.equal(store.create({ title: 'Logged by hand', by: 'you', projectId: 'unfiled', state: 'done' }).state, 'done');
   // Asked this turn to close it, the agent closes it there and then, with
   // their words in asked. Without them it's told how; with words they
   // didn't say it waits as before.
   const errand = store.create({ title: 'Go into Jaycar', by: 'you', projectId: 'unfiled' });
   log = [{ seq: 1, turnId: 'e', type: 'user.message', text: "Okay, I've gone and done all those things. You can tick them all off now." }, { seq: 2, turnId: 'e', type: 'turn.started' }];
-  assert.match((await call({ edit: [{ task: errand.id, state: 'done' }] })).content[0].text, /closes when they archive this thread.*with their words in asked/);
-  assert.match((await call({ edit: [{ task: errand.id, state: 'done', asked: 'please mark the Jaycar one finished' }] })).content[0].text, /closes when they archive this thread.*asked isn't in what they said/);
+  assert.match((await call({ edit: [{ task: errand.id, state: 'done' }] })).content[0].text, /stays open until they tick it.*with their words in asked/);
+  assert.match((await call({ edit: [{ task: errand.id, state: 'done', asked: 'please mark the Jaycar one finished' }] })).content[0].text, /stays open until they tick it.*asked isn't in what they said/);
   assert.equal(store.get(errand.id)!.state, 'todo');
-  assert.deepEqual(store.pendingCloses('source').map((t) => t.id), [errand.id]);
+  assert.deepEqual(store.awaitingTick('source').map((t) => t.id), [errand.id]);
   assert.match((await call({ edit: [{ task: errand.id, state: 'done', asked: 'You can tick them all off now' }] })).content[0].text, /: done$/);
   assert.equal(store.get(errand.id)!.state, 'done');
-  assert.deepEqual(store.pendingCloses('source'), []);
+  assert.deepEqual(store.awaitingTick('source'), []);
   assert.equal(store.waitingWhy('source'), undefined);
+  // Dropping a task of theirs is theirs too: refused the same way, with
+  // the rest of the edit kept, until the agent has their words for it.
+  const bike = store.create({ title: 'Get the bike brakes fixed', by: 'you', projectId: 'unfiled' });
+  log = [{ seq: 1, turnId: 'd', type: 'user.message', text: "Forget the bike brakes one, I'll sort it myself." }, { seq: 2, turnId: 'd', type: 'turn.started' }];
+  const kept = await call({ edit: [{ task: bike.id, state: 'dropped', priority: 'low' }] });
+  assert.equal(kept.isError, undefined);
+  assert.match(kept.content[0].text, /dropping it is theirs\. Not dropped\..*asked this turn to drop it/);
+  assert.deepEqual([store.get(bike.id)!.state, store.get(bike.id)!.priority], ['todo', 'low']);
+  assert.equal(store.doneTasks('source'), undefined);
+  assert.match((await call({ edit: [{ task: bike.id, state: 'dropped', asked: 'Forget the bike brakes one' }] })).content[0].text, /: dropped$/);
   // A question from before the rule can still be answered and closed.
   const before = store.create({ title: 'Ship the popup in 1.1?', type: 'question', by: 'librarian', projectId: 'unfiled' });
   assert.equal((await call({ edit: [{ task: before.id, type: 'question', answer: 'Yes, in 1.1', state: 'done' }] })).isError, undefined);
@@ -647,7 +670,7 @@ test('the phone and website see the Tasks strip, and their ticks untick and clos
     },
   }));
   publish = (n) => h.runner.publish(n as never);
-  (h.runner as unknown as { closeTasksWith: (id: string) => string[] }).closeTasksWith = (id) => store.closeWith(id).map((t) => `#${t.number} ${t.title}`);
+  (h.runner as unknown as { forgetTaskRowsWith: (id: string) => void }).forgetTaskRowsWith = (id) => store.forgetClosingWith(id);
   const id = ids[0]!;
   const { sha256 } = load('lib') as { sha256: (s: string) => Promise<string> };
   await b.ctx.db.insert('tokens', { hash: await sha256('phone-token'), name: 'iphone', kind: 'phone', expiresAt: Date.now() + 1e9, createdAt: Date.now() });
@@ -660,17 +683,21 @@ test('the phone and website see the Tasks strip, and their ticks untick and clos
     await sync.flushNow();
   };
   assert.equal(await strip(), undefined, 'a "Track: " row is only a follow-up');
-  // The agent finishes the user's task here: it waits on the archive, ticked.
+  // The agent finishes the user's task here: it waits for a tick, unticked.
   store.update(mine.id, { state: 'done', by: 'agent', addThread: id });
   await sync.flushNow();
-  assert.deepEqual(await strip(), { closes: [{ taskId: mine.id, number: mine.number, title: 'Release notes page', on: true }] });
+  assert.deepEqual(await strip(), { closes: [{ taskId: mine.id, number: mine.number, title: 'Release notes page', on: false }] });
   // An older phone's tick on a "Track: " row is refused, adding nothing.
   await tick({ trackOffer: row });
   assert.deepEqual(store.list({ all: true }).map((t) => t.title), ['Release notes page']);
-  // Unticked, then ticked again, on the phone.
-  await tick({ taskClosing: { taskId: mine.id, on: false } });
-  assert.equal(((await strip()) as { closes: { on: boolean }[] }).closes[0]!.on, false);
+  // Ticked on the phone it closes there and then, and the row stays, ticked;
+  // unticked it opens again.
   await tick({ taskClosing: { taskId: mine.id, on: true } });
+  assert.equal(store.get(mine.id)!.state, 'done');
+  assert.equal(((await strip()) as { closes: { on: boolean }[] }).closes[0]!.on, true);
+  await tick({ taskClosing: { taskId: mine.id, on: false } });
+  assert.equal(store.get(mine.id)!.state, 'todo');
+  assert.equal(((await strip()) as { closes: { on: boolean }[] }).closes[0]!.on, false);
   // Tasks switched off in Settings: the strip goes; on again, it's back.
   const switched = async (on: boolean) => {
     tasksOn = on;
@@ -680,12 +707,14 @@ test('the phone and website see the Tasks strip, and their ticks untick and clos
   await switched(false);
   assert.equal(await strip(), undefined);
   await switched(true);
-  assert.equal(((await strip()) as { closes: { on: boolean }[] }).closes[0]!.on, true);
-  // Archived on the phone: it closes, as the card said, and the row has no strip.
+  assert.equal(((await strip()) as { closes: { on: boolean }[] }).closes[0]!.on, false);
+  // Archived on the phone without a tick: nothing closes, the row has no
+  // strip, and no note says a task closed.
   await tick({ archive: true });
-  assert.equal(store.get(mine.id)!.state, 'done');
+  assert.equal(store.get(mine.id)!.state, 'todo');
   assert.equal(await strip(), undefined);
+  assert.equal(store.doneTasks(id), undefined);
   const notes = (h.runner.events(id, {}).events as { type: string; text?: string }[]).filter((e) => e.type === 'system.note').map((e) => e.text);
-  assert.ok(notes.includes('Closed with this thread: #1 Release notes page.'));
+  assert.ok(!notes.some((n) => n?.startsWith('Closed with this thread')));
   await sync.stop();
 });

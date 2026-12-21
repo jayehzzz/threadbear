@@ -257,6 +257,9 @@ pub struct ThreadSummary {
     pub carry_on_at_reset: bool,
     #[serde(default, deserialize_with = "crate::wire::field")]
     pub waiting_for_network: Option<Value>,
+    /// A running council's stage bar (council_bar.rs), absent once it ends.
+    #[serde(default, deserialize_with = "crate::wire::field")]
+    pub council: Option<crate::council_bar::CouncilProgress>,
     /// Kept as it came: the reducer reads its own `BackgroundTask` from these.
     #[serde(default, deserialize_with = "crate::wire::optional_list")]
     pub background: Option<Vec<Value>>,

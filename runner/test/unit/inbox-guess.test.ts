@@ -34,7 +34,7 @@ const settle = () => new Promise((r) => setTimeout(r, 150));
 
 type Answer = string | ModelResult<string>;
 
-function setup(o: { quiet?: boolean; strong?: Answer | ((n: number) => Answer); hold?: Promise<void>; taskWaitWhy?: (threadId: string) => string | undefined; closeTasksWith?: (threadId: string) => string[] } = {}) {
+function setup(o: { quiet?: boolean; strong?: Answer | ((n: number) => Answer); hold?: Promise<void>; taskWaitWhy?: (threadId: string) => string | undefined; forgetTaskRowsWith?: (threadId: string) => void } = {}) {
   const home = tmpDir();
   fs.writeFileSync(path.join(home, 'runner.json'), JSON.stringify({ quietInbox: o.quiet !== false }));
   const asked: GenerateParams[] = [];
@@ -47,7 +47,7 @@ function setup(o: { quiet?: boolean; strong?: Answer | ((n: number) => Answer); 
       return typeof a === 'string' ? { ok: true, value: a, model: 'claude-opus-5-5' } : a;
     },
   };
-  const h = makeHarness(home, {}, { models, ...(o.taskWaitWhy ? { taskWaitWhy: o.taskWaitWhy } : {}), ...(o.closeTasksWith ? { closeTasksWith: o.closeTasksWith } : {}) });
+  const h = makeHarness(home, {}, { models, ...(o.taskWaitWhy ? { taskWaitWhy: o.taskWaitWhy } : {}), ...(o.forgetTaskRowsWith ? { forgetTaskRowsWith: o.forgetTaskRowsWith } : {}) });
   const lines = (): Array<Record<string, unknown>> => {
     const file = path.join(home, INBOX_GUESS_FILE);
     if (!fs.existsSync(file)) return [];
@@ -134,17 +134,18 @@ test('suggested follow-ups are shown to the model rather than auto-forced to sho
   assert.equal(h.lines()[0].prompt, 6);
 });
 
-// "Close with the thread" (Mike, 16 Dec 2026): his task an agent finished
-// closes when he archives the thread himself, never when anything else does.
-test('his tasks waiting on a thread close when he archives it, and stay waiting when an agent or Quiet inbox does', async () => {
+// His task an agent finished waits on the thread's done card for his tick
+// (Mike, 20 Dec 2026; before that it closed when he archived the thread). The
+// card's rows go only when he archives the thread himself.
+test('a task of his finished in a thread keeps it in the inbox, and its rows go when he archives it, not when an agent does', async () => {
   const waiting = new Set<string>();
-  const closedFor: string[] = [];
+  const forgotFor: string[] = [];
   const h = setup({
     strong: '{"guess":"skip","why":"A routine receipt."}',
-    taskWaitWhy: (id) => (waiting.has(id) ? 'A task of his closes when he archives this.' : undefined),
-    closeTasksWith: (id) => {
-      closedFor.push(id);
-      return waiting.delete(id) ? ['#2 Release notes page'] : [];
+    taskWaitWhy: (id) => (waiting.has(id) ? 'A task of his is finished here, for him to tick off.' : undefined),
+    forgetTaskRowsWith: (id) => {
+      forgotFor.push(id);
+      waiting.delete(id);
     },
   });
   const id = mine(h);
@@ -152,20 +153,20 @@ test('his tasks waiting on a thread close when he archives it, and stay waiting 
   finish(h, id, { needs: 'nothing' });
   await until(() => h.lines().length === 1, 'the rule guess written down');
   await settle();
-  assert.deepEqual(h.lines()[0].guesses, [{ by: 'rule', skip: false, why: 'A task of his closes when he archives this.' }]);
+  assert.deepEqual(h.lines()[0].guesses, [{ by: 'rule', skip: false, why: 'A task of his is finished here, for him to tick off.' }]);
   assert.equal(h.runner.get(id).archivedAt, undefined);
   h.runner.update({ threadId: id, archived: true, archivedBy: 'agent' });
-  assert.deepEqual(closedFor, [], 'an agent putting it away closes nothing');
+  assert.deepEqual(forgotFor, [], 'an agent putting it away leaves the rows');
   h.runner.update({ threadId: id, archived: false });
   h.runner.update({ threadId: id, archived: true });
-  assert.deepEqual(closedFor, [id]);
+  assert.deepEqual(forgotFor, [id]);
   const notes = (await h.runner.events(id, { limit: 50 })).events.filter((e) => e.type === 'system.note').map((e) => (e as { text: string }).text);
-  assert.ok(notes.includes('Closed with this thread: #2 Release notes page.'), notes.join(' | '));
+  assert.ok(!notes.some((n) => n.startsWith('Closed with this thread')), notes.join(' | '));
 });
 
 test('a scheduled run of an archived thread that finished his task stays out of the archive, and one with nothing goes back', async () => {
   const waiting = new Set<string>();
-  const h = setup({ quiet: false, taskWaitWhy: (id) => (waiting.has(id) ? 'A task of his closes when he archives this.' : undefined) });
+  const h = setup({ quiet: false, taskWaitWhy: (id) => (waiting.has(id) ? 'A task of his is finished here, for him to tick off.' : undefined) });
   const watched = mine(h, 'Nightly check');
   finish(h, watched);
   h.runner.update({ threadId: watched, archived: true });

@@ -14,6 +14,7 @@ import { tagLines } from './task-autofill.ts';
 export const VIEW_TEXT_MAX = 500;
 const NAME_MAX = 40;
 const CLAUSES_MAX = 12;
+const GROUP_MAX = 6;
 const VALUES_MAX = 20;
 const VALUE_MAX = 200;
 // Not in the contract: enough for the app's "Couldn't use: …" line.
@@ -44,7 +45,9 @@ const FIXED_VALUES: Record<string, readonly string[]> = {
 type ViewSort = (typeof VIEW_SORTS)[number];
 type ViewGroup = (typeof VIEW_GROUPS)[number];
 type ViewClause = { field: string; op: (typeof VIEW_OPS)[number]; values: string[] };
-type ParsedView = { name: string; filter: { all: ViewClause[] }; sort?: ViewSort; group?: ViewGroup };
+// An entry of `all`: a clause, or a group that holds when one of its 2 to 6 clauses does.
+type ViewEntry = ViewClause | { any: ViewClause[] };
+type ParsedView = { name: string; filter: { all: ViewEntry[] }; sort?: ViewSort; group?: ViewGroup };
 export type ParseViewResult = { view?: ParsedView; unused: string[]; reason?: string };
 
 // What the model is told about this runner's tasks, and what its answer is
@@ -72,7 +75,8 @@ const RULES = [
   'Reply with one JSON object and nothing else:',
   '{"name": "...", "filter": {"all": [{"field": "...", "op": "is", "values": ["..."]}]}, "sort": null, "group": null, "unused": []}',
   '',
-  'A task shows when every clause holds. A clause with op "is" holds when the task matches any of its values, one with "isNot" when it matches none of them.',
+  'A task shows when every entry of "all" holds. An entry is a clause, or a group {"any": [clause, clause, ...]} of 2 to 6 clauses that holds when at least one of them does. No group inside a group.',
+  'A clause with op "is" holds when the task matches any of its values, one with "isNot" when it matches none of them.',
   'Fields, and the only values each takes:',
   '- status: todo, doing (an agent is working on it), needsYou (waiting on the person: "needs me", "waiting on me", "my turn"), waiting (waiting on something else), done, dropped.',
   '- list: a list name below, or none (on no list).',
@@ -91,6 +95,8 @@ const RULES = [
   '- Negation is op "isNot" or the value none, never left out: "no due date" is due is [none]; "no tags" is tag is [none]; "not in the backlog" is list isNot [Backlog]; "not bugs" is kind isNot [bug].',
   '- Time since: "that I haven\'t touched in a month", "stale for a month" is changed isNot [last30Days]; "not changed this week" is changed isNot [last7Days]; "added in the last week" is added is [last7Days]. For added and changed, "this week" is last7Days and "this month" is last30Days.',
   '- "or" between values of one field is one clause with both: "overdue or due today" is due is [overdue, today].',
+  '- "or" between conditions on different fields makes one group; everything else is joined by "and" at the top. "urgent tasks, so things due today or overdue or with the urgent priority flag" is all: [{"any": [due is [overdue, today], priority is [urgent]]}], nothing unused ("urgent tasks" names what the rest spells out). "overdue or urgent, but only weekend ones" is all: [{"any": [due is [overdue], priority is [urgent]]}, tag is [weekend]].',
+  '- Only what this can\'t say goes in unused (an "or" of whole "and"s, like "urgent bugs or anything overdue": keep the reading that covers most of it).',
   '- A priority level they name is that level alone: "high priority" is priority is [high], "urgent" is [urgent], "low priority" is [low]. Importance said without a level ("important", "the ones I care about most", "what matters") is priority is [urgent, high]. "high or above", "at least high" is [urgent, high].',
   '- Dates are only ever the words above, never a date. A time none of them can say ("next quarter", "after March") goes in unused.',
   '- Projects, tags and lists: match by meaning and by sound, as names get misheard ("thread bare" is Threadbear). A project is its id, never its name. A tag fits when they name it or plainly mean the kind of task it is used for, judged by the tasks shown with it. Bugs, features and chores are kind.',
@@ -193,12 +199,22 @@ function readUnused(raw: unknown): string[] {
   return out;
 }
 
+// A group: its clauses that hold up, capped. One left is that clause, none
+// is nothing.
+function readEntry(raw: unknown, ctx: ViewContext, projectIds: ReadonlySet<string>): ViewEntry | undefined {
+  if (!isRecord(raw) || !('any' in raw) || 'field' in raw) return readClause(raw, ctx, projectIds);
+  const any = (Array.isArray(raw.any) ? raw.any : []).map((c) => readClause(c, ctx, projectIds)).filter((c): c is ViewClause => c !== undefined).slice(0, GROUP_MAX);
+  return any.length > 1 ? { any } : any[0];
+}
+
 // The model's answer, checked field by field against the contract: only
 // what holds up is kept.
 export function readViewAnswer(got: Record<string, unknown>, text: string, ctx: ViewContext): ParseViewResult {
   const projectIds = new Set(ctx.projects.map((p) => p.id));
   const filter = isRecord(got.filter) ? got.filter : {};
-  const clauses = (Array.isArray(filter.all) ? filter.all : []).map((c) => readClause(c, ctx, projectIds)).filter((c): c is ViewClause => c !== undefined).slice(0, CLAUSES_MAX);
+  // A whole filter given as {"any": [...]} is that one group.
+  const entries = Array.isArray(filter.all) && filter.all.length ? filter.all : Array.isArray(filter.any) ? [{ any: filter.any }] : [];
+  const clauses = entries.map((c) => readEntry(c, ctx, projectIds)).filter((c): c is ViewEntry => c !== undefined).slice(0, CLAUSES_MAX);
   const sort = (VIEW_SORTS as readonly unknown[]).includes(got.sort) ? (got.sort as ViewSort) : undefined;
   const group = (VIEW_GROUPS as readonly unknown[]).includes(got.group) ? (got.group as ViewGroup) : undefined;
   const unused = readUnused(got.unused);

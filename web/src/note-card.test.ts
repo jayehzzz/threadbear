@@ -127,6 +127,14 @@ test("a schedule's message says what it is", () => {
   assert.deepEqual(untitled.facts, [{ label: 'Schedule', value: 'Untitled' }]);
   assert.ok(scheduleView('T', '', 'x'.repeat(80), '').detail!.endsWith('…'), 'a long find is cut on the pill');
 
+  // As the Mac's schedule_view: what the check found keeps its full stop
+  // (the parity run's "The live runner now has the doorbell."), and a
+  // message with no "[Scheduled: ...]" line says its own first words, not
+  // "Untitled" (the parity run's "Latest check-in", 20 Dec 2026).
+  assert.equal(scheduleView('Email doorbell', '', 'The live runner now has the doorbell.', '').detail, 'The live runner now has the doorbell.');
+  assert.equal(scheduleView('', '', undefined, 'Latest check-in', 'Latest check-in').detail, 'Latest check-in');
+  assert.equal(scheduleView('Named', '', undefined, 'Hi.', 'Hi.').detail, 'Named', 'a name still beats the words');
+
   // The runner never sends this kind, so a card saying it draws as "other".
   assert.equal(noteView('Hi.', { kind: 'message' as never, headline: 'Scheduled message' }).kind, 'other');
 });

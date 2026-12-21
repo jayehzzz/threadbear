@@ -551,8 +551,8 @@ export const inboxGuessPart = {
       // (unseenAnswerWhy).
       const visualWhy = turnVisualOrPinWhy(this, st, seq, reply);
       const pendingWhy = pendingStepWhy(next);
-      // A task of his that closes when he archives this is a decision, so it
-      // waits for him (docs/protocol/task-workspace.md, "Closing with the thread").
+      // A task of his an agent finished here is his to tick off, so it
+      // waits for him (docs/protocol/task-workspace.md, "Closing on the done card").
       const taskWhy = this.taskWaitWhy?.(rec.id);
       // The log is read back to his message only when no rule above settled it.
       const earlier = ends.length || visualWhy || pendingWhy || taskWhy || (helper && !next.length) ? undefined : earlierAnswer(this, st, seq);

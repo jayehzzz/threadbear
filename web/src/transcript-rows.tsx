@@ -130,7 +130,7 @@ export function TranscriptRows({
     // `schedule_message_pill`). It had opened into the card below.
     if (!inWorked && folded?.kind === 'schedule') {
       const words = folded.body.trim();
-      const view = scheduleView(folded.title, folded.when, folded.found, words);
+      const view = scheduleView(folded.title, folded.when, folded.found, words, folded.gist);
       return (
         <Fragment key={m.seq}>
           {m.seq === reviewAt && review ? <ReviewRow review={review} threadPath={threadPath ?? ((id) => `/t/${id}`)} /> : null}

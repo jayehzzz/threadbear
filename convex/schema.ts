@@ -132,17 +132,23 @@ export const projectTaskFields = {
 export const projectTask = v.object(projectTaskFields);
 
 export const taskBadgeValidator = v.object({ count: v.number(), tone: v.union(v.literal('amber'), v.literal('red')) });
+// API 158: the Mac's saved task views, the whole list. Each view is open
+// (`v.any()`): a view keeps keys, clauses and "or" groups a newer app wrote, so
+// saveUserPrefs checks only its shape and size (runner/src/task-view-limits.ts).
+const taskViewsPref = v.array(v.any());
 export const userPrefsPatch = v.object({
   recentSlash: v.optional(v.array(v.string())),
   lastPicker: v.optional(lastPickerPrefs),
   accent: v.optional(v.string()),
   dictationWords: v.optional(v.array(v.string())),
+  taskViews: v.optional(taskViewsPref),
 });
 export const userPrefsSnapshot = v.object({
   recentSlash: v.optional(v.array(v.string())),
   lastPicker: v.optional(lastPickerPrefs),
   accent: v.optional(v.string()),
   dictationWords: v.optional(v.array(v.string())),
+  taskViews: v.optional(taskViewsPref),
   revs: v.record(v.string(), v.number()),
 });
 // API 104: a Codex login's usage resets (with when they were read, so the
@@ -301,6 +307,22 @@ export const threadFields = {
   // carries on by itself once the runner can, since API 34: the phone's
   // row says "Waiting for connection" rather than Failed.
   waitingForNetwork: v.optional(v.object({ since: v.string() })),
+  // A council under way in the thread, for the stage bar the phone and the
+  // website draw (docs/protocol/threads.md, "A council"), since API 157:
+  // its stage, when it started, the attack round when there's a third,
+  // whether it's finishing early, whether Finish now still does anything,
+  // and a few words per model. A string stage, so a newer one doesn't turn
+  // the row down.
+  council: v.optional(
+    v.object({
+      stage: v.string(),
+      startedAt: v.string(),
+      round: v.optional(v.number()),
+      finishing: v.optional(v.boolean()),
+      canFinish: v.optional(v.boolean()),
+      models: v.array(v.object({ name: v.string(), status: v.string(), active: v.optional(v.boolean()), out: v.optional(v.boolean()) })),
+    }),
+  ),
   // What it's waiting on, worked out by its runner for every app to draw
   // (docs/protocol/needs-you.md, "Wait state"). Since API 99; a string, so a
   // state a newer runner adds doesn't turn the row down.
@@ -1744,12 +1766,14 @@ export const appSchema = defineSchema({
 
   // One row: cross-device user preferences synced across Mac, iPhone and
   // Android (API 118): recent slash commands, last-used new-thread picker
-  // choices, accent colour, and dictation custom words, with per-field `revs`.
+  // choices, accent colour, and dictation custom words, with per-field `revs`;
+  // from API 158 the Mac's saved task views too.
   userPrefs: defineTable({
     recentSlash: v.optional(v.array(v.string())),
     lastPicker: v.optional(lastPickerPrefs),
     accent: v.optional(v.string()),
     dictationWords: v.optional(v.array(v.string())),
+    taskViews: v.optional(taskViewsPref),
     revs: v.optional(v.record(v.string(), v.number())),
   }),
 

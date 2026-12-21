@@ -39,3 +39,19 @@ Feature: A side panel pinned to its thread
   Scenario: Only a thread's own patch panels offer Pin
     When I open the thread "Rebuild the three landing pages"
     Then the "threadbear.highlights" panel's menu offers nothing
+
+  @dock.menu @dock.pin
+  Scenario: Closing the other tabs keeps the chosen tab and the pinned panel
+    When I open the thread "Rebuild the three landing pages"
+    And I show the "deploys.previews" section of the pane
+    And I choose "Pin" from the "deploys.previews" panel's menu
+    And I show the "threadbear.highlights" section of the pane
+    And I show the "threadbear.files" section of the pane
+    And I choose "Close Other Tabs" by right-clicking the "Files" tab
+    Then the pane is showing "threadbear.files"
+    And the Highlights tab is gone
+    When I show the "threadbear.highlights" section of the pane
+    And I choose "Close All Tabs" by right-clicking the "Highlights" tab
+    Then "Previews" is pinned to "Rebuild the three landing pages" and showing
+    And the Highlights tab is gone
+    And the Files tab is gone

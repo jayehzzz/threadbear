@@ -309,6 +309,24 @@ function mockUsageStats(days) {
   }
   return { generatedAt: iso(), ready: true, tokens, models, limits, ...(spend.length ? { spend } : {}) };
 }
+// The user's synced preferences (userPrefs.*): off, as a runner without
+// Convex, until mock.userPrefs plays another device saving some, from when
+// this runner carries every field as one on a backend of API 158 does.
+let userPrefs = null;
+const userPrefsEnvelope = () => (userPrefs
+  ? { prefs: userPrefs, synced: true, fields: ['recentSlash', 'lastPicker', 'accent', 'dictationWords', 'taskViews'], pending: false }
+  : { prefs: null, synced: false, fields: [], pending: false });
+function saveUserPrefs(patch, onlyIfUnset) {
+  const next = { ...(userPrefs ?? {}), revs: { ...(userPrefs?.revs ?? {}) } };
+  for (const [k, v] of Object.entries(patch)) {
+    if (onlyIfUnset && next.revs[k] > 0) continue;
+    next[k] = v;
+    next.revs[k] = (next.revs[k] ?? 0) + 1;
+  }
+  userPrefs = next;
+  broadcast('userPrefs.updated', userPrefsEnvelope());
+  return userPrefsEnvelope();
+}
 // mock.accounts {old: true}: acts like a runner from before step 4, with
 // no Codex accounts, no usage, notes or plans on the rest, and no clis.*
 // requests.
@@ -907,6 +925,12 @@ function addLivePagesList() {
   livePages.set(pageSource('/Users/alex/Desktop/launch-party.html'), { title: 'Launch party invite', threads: [], url: 'https://pages.example.test/a/q2launch', visibility: 'public', hasTables: true, opens: 0, at: minutes(60 * 24 * 9) });
 }
 if (process.env.TB_MOCK_PAGES_LIST) addLivePagesList();
+// demo_live_page's reply shows its page, so the list has it under the reply's
+// title, as the runner records a page an agent shows (runner/src/live-pages-store.ts).
+if (process.env.TB_MOCK_LIVE_PAGES) {
+  const page = process.env.TB_MOCK_LIVE_PAGES;
+  livePages.set(pageSource(page), { title: 'Garden lights', path: page, threads: ['demo_live_page'], shownByAgent: true, opens: 0, at: Date.now() - 5 * 60_000 });
+}
 
 // `LivePage[]`, newest first: each page's threads and their projects are
 // looked up as the list is read, as the runner's are.
@@ -1062,8 +1086,9 @@ let pendingRestart;
 // threads.create and threads.update that long before they're handled, as
 // a stalled event loop does; `queueMs` answers threads.send at once but
 // starts its turn (and its user.message) that much later, as a message
-// queued behind a running turn is. Both 0 by default.
-let slow = { ms: 0, queueMs: 0 };
+// queued behind a running turn is. closingMs delays a tick so an archive
+// can finish before the tick arrives. All 0 by default.
+let slow = { ms: 0, queueMs: 0, closingMs: 0 };
 // The runner's own update (protocol "Runner updates"), set by mock.updates.
 let updates = { state: 'idle', oldRunners: [] };
 
@@ -1168,6 +1193,9 @@ async function handle(client, { id, method, params = {} }) {
     // Not the specs' own mock.* calls: they set up a scenario in order, and a
     // real runner never sees them.
     if (jitter > 0 && method !== 'hello' && !method.startsWith('mock.')) await new Promise((resolve) => setTimeout(resolve, Math.random() * jitter));
+    if (slow.closingMs > 0 && method === 'tasks.update' && params?.closing === true) {
+      await new Promise((resolve) => setTimeout(resolve, slow.closingMs));
+    }
     if (slow.ms > 0 && ['threads.send', 'threads.create', 'threads.update'].includes(method)) {
       await new Promise((resolve) => setTimeout(resolve, slow.ms));
     }
@@ -1820,8 +1848,8 @@ async function dispatch(client, method, p) {
           if (p.verdict) s.archiveVerdict = p.verdict;
           else delete s.archiveVerdict;
           lastArchive = { threadId: s.id, verdict: p.verdict ?? null };
-          // Like the runner: his tasks that were waiting on it close now.
-          if (!p.byAgent && (p.archivedBy ?? 'mike') === 'mike') closeTasksWith(s.id);
+          // Like the runner: its done card's Close rows go, closing nothing.
+          if (!p.byAgent && (p.archivedBy ?? 'mike') === 'mike') forgetTaskRowsWith(s.id);
         }
       }
       if (p.starred === true) s.starredAt ??= iso();
@@ -2126,10 +2154,10 @@ async function dispatch(client, method, p) {
     }
     case 'mock.taskClosing': {
       // An agent in `threadId` finished this task of the user's: it waits,
-      // ticked, to close when they archive that thread.
+      // unticked, on that thread's done card for them to close.
       const task = tasksOf().find((x) => x.title === p.title);
       if (!task) throw rpcError(-32602, `No task ${p.title}.`);
-      task.closing = { threadId: p.threadId, on: true };
+      task.closing = { threadId: p.threadId, on: false };
       broadcast('tasks.updated', { projectId: task.projectId, tasks: tasksOf(task.projectId) });
       return { task };
     }
@@ -2551,12 +2579,18 @@ async function dispatch(client, method, p) {
     }
     case 'userPrefs.get': {
       if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
-      return { prefs: null, synced: false };
+      return userPrefsEnvelope();
     }
     case 'userPrefs.set': {
       if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
       const patch = p.patch && typeof p.patch === 'object' && !Array.isArray(p.patch) ? p.patch : {};
-      return { prefs: { ...patch, revs: {} }, synced: false };
+      if (userPrefs) return saveUserPrefs(patch, p.onlyIfUnset === true);
+      return { prefs: { ...patch, revs: {} }, synced: false, fields: [], pending: false };
+    }
+    case 'mock.userPrefs': {
+      // Another device saving these fields ({ taskViews: [...] }, say).
+      const patch = p.patch && typeof p.patch === 'object' && !Array.isArray(p.patch) ? p.patch : {};
+      return saveUserPrefs(patch, false);
     }
     case 'runners.list':
       if (oldRunner) throw rpcError(-32601, `Unknown method ${method}`);
@@ -3127,7 +3161,7 @@ async function dispatch(client, method, p) {
       return { ok: true };
     }
     case 'mock.slow': {
-      slow = { ms: Math.max(0, Number(p.ms ?? 0)), queueMs: Math.max(0, Number(p.queueMs ?? 0)) };
+      slow = { ms: Math.max(0, Number(p.ms ?? 0)), queueMs: Math.max(0, Number(p.queueMs ?? 0)), closingMs: Math.max(0, Number(p.closingMs ?? 0)) };
       return slow;
     }
     case 'mock.restartPending': {
@@ -4719,10 +4753,34 @@ const PARSED_VIEWS = {
   ] } }, unused: ['due by friday'] },
   'everything by project': { view: { name: 'By project', filter: { all: [] }, group: 'project' }, unused: [] },
 };
+// Parts a sentence joined by " or " can be made of, for an or-group.
+const VIEW_PARTS = {
+  'in the backlog': { field: 'list', value: 'Backlog' },
+  'due today': { field: 'due', value: 'today' },
+  'overdue': { field: 'due', value: 'overdue' },
+  'urgent': { field: 'priority', value: 'urgent' },
+  'high priority': { field: 'priority', value: 'high' },
+};
+// "in the backlog or due today": parts on one field are one clause, and
+// two fields or more make a group, `{ any: [...] }`. Null when a part
+// isn't known.
+function parseOrView(said) {
+  const parts = said.split(' or ').map((p) => VIEW_PARTS[p.trim()]);
+  if (parts.length < 2 || parts.some((p) => !p)) return null;
+  const clauses = [];
+  for (const { field, value } of parts) {
+    const same = clauses.find((c) => c.field === field);
+    if (same) same.values.push(value);
+    else clauses.push({ field, op: 'is', values: [value] });
+  }
+  const filter = { all: clauses.length > 1 ? [{ any: clauses }] : clauses };
+  return { view: { name: said.charAt(0).toUpperCase() + said.slice(1), filter }, unused: [] };
+}
 function parseView(text) {
   const said = typeof text === 'string' ? text.trim() : '';
   if (!said || said.length > 500) throw rpcError(-32602, 'Say what the view shows, in 1 to 500 characters.');
-  const known = PARSED_VIEWS[said.toLowerCase().replace(/[.!?]+$/, '')];
+  const key = said.toLowerCase().replace(/[.!?]+$/, '');
+  const known = PARSED_VIEWS[key] ?? parseOrView(key);
   return known ? structuredClone(known) : { unused: [], reason: 'Nothing in that could be read as a filter.' };
 }
 
@@ -4753,14 +4811,15 @@ function demoTasks() {
     ] : []),
   ];
 }
-// The tasks waiting to close with a thread the user archived: the ticked
-// ones are done, and none of them waits any longer.
-function closeTasksWith(threadId) {
+// The Close rows on the done card of a thread the user archived: they go,
+// and a task they didn't tick stays open, shelved, so Tasks still says an
+// agent finished it.
+function forgetTaskRowsWith(threadId) {
   const projects = new Set();
   for (const task of tasksOf()) {
-    if (task.closing?.threadId !== threadId) continue;
-    if (task.closing.on && task.state !== 'done' && task.state !== 'dropped') Object.assign(task, { state: 'done', closedAt: iso(), updatedAt: iso(), rev: task.rev + 1 });
-    delete task.closing;
+    if (task.closing?.threadId !== threadId || task.closing.shelved) continue;
+    if (task.closing.on || task.state === 'done' || task.state === 'dropped') delete task.closing;
+    else task.closing = { threadId, on: false, shelved: true };
     projects.add(task.projectId);
   }
   for (const projectId of projects) broadcast('tasks.updated', { projectId, tasks: tasksOf(projectId) });
@@ -4823,8 +4882,20 @@ function taskRequest(method, p) {
       return { task };
     }
     if (typeof p.closing === 'boolean') {
-      if (!task.closing) throw rpcError(-32602, "That task isn't waiting to close with a thread.");
-      task.closing = { ...task.closing, on: p.closing };
+      // Like the runner: a tick closes the task there and then, and an
+      // untick opens it again as it was.
+      if (!task.closing) throw rpcError(-32602, "That task isn't waiting on a thread's done card.");
+      if (task.closing.on !== p.closing) {
+        const { threadId, was } = task.closing;
+        if (p.closing) {
+          task.closing = { threadId, on: true, was: task.state };
+          Object.assign(task, { state: 'done', closedAt: iso(), updatedAt: iso(), rev: task.rev + 1 });
+        } else {
+          task.closing = { threadId, on: false };
+          Object.assign(task, { state: was ?? 'todo', updatedAt: iso(), rev: task.rev + 1 });
+          delete task.closedAt;
+        }
+      }
       broadcast('tasks.updated', { projectId: task.projectId, tasks: tasksOf(task.projectId) });
       return { task };
     }

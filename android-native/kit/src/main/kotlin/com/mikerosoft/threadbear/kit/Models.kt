@@ -221,6 +221,8 @@ data class PhoneThread(
     val pendingReviews: Double? = null,
     val waitingForRoom: PhoneWaitingForRoom? = null,
     val waitingForNetwork: PhoneWaitingForNetwork? = null,
+    /** A running council's stage bar (backend API 157), gone once it ends. */
+    val council: PhoneCouncil? = null,
     val links: List<PhoneLink>? = null,
     /**
      * What the runner found still open on a thread whose last turn needs
@@ -336,6 +338,7 @@ data class PhoneThread(
             pendingReviews = o.num("pendingReviews"),
             waitingForRoom = o.obj("waitingForRoom")?.let { w -> w.str("until")?.let { PhoneWaitingForRoom(it, w.str("accountId")) } },
             waitingForNetwork = o.obj("waitingForNetwork")?.let { w -> w.str("since")?.let { PhoneWaitingForNetwork(it) } },
+            council = o.obj("council")?.let { runCatching { PhoneCouncil.read(it) }.getOrNull() },
             links = o.arr("links")?.lossy { val l = it as JsonObject; PhoneLink(l.needStr("title"), l.needStr("url"), l.str("icon")) },
             looseEnds = o.arr("looseEnds")?.lossy { PhoneLooseEnd.read(it as JsonObject) },
             // Lenient field by field: a ledger in a shape this phone doesn't know never stops the thread loading.

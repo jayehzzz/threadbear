@@ -137,14 +137,7 @@ impl Composer {
                     .map(|(r, _)| r)
                     .chain(spelling::link_targets(&text))
                     .collect();
-                let subs: Vec<_> = spelling::substitutions(&found, caret, typed)
-                    .into_iter()
-                    .filter(|s| {
-                        !chips
-                            .iter()
-                            .any(|c| c.start < s.range.end && s.range.start < c.end)
-                    })
-                    .collect();
+                let subs = spelling::substitutions(&found, caret, typed, &chips);
                 if !subs.is_empty() {
                     // Last first, so the ranges before stay right; each one
                     // Undo takes back, as AppKit's correction is.

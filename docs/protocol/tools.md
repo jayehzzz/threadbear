@@ -45,8 +45,10 @@ thread rather than as Mike's, folded to its first sentence until opened.
 `send_message` takes an optional `subject`, which the runner puts first,
 bold on a line of its own (asterisks taken out, one line, at most 120
 characters), so the folded line shows it. The `then` a thread's agent gives
-`move_thread` starts with `[Sent by the agent before moving to <folder>]`
-instead, and the app draws it as a card from the thread's own agent. The
+`move_thread` for itself starts with `[Sent by the agent before moving to
+<folder>]` instead, and the app draws it as a card from the thread's own
+agent; moving another thread, it starts with the sending thread's line, then
+`It moved this thread to <folder> and sent this with the move:`. The
 runner doesn't take either kind for Mike's: they leave reviews open and
 don't stop a turn for a waiting login switch, and `read_thread` and the
 handoff note label them as the agent's. `delete_thread` always asks for approval,

@@ -2862,6 +2862,8 @@ impl Render for Composer {
             let room = (self.card_width.get() - style::zoomed(style::COMPOSER_RADIUS) * 2.).max(0.);
             crate::viewer::action_chips(&summary, room, &icons, window, cx)
         });
+        // A running council's stage bar, with Finish now and Stop (council_bar.rs).
+        let council_bar = self.render_council_bar(cx);
         // Claude refused the last turn: the offer to carry on with Codex,
         // just above the box (RefusalOffer).
         let refusal = match (&self.thread_id, self.app.upgrade()) {
@@ -2910,6 +2912,7 @@ impl Render for Composer {
                 v_flex()
                     .w_full()
                     .max_w(px(style::MAX_CONTENT_WIDTH))
+                    .children(council_bar)
                     .children(refusal)
                     // Overlapping the box's border, so the two read as one piece.
                     // The chips themselves measured for the tour's Patches step.

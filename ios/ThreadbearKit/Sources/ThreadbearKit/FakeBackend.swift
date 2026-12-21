@@ -592,6 +592,23 @@ public final class FakeBackend: Backend, @unchecked Sendable {
         mutate { s in s.threadsById = s.threadsById.filter { ids.contains($0.key) } }
     }
 
+    /// Saved task views synced from the Mac, for the Tasks page's chips.
+    public func showTaskViews() {
+        let clause = { (field: String, values: [String]) -> JSONValue in
+            .object(["field": .string(field), "op": .string("is"), "values": .array(values.map { .string($0) })])
+        }
+        let view = { (id: String, name: String, all: [JSONValue], extra: [String: JSONValue]) -> JSONValue in
+            .object(["id": .string(id), "name": .string(name), "filter": .object(["all": .array(all)])].merging(extra) { a, _ in a })
+        }
+        let views = SavedTaskView.listViews(.array([
+            view("v_pressing", "Pressing", [], ["builtin": .string("pressing")]),
+            view("v_mine", "Mine", [clause("owner", ["you"])], [:]),
+            view("v_garden", "Garden", [clause("project", ["p_garden"]), clause("status", ["todo", "doing", "waiting"])], ["group": .string("status")]),
+            view("v_done", "Done lately", [clause("status", ["done"])], ["sort": .string("changed")]),
+        ]))
+        mutate { s in s.userPrefsSnapshot = UserPrefsSnapshot(taskViews: views, revs: ["taskViews": 1]) }
+    }
+
     /// The running sample thread's turn ends by itself after a while, to watch
     /// its row move to the inbox.
     /// Every runner online, the MacBook Pro too (-ThreadbearRunners has it
@@ -1537,7 +1554,7 @@ public final class FakeBackend: Backend, @unchecked Sendable {
                         next: ["Delete the flags dashboard once nobody opens it", "Remove the flag helpers too"],
                         looseEnds: [PhoneLooseEnd(kind: "uncommitted", text: "2 files it changed in api aren't committed"),
                                     PhoneLooseEnd(kind: "thread", text: "\"Search box for the docs\", a thread it started, is still working", threadId: "a5")],
-                        doneTasks: PhoneDoneTasks(closes: [.init(taskId: "t_flags", number: 7, title: "Remove the old feature flags", on: true)])),
+                        doneTasks: PhoneDoneTasks(closes: [.init(taskId: "t_flags", number: 7, title: "Remove the old feature flags", on: false)])),
             PhoneThread(threadId: "a5", title: "Search box for the docs", cwd: "~/code/website",
                         poolId: "main", modelInUse: "opus", effortInUse: "high", status: .running,
                         preview: "Adding the index.", lastActivityAt: ago(1), projects: site,

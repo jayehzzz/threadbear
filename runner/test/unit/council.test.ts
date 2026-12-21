@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { FakeAccounts, FakeAdapter, makeHarness, tick, tmpDir, withCodex, type FakeSession } from '../helpers/fakes.ts';
 import {
   COUNCIL_ANSWER_REASON, COUNCIL_WORK_REASON, COUNCIL_ATTACK_MS, COUNCIL_CAP_MS, COUNCIL_CHAIR_MS, COUNCIL_FACTS, COUNCIL_NO_LAND, COUNCIL_PICK_MS, COUNCIL_ROUND_MS, addCouncilFact, attackBrief, beginAttack,
-  beginEvidence, chairBrief, clipOutput, councilActions, councilAnswer, councilCard, councilDetails, councilNotice, councilRunning, councilStatus, councilThreads, councilWants, councilWorked, councilWorkers,
+  beginEvidence, chairBrief, clipOutput, councilAnswer, councilProgress, councilCard, councilDetails, councilNotice, councilRunning, councilStatus, councilThreads, councilWants, councilWorked, councilWorkers,
   evidenceFiles, finishCouncilEarly, freshEyesPrompt, isCouncilNotice, COUNCIL_ASKED_REASON, COUNCIL_ASK_PROMPT, askedNotice, askedQuestion, askedStarted, councilAskAction, ownCouncilRefusal, userAskedForCouncil,
   missingAttackHeadings, missingHeadings, moveCouncil, nextCouncilStep, parseCouncilCommand, pickBrief, pickSeats, readAttack, readPick, readScript, readSeatScript, scriptBrief, seatAfterReply, seatBrief,
   seatName, settleGone, settleReply, bestReply, type CouncilEvidence, type CouncilRecord, type CouncilSeat,
@@ -209,11 +209,11 @@ test('council: Finish now has the chair decide on what there is, and the answer 
   assert.equal(parseCouncilCommand('finish the index design?').kind, 'ask', 'a question that starts with the word is a question');
   // Round 1, one seat still working: it is cut off, and the chair starts.
   const c = record({ capAt: '2026-10-26T13:00:00.000Z', seats: [seat({ state: 'answered', answer: ANSWER('a'), copyId: 'aaaaaaaaaaaa' }), seat({ letter: 'B', threadId: 't-b', state: 'answered', answer: ANSWER('b'), copyId: 'bbbbbbbbbbbb' }), seat({ letter: 'C', threadId: 't-c', copyId: 'cccccccccccc' })] });
-  assert.deepEqual(councilActions(c).map((a) => [a.id, a.title, a.prompt]), [['council.finish', 'Finish now', '/council finish'], ['council.stop', 'Stop council', '/council stop']]);
-  assert.ok(councilActions(c).every((a) => a.kind === 'prompt' && a.patch === 'council' && a.note), 'each a message to the thread, with a tip');
+  assert.equal(councilProgress(c)?.canFinish, true);
   assert.equal(finishCouncilEarly(c, new Date(AT).toISOString()), true);
   assert.deepEqual(c.finished, { at: new Date(AT).toISOString(), during: 'round1' });
-  assert.deepEqual(councilActions(c).map((a) => a.id), ['council.stop'], 'pressed once, it goes');
+  assert.equal(councilProgress(c)?.canFinish, undefined, 'pressed once, it goes');
+  assert.equal(councilProgress(c)?.finishing, true);
   assert.equal(finishCouncilEarly(c, new Date(AT).toISOString()), false, 'once');
   assert.deepEqual(nextCouncilStep(c, AT), { kind: 'timeUp', threadIds: ['t-c'] });
   settleGone(c, councilWorkers(c)[0], 'the council was finished early');
@@ -223,10 +223,10 @@ test('council: Finish now has the chair decide on what there is, and the answer 
   assert.equal(councilStatus(c), 'Council · finishing early');
   assert.match(chairBrief(c, 10), /The user ended the council early, during round 1/);
   assert.equal(finishCouncilEarly(c, new Date(AT).toISOString()), false, 'nothing to cut short once the chair is deciding');
-  assert.deepEqual(councilActions(c).map((a) => a.id), ['council.stop']);
+  assert.deepEqual(councilProgress(c)?.stage, 'chair');
   c.chair = { ...c.chair, state: 'answered', answer: VERDICT };
   moveCouncil(c, 'answered', new Date(AT + 60_000).toISOString());
-  assert.deepEqual(councilActions(c), [], 'no chips once it is over');
+  assert.equal(councilProgress(c), undefined, 'no stage bar once it is over');
   const a = councilAnswer(c);
   assert.match(a, /You finished it early, during round 1, so nothing was measured, the seats did not read each other's answers and there was no fresh-eyes check\./);
   assert.match(a, /- C: Codex \(codex-main\), dropped out: the council was finished early/);
@@ -552,7 +552,8 @@ test('council: seats on other labs work alone, a chair picks, and the thread end
   assert.equal(c.phase, 'attack');
   assert.equal(c.round, 2);
   assert.equal(c.freshEyes?.state, 'skipped');
-  assert.ok(h.said(id).some((n) => /^Council · round 2: .* are reading each other's answers by letter, and attacking them\. Nothing was measured first: this folder could not be copied/.test(n)));
+  assert.equal(h.runner.get(id).council?.stage, 'attacks');
+  assert.ok(!h.said(id).some((n) => /^Council · round 2/.test(n)), 'the stage bar shows it, not a note');
   const asked = h.session(c.seats[0].threadId).sent.at(-1)!.text;
   assert.match(asked, /Answer A \(yours\):[\s\S]*an index on the phone[\s\S]*Answer B:[\s\S]*an index on the runner/);
   assert.match(asked, /Nothing was measured between rounds/);
@@ -636,26 +637,31 @@ test('council: seats on other labs work alone, a chair picks, and the thread end
   assert.equal(h.rec(id).agentNotice, undefined);
 });
 
-test('council: while it runs the thread has Finish now and Stop council chips, and Finish now has the chair decide at once', async () => {
+test('council: while it runs the thread has a stage bar with Finish now, and Finish now has the chair decide at once', async () => {
   const h = setup({ grok: true });
   const id = await asker(h);
   assert.ok(!h.runner.get(id).actions?.length, 'no chips before');
+  assert.equal(h.runner.get(id).council, undefined, 'no stage bar before');
   const c = await council(h, id);
-  const chips = h.runner.get(id).actions!.filter((a) => a.patch === 'council');
-  assert.deepEqual(chips.map((a) => [a.id, a.title, a.kind]), [['council.finish', 'Finish now', 'prompt'], ['council.stop', 'Stop council', 'prompt']]);
-  assert.ok(h.runner.get(id).patches?.some((p) => p.id === 'council' && p.source === 'builtin'));
-  assert.ok(!h.runner.get(c.seats[0].threadId).actions?.some((a) => a.patch === 'council'), "none in a seat's thread");
+  assert.ok(!h.runner.get(id).actions?.some((a) => a.patch === 'council'), 'Finish now and Stop are on the stage bar, not chips');
+  const bar = h.runner.get(id).council!;
+  assert.equal(bar.stage, 'alone');
+  assert.equal(bar.startedAt, c.startedAt);
+  assert.equal(bar.canFinish, true);
+  assert.deepEqual(bar.models.map((m) => [m.status, m.active]), c.seats.map((s) => [`${s.lab} working alone`, true]));
+  assert.ok(!bar.models.some((m) => m.name.includes('(')), 'lab names, never a login');
+  assert.equal(h.runner.get(c.seats[0].threadId).council, undefined, "none in a seat's thread");
   const sentBefore = h.session(id).sent.length;
   // Two have answered and the third is mid-work when the chip is pressed.
   reply(h, c.seats[0].threadId, ANSWER('an index on the phone'));
   reply(h, c.seats[1].threadId, ANSWER('an index on the runner'));
   await tick();
   assert.equal(c.phase, 'round1');
-  await h.runner.runAction(id, 'council.finish');
+  assert.deepEqual(h.runner.get(id).council?.models.slice(0, 2).map((m) => [m.status, m.active]), [[`${c.seats[0].lab} answered`, undefined], [`${c.seats[1].lab} answered`, undefined]]);
+  h.runner.send(id, '/council finish');
   await tick();
   assert.equal(h.session(id).sent.length, sentBefore, "the press is a command, not a message for the thread's agent");
   assert.deepEqual(c.finished?.during, 'round1');
-  assert.ok(h.said(id).some((n) => /^Council · finishing early: whatever is still working is stopped where it is, and a chair decides on what there is/.test(n)));
   assert.equal(c.seats[2].state, 'gone');
   assert.equal(c.seats[2].why, 'the council was finished early');
   assert.ok(h.session(c.seats[2].threadId).interrupts >= 1, 'the seat still working is stopped');
@@ -665,7 +671,10 @@ test('council: while it runs the thread has Finish now and Stop council chips, a
   const t = h.runner.get(id);
   assert.equal(t.waitState, 'onThreads');
   assert.deepEqual(t.waitingOn?.map((w) => w.threadId), [c.chair!.threadId], 'back to waiting, on the chair');
-  assert.deepEqual(t.actions?.filter((a) => a.patch === 'council').map((a) => a.id), ['council.stop'], 'Finish now has gone: it was taken');
+  assert.equal(t.council?.stage, 'chair');
+  assert.equal(t.council?.finishing, true);
+  assert.equal(t.council?.canFinish, undefined, 'Finish now has gone: it was taken');
+  assert.match(t.council!.models.at(-1)!.status, / deciding$/);
   // A second ask is answered, and changes nothing.
   h.runner.send(id, '/council finish');
   await tick();
@@ -674,6 +683,7 @@ test('council: while it runs the thread has Finish now and Stop council chips, a
   reply(h, c.chair!.threadId, VERDICT);
   await tick();
   assert.equal(c.phase, 'answered');
+  assert.equal(h.runner.get(id).council, undefined, 'the bar goes when it ends');
   const answer = h.events(id).filter((e) => e.type === 'assistant.text').at(-1).text as string;
   assert.match(answer, /You finished it early, during round 1, so nothing was measured, the seats did not read each other's answers and there was no fresh-eyes check\./);
   assert.match(answer, /- C: .*, dropped out: the council was finished early/);
@@ -684,7 +694,7 @@ test('council: while it runs the thread has Finish now and Stop council chips, a
   assert.ok(h.said(id).some((n) => n === 'No council is running in this thread.'));
 });
 
-test('council: Finish now with one answer in gives that answer as it came, and the Stop council chip ends one with nothing', async () => {
+test('council: Finish now with one answer in gives that answer as it came, and Stop ends one with nothing', async () => {
   const h = setup();
   const id = await asker(h);
   const c = await council(h, id);
@@ -698,10 +708,10 @@ test('council: Finish now with one answer in gives that answer as it came, and t
   const ended = h.events(id).at(-1);
   assert.deepEqual(ended.asks.map((a: { options?: string[] }) => a.options), [['Write the plan']]);
   const again = await council(h, id, 'And the other way?');
-  await h.runner.runAction(id, 'council.stop');
+  h.runner.send(id, '/council stop');
   await tick();
   assert.equal(again.phase, 'stopped');
-  assert.ok(!h.runner.get(id).actions?.some((a) => a.patch === 'council'));
+  assert.equal(h.runner.get(id).council, undefined);
 });
 
 test('council: two labs make a council of two, and one is none', async () => {
@@ -998,7 +1008,9 @@ test('council: in a repo each seat gets its own copy, one measurement is run in 
   assert.equal(fs.readFileSync(path.join(measuring.cwd, evidenceFiles(1).script), 'utf8'), 'set -e\necho "phone_ms=41"\n');
   assert.equal(fs.readFileSync(path.join(measuring.cwd, 'a.txt'), 'utf8').replace(/\r\n/g, '\n'), 'edited, not committed\n');
   assert.match(h.events(e.threadId!).find((x) => x.type === 'user.message').text, /sh council-evidence-1\.sh > council-evidence-1\.out 2>&1[\s\S]*## Check/);
-  assert.ok(h.said(id).some((n) => /^Council · measuring: .* is running Evidence 1 in a fresh copy/.test(n)));
+  const bar = h.runner.get(id).council!;
+  assert.equal(bar.stage, 'measuring');
+  assert.ok(bar.models.some((m) => m.status === `${c.seats[0].lab} running Evidence 1` && m.active), 'the bar names who runs it');
   fs.writeFileSync(path.join(measuring.cwd, evidenceFiles(1).output), 'phone_ms=41\n');
   reply(h, e.threadId!, REPORT);
   await tick();
@@ -1010,7 +1022,7 @@ test('council: in a repo each seat gets its own copy, one measurement is run in 
   const round2 = h.session(c.seats[0].threadId).sent.at(-1)!.text;
   assert.match(round2, /Evidence 1\. Script by seat B, run by seat A[\s\S]*Pass mark, set before it ran: Under 50 ms[\s\S]*phone_ms=41/);
   assert.match(round2, /A model with no tools[\s\S]*They all assume the phone has room\./);
-  assert.ok(h.said(id).some((n) => /^Council · round 2: .*with what Evidence 1 measured/.test(n)));
+  assert.equal(h.runner.get(id).council?.stage, 'attacks');
   // One names a new check: a chair decides whether it is worth a round.
   reply(h, c.seats[0].threadId, ATTACK('Hold.', 'Time it on a million rows: under a second favours A.'));
   reply(h, c.seats[1].threadId, ATTACK('Changed.\nMoved by: Evidence 1, which is under the pass mark.\nShip A.'));
@@ -1081,7 +1093,7 @@ test('council: a script that came with the answer runs without its seat being as
   assert.ok(e.withAnswer);
   assert.equal(h.session(c.seats[1].threadId).sent.length, sent, 'its seat was not asked for it again');
   assert.equal(fs.readFileSync(path.join(h.rec(e.threadId!).cwd, evidenceFiles(1).script), 'utf8'), 'echo "phone_ms=41"\n');
-  assert.ok(h.said(thread.id).some((n) => /proposed it and wrote its script with its answer, so .* runs it now in a fresh copy/.test(n)));
+  assert.ok(h.runner.get(thread.id).council?.models.some((m) => / running Evidence 1$/.test(m.status) && m.active), 'its seat wrote the script with its answer, so the other runs it now');
   h.runner.send(thread.id, '/council stop');
   await tick();
 });
@@ -1102,7 +1114,7 @@ test('council: a chair that picks nothing in time, and seats that say nothing in
   assert.equal(h.session(c.picker!.threadId).interrupts, 1);
   assert.equal(c.phase, 'attack');
   assert.equal(c.unmeasured, 'the chair picked none (it ran out of time)');
-  assert.ok(h.said(thread.id).some((n) => /Nothing was measured first: the chair picked none \(it ran out of time\)/.test(n)));
+  assert.equal(h.runner.get(thread.id).council?.stage, 'attacks');
   reply(h, c.seats[0].threadId, ATTACK());
   await tick();
   h.clock.advance(COUNCIL_ATTACK_MS + 1000);
@@ -1281,6 +1293,27 @@ async function tools(h: H, id: string) {
   return { names: list.map((t) => t.name), call };
 }
 
+// A thread typed on the new-thread page takes the CLI started ahead of it
+// (warm-start.ts), whose tools were asked for before the thread existed
+// (20 Dec 2026: "Ask the council whether ..." found no ask_council).
+test('council: a warm-started thread is offered ask_council, as its CLI starts before the thread exists', async () => {
+  const h = setup();
+  const work = tmpDir('tb-council-warm-');
+  const start = h.claude.start.bind(h.claude);
+  const offered: boolean[] = [];
+  h.claude.start = (opts, sink) => {
+    offered.push(h.runner.councilToolFor(opts.threadId));
+    return start(opts, sink);
+  };
+  const { warmId } = h.runner.warm({ cwd: work, accountId: 'claude-main', permissionMode: 'full' }, 1);
+  assert.ok(warmId);
+  const { thread } = h.runner.create({ text: 'Ask the council whether the index lives on the phone.', cwd: work, accountId: 'claude-main', permissionMode: 'full', warmId });
+  await tick();
+  assert.equal(thread.id, warmId);
+  assert.equal(h.claude.sessions.length, 1, 'the spare was taken');
+  assert.deepEqual(offered, [true]);
+});
+
 test('council: asked for in words, the agent starts one with ask_council, the thread waits, and the answer wakes it', async () => {
   const h = setup({ grok: true });
   const id = await asker(h);
@@ -1381,6 +1414,49 @@ test("council: an agent's own council is one between the user's messages, and th
   assert.ok((await rt.call('ask_council', { question: 'Which design is better, e or f?', why: 'Three.' })).failed);
 });
 
+// 20 Dec 2026: Mike asked to "get back to the council", the agent moved the
+// thread with a `then`, and called ask_council in the turn that message
+// started. That turn held only the agent's own words, so the council was
+// counted as the agent's and used up its one.
+test("council: the user's latest message names a council, and the agent asks in a later turn of its own: still the user's", async () => {
+  const h = setup({ grok: true });
+  const id = await asker(h);
+  h.runner.send(id, 'Can you get back to the council and make sure they thought about forks?');
+  await tick();
+  reply(h, id, 'Moving to the repo first.');
+  await tick();
+  h.runner.send(id, '[Sent by the agent before moving to /tmp/repo]\n\nPut the forks question to the council with ask_council.');
+  await tick();
+  const started = await (await tools(h, id)).call('ask_council', { question: 'Does the design hold up for forks of the repo?', why: 'The user asked for the council.' });
+  assert.ok(!started.failed, started.text);
+  assert.deepEqual(h.rec(id).council!.by, { why: 'The user asked for the council.' }, "the user's own");
+  assert.equal(h.rec(id).councilOwn, undefined);
+  h.runner.stopCouncil(h.runner.threads.get(id)!, 'test');
+  reply(h, id, 'Done.');
+  await tick();
+  // The council it named has been: a later one in a turn of the agent's own is its own.
+  h.runner.send(id, '[Sent by the agent before moving to /tmp/other]\n\nCarry on.');
+  await tick();
+  const later = await (await tools(h, id)).call('ask_council', { question: 'Which cache is better for forks, c or d?', why: 'Costly to reverse.' });
+  assert.ok(!later.failed, later.text);
+  assert.equal(h.rec(id).council!.by?.own, true);
+  h.runner.stopCouncil(h.runner.threads.get(id)!, 'test');
+
+  // The agent's own message naming a council, with no word of the user's: its own.
+  const o = setup({ grok: true });
+  const oid = await asker(o);
+  o.runner.send(oid, 'Which design is better, a or b?');
+  await tick();
+  reply(o, oid, 'Moving to the repo first.');
+  await tick();
+  o.runner.send(oid, '[Sent by the agent before moving to /tmp/repo]\n\nAsk the council which design is better.');
+  await tick();
+  const own = await (await tools(o, oid)).call('ask_council', { question: 'Which design is better, a or b?', why: 'Costly to reverse.' });
+  assert.ok(!own.failed, own.text);
+  assert.deepEqual(o.rec(oid).council!.by, { why: 'Costly to reverse.', own: true });
+  assert.equal(o.rec(oid).councilOwn, 1);
+});
+
 test('council: ask_council is offered only while the experiment is on, and the chip shows on a card with a choice', async () => {
   const off = setup({ on: false });
   const offId = await asker(off);
@@ -1404,7 +1480,7 @@ test('council: ask_council is offered only while the experiment is on, and the c
   const started = await (await tools(h, id)).call('ask_council', { question: 'Where should the index live: on the phone or on the runner?', why: 'The user pressed Ask the council.' });
   assert.ok(!started.failed, started.text);
   assert.equal(h.rec(id).council!.by?.own, undefined, 'the chip names the council, so it is theirs');
-  assert.deepEqual(h.runner.get(id).actions?.filter((a) => a.patch === 'council').map((a) => a.id), ['council.finish', 'council.stop']);
+  assert.equal(h.runner.get(id).council?.stage, 'alone', 'the stage bar is up');
 });
 
 test("council: /council as a brand-new thread's first message starts one there", async () => {
@@ -1418,4 +1494,21 @@ test("council: /council as a brand-new thread's first message starts one there",
   assert.equal(c.seats.length, 3);
   assert.equal(h.runner.get(thread.id).waitState, 'onThreads');
   assert.ok(!h.claude.sessions.some((s) => s.opts.threadId === thread.id && s.sent.length), "nothing went to the new thread's own agent");
+});
+
+test('council: the stage bar says where it is and what each model is doing', () => {
+  const c = record({ phase: 'attack', round: 3, seats: [seat({ state: 'answered', attacks: [{ round: 3, state: 'answered', changed: true }] }), seat({ letter: 'B', who: 'Grok (grok-main)', lab: 'Grok', threadId: 't-b', state: 'answered', attacks: [{ round: 3, state: 'working' }] })] });
+  assert.deepEqual(councilProgress(c), {
+    stage: 'attacks',
+    startedAt: c.startedAt,
+    round: 3,
+    canFinish: true,
+    models: [{ name: 'Codex', status: 'Codex changed position' }, { name: 'Grok', status: 'Grok reading the others', active: true }],
+  });
+  c.phase = 'pick';
+  c.picker = { who: 'Claude (claude-main)', threadId: 't-p', state: 'working' };
+  assert.equal(councilProgress(c)?.stage, 'measuring');
+  assert.deepEqual(councilProgress(c)?.models.at(-1), { name: 'Claude', status: 'Claude picking what to measure', active: true });
+  c.phase = 'stopped';
+  assert.equal(councilProgress(c), undefined);
 });

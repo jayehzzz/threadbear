@@ -51,5 +51,11 @@ dunce = "1.0.5"
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"
 
+[dev-dependencies]
+# Property tests (random input) for the spelling offsets and the HTML tag
+# reader (spelling.rs, html_tags.rs). Already in the lockfile through gpui,
+# at this exact version.
+proptest = "=1.12.0"
+
 [lints]
 workspace = true

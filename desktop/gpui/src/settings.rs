@@ -52,6 +52,8 @@ pub struct Saved {
     /// away, by `ScheduleSection`'s raw value. None means nothing saved yet
     /// (Done starts folded, as `storedCollapsedScheduleSections` makes it).
     pub collapsed_schedule_sections: Option<Vec<String>>,
+    /// Last confirmed calendar time, in Unix milliseconds. Local to this app.
+    pub last_hibernate_at_ms: Option<i64>,
     /// `inboxOrder`: `InboxOrder`'s raw value.
     pub inbox_order: Option<String>,
     pub task_project_sort: Option<crate::task_workspace::ProjectSort>,
@@ -61,6 +63,9 @@ pub struct Saved {
     /// `task_views.rs`'s `list_task_views` and `write_task_views` touch it.
     #[serde(deserialize_with = "threadbear_core::task_views::read_list")]
     pub task_views: Option<Vec<threadbear_core::task_views::TaskView>>,
+    /// `taskViewStarters`: the starter views have been made, so deleting
+    /// them all doesn't bring them back.
+    pub task_view_starters: Option<bool>,
     pub task_project_filter: Option<crate::task_workspace::ProjectFilter>,
     /// The Tasks page's sort. None is newest added first.
     pub task_sort: Option<threadbear_core::task_view::TaskSort>,

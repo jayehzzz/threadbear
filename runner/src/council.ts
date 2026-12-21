@@ -22,7 +22,7 @@
 // ends with the chair's words as the thread's reply and a card under it
 // (councilCard). While it runs the thread has two chips (councilActions):
 // Finish now, which has the chair sum up what there is, and Stop.
-import type { Action, Ask, EffortLevel, Provider } from './protocol.ts';
+import type { Action, Ask, CouncilProgress, EffortLevel, Provider } from './protocol.ts';
 
 export const COUNCIL_EXPERIMENT = 'council';
 export const COUNCIL_SEATS = 3;
@@ -1294,11 +1294,44 @@ export function councilCard(c: CouncilRecord, agentTold: boolean): { needs: 'you
 // deciding or it has been pressed: there is nothing more to cut short.
 export const COUNCIL_PATCH = 'council';
 
-export function councilActions(c: CouncilRecord | undefined): Action[] {
-  if (!c || !councilRunning(c)) return [];
-  const finish: Action = { id: 'council.finish', title: 'Finish now', kind: 'prompt', prompt: '/council finish', patch: COUNCIL_PATCH, icon: 'flag', note: 'Stop the seats where they are and have the chair decide on what there is' };
-  const stop: Action = { id: 'council.stop', title: 'Stop council', kind: 'prompt', prompt: '/council stop', patch: COUNCIL_PATCH, icon: 'xmark.circle', note: 'End the council with no answer and delete its copies of this folder' };
-  return BEFORE_CHAIR.includes(c.phase) && !c.finished ? [finish, stop] : [stop];
+// Where a running council is up to, for the stage bar every app draws
+// (ThreadSummary.council; Mike picked the bar over the group chat on 20 Dec
+// 2026). Undefined once it has ended. Its Finish now and Stop send
+// `/council finish` and `/council stop` as a typed message does, so the
+// phone and the website have them too.
+export function councilProgress(c: CouncilRecord | undefined): CouncilProgress | undefined {
+  if (!c || !councilRunning(c)) return undefined;
+  const stage = c.phase === 'round1' ? 'alone' : c.phase === 'attack' ? 'attacks' : c.phase === 'chair' ? 'chair' : 'measuring';
+  const e = c.evidence?.at(-1);
+  const models: CouncilProgress['models'] = c.seats.map((s) => {
+    const name = s.lab;
+    if (s.state === 'gone' || s.state === 'short') return { name, status: `${name} ${s.state === 'short' ? 'ran short' : 'dropped out'}`, out: true };
+    if (s.state === 'working') return { name, status: `${name} working alone`, active: true };
+    if (stage === 'measuring' && e && e.round === (c.round ?? 1) + 1) {
+      if (e.state === 'script' && e.by === s.letter) return { name, status: `${name} writing the measurement`, active: true };
+      if (e.state === 'measuring' && e.runBy === s.letter) return { name, status: `${name} running Evidence ${e.n}`, active: true };
+    }
+    const a = s.attacks?.at(-1);
+    if (a && (stage === 'attacks' || stage === 'chair')) {
+      if (a.state === 'working') return { name, status: `${name} reading the others`, active: true };
+      if (a.state === 'answered') return { name, status: `${name} ${a.changed ? 'changed position' : 'held its position'}` };
+      return { name, status: `${name} gave no reply`, out: true };
+    }
+    return { name, status: `${name} answered` };
+  });
+  const lead = stage === 'chair' ? c.chair : c.phase === 'pick' ? c.picker : undefined;
+  if (lead?.threadId && lead.state === 'working') {
+    const name = lead.who.split(' (')[0];
+    models.push({ name, status: `${name} ${stage === 'chair' ? 'deciding' : 'picking what to measure'}`, active: true });
+  }
+  return {
+    stage,
+    startedAt: c.startedAt,
+    ...((c.round ?? 1) >= 3 ? { round: c.round } : {}),
+    ...(c.finished ? { finishing: true as const } : {}),
+    ...(BEFORE_CHAIR.includes(c.phase) && !c.finished ? { canFinish: true as const } : {}),
+    models,
+  };
 }
 
 // ----------------------------------------------------- asked by the agent
@@ -1313,12 +1346,17 @@ export function councilActions(c: CouncilRecord | undefined): Action[] {
 // user's messages. runner.json `councilOwnLimit` raises it: only the user
 // can, as an agent that could would have no limit.
 export const COUNCIL_OWN_LIMIT = 1;
+// How the note a council starting puts in its thread begins, /council's
+// and ask_council's: where what the user said last starts again.
+export const COUNCIL_STARTING = 'Council · starting';
 export const COUNCIL_ASK_FACTS = 8;
 
-// Whether the user asked for a council in what they said this turn: the
-// word itself, anywhere ("ask the council", "/council" partway through a
-// message, the chip's own message). Read from the thread's events by the
-// runner, never from what the agent passes.
+// Whether the user asked for a council in what they said last (saidLast in
+// threadbear-mcp.ts: their latest message and its turn's others, since the
+// thread's previous council): the word itself, anywhere ("ask the
+// council", "/council" partway through a message, the chip's own message).
+// Read from the thread's events by the runner, never from what the agent
+// passes.
 export function userAskedForCouncil(said: readonly string[]): boolean {
   return said.some((s) => /\bcouncil\b/i.test(s));
 }

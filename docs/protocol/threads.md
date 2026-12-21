@@ -299,9 +299,10 @@ looks for the file: `skills/<name>/SKILL.md`, then `commands/<name>.md`
 `/council <question>` (experiment `council`, docs/council-plan.md "What is
 built") is a command the runner answers, whose turn stays open for the
 few seconds it takes to copy the thread's folder for each seat: a
-`system.note` "Council · starting", then one naming who sits ("Council ·
-round 1: ..."), then `turn.completed`. Nothing goes to the thread's own
-agent.
+`system.note` "Council · starting", then one naming who sits and saying a
+message written meanwhile goes to them as a fact ("Council · round 1:
+Claude, Codex and Gemini are working on it alone, ..."), then
+`turn.completed`. Nothing goes to the thread's own agent.
 
 - **Everyone working is a thread.** Each is an ordinary thread with
   `startedBy: { kind: 'thread', label: 'Council', threadId: <the asking
@@ -319,12 +320,8 @@ agent.
   `waitingOn` entry per thread the current stage is waiting for, each
   marked `council: true`, so `waitState` is `onThreads`. Unlike other
   waits, one of them finishing wakes nobody: the runner reads the
-  replies itself. A `system.note` opens each stage, and its text starts
-  with the stage's name: "Council · picking a measurement: ...",
-  "Council · measuring: ..." (once for the script, once for the run),
-  "Council · round 2: ..." (and "round 3"), "Council · the chair is
-  deciding: ...". A stage that was skipped or ran out of time says so
-  in the next stage's note.
+  replies itself. No note opens each stage (until 20 Dec 2026 one did):
+  the summary's `council` says where it is (below).
 - **A message from the user meanwhile is a fact.** Until the chair is
   deciding, `threads.send` to the asking thread is answered by the
   runner: `user.message`, `turn.started`, a `system.note` ("Council ·
@@ -366,16 +363,32 @@ agent.
   access than the thread has now) or the council gave no answer, and
   only "Write the plan" when it ran short. No CLI turn runs. A client
   that draws an agent's card and a runner's wake reason needs nothing new.
-- **Two chips while it runs.** The asking thread's summary `actions`
-  gains `council.finish` ("Finish now") and `council.stop` ("Stop
-  council"), both `kind: 'prompt'` with `patch: 'council'`, and
-  `patches` gains `{ id: 'council', source: 'builtin' }`, as a thread's
-  worktree gives it Land. `actions.run` on one sends its prompt
-  (`/council finish`, `/council stop`), so a press is the command.
-  `council.finish` goes once it has been taken or the chair is deciding,
-  and both go when the council ends. A client with no action chips (the
-  phone, the website, a thread reached through the relay) has the two
-  commands and Stop.
+- **A stage bar while it runs.** The asking thread's summary carries
+  `council` from the start until the council ends (and never on an
+  archived thread), on the backend's thread row from API 157 and on a
+  watched remote thread's summary through the relay:
+  `{ stage, startedAt, round?, finishing?, canFinish?, models }`.
+  `stage` is `alone` (round 1), `measuring` (picking a measurement,
+  writing its script and running it), `attacks` (the seats reading each
+  other) or `chair`; a client draws four dots on a line, Alone,
+  Measuring, Attacks and Chair, with that one lit, and lights none for a
+  stage it doesn't know. `startedAt` is ISO: a client counts "16 min so
+  far" itself. `round` is there from round 3, which goes back through
+  Measuring and Attacks. `finishing: true` once Finish now was taken.
+  `canFinish: true` while Finish now would do something (before the
+  chair, not yet taken). `models` is a line per seat, in seat order, and
+  one for the chair (or the session picking the measurement) while it
+  works: `{ name, status, active?, out? }`, `status` the runner's own
+  words ("Grok running Evidence 1", "Codex held its position"),
+  `active: true` while it works, `out: true` for one that dropped out,
+  ran short or gave no reply. The bar has Finish now (while
+  `canFinish`) and Stop, which send `/council finish` and `/council
+  stop` as ordinary messages, as typing them would; a press shows at
+  once (the button off, the bar saying "Finishing early…" or
+  "Stopping…") until the summary shows it took. There are no action
+  chips for these (until 20 Dec 2026 the Mac had `council.finish` and
+  `council.stop`). Mike picked the bar over a live chat of the models
+  and over a note per stage (docs/council-plan.md).
 - **Asked by the thread's own agent.** While the experiment is on, a
   thread's agent has an `ask_council` tool (`question`, optional `facts`
   it has checked, and `why` in one line; never its own preferred answer).
@@ -385,9 +398,15 @@ agent.
   agent: <why>" (or "... agent on its own: <why>"), then the note naming
   who sits, and the tool's result tells the agent to end its turn. When
   that turn ends the thread waits as it does after `/council`. The
-  runner reads the user's own messages of that turn from the thread's
-  events: if one names a council (the word, `/council` partway through a
-  message, the chip's message below), the council is the user's.
+  runner reads what the user said last from the thread's events: their
+  latest message and any others of its turn, since the thread's previous
+  "Council · starting" note (or since it began), so a turn the agent's
+  own work started (a move's `then`, a wake-up) still counts the user's
+  request before it. Messages from the agent or another thread
+  (`sentByAgent`), and the runner's and schedules' (`origin`, save a
+  schedule's line in the user's own voice), are never the user's. If one of theirs names a council (the word, `/council`
+  partway through a message, the chip's message below), the council is
+  the user's.
   Otherwise it is the agent's own, and the runner allows one of those
   between two of the user's messages (`runner.json` `councilOwnLimit`
   raises it), refusing the next with words for the agent to pass on.

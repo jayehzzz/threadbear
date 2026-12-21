@@ -4,19 +4,19 @@ import Foundation
 import Testing
 @testable import ThreadbearKit
 
-private let strip = PhoneDoneTasks(closes: [.init(taskId: "t1", number: 5, title: "Relay keys", on: true)])
+private let strip = PhoneDoneTasks(closes: [.init(taskId: "t1", number: 5, title: "Relay keys", on: false)])
 
 @Test func closesReadAsOnTheMac() {
     let rows = DoneTaskRows(strip: strip)
     #expect(rows.closes.map(\.words) == ["Close #5 Relay keys"])
-    #expect(rows.closes.map(\.state) == ["When you archive"])
+    #expect(rows.closes.map(\.state) == ["Agent says it's finished"])
     #expect(DoneTaskRows(strip: nil).isEmpty)
 }
 
 @Test func aTickOnItsWayShowsAtOnce() {
-    let unticking = DoneTaskRows(strip: strip, pending: DoneTaskTick(.close(taskId: "t1"), on: false))
-    #expect(unticking.closes.first?.on == false)
-    #expect(unticking.closes.first?.state == "Stays open")
+    let ticking = DoneTaskRows(strip: strip, pending: DoneTaskTick(.close(taskId: "t1"), on: true))
+    #expect(ticking.closes.first?.on == true)
+    #expect(ticking.closes.first?.state == "Closed")
     // Its value round-trips, so the command store can carry it.
     let tick = DoneTaskTick(.close(taskId: "t_1"), on: false)
     #expect(DoneTaskTick(value: tick.value) == tick)

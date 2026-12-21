@@ -1531,6 +1531,49 @@ impl DockView {
                         .on_click(move |_, _, cx| m3.update(cx, |m, cx| m.close(&p3, cx))),
                 );
             }
+            if !tabbed {
+                return menu;
+            }
+            let Some(mut group) = model.read(cx).layout().group_containing(&panel) else {
+                return menu;
+            };
+            // Keep the set the user can see. Check it again on click, before
+            // publishing the whole change as a single layout update.
+            group.panels.retain(|p| content.available(p, cx));
+            let eligible = |p: &str| content.closable(p, cx) && !content.is_pinned(p);
+            if !group.panels.iter().any(|p| p != &panel && eligible(p)) {
+                return menu;
+            }
+            if !content.closable(&panel, cx) {
+                menu = menu.separator();
+            }
+            for (scope, label) in [
+                (dl::CloseTabs::Others, "Close Other Tabs"),
+                (dl::CloseTabs::All, "Close All Tabs"),
+            ] {
+                // On a pin or the main panel the two actions would be the same.
+                if scope == dl::CloseTabs::All && !eligible(&panel) {
+                    continue;
+                }
+                let (model, content) = (model.clone(), content.clone());
+                let (group, clicked) = (group.clone(), panel.clone());
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .icon(Icon::new(Lucide::Close))
+                        .on_click(move |_, _, cx| {
+                            let mut layout = model.read(cx).layout().clone();
+                            if !content.available(&clicked, cx) {
+                                return;
+                            }
+                            layout.close_group_tabs(&group, &clicked, scope, |p| {
+                                content.available(p, cx)
+                                    && content.closable(p, cx)
+                                    && !content.is_pinned(p)
+                            });
+                            model.update(cx, |m, cx| m.set_layout(layout, cx));
+                        }),
+                );
+            }
             menu
         }
     }

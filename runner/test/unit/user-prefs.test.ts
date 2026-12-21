@@ -1,5 +1,5 @@
 // Cross-device user preferences (API 118): recentSlash, lastPicker, accent,
-// dictationWords — synced via Convex with per-field monotonic `revs` and
+// dictationWords, and from API 158 taskViews — synced via Convex with per-field monotonic `revs` and
 // per-field atomic `onlyIfUnset` seeding so concurrent edits on different
 // fields never clobber each other.
 import { test } from 'node:test';
@@ -9,7 +9,7 @@ import path from 'node:path';
 import { call, load, memoryBackend, outcome } from '../helpers/convex-memory.ts';
 import { makeHarness, tick, tmpDir } from '../helpers/fakes.ts';
 import { nullLogger } from '../../src/log.ts';
-import { BACKEND_API_VERSION, ConvexSync, POOL_FOLDER_KEPT_API_VERSION, USER_PREFS_API_VERSION, validateUserPrefsPatch } from '../../src/sync.ts';
+import { BACKEND_API_VERSION, ConvexSync, POOL_FOLDER_KEPT_API_VERSION, TASK_VIEWS_API_VERSION, USER_PREFS_API_VERSION, validateUserPrefsPatch } from '../../src/sync.ts';
 import type { Notification } from '../../src/runner.ts';
 
 const OWNER = 'owner-key';
@@ -288,4 +288,175 @@ test('heartbeat marks folder-kept usagePools only from POOL_FOLDER_KEPT_API_VERS
     }
     await sync.stop();
   }
+});
+
+// Saved task views (API 158): the whole list as one field, kept as it came
+// past its shape and size (docs/protocol/task-workspace.md, "Saved views (desktop)").
+const VIEWS = [
+  {
+    id: 'v_bugsorurgent',
+    name: 'Bugs or urgent',
+    filter: {
+      all: [
+        { any: [{ field: 'kind', op: 'is', values: ['bug'] }, { field: 'priority', op: 'is', values: ['urgent'] }] },
+        { field: 'mood', op: 'feels', values: ['heavy'] },
+      ],
+    },
+    layout: 'board',
+    madeOn: { device: 'phone' },
+  },
+  { id: 'v_pressing', name: 'Pressing', builtin: 'pressing', filter: { all: [] } },
+];
+
+test('taskViews round-trips views whole, unknown keys, clauses and "or" groups included', async () => {
+  const s = await backendSetup();
+  const saved = await call(s.ctx, syncFn.setUserPrefs, { key: OWNER, patch: { taskViews: VIEWS } });
+  assert.deepEqual(saved, { taskViews: VIEWS, revs: { taskViews: 1 } });
+  assert.deepEqual(await call(s.ctx, phoneFn.userPrefs, { token: s.token }), { taskViews: VIEWS, revs: { taskViews: 1 } });
+  // The same list again keeps its rev; a changed one (whole) bumps it.
+  const same = await call(s.ctx, phoneFn.setUserPrefs, { token: s.token, patch: { taskViews: structuredClone(VIEWS) } });
+  assert.deepEqual(same.revs, { taskViews: 1 });
+  const fewer = await call(s.ctx, phoneFn.setUserPrefs, { token: s.token, patch: { taskViews: VIEWS.slice(1) } });
+  assert.deepEqual(fewer, { taskViews: VIEWS.slice(1), revs: { taskViews: 2 } });
+  // A seed never replaces a list already there, an empty one included.
+  await call(s.ctx, syncFn.setUserPrefs, { key: OWNER, patch: { taskViews: [] } });
+  const seeded = await call(s.ctx, syncFn.setUserPrefs, { key: OWNER, patch: { taskViews: VIEWS, accent: 'moss' }, onlyIfUnset: true });
+  assert.deepEqual(seeded, { taskViews: [], accent: 'moss', revs: { taskViews: 3, accent: 1 } });
+  assert.deepEqual(validateUserPrefsPatch({ taskViews: VIEWS }), { taskViews: VIEWS });
+});
+
+test('taskViews over a limit is refused whole, by the backend and the runner', async () => {
+  const s = await backendSetup();
+  const view = (i: number, extra: Record<string, unknown> = {}) => ({ id: `v_view${String(i).padStart(4, '0')}`, name: `View ${i}`, filter: { all: [] }, ...extra });
+  const bad: [string, unknown][] = [
+    ['51 views', Array.from({ length: 51 }, (_, i) => view(i))],
+    ['an id without v_', [{ ...view(1), id: 'view0001' }]],
+    ['a short id', [{ ...view(1), id: 'v_abc' }]],
+    ['an id with capitals', [{ ...view(1), id: 'v_ABCDEF' }]],
+    ['two views with one id', [view(1), view(1)]],
+    ['an empty name', [{ ...view(1), name: '' }]],
+    ['a 41-character name', [{ ...view(1), name: 'x'.repeat(41) }]],
+    ['no name', [{ id: 'v_view0001', filter: { all: [] } }]],
+    ['a view that is not an object', ['v_view0001']],
+    ['a view over 16 KB', [view(1, { prompt: 'x'.repeat(17 * 1024) })]],
+    ['a list over 256 KB', Array.from({ length: 50 }, (_, i) => view(i, { prompt: 'x'.repeat(6 * 1024) }))],
+  ];
+  for (const [what, taskViews] of bad) {
+    assert.equal(await outcome(call(s.ctx, phoneFn.setUserPrefs, { token: s.token, patch: { taskViews } })), 'invalid', what);
+    assert.throws(() => validateUserPrefsPatch({ taskViews }), Error, what);
+  }
+  assert.throws(() => validateUserPrefsPatch({ taskViews: { views: [] } }), /taskViews must be a list/);
+  assert.equal(s.rows('userPrefs').length, 0);
+  // At the limits it's kept: 50 views, a 40-character name, 20 characters after v_.
+  const full = Array.from({ length: 50 }, (_, i) => view(i, i === 0 ? { id: `v_${'a'.repeat(20)}`, name: 'x'.repeat(40) } : {}));
+  assert.equal((await call(s.ctx, phoneFn.setUserPrefs, { token: s.token, patch: { taskViews: full } })).taskViews.length, 50);
+});
+
+function viewsSync(apiVersion: number, home: string) {
+  const h = makeHarness();
+  const posted: { fn: string; args: Record<string, unknown> }[] = [];
+  const published: Notification[] = [];
+  let pushPrefs: ((value: unknown) => void) | undefined;
+  const sync = new ConvexSync({
+    config: { enabled: true, url: 'https://test.convex.cloud', runnerId: 'mac1', name: 'Mac' },
+    key: OWNER,
+    version: '0.1.0',
+    startedAt: '2026-12-20T00:00:00Z',
+    home,
+    runner: {
+      onNotification: (fn) => h.runner.onNotification(fn),
+      list: (inc) => h.runner.list(inc),
+      get: (id) => h.runner.get(id),
+      events: (id, o) => h.runner.events(id, o),
+    },
+    clock: h.clock,
+    log: nullLogger,
+    publish: (n) => published.push(n),
+    post: async (_kind, fn, args) => {
+      posted.push({ fn, args });
+      if (fn === 'sync:heartbeat') return { apiVersion };
+      if (fn === 'sync:setUserPrefs') {
+        const patch = args.patch as Record<string, unknown>;
+        return { ...patch, revs: Object.fromEntries(Object.keys(patch).map((k) => [k, 1])) };
+      }
+      return null;
+    },
+    subscriber: {
+      subscribe: (fn, _args, onUpdate) => {
+        if (fn === 'sync:userPrefs') pushPrefs = onUpdate;
+        return () => {};
+      },
+      close: () => {},
+    },
+  });
+  return { sync, posted, published, push: (v: unknown) => pushPrefs?.(v) };
+}
+
+test('ConvexSync leaves a views list from before the starters to the Mac app', async () => {
+  const home = tmpDir('task-views-no-starters');
+  fs.writeFileSync(path.join(home, 'desktop-settings.json'), JSON.stringify({ accent: 'moss', taskViews: VIEWS }));
+  const fresh = viewsSync(TASK_VIEWS_API_VERSION, home);
+  fresh.sync.start();
+  await tick();
+  fresh.push(null);
+  await tick();
+  const seed = fresh.posted.find((c) => c.fn === 'sync:setUserPrefs');
+  assert.deepEqual(seed?.args.patch, { accent: 'moss' });
+  await fresh.sync.stop();
+});
+
+test('ConvexSync seeds the Mac\'s saved views once, says it carries them, and never sends them to an older backend', async () => {
+  const home = tmpDir('task-views-seed');
+  fs.writeFileSync(path.join(home, 'desktop-settings.json'), JSON.stringify({ accent: 'moss', taskViews: VIEWS, taskViewStarters: true }));
+
+  const fresh = viewsSync(TASK_VIEWS_API_VERSION, home);
+  // Before the backend has answered: nothing carried yet, and wait.
+  assert.deepEqual(fresh.sync.userPrefsState(), { prefs: null, synced: false, fields: [], pending: true });
+  fresh.sync.start();
+  await tick();
+  fresh.push(null);
+  await tick();
+  const seed = fresh.posted.find((c) => c.fn === 'sync:setUserPrefs');
+  assert.deepEqual(seed?.args.patch, { accent: 'moss', taskViews: VIEWS });
+  assert.equal(seed?.args.onlyIfUnset, true);
+  const state = fresh.sync.userPrefsState();
+  assert.equal(state.pending, false);
+  assert.ok(state.fields.includes('taskViews'));
+  assert.deepEqual(state.prefs?.taskViews, VIEWS);
+  // Another device's list, at a newer rev, replaces it and goes to the apps.
+  fresh.push({ taskViews: VIEWS.slice(1), revs: { taskViews: 2, accent: 1 } });
+  const note = fresh.published.filter((n) => n.method === 'userPrefs.updated').at(-1) as { params: { prefs: { taskViews?: unknown }; fields: string[] } };
+  assert.deepEqual(note.params.prefs.taskViews, VIEWS.slice(1));
+  assert.ok(note.params.fields.includes('taskViews'));
+  // A synced list is never seeded over.
+  const seeds = fresh.posted.filter((c) => c.fn === 'sync:setUserPrefs').length;
+  fresh.push({ taskViews: [], revs: { taskViews: 3 } });
+  await tick();
+  assert.equal(fresh.posted.filter((c) => c.fn === 'sync:setUserPrefs').length, seeds);
+  await fresh.sync.stop();
+
+  const older = viewsSync(TASK_VIEWS_API_VERSION - 1, home);
+  older.sync.start();
+  await tick();
+  older.push(null);
+  await tick();
+  const olderSeed = older.posted.find((c) => c.fn === 'sync:setUserPrefs');
+  assert.deepEqual(olderSeed?.args.patch, { accent: 'moss' });
+  assert.equal(older.sync.userPrefsState().fields.includes('taskViews'), false);
+  // An app's save with them in sends the rest, and only the rest.
+  const r = await older.sync.setUserPrefs({ taskViews: VIEWS, accent: 'fur' });
+  assert.deepEqual(older.posted.at(-1)?.args.patch, { accent: 'fur' });
+  assert.equal(r.synced, true);
+  const before = older.posted.length;
+  assert.equal((await older.sync.setUserPrefs({ taskViews: VIEWS })).synced, false);
+  assert.equal(older.posted.length, before);
+  await older.sync.stop();
+
+  // A backend from before userPrefs: the apps hear to stop waiting.
+  const ancient = viewsSync(USER_PREFS_API_VERSION - 1, home);
+  ancient.sync.start();
+  await tick();
+  const last = ancient.published.filter((n) => n.method === 'userPrefs.updated').at(-1) as { params: unknown } | undefined;
+  assert.deepEqual(last?.params, { prefs: null, synced: false, fields: [], pending: false });
+  await ancient.sync.stop();
 });

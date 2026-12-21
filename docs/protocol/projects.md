@@ -522,7 +522,7 @@ change ("To do → Waiting · priority none → high", `runner/src/task-changes.
 A field the patch names leaves the row's `autoFill`, so the runner's model
 doesn't fill it over Mike's choice; the runner, hearing the row, stops showing
 a field changed there as automatic, and a new state settles a closing note
-(task-workspace.md, "Closing with the thread"). It answers `{ rev }`, the same
+(task-workspace.md, "Closing on the done card"). It answers `{ rev }`, the same
 `rev` when nothing would change (nothing written), or `null` when the task
 changed meanwhile, as `setTaskState`. A missing task is `notFound`, a missing
 project `notFound`, anything else wrong `badArgs`; `projectIds` and `tags`

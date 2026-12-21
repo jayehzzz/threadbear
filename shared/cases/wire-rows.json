@@ -784,7 +784,7 @@
         "next.count": 2
       },
       "differs": {
-        "android": "Android has no Tasks strip on its Done card yet: archiving closes the ticked tasks without the card saying so."
+        "android": "Android has no Tasks strip on its Done card yet: a task an agent finished there is closed from Tasks."
       }
     },
     {

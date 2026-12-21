@@ -1510,9 +1510,9 @@ impl Composer {
         column.into_any_element()
     }
 
-    /// The user's tasks an agent finished in this thread, which close when
-    /// they archive it: (id, number, title, still ticked). None with Tasks
-    /// off or on another runner's thread.
+    /// The user's tasks an agent finished in this thread, theirs to close
+    /// with a tick: (id, number, title, ticked and so closed). None with
+    /// Tasks off or on another runner's thread.
     fn task_close_rows(&self, cx: &App) -> Vec<(String, u32, String, bool)> {
         let (Some(app), Some(thread_id)) = (self.app.upgrade(), self.thread_id.as_ref()) else {
             return Vec::new();
@@ -1532,8 +1532,8 @@ impl Composer {
             .collect()
     }
 
-    /// The Tasks strip: the tasks that close with the thread, ticked until
-    /// the user unticks one.
+    /// The Tasks strip: the user's tasks an agent finished here. A tick
+    /// closes one there and then; an untick opens it again.
     fn render_done_tasks(
         &self,
         mut column: Div,
@@ -1582,15 +1582,19 @@ impl Composer {
                         .text_size(px(style::size::SMALL))
                         .line_height(px(style::size::BODY_LINE))
                         .text_color(style::secondary_label(cx))
-                        .child(if on { "When you archive" } else { "Stays open" }),
+                        .child(if on {
+                            "Closed"
+                        } else {
+                            "Agent says it's finished"
+                        }),
                 );
             column = column.child(
                 crate::highlights::tipped(
                     line,
                     if on {
-                        "Closes when you archive this thread. Untick to keep it open"
+                        "Closed. Untick to open it again"
                     } else {
-                        "Stays open. Tick to close it when you archive this thread"
+                        "The agent says this is finished. Tick to close the task now"
                     },
                 )
                 .on_click(move |_, _, cx| {

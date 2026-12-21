@@ -4,7 +4,9 @@
 // each didn't show in red, and where one looks different from the Mac's
 // (looks.json, from looks.ts, once nightly.sh has run it). Also writes
 // results.json, prints one line per failure and difference, and exits 1 if
-// any surface missed a word or a picture or looks different.
+// any surface missed a word or a picture or looks different. An iPhone
+// scenario read from two pictures (ios-shots.sh's look from the thread's
+// top) shows both.
 //
 //   node scripts/parity/gallery.mjs <out dir>
 import fs from 'node:fs';
@@ -28,7 +30,7 @@ const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&l
 const surfaces = [
   // short: the name looks.ts gives it.
   ['Mac (GPUI), another runner', 'Mac', (i) => ({ file: `mac-${i + 1}.png`, missing: mac[i]?.missing })],
-  ['iPhone', 'iPhone', (i) => ({ file: `iphone-${i + 1}.png`, missing: ios[i]?.missing })],
+  ['iPhone', 'iPhone', (i) => ({ file: `iphone-${i + 1}.png`, missing: ios[i]?.missing, also: ios[i]?.top })],
   ['Android', 'Android', (i) => ({ file: `android-${i + 1}.png`, missing: android[i]?.missing })],
   ['Website', 'Website', (i) => ({ file: `web-${i + 1}.png`, missing: web[i]?.missing })],
 ];
@@ -39,10 +41,10 @@ for (const [i, t] of seed.threads.entries()) {
   const row = { name: t.name, surfaces: {} };
   const look = looks?.[i];
   for (const [label, short, of] of surfaces) {
-    const { file, missing } = of(i);
+    const { file, missing, also } = of(i);
     const has = fs.existsSync(path.join(out, file));
     const differs = (look?.differences ?? []).filter((d) => d.surface === short).map((d) => d.what);
-    row.surfaces[label] = { file: has ? file : null, missing: missing ?? null, ...(looks ? { differs } : {}) };
+    row.surfaces[label] = { file: has ? file : null, missing: missing ?? null, ...(also && fs.existsSync(path.join(out, also)) ? { also } : {}), ...(looks ? { differs } : {}) };
     if (!has) failures.push(`${t.name}: no picture from ${label}`);
     else if (!missing) failures.push(`${t.name}: ${label}'s words weren't checked (its step failed)`);
     else if (missing.length) failures.push(`${t.name}: ${label} didn't show ${missing.map((m) => JSON.stringify(m)).join(', ')}`);
@@ -59,7 +61,7 @@ const compared = looks?.some((look) => look?.compared === true) ?? false;
 fs.writeFileSync(path.join(out, 'results.json'), JSON.stringify({ at: new Date().toISOString(), failures, differences, ...(lookErrors.length ? { lookErrors } : {}), looked: !!looks, compared, results }, null, 2));
 const cell = (s) =>
   s.file
-    ? `<figure><img src="${esc(s.file)}" loading="lazy"><figcaption>${s.missing?.length ? `<b>Missing:</b> ${s.missing.map(esc).join(', ')}` : s.missing ? 'Shows every word' : '<b>Words not checked</b>'}${(s.differs ?? []).map((d) => `<br><b>Looks different:</b> ${esc(d)}`).join('')}</figcaption></figure>`
+    ? `<figure><img src="${esc(s.file)}" loading="lazy">${s.also ? `<img src="${esc(s.also)}" loading="lazy" title="The thread's top: its words count too">` : ''}<figcaption>${s.also ? 'Read from both pictures. ' : ''}${s.missing?.length ? `<b>Missing:</b> ${s.missing.map(esc).join(', ')}` : s.missing ? 'Shows every word' : '<b>Words not checked</b>'}${(s.differs ?? []).map((d) => `<br><b>Looks different:</b> ${esc(d)}`).join('')}</figcaption></figure>`
     : '<figure class="none">No picture</figure>';
 const problems = [...failures, ...differences];
 const html = `<!doctype html><meta charset="utf-8"><title>Threadbear parity run</title>

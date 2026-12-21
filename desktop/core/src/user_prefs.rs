@@ -1,11 +1,13 @@
 // Explicit sync state machine for cross-device user preferences (`userPrefs.get`,
 // `userPrefs.set`, `userPrefs.updated`, backend API 118): recent slash commands,
-// last-used new-thread picker choices, accent colour, and dictation words.
+// last-used new-thread picker choices, accent colour, dictation words, and from
+// backend API 158 the Tasks page's saved views (`taskViews`, the whole list).
 // Uses per-field monotonic `revs` so concurrent edits on different fields merge
 // cleanly without clobbering, and delayed save replies never overwrite a newer
 // change from another device.
 
 use crate::new_thread::Remembered;
+use crate::task_views::TaskView;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -14,6 +16,41 @@ pub const FIELD_RECENT_SLASH: &str = "recentSlash";
 pub const FIELD_LAST_PICKER: &str = "lastPicker";
 pub const FIELD_ACCENT: &str = "accent";
 pub const FIELD_DICTATION_WORDS: &str = "dictationWords";
+pub const FIELD_TASK_VIEWS: &str = "taskViews";
+
+/// Whether the saved views list follows the user through the runner's
+/// backend (docs/protocol/task-workspace.md, "Saved views (desktop)"). The
+/// starter views wait while it's `Asking`, so a Mac never makes its own
+/// before it knows whether a synced list exists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TaskViewsSync {
+    /// The runner hasn't said yet (or its backend hasn't answered it).
+    #[default]
+    Asking,
+    /// Kept on this Mac only: an older runner or backend, or no Convex.
+    Local,
+    /// The backend's list is known: adopted when there is one, else this
+    /// Mac's goes up once.
+    Synced,
+}
+
+impl TaskViewsSync {
+    /// From `userPrefs.get`'s answer or `userPrefs.updated`'s params: a
+    /// runner from before `fields` drops the field, so it's local.
+    pub fn from_envelope(value: &Value) -> Self {
+        let Some(fields) = value.get("fields").and_then(Value::as_array) else {
+            return Self::Local;
+        };
+        let carried = fields.iter().any(|f| f.as_str() == Some(FIELD_TASK_VIEWS));
+        if carried && value["synced"].as_bool() == Some(true) {
+            Self::Synced
+        } else if value["pending"].as_bool() == Some(true) {
+            Self::Asking
+        } else {
+            Self::Local
+        }
+    }
+}
 
 /// Portable subset of `Remembered` synced across Mac and phones.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,12 +191,13 @@ impl LastPickerPrefs {
 }
 
 /// Partial update to one or more cross-device preferences.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct UserPrefsPatch {
     pub recent_slash: Option<Vec<String>>,
     pub last_picker: Option<LastPickerPrefs>,
     pub accent: Option<String>,
     pub dictation_words: Option<Vec<String>>,
+    pub task_views: Option<Vec<TaskView>>,
 }
 
 impl UserPrefsPatch {
@@ -168,6 +206,7 @@ impl UserPrefsPatch {
             && self.last_picker.is_none()
             && self.accent.is_none()
             && self.dictation_words.is_none()
+            && self.task_views.is_none()
     }
 
     pub fn has_field(&self, field: &str) -> bool {
@@ -176,6 +215,7 @@ impl UserPrefsPatch {
             FIELD_LAST_PICKER => self.last_picker.is_some(),
             FIELD_ACCENT => self.accent.is_some(),
             FIELD_DICTATION_WORDS => self.dictation_words.is_some(),
+            FIELD_TASK_VIEWS => self.task_views.is_some(),
             _ => false,
         }
     }
@@ -192,6 +232,9 @@ impl UserPrefsPatch {
         }
         if other.dictation_words.is_some() {
             self.dictation_words = other.dictation_words;
+        }
+        if other.task_views.is_some() {
+            self.task_views = other.task_views;
         }
     }
 
@@ -218,6 +261,11 @@ impl UserPrefsPatch {
             } else {
                 None
             },
+            task_views: if other.task_views.is_none() {
+                self.task_views.clone()
+            } else {
+                None
+            },
         }
     }
 
@@ -235,6 +283,9 @@ impl UserPrefsPatch {
         if self.dictation_words.is_none() {
             self.dictation_words = baseline.dictation_words;
         }
+        if self.task_views.is_none() {
+            self.task_views = baseline.task_views;
+        }
     }
 
     pub fn to_json(&self) -> Value {
@@ -251,17 +302,21 @@ impl UserPrefsPatch {
         if let Some(words) = &self.dictation_words {
             obj.insert(FIELD_DICTATION_WORDS.into(), json!(words));
         }
+        if let Some(views) = &self.task_views {
+            obj.insert(FIELD_TASK_VIEWS.into(), json!(views));
+        }
         Value::Object(obj)
     }
 }
 
 /// Decoded payload of `userPrefs.get` / `userPrefs.updated`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct UserPrefsSnapshot {
     pub recent_slash: Option<Vec<String>>,
     pub last_picker: Option<LastPickerPrefs>,
     pub accent: Option<String>,
     pub dictation_words: Option<Vec<String>>,
+    pub task_views: Option<Vec<TaskView>>,
     pub revs: HashMap<String, u64>,
 }
 
@@ -320,11 +375,24 @@ impl UserPrefsSnapshot {
         if dictation_words.is_some() {
             revs.entry(FIELD_DICTATION_WORDS.into()).or_insert(1);
         }
+        // A view this version can't read is left out, as in the settings file.
+        let task_views = value
+            .get(FIELD_TASK_VIEWS)
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| crate::wire::read::<TaskView>(x.clone()))
+                    .collect::<Vec<_>>()
+            });
+        if task_views.is_some() {
+            revs.entry(FIELD_TASK_VIEWS.into()).or_insert(1);
+        }
         Self {
             recent_slash,
             last_picker,
             accent,
             dictation_words,
+            task_views,
             revs,
         }
     }
@@ -335,14 +403,14 @@ impl UserPrefsSnapshot {
 }
 
 /// One in-flight `userPrefs.set` RPC.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PrefsSave {
     pub seq: u64,
     pub patch: UserPrefsPatch,
     pub only_if_unset: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum PrefsSavePhase {
     #[default]
     Idle,
@@ -354,7 +422,7 @@ pub enum PrefsSavePhase {
 }
 
 /// What the desktop app should apply or send after a snapshot or save finishes.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PrefsEffect {
     pub apply: UserPrefsPatch,
     pub send: Option<PrefsSave>,
@@ -368,11 +436,33 @@ pub struct UserPrefsSync {
     seeded_this_connection: bool,
     next_seq: u64,
     phase: PrefsSavePhase,
+    task_views: TaskViewsSync,
+    /// Counts connections, so a wait from an earlier one is ignored.
+    connection: u64,
 }
 
 impl UserPrefsSync {
     pub fn on_connected(&mut self) {
         self.seeded_this_connection = false;
+        self.task_views = TaskViewsSync::Asking;
+        self.connection += 1;
+    }
+
+    pub fn connection(&self) -> u64 {
+        self.connection
+    }
+
+    pub fn task_views_sync(&self) -> TaskViewsSync {
+        self.task_views
+    }
+
+    pub fn set_task_views_sync(&mut self, state: TaskViewsSync) {
+        self.task_views = state;
+    }
+
+    /// The backend's saved views list as last heard, when there is one.
+    pub fn find_synced_task_views(&self) -> Option<&[TaskView]> {
+        self.last_server.task_views.as_deref()
     }
 
     pub fn on_disconnected(&mut self) -> UserPrefsPatch {
@@ -458,6 +548,16 @@ impl UserPrefsSync {
                 }
             }
         }
+        if let Some(views) = &incoming.task_views {
+            let rev = incoming.rev(FIELD_TASK_VIEWS);
+            if rev >= self.last_server.rev(FIELD_TASK_VIEWS) {
+                self.last_server.revs.insert(FIELD_TASK_VIEWS.into(), rev);
+                self.last_server.task_views = Some(views.clone());
+                if !self.field_pending(FIELD_TASK_VIEWS) {
+                    to_apply.task_views = Some(views.clone());
+                }
+            }
+        }
         to_apply
     }
 
@@ -494,6 +594,13 @@ impl UserPrefsSync {
                 .dictation_words
                 .clone()
                 .or_else(|| baseline.dictation_words.clone());
+        }
+        if touched.task_views.is_some() {
+            out.task_views = self
+                .last_server
+                .task_views
+                .clone()
+                .or_else(|| baseline.task_views.clone());
         }
         out
     }
@@ -536,6 +643,13 @@ impl UserPrefsSync {
                         seed.accent = Some(accent.clone());
                     }
                 }
+            }
+            // This Mac's list goes up only where the backend has none, and
+            // only once the runner says it carries the field.
+            if self.task_views == TaskViewsSync::Synced
+                && self.last_server.rev(FIELD_TASK_VIEWS) == 0
+            {
+                seed.task_views.clone_from(&local.task_views);
             }
             if !seed.is_empty() {
                 self.seeded_this_connection = true;
@@ -658,6 +772,9 @@ impl UserPrefsSync {
             if unqueued.dictation_words.is_some() && apply.dictation_words.is_none() {
                 apply.dictation_words = self.last_server.dictation_words.clone();
             }
+            if unqueued.task_views.is_some() && apply.task_views.is_none() {
+                apply.task_views = self.last_server.task_views.clone();
+            }
             return PrefsEffect {
                 apply,
                 send: Some(next),
@@ -691,6 +808,11 @@ impl UserPrefsSync {
                 .is_some_and(|s| s.dictation_words.is_some())
         {
             apply.dictation_words = self.last_server.dictation_words.clone();
+        }
+        if in_flight.patch.task_views.is_some()
+            || returned.as_ref().is_some_and(|s| s.task_views.is_some())
+        {
+            apply.task_views = self.last_server.task_views.clone();
         }
         PrefsEffect {
             apply,
@@ -734,6 +856,9 @@ impl UserPrefsSync {
                     if unqueued.accent.is_some() {
                         apply.accent = self.last_server.accent.clone();
                     }
+                    if unqueued.task_views.is_some() {
+                        apply.task_views = self.last_server.task_views.clone();
+                    }
                 } else if self.synced {
                     apply = self.rollback_patch_for(&unqueued, &rollback_baseline);
                     failed_user_save = true;
@@ -767,6 +892,9 @@ impl UserPrefsSync {
             }
             if in_flight.patch.accent.is_some() {
                 apply.accent = self.last_server.accent.clone();
+            }
+            if in_flight.patch.task_views.is_some() {
+                apply.task_views = self.last_server.task_views.clone();
             }
             return PrefsEffect {
                 apply,
@@ -976,6 +1104,174 @@ mod tests {
         assert_eq!(eff.apply.accent.as_deref(), Some("fur"));
         let next = eff.send.expect("still sends queued recentSlash");
         assert_eq!(next.patch.recent_slash, Some(s(&["commit"])));
+    }
+
+    fn synced_views() -> Value {
+        json!([
+            {
+                "id": "v_bugsorurgent",
+                "name": "Bugs or urgent",
+                "filter": { "all": [
+                    { "any": [
+                        { "field": "kind", "op": "is", "values": ["bug"] },
+                        { "field": "priority", "op": "is", "values": ["urgent"] }
+                    ] },
+                    { "field": "mood", "op": "feels", "values": ["heavy"] }
+                ] },
+                "layout": "board",
+                "pinnedBy": { "device": "phone" }
+            },
+            { "id": "v_pressing", "name": "Pressing", "builtin": "pressing", "filter": { "all": [] } }
+        ])
+    }
+
+    #[test]
+    fn task_views_round_trip_what_this_version_cant_read() {
+        let envelope = json!({
+            "prefs": { "taskViews": synced_views(), "revs": { "taskViews": 4 } },
+            "synced": true,
+            "fields": ["accent", "taskViews"],
+            "pending": false
+        });
+        let (synced, snap) = UserPrefsSnapshot::decode_envelope(&envelope);
+        assert!(synced);
+        let snap = snap.expect("prefs");
+        assert_eq!(snap.rev(FIELD_TASK_VIEWS), 4);
+        let patch = UserPrefsPatch {
+            task_views: snap.task_views,
+            ..Default::default()
+        };
+        assert_eq!(patch.to_json()[FIELD_TASK_VIEWS], synced_views());
+    }
+
+    #[test]
+    fn task_views_sync_follows_what_the_runner_says() {
+        // A runner from before `fields`: it drops the field.
+        assert_eq!(
+            TaskViewsSync::from_envelope(&json!({ "prefs": null, "synced": true })),
+            TaskViewsSync::Local
+        );
+        // Its backend is older than 158.
+        assert_eq!(
+            TaskViewsSync::from_envelope(
+                &json!({ "prefs": null, "synced": true, "fields": ["accent"], "pending": false })
+            ),
+            TaskViewsSync::Local
+        );
+        // Sync off.
+        assert_eq!(
+            TaskViewsSync::from_envelope(
+                &json!({ "prefs": null, "synced": false, "fields": [], "pending": false })
+            ),
+            TaskViewsSync::Local
+        );
+        // The backend hasn't answered yet.
+        assert_eq!(
+            TaskViewsSync::from_envelope(
+                &json!({ "prefs": null, "synced": false, "fields": [], "pending": true })
+            ),
+            TaskViewsSync::Asking
+        );
+        assert_eq!(
+            TaskViewsSync::from_envelope(
+                &json!({ "prefs": null, "synced": true, "fields": ["taskViews"], "pending": false })
+            ),
+            TaskViewsSync::Synced
+        );
+        let mut sync = UserPrefsSync::default();
+        sync.set_task_views_sync(TaskViewsSync::Synced);
+        sync.on_connected();
+        assert_eq!(sync.task_views_sync(), TaskViewsSync::Asking);
+    }
+
+    fn views(names: &[&str]) -> Vec<TaskView> {
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                serde_json::from_value(json!({ "id": format!("v_view{i:04}"), "name": name }))
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn local_views_go_up_once_and_only_where_the_backend_has_none() {
+        let local = UserPrefsPatch {
+            task_views: Some(views(&["Mine"])),
+            ..Default::default()
+        };
+        // Not while the runner hasn't said it carries them.
+        let mut sync = UserPrefsSync::default();
+        sync.set_task_views_sync(TaskViewsSync::Local);
+        assert!(sync.on_server_snapshot(true, None, &local).send.is_none());
+
+        let mut sync = UserPrefsSync::default();
+        sync.set_task_views_sync(TaskViewsSync::Synced);
+        let seed = sync
+            .on_server_snapshot(true, None, &local)
+            .send
+            .expect("seeds the list");
+        assert!(seed.only_if_unset);
+        assert_eq!(seed.patch.task_views, Some(views(&["Mine"])));
+
+        // A list on the backend is adopted, and nothing goes up.
+        let mut sync = UserPrefsSync::default();
+        sync.set_task_views_sync(TaskViewsSync::Synced);
+        let eff = sync.on_server_snapshot(
+            true,
+            Some(UserPrefsSnapshot {
+                task_views: Some(views(&["Theirs"])),
+                revs: HashMap::from([(FIELD_TASK_VIEWS.into(), 2)]),
+                ..Default::default()
+            }),
+            &local,
+        );
+        assert!(eff.send.is_none());
+        assert_eq!(eff.apply.task_views, Some(views(&["Theirs"])));
+        assert_eq!(sync.find_synced_task_views(), Some(&views(&["Theirs"])[..]));
+    }
+
+    #[test]
+    fn a_refused_views_edit_rolls_back_to_the_list_before_it() {
+        let mut sync = UserPrefsSync::default();
+        sync.set_task_views_sync(TaskViewsSync::Synced);
+        sync.on_server_snapshot(
+            true,
+            Some(UserPrefsSnapshot {
+                task_views: Some(views(&["A"])),
+                revs: HashMap::from([(FIELD_TASK_VIEWS.into(), 1)]),
+                ..Default::default()
+            }),
+            &UserPrefsPatch::default(),
+        );
+        let save = sync
+            .queue_save(
+                UserPrefsPatch {
+                    task_views: Some(views(&["A", "B"])),
+                    ..Default::default()
+                },
+                false,
+                UserPrefsPatch {
+                    task_views: Some(views(&["A"])),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // Another device's list arrives meanwhile: held while this edit is out.
+        let mid = sync.on_server_snapshot(
+            true,
+            Some(UserPrefsSnapshot {
+                task_views: Some(views(&["C"])),
+                revs: HashMap::from([(FIELD_TASK_VIEWS.into(), 2)]),
+                ..Default::default()
+            }),
+            &UserPrefsPatch::default(),
+        );
+        assert!(mid.apply.task_views.is_none());
+        let eff = sync.on_save_err(save.seq, false);
+        assert!(eff.failed_user_save);
+        assert_eq!(eff.apply.task_views, Some(views(&["C"])));
     }
 
     #[test]

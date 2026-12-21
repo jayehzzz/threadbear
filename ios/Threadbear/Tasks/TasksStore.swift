@@ -63,7 +63,12 @@ final class TasksStore {
     /// Why the last change was put back. Cleared after a while by the page.
     var editNote: String?
 
+    /// The chip picked, as remembered; `activeFilter` is what it comes to
+    /// with the saved views there are.
     var filter: TaskFilter { didSet { save(filter.storageKey, "taskFilter"); recompute() } }
+    /// The Mac's saved views (nil: it has synced none). With them the chips
+    /// are All, then each view, in place of the fixed ones. Read only here.
+    var savedViews: [SavedTaskView]? { didSet { if savedViews != oldValue { adoptViews() } } }
     var layout: TasksLayout { didSet { save(layout.rawValue, "taskLayout") } }
     var sort: TaskSort { didSet { save(sort.rawValue, "taskSort"); recompute() } }
     var group: TaskGroup { didSet { save(group.rawValue, "taskGroup"); recompute() } }
@@ -107,7 +112,20 @@ final class TasksStore {
 
     private var show: TaskShow { TaskShow(closed: showClosed, subtaskRows: subtaskRows, agentAdded: agentAdded) }
     var isCustomized: Bool { sort != .added || group != TaskGroup.none || show != TaskShow() }
-    var openCount: Int { counts[filter] ?? 0 }
+    var openCount: Int { counts[activeFilter] ?? 0 }
+
+    var activeFilter: TaskFilter { filter.resolve(views: savedViews) }
+    /// The saved view picked, if one is.
+    var activeView: SavedTaskView? { activeFilter.findView(in: savedViews) }
+    var chips: [TaskFilter] { TaskFilter.listChips(views: savedViews) }
+    /// A saved view's own sort and grouping hold while it's picked, as on the Mac.
+    var shownSort: TaskSort { activeView?.sort ?? sort }
+    var shownGroup: TaskGroup { activeView?.group ?? group }
+    private var shownShow: TaskShow { show.applying(activeView) }
+
+    func title(of chip: TaskFilter) -> String {
+        chip.findView(in: savedViews)?.name ?? chip.title
+    }
 
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private var ready = false
@@ -130,6 +148,18 @@ final class TasksStore {
     }
 
     private func save(_ value: Any, _ key: String) { defaults.set(value, forKey: key) }
+
+    /// A new list of views: a choice it no longer has falls back (to All, or
+    /// Pressing to its view) and is remembered so. With no list yet, the
+    /// remembered one waits, as the list may still be on its way.
+    private func adoptViews() {
+        let resolved = filter.resolve(views: savedViews)
+        if savedViews != nil, resolved != filter {
+            filter = resolved
+        } else {
+            recompute()
+        }
+    }
 
     func findTask(_ id: String) -> PhoneTask? { tasksById[id] }
 
@@ -196,7 +226,7 @@ final class TasksStore {
         guard canEdit || edits.allSatisfy(\.isTick) else { return }
         let entry = PendingEdit(edits: edits)
         pending[task.id, default: []].append(entry)
-        if edits.contains(where: { if case let .state(s) = $0 { s == .done || s == .dropped } else { false } }), !showClosed {
+        if edits.contains(where: { if case let .state(s) = $0 { s == .done || s == .dropped } else { false } }), !shownShow.closed {
             lingering.insert(task.id)
             Task {
                 try? await Task.sleep(for: .milliseconds(1400))
@@ -279,21 +309,27 @@ final class TasksStore {
             }
             return (t, status(t))
         }
-        counts = TaskFilters.countOpenTasks(all, filters: TaskFilter.fixedFilters + (filter.projectId == nil ? [] : [filter]), today: today)
+        let filter = activeFilter
+        let views = savedViews ?? []
+        let now = Date.now
+        counts = TaskFilters.countOpenTasks(all, filters: chips + (filter.projectId == nil ? [] : [filter]), today: today,
+                                            views: views, now: now)
         var perProject: [String: Int] = [:]
         for (t, s) in all where s != .done && s != .dropped {
             for id in TaskView.memberships(t) { perProject[id, default: 0] += 1 }
         }
         projectCounts = perProject
         let today = today
-        let filter = filter
         let query = query
-        let matching = all.filter { filter.matches($0.task, status: $0.status, today: today) && TaskFilters.matchesSearch($0.task, query: query) }
-        lines = TaskView.lines(matching, all: all, show: show, sort: sort)
+        let matching = all.filter {
+            filter.matches($0.task, status: $0.status, today: today, views: views, now: now) && TaskFilters.matchesSearch($0.task, query: query)
+        }
+        let show = shownShow
+        lines = TaskView.lines(matching, all: all, show: show, sort: shownSort)
         var every = show
         every.subtaskRows = true
-        everyLines = TaskView.lines(matching, all: all, show: every, sort: sort)
-        hiddenClosedCount = showClosed ? 0 : matching.filter { $0.status == .done || $0.status == .dropped }.count
+        everyLines = TaskView.lines(matching, all: all, show: every, sort: shownSort)
+        hiddenClosedCount = show.closed ? 0 : matching.filter { $0.status == .done || $0.status == .dropped }.count
         columns = TaskFilters.listBoardColumns(lines)
         recomputeRows()
         recomputeMonth()
@@ -302,7 +338,8 @@ final class TasksStore {
     private func recomputeRows() {
         guard ready else { return }
         let names = projects.map { (id: $0.id, title: $0.title) }
-        sections = TaskView.sections(lines, group: group, projects: names).map { section in
+        let show = shownShow
+        sections = TaskView.sections(lines, group: shownGroup, projects: names).map { section in
             TaskSectionRows(section: section, rows: TaskView.rows(section.lines, all: all, unfolded: unfolded, show: show, now: .now))
         }
     }

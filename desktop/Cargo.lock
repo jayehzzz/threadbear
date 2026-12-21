@@ -7390,6 +7390,7 @@ dependencies = [
  "dunce",
  "libc",
  "markdown",
+ "proptest",
  "qrcodegen",
  "roxmltree 0.21.2",
  "rustc-demangle",

@@ -272,6 +272,205 @@ pub(crate) mod tests {
             assert!(spent < 0.1, "{}... took {spent}s", &html[..10]);
         }
     }
+
+    /// Random-input checks: any bytes, or markup strung together from tags,
+    /// quotes, `=`, entities and pieces left open.
+    mod properties {
+        use super::super::*;
+        use super::cpu_seconds;
+        use proptest::prelude::*;
+        use proptest::sample::select;
+
+        const PIECES: &[&str] = &[
+            "<", ">", "<img", "<IMG", "<a", "</p>", "<!--", "-->", " ", "\t", "\n", "/", "=", "\"",
+            "'", "src", "SRC", "srcset=", "alt", "&amp;", "&", "x.png", "é", "😀",
+        ];
+        /// Markup that leaves the reader outside a tag.
+        const CLOSED: &[&str] = &[
+            "<p>",
+            "text ",
+            "<a href='y'>",
+            "<img alt=\"z\">",
+            "<img src=Z.png>",
+            "<!-- c -->",
+            "</p>",
+            "<br/>",
+            "&amp; ",
+            "é",
+        ];
+        /// Daybreak 118 and 120's shapes, and other unclosed ones.
+        const ADVERSARIAL: &[&str] = &[
+            "<a b=",
+            "<img a=\"",
+            "<img a='",
+            "<img ",
+            "<a src=srcset=",
+            "<",
+            "<a b",
+            "= ",
+            "<a b=x ",
+            "\"",
+            "&amp;",
+            "<img/src=",
+            "srcset=",
+        ];
+
+        /// A failure is shrunk and printed; nothing is written beside the
+        /// source (a check host's copy would only lose it).
+        fn config() -> ProptestConfig {
+            ProptestConfig {
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            }
+        }
+
+        fn htmlish() -> impl Strategy<Value = Vec<u8>> {
+            prop_oneof![
+                prop::collection::vec(select(PIECES), 0..60).prop_map(|p| p.concat().into_bytes()),
+                prop::collection::vec(any::<u8>(), 0..300),
+            ]
+        }
+
+        fn amp_bytes() -> impl Strategy<Value = Vec<u8>> {
+            let pieces: &[&str] = &["&amp;", "&", "amp;", "&am", "a", ";", "é"];
+            prop_oneof![
+                prop::collection::vec(select(pieces), 0..10).prop_map(|p| p.concat().into_bytes()),
+                prop::collection::vec(any::<u8>(), 0..20),
+            ]
+        }
+
+        /// `value` with each `&amp;` read as `&`: `str::replace` over the
+        /// bytes as Latin-1 characters, one per byte, so any bytes go.
+        fn unescape(value: &[u8]) -> Vec<u8> {
+            let latin1: String = value.iter().map(|&b| char::from(b)).collect();
+            latin1
+                .replace("&amp;", "&")
+                .chars()
+                .map(|c| c as u8)
+                .collect()
+        }
+
+        /// Where `part` starts in `whole`, when it's a slice of it.
+        fn offset(whole: &[u8], part: &[u8]) -> Option<usize> {
+            let (w, p) = (whole.as_ptr() as usize, part.as_ptr() as usize);
+            (p >= w && p + part.len() <= w + whole.len()).then(|| p - w)
+        }
+
+        proptest! {
+            #![proptest_config(config())]
+
+            /// Every tag, name and value handed out is a slice of the input:
+            /// a tag right after its `<`, then each name before its value,
+            /// each attribute after the last one's value (nothing inside a
+            /// value is read again).
+            #[test]
+            fn each_attribute_hands_out_slices_in_order(text in htmlish()) {
+                let mut seen = vec![];
+                each_attribute(&text, |tag, name, value| {
+                    seen.push([(offset(&text, tag), tag.len()), (offset(&text, name), name.len()), (offset(&text, value), value.len())]);
+                    true
+                });
+                let mut read_to = 0;
+                for [(tag, tag_len), (name, name_len), (value, value_len)] in seen {
+                    let (Some(tag), Some(name), Some(value)) = (tag, name, value) else {
+                        return Err(TestCaseError::fail("a slice from outside the input"));
+                    };
+                    prop_assert!(tag >= 1 && text[tag - 1] == b'<' && tag_len > 0 && text[tag].is_ascii_alphabetic());
+                    prop_assert!(tag + tag_len <= name && name_len > 0, "{tag}+{tag_len} {name}");
+                    prop_assert!(read_to <= name, "name at {name} inside what was read to {read_to}");
+                    prop_assert!(name + name_len <= value, "{name}+{name_len} {value}");
+                    read_to = value + value_len;
+                }
+            }
+
+            /// It stops at the first `false`.
+            #[test]
+            fn each_attribute_stops_when_told(text in htmlish(), stop in 1usize..8) {
+                let mut all = 0;
+                each_attribute(&text, |_, _, _| {
+                    all += 1;
+                    true
+                });
+                let mut calls = 0;
+                each_attribute(&text, |_, _, _| {
+                    calls += 1;
+                    calls < stop
+                });
+                prop_assert_eq!(calls, all.min(stop));
+            }
+
+            /// `&amp;` reads as `&` and nothing else changes.
+            #[test]
+            fn unescaped_amp_eq_reads_amp_as_ampersand(value in amp_bytes(), other in amp_bytes(), same in any::<bool>()) {
+                let want = if same { unescape(&value) } else { other };
+                prop_assert_eq!(unescaped_amp_eq(&value, &want), unescape(&value) == want);
+            }
+
+            /// A drag shows its image exactly when some `<img>`'s `src`
+            /// reads as the URL.
+            #[test]
+            fn drag_html_is_any_img_src_of_the_url(
+                html in htmlish(),
+                url in prop_oneof!["[a-z&;.:/]{0,12}", Just("x.png".to_owned()), Just("&".to_owned())],
+            ) {
+                let mut any = false;
+                each_attribute(&html, |tag, name, value| {
+                    any |= tag.eq_ignore_ascii_case(b"img")
+                        && name.eq_ignore_ascii_case(b"src")
+                        && unescape(value) == url.as_bytes();
+                    true
+                });
+                prop_assert_eq!(drag_html_shows_image(&html, &url), any && !url.is_empty());
+            }
+
+            /// An `<img src>` of the URL after any whole tags is found,
+            /// escaped or not, whatever follows; the same URL as a link
+            /// isn't.
+            #[test]
+            fn an_img_of_the_url_is_found(
+                before in prop::collection::vec(select(CLOSED), 0..8),
+                after in htmlish(),
+                url in "[a-z0-9&=?:/.;]{1,30}",
+                quote in select(&["\"", "'"][..]),
+                escape in any::<bool>(),
+                tag in select(&["img", "IMG", "Img"][..]),
+            ) {
+                let before = before.concat();
+                let src = if escape || url.contains("&amp;") { url.replace('&', "&amp;") } else { url.clone() };
+                let mut html = format!("{before}<{tag} alt=x src={quote}{src}{quote}>").into_bytes();
+                html.extend(after);
+                prop_assert!(drag_html_shows_image(&html, &url));
+                let link = format!("{before}<a href={quote}{src}{quote}>");
+                prop_assert!(!drag_html_shows_image(link.as_bytes(), &url));
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig { cases: 32, ..config() })]
+
+            /// 200 KB of unclosed shapes is read in one pass (Daybreak 118
+            /// and 120 took seconds to hours). Linear is a few milliseconds
+            /// even unoptimized; the quadratic reading was billions of steps.
+            #[test]
+            fn adversarial_markup_is_read_in_one_pass(units in prop::collection::vec(select(ADVERSARIAL), 1..4)) {
+                let unit = units.concat();
+                let text = unit.repeat(200 * 1024 / unit.len() + 1);
+                let started = cpu_seconds();
+                let mut calls = 0usize;
+                each_attribute(text.as_bytes(), |_, _, _| {
+                    calls += 1;
+                    true
+                });
+                let _ = drag_html_shows_image(text.as_bytes(), "https://example.com/x");
+                let spent = cpu_seconds() - started;
+                // Thread CPU time on unix; elsewhere it's wall time on a
+                // possibly busy CI machine, so allow more. A quadratic reader
+                // takes minutes here, not seconds.
+                let limit = if cfg!(unix) { 0.25 } else { 2.0 };
+                prop_assert!(spent < limit, "{:?} x {} took {spent}s ({calls} attributes)", unit, text.len() / unit.len());
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -584,9 +584,19 @@ private fun Transcript(
     }
 }
 
-/** Below the newest message: what the thread is doing, or the card waiting on Mike. */
+/** Below the newest message: a running council's stage bar, then what the thread is doing, or the card waiting on Mike. */
 @Composable
 private fun StatusCard(vm: ThreadViewModel, thread: PhoneThread, messages: List<PhoneMessage>, nothingOnItsWay: Boolean, live: Boolean, leave: () -> Unit) {
+    Column {
+        thread.council?.takeIf { thread.archivedAt == null }?.let { council ->
+            CouncilBar(council) { press, failed -> vm.send(press.command, onFailed = { failed() }) }
+        }
+        StatusCardBody(vm, thread, messages, nothingOnItsWay, live, leave)
+    }
+}
+
+@Composable
+private fun StatusCardBody(vm: ThreadViewModel, thread: PhoneThread, messages: List<PhoneMessage>, nothingOnItsWay: Boolean, live: Boolean, leave: () -> Unit) {
     val model = LocalModel.current
     val signals = LocalSignals.current
     val colors = MaterialTheme.colorScheme

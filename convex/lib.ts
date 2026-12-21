@@ -3,6 +3,7 @@ import { ConvexError } from 'convex/values';
 import type { QueryCtx, MutationCtx } from './_generated/server';
 import type { Id } from './_generated/dataModel';
 import { BOX_KEY_PREFIX, BOX_READS, callerFrom, FORBIDDEN, forbiddenMessage, isOwnerKey, mayCall, validRunnerId, type Caller } from './runnerAccess';
+import { findTaskViewsProblem, type TaskViewPref } from '../runner/src/task-view-limits';
 
 // A runner's word that Mike is at its Mac counts while it's still checking
 // in; a Mac that's asleep or offline counts as away (devices.ts
@@ -279,6 +280,7 @@ export type UserPrefsPatch = {
   lastPicker?: LastPickerPrefs;
   accent?: string;
   dictationWords?: string[];
+  taskViews?: TaskViewPref[];
 };
 
 export type UserPrefsSnapshot = UserPrefsPatch & {
@@ -355,20 +357,27 @@ function cleanUserPrefsPatch(patch: UserPrefsPatch): UserPrefsPatch {
     }
     out.dictationWords = cleaned;
   }
+  if (patch.taskViews !== undefined) {
+    const problem = findTaskViewsProblem(patch.taskViews);
+    if (problem) throw new ConvexError({ kind: 'invalid', message: problem });
+    out.taskViews = patch.taskViews;
+  }
   return out;
 }
 
-function formatUserPrefs(row: { recentSlash?: string[]; lastPicker?: LastPickerPrefs; accent?: string; dictationWords?: string[]; revs?: Record<string, number> }): UserPrefsSnapshot {
+function formatUserPrefs(row: { recentSlash?: string[]; lastPicker?: LastPickerPrefs; accent?: string; dictationWords?: string[]; taskViews?: TaskViewPref[]; revs?: Record<string, number> }): UserPrefsSnapshot {
   const revs: Record<string, number> = { ...(row.revs ?? {}) };
   if (row.recentSlash !== undefined && !(revs.recentSlash! > 0)) revs.recentSlash = 1;
   if (row.lastPicker !== undefined && !(revs.lastPicker! > 0)) revs.lastPicker = 1;
   if (row.accent !== undefined && !(revs.accent! > 0)) revs.accent = 1;
   if (row.dictationWords !== undefined && !(revs.dictationWords! > 0)) revs.dictationWords = 1;
+  if (row.taskViews !== undefined && !(revs.taskViews! > 0)) revs.taskViews = 1;
   return {
     ...(row.recentSlash !== undefined ? { recentSlash: row.recentSlash } : {}),
     ...(row.lastPicker !== undefined ? { lastPicker: row.lastPicker } : {}),
     ...(row.accent !== undefined ? { accent: row.accent } : {}),
     ...(row.dictationWords !== undefined ? { dictationWords: row.dictationWords } : {}),
+    ...(row.taskViews !== undefined ? { taskViews: row.taskViews } : {}),
     revs,
   };
 }
@@ -382,7 +391,7 @@ function stableJson(v: unknown): string {
   return `{${entries.map(([k, val]) => `${JSON.stringify(k)}:${stableJson(val)}`).join(',')}}`;
 }
 
-// Cross-device user preferences (API 118): null until any field is saved. Each
+// Cross-device user preferences (API 118; `taskViews` from 158): null until any field is saved. Each
 // field has its own monotonic revision in `revs` so independent updates never
 // clobber each other and `onlyIfUnset` seeds per field atomically.
 export async function readUserPrefs(ctx: QueryCtx): Promise<UserPrefsSnapshot | null> {
@@ -392,7 +401,7 @@ export async function readUserPrefs(ctx: QueryCtx): Promise<UserPrefsSnapshot | 
 
 export async function saveUserPrefs(ctx: MutationCtx, patch: UserPrefsPatch, onlyIfUnset?: boolean): Promise<UserPrefsSnapshot> {
   const cleaned = cleanUserPrefsPatch(patch);
-  const fields = (['recentSlash', 'lastPicker', 'accent', 'dictationWords'] as const).filter((k) => cleaned[k] !== undefined);
+  const fields = (['recentSlash', 'lastPicker', 'accent', 'dictationWords', 'taskViews'] as const).filter((k) => cleaned[k] !== undefined);
   const row = await ctx.db.query('userPrefs').first();
   const base = row ? formatUserPrefs(row) : { revs: {} as Record<string, number> };
   const next: UserPrefsSnapshot = { ...base, revs: { ...base.revs } };

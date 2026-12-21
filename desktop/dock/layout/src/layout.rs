@@ -53,6 +53,13 @@ impl DockEdge {
     }
 }
 
+/// Which tabs a group command closes, relative to the right-clicked tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseTabs {
+    Others,
+    All,
+}
+
 /// One or more panels in the same space, as tabs when there are several.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DockGroup {
@@ -493,6 +500,34 @@ impl DockLayout {
             return;
         };
         self.root = rest;
+    }
+
+    /// Act only on tabs from the menu that still belong to this group.
+    /// Switching threads while a menu is open can replace the tabs beside it.
+    pub fn close_group_tabs(
+        &mut self,
+        menu: &DockGroup,
+        clicked: &str,
+        scope: CloseTabs,
+        can_close: impl Fn(&str) -> bool,
+    ) {
+        let Some(current) = self.group_containing(clicked) else {
+            return;
+        };
+        if current.id != menu.id || !menu.panels.iter().any(|p| p == clicked) {
+            return;
+        }
+        for tab in current.panels {
+            if (scope == CloseTabs::All || tab != clicked)
+                && menu.panels.contains(&tab)
+                && can_close(&tab)
+            {
+                self.close(&tab);
+            }
+        }
+        if scope == CloseTabs::Others {
+            self.select(clicked);
+        }
     }
 
     /// Gives a panel a new id where it is: the same tab, window and hidden

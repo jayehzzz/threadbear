@@ -586,6 +586,9 @@ export class Librarian {
       && this.host.threadRecords().some(t => t.id === rec.id && t.cwd === cwd && this.askEligible(t))
       && read()?.seq === event.seq;
     const candidates = tasks.filter(t => Date.parse(t.updatedAt) <= Date.parse(event.at) && mentionsCondition(t.title, event.said));
+    // Ids and counts only, never titles or message text: enough to count
+    // checks, suggestions and refusals at the experiment's check-in.
+    if (candidates.length) this.log.info('task ready check', { source: owner ? 'owner' : 'agent', candidates: candidates.length, threadId: rec.id });
     for (const task of candidates.slice(0, 3)) {
       if (!current()) return;
       if (!eligible(task)) continue;
@@ -595,9 +598,17 @@ export class Librarian {
       this.rollDay();
       this.used(result);
       const decision = parseAnswer(result.value);
-      if (decision?.ready !== true || typeof decision.temporary !== 'boolean' || typeof decision.why !== 'string') continue;
+      const verdict = decision?.ready === true ? 'malformed' : 'not ready';
+      if (decision?.ready !== true || typeof decision.temporary !== 'boolean' || typeof decision.why !== 'string') {
+        this.log.info('task ready verdict', { taskId: task.id, verdict });
+        continue;
+      }
       const why = decision.why.trim().replace(/\s+/g, ' ');
-      if (!why || why.length > 160 || !eligible(task)) continue;
+      if (!why || why.length > 160 || !eligible(task)) {
+        this.log.info('task ready verdict', { taskId: task.id, verdict: 'ready, dropped' });
+        continue;
+      }
+      this.log.info('task ready verdict', { taskId: task.id, verdict: 'ready', temporary: decision.temporary });
       store.markReady?.(task, { why, temporary: decision.temporary, ...(owner ? { inlineThreadId: rec.id } : {}) });
     }
   }

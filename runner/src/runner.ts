@@ -188,7 +188,7 @@ import { NEW_WATCH, type InboxWatch } from './inbox-empty.ts';
 import { newThreadsPart, type NewThreadsPart } from './runner/new-threads.ts';
 import { warmStartPart, type WarmStartPart, type Spare } from './runner/warm-start.ts';
 import { councilPart, type CouncilPart, type CouncilRun } from './runner/council.ts';
-import { COUNCIL_PATCH } from './council.ts';
+import { COUNCIL_PATCH, councilProgress } from './council.ts';
 import { LAB_REVIEW_ROUNDS, isReviewReminder, applyAnswers, fixedSinceLastRound, labReviewPart, ledgerCard, openFindings, parseVerdict, type LabReviewPart } from './runner/lab-review.ts';
 import { looseEndsPart, WAITING_TO_LAND_RECHECK_MS, type LooseEndsPart } from './runner/loose-ends.ts';
 import { quietInboxPart, type QuietInboxPart } from './runner/quiet-inbox.ts';
@@ -221,7 +221,7 @@ export type Notification =
   | { method: 'clis.updated'; params: { clis: CliStatus[] } }
   | { method: 'settings.updated'; params: { settings: Settings } }
   | { method: 'starredModels.updated'; params: { models: string[] | null; rev?: number; synced: boolean } }
-  | { method: 'userPrefs.updated'; params: { prefs: import('./sync.ts').UserPrefsSnapshot | null; synced: boolean } }
+  | { method: 'userPrefs.updated'; params: import('./sync.ts').UserPrefsEnvelope }
   | { method: 'instructions.updated'; params: { instructions: import('./instructions.ts').StandingInstructions } }
   | { method: 'runner.updates'; params: { updates: RunnerUpdates } }
   | { method: 'projects.updated'; params: { projects: Project[] } }
@@ -963,10 +963,10 @@ export type RunnerDeps = {
   // starts with, and the summary's `projects`. Started by start().
   projects?: Projects;
   taskNews?: (threadId: string, text?: string) => string | undefined;
-  /** Why a finished thread waits for Mike over a task: one of his that closes when he archives it (project-tasks-store.ts, waitingWhy). */
+  /** Why a finished thread waits for Mike over a task: one of his an agent finished there, his to tick off (project-tasks-store.ts, waitingWhy). */
   taskWaitWhy?: (threadId: string) => string | undefined;
-  /** Mike archived the thread: closes his tasks that were waiting on that, and names them (project-tasks-store.ts, closeWith). */
-  closeTasksWith?: (threadId: string) => string[];
+  /** Mike archived the thread (or, with `gone`, it was deleted): its done card's Close rows go with it, closing nothing (project-tasks-store.ts, forgetClosingWith). */
+  forgetTaskRowsWith?: (threadId: string, gone?: boolean) => void;
   /** Mike's standing instructions for every session (instructions.ts); '' for none. */
   standingInstructions?: () => string;
   /**
@@ -1124,10 +1124,10 @@ export class Runner {
   crossThreadOn?: () => boolean;
   projects?: Projects;
   taskNews?: (threadId: string, text?: string) => string | undefined;
-  /** Why a finished thread waits for Mike over a task: one of his that closes when he archives it (project-tasks-store.ts, waitingWhy). */
+  /** Why a finished thread waits for Mike over a task: one of his an agent finished there, his to tick off (project-tasks-store.ts, waitingWhy). */
   taskWaitWhy?: (threadId: string) => string | undefined;
-  /** Mike archived the thread: closes his tasks that were waiting on that, and names them (project-tasks-store.ts, closeWith). */
-  closeTasksWith?: (threadId: string) => string[];
+  /** Mike archived the thread (or, with `gone`, it was deleted): its done card's Close rows go with it, closing nothing (project-tasks-store.ts, forgetClosingWith). */
+  forgetTaskRowsWith?: (threadId: string, gone?: boolean) => void;
   standingInstructions?: () => string;
   memoryBrief?: (rec: ThreadRecord, req: VaultBriefRequest) => Partial<VaultBrief> | undefined;
   memoryViewInUse?: (view: string) => boolean;
@@ -1298,7 +1298,7 @@ export class Runner {
     this.projects = deps.projects;
     this.taskNews = deps.taskNews;
     this.taskWaitWhy = deps.taskWaitWhy;
-    this.closeTasksWith = deps.closeTasksWith;
+    this.forgetTaskRowsWith = deps.forgetTaskRowsWith;
     this.standingInstructions = deps.standingInstructions;
     this.memoryBrief = deps.memoryBrief;
     this.memoryViewInUse = deps.memoryViewInUse;
@@ -6251,10 +6251,9 @@ export class Runner {
         const verdict = by === 'mike' && params.verdict !== 'shouldHaveShown' ? params.verdict : undefined;
         // Said in the thread, for the agent or a sweeper reading it later.
         if (verdict && (archiving || verdict !== rec.archiveVerdict)) this.emit(st, { type: 'system.note', text: ARCHIVE_NOTES[verdict] });
-        // His tasks an agent finished here close now, as the done card said
-        // they would (docs/protocol/task-workspace.md, "Closing with the thread").
-        const closed = archiving && by === 'mike' ? this.closeTasksWith?.(rec.id) ?? [] : [];
-        if (closed.length) this.emit(st, { type: 'system.note', text: `Closed with this thread: ${closed.join(', ')}.` });
+        // The done card's Close rows go with it: a task of his he didn't tick
+        // stays open (docs/protocol/task-workspace.md, "Closing on the done card").
+        if (archiving && by === 'mike') this.forgetTaskRowsWith?.(rec.id);
         this.park(st, { kind: 'archive', by, ...(verdict ? { verdict } : {}) });
         stop = true;
       } else {
@@ -6368,6 +6367,8 @@ export class Runner {
     rt.deleted = true;
     const trashed = this.worktreeOp(st, { kind: 'trash' }).out.trashAction!;
     this.threads.delete(threadId);
+    // Its done card went with it, so nothing waits on that card any more.
+    this.forgetTaskRowsWith?.(threadId, true);
     this.abandonPendingReview(st, 'the thread it was reviewing was deleted', { parentAccess });
     this.councilThreadDeleted(st);
     this.waitedOnDeleted(threadId);
@@ -7469,6 +7470,8 @@ export class Runner {
     if (rec.waitingForRoom) s.waitingForRoom = { ...rec.waitingForRoom };
     if (rec.carryOnAtReset === false) s.carryOnAtReset = false;
     if (rec.waitingForNetwork) s.waitingForNetwork = { since: rec.waitingForNetwork.since };
+    const council = rec.archivedAt ? undefined : councilProgress(rec.council);
+    if (council) s.council = council;
     if (card) {
       s.needs = cleared ? 'nothing' : card.needs;
       if (afterJobs && !cleared) s.asksAfterJobs = true;

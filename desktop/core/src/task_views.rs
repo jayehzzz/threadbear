@@ -5,8 +5,8 @@
 //! them (`taskViews`).
 //!
 //! A clause this version can't read is kept as it came, so saving the list
-//! loses nothing, and is ignored when matching. A value it doesn't know
-//! matches nothing.
+//! loses nothing, and is ignored when matching (in an "or" group it never
+//! holds). A value it doesn't know matches nothing.
 
 use crate::project_tasks::{Owner, ProjectTask, Status};
 use crate::task_badge::{due_day, Rules};
@@ -18,6 +18,8 @@ use serde_json::{Map, Value};
 
 pub const VIEWS_MAX: usize = 50;
 pub const CLAUSES_MAX: usize = 12;
+/// Clauses in one "or" group.
+pub const GROUP_MAX: usize = 6;
 pub const VALUES_MAX: usize = 20;
 pub const NAME_CHARS_MAX: usize = 40;
 pub const VALUE_CHARS_MAX: usize = 200;
@@ -56,10 +58,10 @@ pub struct TaskView {
     pub extra: Map<String, Value>,
 }
 
-/// Every clause holds.
+/// Every entry holds: a clause, or an "or" group of them.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ViewFilter {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "read_entries")]
     pub all: Vec<Clause>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -69,9 +71,72 @@ pub struct ViewFilter {
 #[serde(untagged)]
 pub enum Clause {
     Known(Condition),
+    /// `{ "any": [...] }`: holds when one of its clauses does. Only at the
+    /// top: one inside a group never holds.
+    Group(OrGroup),
     /// A field or op this version doesn't know: saved back as it came, and
     /// ignored when matching.
     Unknown(Value),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OrGroup {
+    pub any: Vec<Clause>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// Where a condition is: its entry in `all`, and its place in that entry's
+/// group when it's in one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct At {
+    pub entry: usize,
+    pub choice: Option<usize>,
+}
+
+impl At {
+    pub fn plain(entry: usize) -> Self {
+        Self {
+            entry,
+            choice: None,
+        }
+    }
+}
+
+impl Clause {
+    /// Whether it holds, or None when this version can't read it, so it's
+    /// left out: an unknown clause, or a group of nothing but those.
+    fn find_holds(&self, task: &ProjectTask, status: Status, clock: &Clock) -> Option<bool> {
+        match self {
+            Self::Known(c) => Some(c.holds(task, status, clock)),
+            Self::Group(g) => {
+                let mut known = g.any.iter().filter_map(|c| match c {
+                    Self::Known(c) => Some(c),
+                    _ => None,
+                });
+                let first = known.next()?;
+                Some(
+                    first.holds(task, status, clock) || known.any(|c| c.holds(task, status, clock)),
+                )
+            }
+            Self::Unknown(_) => None,
+        }
+    }
+}
+
+/// A group of one clause is that clause, and an empty one is nothing.
+fn tidy_entry(clause: Clause) -> Option<Clause> {
+    match clause {
+        Clause::Group(mut g) if g.any.len() <= 1 => g.any.pop(),
+        other => Some(other),
+    }
+}
+
+fn read_entries<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Clause>, D::Error> {
+    Ok(Vec::<Clause>::deserialize(d)?
+        .into_iter()
+        .filter_map(tidy_entry)
+        .collect())
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -419,16 +484,38 @@ impl ViewFilter {
         }
     }
 
-    pub fn conditions(&self) -> impl Iterator<Item = (usize, &Condition)> {
-        self.all.iter().enumerate().filter_map(|(i, c)| match c {
-            Clause::Known(c) => Some((i, c)),
-            Clause::Unknown(_) => None,
+    /// Every condition it can read, those in groups too, in order.
+    pub fn conditions(&self) -> impl Iterator<Item = (At, &Condition)> {
+        self.all.iter().enumerate().flat_map(|(entry, clause)| {
+            let found: Box<dyn Iterator<Item = (At, &Condition)>> = match clause {
+                Clause::Known(c) => Box::new(std::iter::once((At::plain(entry), c))),
+                Clause::Group(g) => Box::new(g.any.iter().enumerate().filter_map(
+                    move |(choice, c)| match c {
+                        Clause::Known(c) => Some((
+                            At {
+                                entry,
+                                choice: Some(choice),
+                            },
+                            c,
+                        )),
+                        _ => None,
+                    },
+                )),
+                Clause::Unknown(_) => Box::new(std::iter::empty()),
+            };
+            found
         })
     }
 
-    fn condition_mut(&mut self, at: usize) -> Option<&mut Condition> {
-        match self.all.get_mut(at) {
-            Some(Clause::Known(c)) => Some(c),
+    fn condition_mut(&mut self, at: At) -> Option<&mut Condition> {
+        let clause = self.all.get_mut(at.entry)?;
+        let clause = match (clause, at.choice) {
+            (clause, None) => clause,
+            (Clause::Group(g), Some(choice)) => g.any.get_mut(choice)?,
+            _ => return None,
+        };
+        match clause {
+            Clause::Known(c) => Some(c),
             _ => None,
         }
     }
@@ -438,7 +525,7 @@ impl ViewFilter {
     }
 
     /// Clicking a chip's op: is becomes is not, and back.
-    pub fn flip_op(&mut self, at: usize) {
+    pub fn flip_op(&mut self, at: At) {
         if let Some(c) = self.condition_mut(at) {
             c.op = match c.op {
                 Op::Is => Op::IsNot,
@@ -449,23 +536,65 @@ impl ViewFilter {
 
     /// Ticking a value in a chip's menu, or unticking it. Unticking the last
     /// one takes the clause away.
-    pub fn toggle_value(&mut self, at: usize, value: &str) {
+    pub fn toggle_value(&mut self, at: At, value: &str) {
         let Some(c) = self.condition_mut(at) else {
             return;
         };
         if let Some(i) = c.values.iter().position(|v| v == value) {
             c.values.remove(i);
             if c.values.is_empty() {
-                self.all.remove(at);
+                self.remove(at);
             }
         } else if c.values.len() < VALUES_MAX {
             c.values.push(clip(value, VALUE_CHARS_MAX));
         }
     }
 
-    pub fn remove(&mut self, at: usize) {
-        if at < self.all.len() {
-            self.all.remove(at);
+    /// A chip's ×. Taking one out of a group of two leaves the other as a
+    /// plain clause.
+    pub fn remove(&mut self, at: At) {
+        if at.entry >= self.all.len() {
+            return;
+        }
+        let Some(choice) = at.choice else {
+            self.all.remove(at.entry);
+            return;
+        };
+        let Clause::Group(g) = &mut self.all[at.entry] else {
+            return;
+        };
+        if choice < g.any.len() {
+            g.any.remove(choice);
+        }
+        let entry = self.all.remove(at.entry);
+        if let Some(kept) = tidy_entry(entry) {
+            self.all.insert(at.entry, kept);
+        }
+    }
+
+    /// A chip's Or…: a new `is` clause with one value, as another choice
+    /// beside that chip, making a group or adding to its group. False when
+    /// there's no room for another.
+    pub fn add_choice(&mut self, at: At, field: Field, value: &str) -> bool {
+        let new = Clause::Known(Condition::new(
+            field,
+            Op::Is,
+            vec![clip(value, VALUE_CHARS_MAX)],
+        ));
+        match self.all.get_mut(at.entry) {
+            Some(Clause::Group(g)) if g.any.len() < GROUP_MAX => {
+                g.any.push(new);
+                true
+            }
+            Some(slot) if matches!(slot, Clause::Known(_)) => {
+                let old = std::mem::replace(slot, Clause::Unknown(Value::Null));
+                *slot = Clause::Group(OrGroup {
+                    any: vec![old, new],
+                    extra: Map::new(),
+                });
+                true
+            }
+            _ => false,
         }
     }
 
@@ -484,11 +613,12 @@ impl ViewFilter {
     }
 
     /// The single value of its only `is` clause for `field`, as a new task
-    /// made in the view takes it (a tag view's tag).
+    /// made in the view takes it (a tag view's tag). Not one in a group:
+    /// that's only one choice.
     pub fn find_only_value(&self, field: Field) -> Option<&str> {
         let mut found = self.conditions().filter(|(_, c)| c.field == field);
-        let (_, c) = found.next()?;
-        if found.next().is_some() || c.op != Op::Is || c.values.len() != 1 {
+        let (at, c) = found.next()?;
+        if found.next().is_some() || at.choice.is_some() || c.op != Op::Is || c.values.len() != 1 {
             return None;
         }
         c.values
@@ -515,21 +645,24 @@ impl TaskView {
         match self.builtin.as_deref() {
             Some(PRESSING) => pressing.matches(task, status, clock.today()),
             Some(_) => false,
-            None => self.filter.all.iter().all(|c| match c {
-                Clause::Known(c) => c.holds(task, status, clock),
-                Clause::Unknown(_) => true,
-            }),
+            None => self
+                .filter
+                .all
+                .iter()
+                .all(|c| c.find_holds(task, status, clock).unwrap_or(true)),
         }
     }
 
-    /// Done and dropped tasks show in a view that asks for them by status.
+    /// Done and dropped tasks show in a view that asks for them by status,
+    /// in a group too.
     pub fn shows_closed(&self) -> bool {
         self.filter
             .conditions()
             .any(|(_, c)| c.is_any_of(Field::Status, &["done", "dropped"]))
     }
 
-    /// Tasks an agent or the librarian added show in a view that asks for them.
+    /// Tasks an agent or the librarian added show in a view that asks for
+    /// them, in a group too.
     pub fn shows_agent_added(&self) -> bool {
         self.filter
             .conditions()
@@ -693,6 +826,35 @@ pub fn starter_views<'a>(tags: impl IntoIterator<Item = &'a str>) -> Vec<TaskVie
         let name = tidy_name(tag).unwrap_or_else(|| value.clone());
         views.push(starter(&id, &name, vec![is(Field::Tag, &value)]));
     }
+    views
+}
+
+/// Whether a saved list has had its starters. A list saved before the
+/// `taskViewStarters` mark was kept can only be judged by what's in it: a
+/// starter (even renamed or re-described) keeps its fixed id, and a tag's
+/// view or a copy of one has no sentence, where a view the user made
+/// always has. So a list of nothing but views made from sentences never
+/// got them (an update dropped the starters as it took over, and a view
+/// made before the next task list then stood in for the whole list).
+pub fn has_had_starters(list: &[TaskView]) -> bool {
+    let fixed = starters_with_icons();
+    list.iter()
+        .any(|v| v.prompt.is_none() || fixed.iter().any(|(s, _)| s.id == v.id))
+}
+
+/// The starters put before the views the user already made, which all
+/// stay: it's the starters that give way at the limit.
+pub fn starters_before<'a>(
+    own: Vec<TaskView>,
+    tags: impl IntoIterator<Item = &'a str>,
+) -> Vec<TaskView> {
+    let room = VIEWS_MAX.saturating_sub(own.len());
+    let mut views: Vec<TaskView> = starter_views(tags)
+        .into_iter()
+        .filter(|s| !own.iter().any(|v| v.id == s.id))
+        .take(room)
+        .collect();
+    views.extend(own);
     views
 }
 
@@ -1205,6 +1367,193 @@ mod tests {
         );
     }
 
+    fn urgent_or_due() -> Value {
+        json!({ "any": [
+            { "field": "due", "op": "is", "values": ["overdue", "today"] },
+            { "field": "priority", "op": "is", "values": ["urgent"] },
+        ] })
+    }
+
+    #[test]
+    fn a_group_holds_when_one_of_its_clauses_does() {
+        let c = clock_on("2026-12-16");
+        let shows = |clauses: Value, t: &ProjectTask| hit(clauses, t, Status::Todo, &c);
+        let group = json!([urgent_or_due()]);
+        assert!(shows(group.clone(), &due("2026-12-15")));
+        assert!(shows(group.clone(), &due("2026-12-16")));
+        assert!(shows(group.clone(), &task(json!({ "priority": "urgent" }))));
+        assert!(!shows(
+            group,
+            &task(json!({ "priority": "high", "due": "2026-12-20" }))
+        ));
+        // (overdue or today or urgent) and weekend.
+        let narrowed =
+            json!([urgent_or_due(), { "field": "tag", "op": "is", "values": ["weekend"] }]);
+        assert!(!shows(
+            narrowed.clone(),
+            &task(json!({ "priority": "urgent" }))
+        ));
+        assert!(shows(
+            narrowed,
+            &task(json!({ "priority": "urgent", "tags": ["weekend"] }))
+        ));
+    }
+
+    #[test]
+    fn groups_of_one_or_none_read_as_a_clause_or_nothing() {
+        let v = view(json!([
+            { "any": [] },
+            { "any": [{ "field": "kind", "op": "is", "values": ["bug"] }] },
+        ]));
+        assert_eq!(v.filter.all.len(), 1);
+        assert!(matches!(&v.filter.all[0], Clause::Known(c) if c.field == Field::Kind));
+        let written = serde_json::to_value(&v).unwrap();
+        assert_eq!(
+            written["filter"],
+            json!({ "all": [{ "field": "kind", "op": "is", "values": ["bug"] }] })
+        );
+        let empty = view(json!([{ "any": [] }]));
+        assert!(empty.filter.is_empty());
+        let c = clock_on("2026-12-16");
+        assert!(empty.matches(&task(json!({})), Status::Todo, &c, &Rules::default()));
+    }
+
+    #[test]
+    fn in_a_group_an_unknown_clause_never_holds_and_is_kept() {
+        let c = clock_on("2026-12-16");
+        let clauses = json!([{ "any": [
+            { "field": "estimate", "op": "is", "values": ["small"] },
+            { "field": "priority", "op": "is", "values": ["urgent"] },
+            { "any": [{ "field": "kind", "op": "is", "values": ["bug"] }, { "field": "kind", "op": "is", "values": ["chore"] }] },
+        ] }]);
+        assert!(!hit(clauses.clone(), &task(json!({})), Status::Todo, &c));
+        assert!(
+            !hit(
+                clauses.clone(),
+                &task(json!({ "kind": "bug" })),
+                Status::Todo,
+                &c
+            ),
+            "a group in a group never holds"
+        );
+        assert!(hit(
+            clauses.clone(),
+            &task(json!({ "priority": "urgent" })),
+            Status::Todo,
+            &c
+        ));
+        let written = serde_json::to_value(view(clauses.clone())).unwrap();
+        assert_eq!(written["filter"]["all"], clauses, "kept as it came");
+        // A group of nothing it can read is left out, as an unknown clause is.
+        let unknown = json!([
+            { "any": [{ "field": "estimate", "op": "is", "values": ["small"] }, { "field": "size", "op": "is", "values": ["big"] }] },
+            { "field": "priority", "op": "is", "values": ["high"] },
+        ]);
+        assert!(hit(
+            unknown,
+            &task(json!({ "priority": "high" })),
+            Status::Todo,
+            &c
+        ));
+    }
+
+    #[test]
+    fn a_group_round_trips_and_an_old_file_still_reads() {
+        let clauses =
+            json!([urgent_or_due(), { "field": "tag", "op": "is", "values": ["weekend"] }]);
+        let v = view(clauses.clone());
+        assert_eq!(
+            v.filter.conditions().map(|(at, _)| at).collect::<Vec<_>>(),
+            [
+                At {
+                    entry: 0,
+                    choice: Some(0)
+                },
+                At {
+                    entry: 0,
+                    choice: Some(1)
+                },
+                At::plain(1)
+            ]
+        );
+        let written = serde_json::to_value(&v).unwrap();
+        assert_eq!(written["filter"], json!({ "all": clauses }));
+        let back: TaskView = serde_json::from_value(written).unwrap();
+        assert_eq!(back, v);
+        let old: TaskView = serde_json::from_value(json!({
+            "id": "v_jr5zvu6c7", "name": "Due Now", "prompt": "due today or overdue",
+            "filter": { "all": [{ "field": "due", "op": "is", "values": ["today", "overdue"] }] }
+        }))
+        .unwrap();
+        assert_eq!(old.filter.conditions().count(), 1);
+        assert!(matches!(&old.filter.all[0], Clause::Known(_)));
+    }
+
+    #[test]
+    fn or_on_a_chip_makes_a_group_and_removing_down_to_one_leaves_a_clause() {
+        let mut f = view(one("priority", "is", &["urgent"])).filter;
+        assert!(f.add_choice(At::plain(0), Field::Due, "overdue"));
+        assert!(matches!(&f.all[0], Clause::Group(g) if g.any.len() == 2));
+        let in_group = At {
+            entry: 0,
+            choice: Some(1),
+        };
+        f.toggle_value(in_group, "today");
+        assert!(f.add_choice(in_group, Field::Tag, "weekend"));
+        assert_eq!(f.conditions().count(), 3);
+        assert_eq!(
+            f.find_only_value(Field::Tag),
+            None,
+            "a choice isn't what a new task takes"
+        );
+        for _ in 0..10 {
+            f.add_choice(At::plain(0), Field::Kind, "bug");
+        }
+        assert!(matches!(&f.all[0], Clause::Group(g) if g.any.len() == GROUP_MAX));
+        assert!(!f.add_choice(At::plain(0), Field::Kind, "bug"));
+        f.flip_op(in_group);
+        assert!(
+            matches!(&f.all[0], Clause::Group(g) if matches!(&g.any[1], Clause::Known(c) if c.op == Op::IsNot))
+        );
+        for _ in 0..GROUP_MAX - 1 {
+            f.remove(At {
+                entry: 0,
+                choice: Some(1),
+            });
+        }
+        assert!(matches!(&f.all[0], Clause::Known(c) if c.field == Field::Priority));
+        f.add_choice(At::plain(0), Field::Due, "today");
+        f.toggle_value(
+            At {
+                entry: 0,
+                choice: Some(0),
+            },
+            "urgent",
+        );
+        assert!(
+            matches!(&f.all[0], Clause::Known(c) if c.field == Field::Due),
+            "unticking the last value leaves the other plain"
+        );
+    }
+
+    #[test]
+    fn the_switches_look_inside_groups() {
+        let hidden = Show {
+            agent_added: false,
+            ..Show::default()
+        };
+        let v = view(json!([{ "any": [
+            { "field": "status", "op": "is", "values": ["done"] },
+            { "field": "addedBy", "op": "is", "values": ["agent"] },
+        ] }]));
+        assert!(v.show(hidden).closed && v.show(hidden).agent_added);
+        let not = view(json!([{ "any": [
+            { "field": "status", "op": "isNot", "values": ["done"] },
+            { "field": "addedBy", "op": "is", "values": ["you"] },
+        ] }]));
+        assert!(!not.show(hidden).closed && !not.show(hidden).agent_added);
+    }
+
     #[test]
     fn the_switches_give_way_to_what_a_view_asks_for() {
         let base = Show::default();
@@ -1293,6 +1642,114 @@ mod tests {
     }
 
     #[test]
+    fn a_list_of_only_his_own_views_is_owed_the_starters() {
+        let mut own = starter("v_jr5zvu6c7", "Due Now", vec![is(Field::Due, "today")]);
+        own.prompt = Some("due today or overdue".into());
+        assert!(!has_had_starters(std::slice::from_ref(&own)));
+        assert!(!has_had_starters(&[]));
+
+        let views = starters_before(vec![own.clone()], ["video"]);
+        let names: Vec<&str> = views.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "Needs you",
+                "Pressing",
+                "Up next",
+                "Backlog",
+                "No project",
+                "video",
+                "Due Now"
+            ]
+        );
+        assert!(has_had_starters(&views), "and only once");
+
+        // A starter he re-described has a sentence but keeps its id, and a
+        // tag's view has no sentence: either says the starters were made.
+        let mut redescribed = starter_views([]).remove(0);
+        redescribed.prompt = Some("questions for me".into());
+        assert!(has_had_starters(&[redescribed, own.clone()]));
+        let tag = starter_views(["video"]).pop().unwrap();
+        assert!(has_had_starters(&[tag, own.clone()]));
+
+        // His own views all stay at the limit; the starters give way.
+        let full: Vec<TaskView> = (0..VIEWS_MAX - 2)
+            .map(|n| {
+                let mut v = own.clone();
+                v.id = format!("v_own{n:04}");
+                v
+            })
+            .collect();
+        let views = starters_before(full, ["video"]);
+        assert_eq!(views.len(), VIEWS_MAX);
+        assert_eq!(views[1].name, "Pressing");
+        assert_eq!(views[2].id, "v_own0000");
+    }
+
+    /// The cases the iPhone and the website run too
+    /// (shared/cases/task-views.json), so the three copies can't drift.
+    #[test]
+    fn shared_cases_match() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../shared/cases/task-views.json"
+        );
+        let file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let rules = Rules::default();
+        let mut wrong: Vec<String> = Vec::new();
+        let mut ran = 0;
+        for case in file["cases"].as_array().unwrap() {
+            if case["differs"].get("desktop").is_some() {
+                continue;
+            }
+            ran += 1;
+            let name = case["name"].as_str().unwrap();
+            let Some(view) = crate::wire::read::<TaskView>(case["view"].clone()) else {
+                wrong.push(format!("{name}: the view didn't read"));
+                continue;
+            };
+            if case.get("task").is_none() {
+                let got = json!({
+                    "showsClosed": view.shows_closed(),
+                    "showsAgentAdded": view.shows_agent_added(),
+                });
+                if got != case["expect"] {
+                    wrong.push(format!("{name}: got {got}"));
+                }
+                continue;
+            }
+            let Some(task) = decode_list(&json!([case["task"]])).pop() else {
+                wrong.push(format!("{name}: the task didn't read"));
+                continue;
+            };
+            let status = match case["status"].as_str().unwrap() {
+                "needsYou" => Status::NeedsYou,
+                "doing" => Status::Doing,
+                "waiting" => Status::Waiting,
+                "todo" => Status::Todo,
+                "done" => Status::Done,
+                "dropped" => Status::Dropped,
+                other => panic!("{name}: unknown status {other}"),
+            };
+            let now = chrono::DateTime::parse_from_rfc3339(case["now"].as_str().unwrap()).unwrap();
+            let clock = Clock {
+                now_ms: now.timestamp_millis(),
+                zone: *now.offset(),
+            };
+            let got = view.matches(&task, status, &clock, &rules);
+            if Some(got) != case["expect"].as_bool() {
+                wrong.push(format!("{name}: got {got}"));
+            }
+        }
+        assert!(ran > 200, "only {ran} cases ran");
+        assert!(
+            wrong.is_empty(),
+            "{} of {ran} wrong: {wrong:#?}",
+            wrong.len()
+        );
+    }
+
+    #[test]
     fn pressing_follows_the_badge_rules() {
         let views = starter_views([]);
         let pressing = views.iter().find(|v| v.is_pressing()).unwrap();
@@ -1354,12 +1811,12 @@ mod tests {
     #[test]
     fn chips_edit_the_filter() {
         let mut f = view(one("priority", "is", &["high"])).filter;
-        f.flip_op(0);
+        f.flip_op(At::plain(0));
         assert!(matches!(&f.all[0], Clause::Known(c) if c.op == Op::IsNot));
-        f.toggle_value(0, "urgent");
+        f.toggle_value(At::plain(0), "urgent");
         assert!(matches!(&f.all[0], Clause::Known(c) if c.values == ["high", "urgent"]));
-        f.toggle_value(0, "high");
-        f.toggle_value(0, "urgent");
+        f.toggle_value(At::plain(0), "high");
+        f.toggle_value(At::plain(0), "urgent");
         assert!(
             f.is_empty(),
             "unticking the last value takes the clause away"
@@ -1367,7 +1824,7 @@ mod tests {
         assert!(f.add(Field::Due, "none"));
         assert!(f.add(Field::Tag, "Design"));
         assert_eq!(f.find_only_value(Field::Tag), Some("Design"));
-        f.remove(0);
+        f.remove(At::plain(0));
         assert_eq!(f.all.len(), 1);
         for _ in 0..20 {
             f.add(Field::Status, "todo");

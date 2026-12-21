@@ -44,7 +44,7 @@ import type { AddTextAnswer, DropAnswer, ArchiveTextBackend, TextThreadAnswer } 
 import type { ArchiveLimits } from './archive-limits.ts';
 import { agentsStillWorking, ARCHIVE_VERDICTS, ErrorCode, isEffortLevel, isPermissionMode, isProvider, remoteCreateModeOf, sentByAgent } from './protocol.ts';
 import { askRuleOf, literal, unliteral, type AskViews } from './rule-cards.ts';
-import type { Account, ArchiveVerdict, UnarchiveVerdict, ApprovalDecision, ApprovalOption, AskAnswer, DesignReview, EffortLevel, ReviewDraft, ImageRef, LabReviewLedger, OpenAsk, PermissionMode, PersistedEvent, Pool, Project, Provider, Question, ReplyButton, Schedule, ThreadStartedBy, ThreadSummary } from './protocol.ts';
+import type { Account, ArchiveVerdict, UnarchiveVerdict, ApprovalDecision, ApprovalOption, AskAnswer, CouncilProgress, DesignReview, EffortLevel, ReviewDraft, ImageRef, LabReviewLedger, OpenAsk, PermissionMode, PersistedEvent, Pool, Project, Provider, Question, ReplyButton, Schedule, ThreadStartedBy, ThreadSummary } from './protocol.ts';
 import { REMOTE_ALLOW_REFUSED, remoteAllowRefused, remoteCardShowsAll, summaryField } from './tools.ts';
 import type { Notification } from './runner.ts';
 import type { ScheduleBackend, StoredSchedule } from './schedules.ts';
@@ -69,6 +69,7 @@ import { credentialUrlProblem } from './secure-url.ts';
 import type { FailedRunner, RemoteFailure, UpdateFailure } from './fix-update.ts';
 import { atomicWriteFileSync } from './fsutil.ts';
 import { noteCard, type NoteCard } from './note-card.ts';
+import { findTaskViewsProblem, type TaskViewPref } from './task-view-limits.ts';
 // How soon what the backend left out of a closed thread id goes again.
 const CLOSED_RETRY_MS = 30_000;
 // A `call` for files.list answers with at most this many entries (the backend keeps it a day).
@@ -224,7 +225,10 @@ const SPEND_LIMIT_API_VERSION = 139;
 // which the website's and the phones' note button sends (the `update`
 // command below) and relay.ts sends on to another runner's thread
 // (SHOULD_HAVE_SHOWN_API there).
-export const BACKEND_API_VERSION = 157;
+// API 157: thread rows carry `council`, a running council's stage bar
+// (COUNCIL_BAR_API_VERSION).
+// API 158: userPrefs carries the Mac's saved task views (TASK_VIEWS_API_VERSION).
+export const BACKEND_API_VERSION = 159;
 // From this one the backend takes the archive's text files (archive:textUploadUrl,
 // the /archive/upload route, archive:addText; archive-upload.ts). Older, nothing uploads.
 const ARCHIVE_TEXT_API_VERSION = 151;
@@ -247,8 +251,8 @@ export const TASK_WORKSPACE_API_VERSION = 141;
 export const TASK_DELETE_API_VERSION = 146;
 export const ARTIFACT_LIST_API_VERSION = 137;
 const HELD_CREATE_API_VERSION = 135;
-// API 157: private snapshots explicitly shared from desktop file previews.
-const SHARED_PREVIEWS_API_VERSION = 157;
+// API 159: private snapshots explicitly shared from desktop file previews.
+const SHARED_PREVIEWS_API_VERSION = 159;
 // API 131: optional Linear-style metadata (`list`, `priority`, `kind`, `links`) on projectTasks.
 export const PROJECT_TASK_METADATA_API_VERSION = 131;
 // API 130: usagePools entries carry optional `folderKept: true` for pools tied
@@ -431,6 +435,10 @@ export const SECTIONS_API_VERSION = 15;
 // From this one a thread's row carries `waitingForNetwork`, so the phone's
 // row says Waiting for connection rather than Failed.
 export const NETWORK_WAIT_API_VERSION = 34;
+// From this one a thread's row carries `council` (ThreadSummary.council), the
+// stage bar's state while a council runs, for the phone and the website. An
+// older backend's validator would turn the row down, so it goes without.
+export const COUNCIL_BAR_API_VERSION = 157;
 // From this one an account's row carries its models (each with its effort
 // levels) and its own effort, for the phone's new thread pickers. An older
 // backend's validator would turn the list down, so it goes without.
@@ -469,12 +477,15 @@ const RUNNER_ORDER_API_VERSION = 58;
 export const STARRED_MODELS_API_VERSION = 116;
 // sync:userPrefs and sync:setUserPrefs, for cross-device user preferences (recentSlash, lastPicker, accent, dictationWords).
 export const USER_PREFS_API_VERSION = 118;
+// userPrefs.taskViews, the Mac's saved task views: an older backend's validator
+// refuses the whole patch with it in, so it goes only to this one or later.
+export const TASK_VIEWS_API_VERSION = 158;
 export const MAX_STARRED_MODELS = 100;
 const MAX_STARRED_MODEL_LEN = 200;
 
 const USER_PREF_ACCENTS = ['system', 'fur', 'honey', 'berry', 'rose', 'plum', 'sky', 'moss', 'slate'] as const;
 const USER_PREF_ACCENT_SET = new Set<string>(USER_PREF_ACCENTS);
-const USER_PREF_FIELDS = ['recentSlash', 'lastPicker', 'accent', 'dictationWords'] as const;
+const USER_PREF_FIELDS = ['recentSlash', 'lastPicker', 'accent', 'dictationWords', 'taskViews'] as const;
 
 type LastPickerPrefs = {
   poolId?: string;
@@ -488,6 +499,7 @@ export type UserPrefsPatch = {
   lastPicker?: LastPickerPrefs;
   accent?: string;
   dictationWords?: string[];
+  taskViews?: TaskViewPref[];
 };
 
 export type UserPrefsSnapshot = UserPrefsPatch & {
@@ -508,6 +520,15 @@ function parsePrefMap(raw: unknown, maxKey: number, maxVal: number, label: strin
     out[k] = val;
   }
   return out;
+}
+
+/** userPrefs.get's answer and userPrefs.updated's params (docs/protocol/connection.md). */
+export type UserPrefsEnvelope<P extends UserPrefsSnapshot | null = UserPrefsSnapshot | null> = { prefs: P; synced: boolean; fields: string[]; pending: boolean };
+
+function withoutTaskViews(patch: UserPrefsPatch): UserPrefsPatch {
+  const rest = { ...patch };
+  delete rest.taskViews;
+  return rest;
 }
 
 export function validateUserPrefsPatch(raw: unknown): UserPrefsPatch {
@@ -558,6 +579,11 @@ export function validateUserPrefsPatch(raw: unknown): UserPrefsPatch {
       }
     }
     out.dictationWords = words;
+  }
+  if (obj.taskViews !== undefined) {
+    const problem = findTaskViewsProblem(obj.taskViews);
+    if (problem) throw new Error(problem);
+    out.taskViews = obj.taskViews as TaskViewPref[];
   }
   return out;
 }
@@ -794,6 +820,7 @@ export type ThreadDoc = {
   pendingReviews?: number;
   waitingForRoom?: { until: string; accountId?: string };
   waitingForNetwork?: { since: string };
+  council?: CouncilProgress;
   waitState?: string;
   links?: { title: string; url: string; icon?: string }[];
   view: 'inbox' | 'hibernating' | 'den';
@@ -1481,6 +1508,7 @@ export function toThreadDoc(t: ThreadSummary, runnerId: string, now: number, pen
   if (t.pendingReviews) doc.pendingReviews = t.pendingReviews;
   if (t.waitingForRoom) doc.waitingForRoom = { until: t.waitingForRoom.until, ...(t.waitingForRoom.accountId ? { accountId: t.waitingForRoom.accountId } : {}) };
   if (t.waitingForNetwork) doc.waitingForNetwork = { since: t.waitingForNetwork.since };
+  if (t.council && !t.archivedAt) doc.council = { ...t.council, models: t.council.models.map((m) => ({ ...m })) };
   // Not for an archived one: archivedAt says it, and the den's hundreds of
   // rows needn't be written again for it.
   if (t.waitState && !t.archivedAt) doc.waitState = t.waitState;
@@ -1567,6 +1595,7 @@ export const THREAD_DOC_SHAPE = {
   pendingReviews: 1,
   waitingForRoom: { until: 1, accountId: 1 },
   waitingForNetwork: { since: 1 },
+  council: { stage: 1, startedAt: 1, round: 1, finishing: 1, canFinish: 1, models: [{ name: 1, status: 1, active: 1, out: 1 }] },
   waitState: 1,
   links: [{ title: 1, url: 1, icon: 1 }],
   view: 1,
@@ -1601,6 +1630,7 @@ function threadSchemaFor(v: number, archived: boolean): { sid: string; shape: Fi
   }
   if (v < SHARE_API_VERSION) delete out.share;
   if (v < NETWORK_WAIT_API_VERSION) delete out.waitingForNetwork;
+  if (v < COUNCIL_BAR_API_VERSION) delete out.council;
   if (v < WOKE_API_VERSION) delete out.woke;
   if (v < STARTED_BY_API_VERSION) delete out.startedBy;
   if (v < LINKS_API_VERSION) delete out.links;
@@ -1728,7 +1758,7 @@ export function forBackend(d: ThreadDoc, v: number, now: number): ThreadDoc {
   const asks = d.asks !== undefined || d.asksSeq !== undefined || d.next !== undefined;
   const sections = d.needs !== undefined || d.pendingReviews !== undefined || d.waitingForRoom !== undefined;
   const mobilePicker = d.poolId !== undefined || d.modelInUse !== undefined || d.effort !== undefined || d.effortInUse !== undefined;
-  if ((v >= MOBILE_PICKER_API_VERSION || !mobilePicker) && (v >= NEXT_PICK_API_VERSION || (!d.nextPick && d.nextSuggested === undefined)) && (v >= SHARE_API_VERSION || !d.share) && (v >= WOKE_API_VERSION || !d.woke) && (v >= ASKS_API_VERSION || !asks) && (v >= OPTION_NOTES_API_VERSION || !d.asks?.some((a) => a.optionNotes)) && (v >= ASK_RULE_API_VERSION || !d.asks?.some((a) => a.rule)) && (v >= LOOSE_ENDS_API_VERSION || !d.looseEnds) && (v >= DONE_TASKS_API_VERSION || !d.doneTasks) && (v >= RELAY_CARDS_API_VERSION || (!d.review && !d.cardTurn)) && (v >= SECTIONS_API_VERSION || !sections) && (v >= STARTED_BY_API_VERSION || !d.startedBy) && (v >= STARS_API_VERSION || !d.starredAt) && (v >= LINKS_API_VERSION || !d.links) && (v >= ASKED_API_VERSION || !d.asked) && (v >= KEYWORDS_API_VERSION || !d.keywords) && (v >= WAKE_NOTE_API_VERSION || !d.wakeNote) && (v >= NETWORK_WAIT_API_VERSION || !d.waitingForNetwork) && (v >= WAIT_STATE_API_VERSION || !d.waitState) && (v >= SECRETS_API_VERSION || d.pendingApproval?.kind !== 'secret') && (v >= RELAY_API_VERSION || d.pendingApproval?.seq === undefined) && (v >= PLAN_API_VERSION || d.pendingApproval?.kind !== 'approval' || d.pendingApproval.planSeq === undefined) && (v >= APPROVAL_REASON_API_VERSION || d.pendingApproval?.kind !== 'approval' || d.pendingApproval.reason === undefined)) return d;
+  if ((v >= MOBILE_PICKER_API_VERSION || !mobilePicker) && (v >= NEXT_PICK_API_VERSION || (!d.nextPick && d.nextSuggested === undefined)) && (v >= SHARE_API_VERSION || !d.share) && (v >= WOKE_API_VERSION || !d.woke) && (v >= ASKS_API_VERSION || !asks) && (v >= OPTION_NOTES_API_VERSION || !d.asks?.some((a) => a.optionNotes)) && (v >= ASK_RULE_API_VERSION || !d.asks?.some((a) => a.rule)) && (v >= LOOSE_ENDS_API_VERSION || !d.looseEnds) && (v >= DONE_TASKS_API_VERSION || !d.doneTasks) && (v >= RELAY_CARDS_API_VERSION || (!d.review && !d.cardTurn)) && (v >= SECTIONS_API_VERSION || !sections) && (v >= STARTED_BY_API_VERSION || !d.startedBy) && (v >= STARS_API_VERSION || !d.starredAt) && (v >= LINKS_API_VERSION || !d.links) && (v >= ASKED_API_VERSION || !d.asked) && (v >= KEYWORDS_API_VERSION || !d.keywords) && (v >= WAKE_NOTE_API_VERSION || !d.wakeNote) && (v >= NETWORK_WAIT_API_VERSION || !d.waitingForNetwork) && (v >= COUNCIL_BAR_API_VERSION || !d.council) && (v >= WAIT_STATE_API_VERSION || !d.waitState) && (v >= SECRETS_API_VERSION || d.pendingApproval?.kind !== 'secret') && (v >= RELAY_API_VERSION || d.pendingApproval?.seq === undefined) && (v >= PLAN_API_VERSION || d.pendingApproval?.kind !== 'approval' || d.pendingApproval.planSeq === undefined) && (v >= APPROVAL_REASON_API_VERSION || d.pendingApproval?.kind !== 'approval' || d.pendingApproval.reason === undefined)) return d;
   const out = { ...d };
   if (v < MOBILE_PICKER_API_VERSION) {
     delete out.poolId;
@@ -1743,6 +1773,7 @@ export function forBackend(d: ThreadDoc, v: number, now: number): ThreadDoc {
   }
   if (v < SHARE_API_VERSION) delete out.share;
   if (v < NETWORK_WAIT_API_VERSION) delete out.waitingForNetwork;
+  if (v < COUNCIL_BAR_API_VERSION) delete out.council;
   if (v < SECRETS_API_VERSION && out.pendingApproval?.kind === 'secret') delete out.pendingApproval;
   if (v < RELAY_API_VERSION && out.pendingApproval?.seq !== undefined) {
     const { seq: _seq, ...rest } = out.pendingApproval;
@@ -2596,7 +2627,7 @@ export class ConvexSync {
       const card = (t: ThreadSummary) => Boolean(t.asks?.length) || (t.needs === 'nothing' && t.status === 'idle' && !t.archivedAt);
       // Likewise needs, reviews and waiting for room, for the phone's sections.
       const sections = (t: ThreadSummary) => Boolean(t.needs || t.pendingReviews || t.waitingForRoom);
-      for (const t of this.deps.runner.list(ALL)) if (t.share || (t.woke && v >= WOKE_API_VERSION) || (t.startedBy && v >= STARTED_BY_API_VERSION) || (t.starredAt && v >= STARS_API_VERSION) || (v >= LINKS_API_VERSION && !t.archivedAt && t.actions?.some((a) => a.kind === 'url')) || (v >= ASKS_API_VERSION && card(t)) || (v >= SECTIONS_API_VERSION && sections(t)) || (v >= ASKED_API_VERSION && t.asked && !t.archivedAt) || (v >= KEYWORDS_API_VERSION && t.keywords) || (v >= NETWORK_WAIT_API_VERSION && t.waitingForNetwork) || (v >= WAKE_NOTE_API_VERSION && wakeNote(t)) || (v >= WAIT_STATE_API_VERSION && t.waitState && !t.archivedAt) || (v >= MOBILE_PICKER_API_VERSION && !t.archivedAt && (t.poolId || t.modelInUse || t.effort || t.effortInUse))) this.mark(t);
+      for (const t of this.deps.runner.list(ALL)) if (t.share || (t.woke && v >= WOKE_API_VERSION) || (t.startedBy && v >= STARTED_BY_API_VERSION) || (t.starredAt && v >= STARS_API_VERSION) || (v >= LINKS_API_VERSION && !t.archivedAt && t.actions?.some((a) => a.kind === 'url')) || (v >= ASKS_API_VERSION && card(t)) || (v >= SECTIONS_API_VERSION && sections(t)) || (v >= ASKED_API_VERSION && t.asked && !t.archivedAt) || (v >= KEYWORDS_API_VERSION && t.keywords) || (v >= NETWORK_WAIT_API_VERSION && t.waitingForNetwork) || (v >= COUNCIL_BAR_API_VERSION && t.council && !t.archivedAt) || (v >= WAKE_NOTE_API_VERSION && wakeNote(t)) || (v >= WAIT_STATE_API_VERSION && t.waitState && !t.archivedAt) || (v >= MOBILE_PICKER_API_VERSION && !t.archivedAt && (t.poolId || t.modelInUse || t.effort || t.effortInUse))) this.mark(t);
       this.scheduleFlush();
     }
     // The pictures wait for the first heartbeat to say the backend takes them.
@@ -2608,6 +2639,8 @@ export class ConvexSync {
     }
     if (v >= STARRED_MODELS_API_VERSION && this.running) this.watchStarredModels();
     if (v >= USER_PREFS_API_VERSION && this.running) this.watchUserPrefs();
+    // No answer is coming: the Mac stops waiting for a synced views list.
+    if (v < USER_PREFS_API_VERSION && !this.userPrefsHeard) this.deps.publish?.({ method: 'userPrefs.updated', params: this.userPrefsEnvelope(null, false) });
     if (v >= ARTIFACT_ACCESS_REQUESTS_API_VERSION && this.running) this.watchArtifactAccessRequests();
   }
 
@@ -3096,11 +3129,20 @@ export class ConvexSync {
   }
 
   /** userPrefs.get: the latest synced cross-device preferences (API 118). */
-  userPrefsState(): { prefs: UserPrefsSnapshot | null; synced: boolean } {
-    return {
-      prefs: this.userPrefsHeard ? (this.userPrefsVal ?? null) : null,
-      synced: this.userPrefsHeard,
-    };
+  userPrefsState(): UserPrefsEnvelope {
+    return this.userPrefsEnvelope(this.userPrefsHeard ? (this.userPrefsVal ?? null) : null, this.userPrefsHeard);
+  }
+
+  // What userPrefs.get, userPrefs.set and userPrefs.updated answer with:
+  // the fields this runner carries to its backend, and whether that's still
+  // to be heard (docs/protocol/connection.md), so the Mac knows to wait for a
+  // synced saved views list before it makes the starters.
+  private userPrefsEnvelope<P extends UserPrefsSnapshot | null>(prefs: P, synced: boolean): UserPrefsEnvelope<P> {
+    const can = !this.off && !this.deps.box && Boolean(this.subscriber);
+    const v = this.backendApiVersion ?? 0;
+    const tooOld = this.backendHeard && v < USER_PREFS_API_VERSION;
+    const fields: string[] = can && this.backendHeard && !tooOld ? USER_PREF_FIELDS.filter((f) => f !== 'taskViews' || v >= TASK_VIEWS_API_VERSION) : [];
+    return { prefs, synced, fields, pending: can && !tooOld && !this.userPrefsHeard };
   }
 
   private parseUserPrefsPayload(value: unknown): UserPrefsSnapshot | null {
@@ -3142,6 +3184,11 @@ export class ConvexSync {
       out.dictationWords = obj.dictationWords.filter((x): x is string => typeof x === 'string');
       if (!(out.revs.dictationWords! > 0)) out.revs.dictationWords = 1;
     }
+    // Each view as it came: what's in one is the Mac's to read.
+    if (Array.isArray(obj.taskViews)) {
+      out.taskViews = obj.taskViews.filter((x): x is TaskViewPref => Boolean(x) && typeof x === 'object' && !Array.isArray(x));
+      if (!(out.revs.taskViews! > 0)) out.revs.taskViews = 1;
+    }
     return out;
   }
 
@@ -3162,27 +3209,29 @@ export class ConvexSync {
     }
     this.userPrefsVal = next;
     this.userPrefsHeard = true;
-    if (changed) this.deps.publish?.({ method: 'userPrefs.updated', params: { prefs: next, synced: true } });
+    if (changed) this.deps.publish?.({ method: 'userPrefs.updated', params: this.userPrefsEnvelope(next, true) });
     return next;
   }
 
   /** userPrefs.set: patches cross-device preferences in Convex when sync is on and owned (API 118). */
-  async setUserPrefs(patch: UserPrefsPatch, opts: { onlyIfUnset?: boolean } = {}): Promise<{ prefs: UserPrefsSnapshot; synced: boolean }> {
+  async setUserPrefs(patch: UserPrefsPatch, opts: { onlyIfUnset?: boolean } = {}): Promise<UserPrefsEnvelope<UserPrefsSnapshot>> {
     const cleaned = validateUserPrefsPatch(patch);
-    if (this.off || !this.ownerKey() || (this.backendApiVersion ?? 0) < USER_PREFS_API_VERSION) {
-      return { prefs: { ...cleaned, revs: {} }, synced: false };
+    // An older backend refuses the whole patch with taskViews in: the rest goes.
+    const sent = (this.backendApiVersion ?? 0) < TASK_VIEWS_API_VERSION ? withoutTaskViews(cleaned) : cleaned;
+    if (this.off || !this.ownerKey() || (this.backendApiVersion ?? 0) < USER_PREFS_API_VERSION || !Object.keys(sent).length) {
+      return this.userPrefsEnvelope({ ...cleaned, revs: {} }, false);
     }
     const r = await this.backend('mutation', 'sync:setUserPrefs', {
       key: this.deps.key,
-      patch: cleaned,
+      patch: sent,
       ...(opts.onlyIfUnset ? { onlyIfUnset: true } : {}),
     });
     const parsed = this.parseUserPrefsPayload(r);
     if (!parsed) {
-      return { prefs: this.userPrefsVal ?? { ...cleaned, revs: {} }, synced: true };
+      return this.userPrefsEnvelope(this.userPrefsVal ?? { ...sent, revs: {} }, true);
     }
     const merged = this.mergeUserPrefs(parsed);
-    return { prefs: merged, synced: true };
+    return this.userPrefsEnvelope(merged, true);
   }
 
   private readLocalUserPrefsSeed(current: UserPrefsSnapshot | null): UserPrefsPatch {
@@ -3219,11 +3268,21 @@ export class ConvexSync {
     } catch {
       // gpui-prefs.json may not exist yet.
     }
-    if (!(revs.accent! > 0)) {
+    const wantsViews = !(revs.taskViews! > 0) && (this.backendApiVersion ?? 0) >= TASK_VIEWS_API_VERSION;
+    if (!(revs.accent! > 0) || wantsViews) {
       try {
-        const settings = JSON.parse(fs.readFileSync(path.join(this.deps.home, 'desktop-settings.json'), 'utf8')) as { accent?: unknown };
-        if (typeof settings.accent === 'string' && USER_PREF_ACCENT_SET.has(settings.accent)) {
+        const settings = JSON.parse(fs.readFileSync(path.join(this.deps.home, 'desktop-settings.json'), 'utf8')) as { accent?: unknown; taskViews?: unknown; taskViewStarters?: unknown };
+        if (!(revs.accent! > 0) && typeof settings.accent === 'string' && USER_PREF_ACCENT_SET.has(settings.accent)) {
           seed.accent = settings.accent;
+        }
+        // The Mac's saved views as it left them, once it has made the
+        // starters (taskViewStarters): a list from before that is the app's
+        // to send, starters and all, or they'd never come. A list over the
+        // limits stays on the Mac.
+        if (wantsViews && settings.taskViewStarters === true && Array.isArray(settings.taskViews)) {
+          const problem = findTaskViewsProblem(settings.taskViews);
+          if (problem) this.deps.log.warn('the saved task views stay on this Mac', { problem });
+          else seed.taskViews = settings.taskViews as TaskViewPref[];
         }
       } catch {
         // desktop-settings.json may not exist yet.
@@ -3276,7 +3335,7 @@ export class ConvexSync {
         this.userPrefsHeard = true;
         this.trySeedUserPrefs();
         if (!wasHeard || prev !== null) {
-          this.deps.publish?.({ method: 'userPrefs.updated', params: { prefs: null, synced: true } });
+          this.deps.publish?.({ method: 'userPrefs.updated', params: this.userPrefsEnvelope(null, true) });
         }
       },
       (error) => {

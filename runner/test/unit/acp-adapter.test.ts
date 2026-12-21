@@ -5200,7 +5200,8 @@ test("Antigravity: a repository's .agents or .gemini that's a link isn't gone in
     assert.equal(shadowed(repo), false);
     fs.symlinkSync(elsewhere, path.join(repo, '.agents'));
     assert.equal(shadowed(repo), true, '.agents a link');
-    fs.rmSync(path.join(repo, '.agents'));
+    // Node 24.3 can treat a directory link as its target in rmSync, or leave a dangling link in place.
+    fs.unlinkSync(path.join(repo, '.agents'));
     fs.symlinkSync(elsewhere, path.join(repo, '.gemini'));
     assert.equal(shadowed(repo), true, '.gemini a link');
   } finally {
@@ -5257,7 +5258,7 @@ test("Antigravity: a repository's plugin manifests and folders are never followe
     fs.rmSync(path.join(agents, 'plugins'), { recursive: true });
     fs.symlinkSync(path.join(root, 'nowhere'), path.join(agents, 'plugins.json'));
     assert.equal(shadowed(sub), true, 'a broken link named plugins.json');
-    fs.rmSync(path.join(agents, 'plugins.json'));
+    fs.unlinkSync(path.join(agents, 'plugins.json'));
     // A link to a folder inside the repository walks the repository.
     fs.writeFileSync(path.join(agents, 'mcp_config.json'), shadowJson);
     const link = path.join(root, 'link');

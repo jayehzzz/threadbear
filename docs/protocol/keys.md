@@ -490,7 +490,7 @@ anyone's); "any runner" is any good key. Anything not sorted is owner only.
 | `setRunnerOrder` | owner only | a key that could move the order could put its own Mac first for Mike's phone's new threads |
 | `starredModels` | any runner | Mike's starred models in the model picker, shared with every desktop app |
 | `setStarredModels` | owner only | only the main Mac (and paired phones) changes Mike's starred models |
-| `userPrefs` | any runner | Mike's cross-device preferences (recent slash commands, last-used picker picks, accent colour, dictation words) |
+| `userPrefs` | any runner | Mike's cross-device preferences (recent slash commands, last-used picker picks, accent colour, dictation words, the Tasks page's saved views) |
 | `setUserPrefs` | owner only | only the main Mac (and paired phones) changes Mike's cross-device preferences |
 | `taskActivity` | its own | read the latest 200 changes for a task or thread, then pass before for older changes |
 | `projectTasks` | its own | its own projects' tasks and open questions |

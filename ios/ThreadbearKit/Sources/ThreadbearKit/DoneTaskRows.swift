@@ -36,7 +36,8 @@ public struct DoneTaskTick: Sendable, Hashable {
 }
 
 /// The done card's Tasks strip as the Mac draws it (composer_card.rs
-/// render_done_tasks), in its words: the tasks that close with the thread.
+/// render_done_tasks), in its words: the user's tasks an agent finished
+/// there, theirs to close with a tick.
 /// Every row of `next` is a follow-up; an older runner's offers (retired
 /// 18 Dec 2026) are read past.
 public struct DoneTaskRows: Sendable, Hashable {
@@ -57,8 +58,8 @@ public struct DoneTaskRows: Sendable, Hashable {
         closes = (strip?.closes ?? []).map { c in
             let on = pending?.row == .close(taskId: c.taskId) ? pending!.on : c.on
             return Close(taskId: c.taskId, on: on, words: "Close #\(c.number) \(c.title)",
-                         state: on ? "When you archive" : "Stays open",
-                         tip: on ? "Closes when you archive this thread. Untick to keep it open" : "Stays open. Tick to close it when you archive this thread")
+                         state: on ? "Closed" : "Agent says it's finished",
+                         tip: on ? "Closed. Untick to open it again" : "The agent says this is finished. Tick to close the task now")
         }
     }
 }

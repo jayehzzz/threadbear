@@ -54,7 +54,12 @@ export type View = {
   // What it's waiting on (docs/protocol/needs-you.md, "Wait state"): the
   // section, badge and order every app draws it with.
   waitState?: string;
+  // A running council's stage bar (ThreadSummary.council): its stage and
+  // each model's line, as every app draws them.
+  council?: { stage: string; models: string[]; canFinish: boolean };
 };
+
+const councilOf = (c: { stage: string; models: { status: string }[]; canFinish?: boolean } | undefined) => (c ? { stage: c.stage, models: c.models.map((m) => m.status), canFinish: c.canFinish === true } : undefined);
 
 export type Play = {
   /** The user reads the thread: unread settles, open questions remain. */
@@ -109,6 +114,8 @@ export type Play = {
   shouldHaveShown(): void;
   /** A council the thread asked for (/council, runner/council.ts) ends with this as its chair's pick, and the runner writes its answer into the idle thread. */
   councilAnswered(verdict: string): void;
+  /** A council the thread asked for is measuring: Codex answered, Grok runs Evidence 1. */
+  councilMeasuring(): void;
 };
 
 export async function threeWays(play: (p: Play) => void | Promise<void>) {
@@ -173,7 +180,7 @@ export async function threeWays(play: (p: Play) => void | Promise<void>) {
     const t = h.runner.get(id);
     const events = h.runner.events(id, {}).events as Record<string, any>[];
     const end = events.filter((e) => e.type === 'turn.completed').at(-1);
-    return { unread: t.lastSeq > t.lastSeenSeq, needs: t.needs, asks: (t.asks ?? []) as Ask[], next: lastNext(events), nextPick: end?.nextPick, nextSuggested: end?.nextSuggested, looseEnds: (t.looseEnds?.ends ?? []).map((e) => e.text), review: end?.review, plans: plansOf(events), messages: messagesOf(events), notes: loginNotes(events), failed: lastFailed(events), waitState: t.waitState };
+    return { unread: t.lastSeq > t.lastSeenSeq, needs: t.needs, asks: (t.asks ?? []) as Ask[], next: lastNext(events), nextPick: end?.nextPick, nextSuggested: end?.nextSuggested, looseEnds: (t.looseEnds?.ends ?? []).map((e) => e.text), review: end?.review, plans: plansOf(events), messages: messagesOf(events), notes: loginNotes(events), failed: lastFailed(events), waitState: t.waitState, council: councilOf(t.council) };
   };
   let relayEvents: Record<string, any>[] = [];
   const viaRelay = async (): Promise<View> => {
@@ -185,16 +192,16 @@ export async function threeWays(play: (p: Play) => void | Promise<void>) {
     const end = events.filter((e) => e.type === 'turn.completed').at(-1);
     // The loose ends as the app gets them: on the thread's row in the
     // sidebar's list, for the done card's own seq.
-    const listed = relay.overlay(remote()).threads.find((t) => t.threadId === id) as { looseEnds?: { seq: number; ends: { text: string }[] } } | undefined;
+    const listed = relay.overlay(remote()).threads.find((t) => t.threadId === id) as { looseEnds?: { seq: number; ends: { text: string }[] }; council?: never } | undefined;
     const ends = listed?.looseEnds && end && listed.looseEnds.seq === end.seq ? listed.looseEnds.ends.map((e) => e.text) : [];
     // The state as another Mac's sidebar has it: the thread's index row.
     const indexed = ((await b.ctx.db.query('threadIndex').collect()) as unknown as { threadId: string; waitState?: string; unread?: boolean }[]).find((r) => r.threadId === id);
-    return { unread: indexed?.unread ?? false, needs: end?.needs, asks: (end?.asks ?? []) as Ask[], next: (end?.next ?? []) as string[], nextPick: end?.nextPick, nextSuggested: end?.nextSuggested, looseEnds: ends, review: end?.review, plans: plansOf(events), messages: messagesOf(events), notes: loginNotes(events), failed: lastFailed(events), waitState: indexed?.waitState };
+    return { unread: indexed?.unread ?? false, needs: end?.needs, asks: (end?.asks ?? []) as Ask[], next: (end?.next ?? []) as string[], nextPick: end?.nextPick, nextSuggested: end?.nextSuggested, looseEnds: ends, review: end?.review, plans: plansOf(events), messages: messagesOf(events), notes: loginNotes(events), failed: lastFailed(events), waitState: indexed?.waitState, council: councilOf(listed?.council) };
   };
   const viaPhone = async (): Promise<View> => {
     const r = (await call(b.ctx, mods.phone.thread!, { token: TOKEN, threadId: id })) as { thread: Record<string, any>; messages: { role: 'user' | 'assistant'; text: string; origin?: string }[] };
     const page = await call(b.ctx, mods.phone.messages!, { token: TOKEN, threadId: id, notes: true }) as { messages: { role: string; text: string; plan?: boolean; planDecision?: string }[] };
-    return { unread: r.thread.unread, needs: r.thread.needs, asks: (r.thread.asks ?? []) as Ask[], next: (r.thread.next ?? []) as string[], nextPick: r.thread.nextPick, nextSuggested: r.thread.nextSuggested, looseEnds: ((r.thread.looseEnds ?? []) as { text: string }[]).map((e) => e.text), review: r.thread.review, plans: page.messages.filter((m) => m.plan).map((m) => `${m.text.split('\n')[0]} (${m.planDecision ?? 'waiting'})`), messages: r.messages.map((m) => ({ role: m.role, text: m.text, pictures: 0, ...(m.origin ? { origin: m.origin } : {}) })), notes: page.messages.filter(m => m.role === 'note').map(m => m.text), failed: r.thread.status === 'error', waitState: r.thread.waitState };
+    return { unread: r.thread.unread, needs: r.thread.needs, asks: (r.thread.asks ?? []) as Ask[], next: (r.thread.next ?? []) as string[], nextPick: r.thread.nextPick, nextSuggested: r.thread.nextSuggested, looseEnds: ((r.thread.looseEnds ?? []) as { text: string }[]).map((e) => e.text), review: r.thread.review, plans: page.messages.filter((m) => m.plan).map((m) => `${m.text.split('\n')[0]} (${m.planDecision ?? 'waiting'})`), messages: r.messages.map((m) => ({ role: m.role, text: m.text, pictures: 0, ...(m.origin ? { origin: m.origin } : {}) })), notes: page.messages.filter(m => m.role === 'note').map(m => m.text), failed: r.thread.status === 'error', waitState: r.thread.waitState, council: councilOf(r.thread.council) };
   };
   const views = { here: here(), relay: await viaRelay(), phone: await viaPhone() };
   await sync.stop();
@@ -336,6 +343,23 @@ export async function playInto(post: Post, runner: { key: string; runnerId: stri
         const seat = (letter: string, lab: string) => ({ letter, who: lab, lab, threadId: thread.id, state: 'answered' as const, answer: `## Design\nFrom ${lab}.` });
         st.rec.council = { id: 'c1', question: 'Where should the index live?', startedAt: at, endedAt: at, deadline: at, phase: 'answered', seats: [seat('A', 'Codex'), seat('B', 'Grok')], chair: { who: 'Claude', threadId: thread.id, state: 'answered', answer: verdict } };
         h.runner.deliverCouncil(st);
+      },
+      councilMeasuring: () => {
+        const st = h.runner.threads.get(thread.id)!;
+        const at = new Date(h.clock.now()).toISOString();
+        const seat = (letter: string, lab: string) => ({ letter, who: lab, lab, threadId: thread.id, state: 'answered' as const, answer: `## Design\nFrom ${lab}.` });
+        st.rec.council = {
+          // Still measuring when the apps look: a deadline a day off, and a
+          // measurement thread that isn't here, so the runner waits on it
+          // rather than moving on to the attacks (it did, in the 21 Dec
+          // parity run, with the deadline already passed and nothing running).
+          id: 'c1', question: 'Where should the index live?', startedAt: at, deadline: new Date(h.clock.now() + 86_400_000).toISOString(), phase: 'measure', round: 1,
+          seats: [seat('A', 'Codex'), seat('B', 'Grok')],
+          evidence: [{ n: 1, round: 2, what: 'Time the phone index', passMark: 'Under 50 ms', by: 'A', runBy: 'B', state: 'measuring', threadId: 'measuring-elsewhere' }],
+        };
+        h.runner.markDirty(st);
+        // The runner has its say, as the parity run's does: it must still be measuring.
+        h.runner.reconcileCouncil(st);
       },
       queuedReminder: (text, scheduleId) => {
         h.runner.send(thread.id, text, [], { origin: 'schedule', scheduleId, queue: true });

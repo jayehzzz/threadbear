@@ -150,10 +150,14 @@ export function gapView(gap: TurnGap): NoteView {
 // option A of review 8e97aa7f, on 19 Dec 2026: closed, the old pill read
 // like a change to the thread, and opened it was the old message card. The
 // Mac's copy is note_view.rs `schedule_view`. `full` is the message's words,
-// for the pill's tooltip; the box draws them as Markdown instead.
-export function scheduleView(title: string, when: string, found: string | undefined, full: string): NoteView {
+// for the pill's tooltip; the box draws them as Markdown instead. gist: the
+// message's first words, for one with no "[Scheduled: ...]" line to name it
+// (the Mac draws those as a line of their gist). Unlike a note's, the pill's
+// words keep their full stop, as the Mac's do.
+export function scheduleView(title: string, when: string, found: string | undefined, full: string, gist?: string): NoteView {
   const name = title.trim() || 'Untitled';
-  const detail = clip(found?.trim() || name, DETAIL_CHARS);
+  const words = found?.trim() || title.trim() || gist?.trim() || name;
+  const detail = Array.from(words).length <= DETAIL_CHARS ? words : clip(words, DETAIL_CHARS);
   const facts = [{ label: 'Schedule', value: name }];
   if (when.trim()) facts.push({ label: 'Runs', value: when.trim() });
   return { kind: 'message', warning: false, headline: 'Scheduled message', detail, full, facts, opens: true };

@@ -330,6 +330,8 @@ public struct PhoneThread: Codable, Sendable, Hashable, Identifiable {
     /// Its last turn couldn't reach the API (the internet went); it carries
     /// on by itself once the runner can (backend API 34).
     public var waitingForNetwork: PhoneWaitingForNetwork?
+    /// A running council's stage bar (backend API 157), gone once it ends.
+    public var council: PhoneCouncil?
     /// The thread's patch link buttons (backend API 28): pages the phone
     /// opens itself, as the Mac's url chips do there.
     public var links: [PhoneLink]?
@@ -1444,14 +1446,31 @@ public struct UserPrefsSnapshot: Codable, Sendable, Equatable {
     public var lastPicker: LastPickerPrefs?
     public var accent: String?
     public var dictationWords: [String]?
+    /// The Mac's saved task views (API 158), read only here. Nil when none
+    /// were ever synced; a view that can't be read is left out, not the list.
+    public var taskViews: [SavedTaskView]?
     public var revs: [String: Int]
 
-    public init(recentSlash: [String]? = nil, lastPicker: LastPickerPrefs? = nil, accent: String? = nil, dictationWords: [String]? = nil, revs: [String: Int] = [:]) {
+    public init(recentSlash: [String]? = nil, lastPicker: LastPickerPrefs? = nil, accent: String? = nil, dictationWords: [String]? = nil,
+                taskViews: [SavedTaskView]? = nil, revs: [String: Int] = [:]) {
         self.recentSlash = recentSlash
         self.lastPicker = lastPicker
         self.accent = accent
         self.dictationWords = dictationWords
+        self.taskViews = taskViews
         self.revs = revs
+    }
+
+    private enum CodingKeys: String, CodingKey { case recentSlash, lastPicker, accent, dictationWords, taskViews, revs }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        recentSlash = try c.decodeIfPresent([String].self, forKey: .recentSlash)
+        lastPicker = try c.decodeIfPresent(LastPickerPrefs.self, forKey: .lastPicker)
+        accent = try c.decodeIfPresent(String.self, forKey: .accent)
+        dictationWords = try c.decodeIfPresent([String].self, forKey: .dictationWords)
+        taskViews = try c.decodeIfPresent(JSONValue.self, forKey: .taskViews).map(SavedTaskView.listViews)
+        revs = try c.decode([String: Int].self, forKey: .revs)
     }
 
     public func rev(for field: String) -> Int {

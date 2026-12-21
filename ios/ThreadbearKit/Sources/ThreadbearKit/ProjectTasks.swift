@@ -33,6 +33,8 @@ public struct PhoneTask: Codable, Sendable, Hashable, Identifiable {
     public var closedAt: String?
     /// "urgent", "high", "medium" or "low".
     public var priority: String?
+    /// "feature", "bug" or "chore": the work it is, unlike `type`.
+    public var kind: String?
     /// An ISO date or time.
     public var due: String?
     /// Who added it: "you", "agent" or "librarian".

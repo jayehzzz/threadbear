@@ -16,6 +16,7 @@ import { useClock } from './clock';
 import { threadPath } from './route';
 import * as Icon from './icons';
 import { ActivityTimeline } from './task-activity-view';
+import { applySavedView, findSavedView, getViewChoice, getViewClock, matchesView, readTaskViews, resolveFilter, type TaskView } from './task-views';
 
 type Runner = { token: string; runnerId: string };
 type Projects = Map<string, string>;
@@ -51,15 +52,19 @@ export function TaskWorkspace({ token }: { token: string }) {
 function RunnerTasks({ token, runnerId }: Runner) {
   const live = useLiveQuery(api.phone.allTasks, { token, runnerId });
   const projects = useLiveQuery(api.phone.projects, { token });
+  const prefs = useLiveQuery(api.phone.userPrefs, { token });
   const threads = (useInbox() ?? []).filter((t) => t.runnerId === runnerId);
-  if (!live || !projects) return <div className="muted pad">Loading…</div>;
+  if (!live || !projects || prefs === undefined) return <div className="muted pad">Loading…</div>;
   const names = new Map(projects.filter((p) => p.runnerId === runnerId).map((p) => [p.id, p.title]));
-  return <TasksPage token={token} runnerId={runnerId} live={live} names={names} threads={threads} />;
+  // The Mac's saved views, once it has synced any (an empty list too).
+  const views = prefs?.taskViews === undefined ? undefined : readTaskViews(prefs.taskViews);
+  return <TasksPage token={token} runnerId={runnerId} live={live} names={names} threads={threads} views={views} />;
 }
 
 // The page itself, given the runner's tasks (web/tasks-fixture.html shows it
-// on sample ones).
-export function TasksPage({ token, runnerId, live, names, threads }: Runner & { live: ProjectTask[]; names: Projects; threads: ThreadRow[] }) {
+// on sample ones). With the synced saved views, the select offers them in
+// place of No project and the tags.
+export function TasksPage({ token, runnerId, live, names, threads, views }: Runner & { live: ProjectTask[]; names: Projects; threads: ThreadRow[]; views?: TaskView[] }) {
   const [selected, select] = useState<string>();
   const [filter, setFilter] = useState('');
   const [search, setSearch] = useState('');
@@ -72,17 +77,21 @@ export function TasksPage({ token, runnerId, live, names, threads }: Runner & { 
   const tags = [...new Set(live.flatMap((t) => t.tags ?? []))].sort();
   const task = live.find((t) => t.id === selected);
   const query = search.trim().toLowerCase();
-  const shown = live.filter((t) => {
-    if (query && ![t.title, t.details, labels(t, names), '#' + t.number].join(' ').toLowerCase().includes(query)) return false;
-    if (!filter) return true;
-    if (filter === 'unfiled') return !memberships(t).length;
-    if (filter.startsWith('tag:')) return t.tags?.includes(filter.slice(4));
-    return memberships(t).includes(filter);
-  });
   const byId = new Map(threads.map((t) => [t.threadId, t]));
   const status = (t: ProjectTask) => statusOf(t, (id) => {
     const row = byId.get(id);
     return row ? threadLive(row) : undefined;
+  });
+  const choice = resolveFilter(filter, views);
+  const saved = findSavedView(choice, views);
+  const clock = getViewClock(now);
+  const shown = live.filter((t) => {
+    if (query && ![t.title, t.details, labels(t, names), '#' + t.number].join(' ').toLowerCase().includes(query)) return false;
+    if (!choice) return true;
+    if (saved) return matchesView(saved, t, status(t), clock);
+    if (choice === 'unfiled') return !memberships(t).length;
+    if (choice.startsWith('tag:')) return t.tags?.includes(choice.slice(4));
+    return memberships(t).includes(choice);
   });
   const c = counts(shown.map((t) => [t, status(t)]), now);
   return (
@@ -95,20 +104,22 @@ export function TasksPage({ token, runnerId, live, names, threads }: Runner & { 
             {c.needsYou ? <span title="Open tasks here waiting on you">{c.needsYou} {c.needsYou === 1 ? 'needs' : 'need'} you</span> : null}
             {c.addedThisWeek ? <span title="Tasks here added in the last 7 days">{c.addedThisWeek} added this week</span> : null}
           </span>
-          <select title="Filter by project or tag" aria-label="Filter tasks" value={filter} onChange={(e) => setFilter(e.target.value)}>
+          <select title={views ? 'Filter by view or project' : 'Filter by project or tag'} aria-label="Filter tasks" value={choice} onChange={(e) => setFilter(e.target.value)}>
             <option value="">All tasks</option>
-            <option value="unfiled">No project</option>
+            {views ? (
+              views.map((v) => <option key={v.id} value={getViewChoice(v)}>{v.name}</option>)
+            ) : <option value="unfiled">No project</option>}
             <optgroup label="Projects">{[...names].map(([id, name]) => <option key={id} value={id}>{name}</option>)}</optgroup>
-            <optgroup label="Tags">{tags.map((tag) => <option key={tag} value={'tag:' + tag}>{tag}</option>)}</optgroup>
+            {views ? null : <optgroup label="Tags">{tags.map((tag) => <option key={tag} value={'tag:' + tag}>{tag}</option>)}</optgroup>}
           </select>
           <input type="search" title="Search by title, number, details, project or tag" aria-label="Search tasks" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search tasks" />
         </header>
         <div className="task-capture-row">
           <Capture token={token} runnerId={runnerId} projects={names} saved={(id) => { setFilter(''); setSearch(''); select(id); }} />
-          <ViewMenus view={view} setView={setView} />
+          <ViewMenus view={view} setView={setView} saved={saved} />
         </div>
         {shown.length ? (
-          <WorkspaceList token={token} runnerId={runnerId} now={now} all={live} shown={shown} status={status} view={view} setView={setView} projects={names} selected={selected} select={select} />
+          <WorkspaceList token={token} runnerId={runnerId} now={now} all={live} shown={shown} status={status} view={applySavedView(view, saved)} showClosed={() => setView({ ...view, show: { ...view.show, closed: true } })} projects={names} selected={selected} select={select} />
         ) : <p className="muted">{live.length ? 'No matching tasks.' : 'Add a task to come back to later.'}</p>}
       </section>
       {task ? <TaskHistory key={task.id} token={token} runnerId={runnerId} task={task} projects={names} close={() => select(undefined)} /> : null}
@@ -124,7 +135,9 @@ const SWITCHES: { key: keyof Show; label: string }[] = [
 
 // The three small menus beside the add box, as on the Mac: which tasks show,
 // their order, and their headings. Each is blue while it's off its default.
-function ViewMenus({ view, setView }: { view: View; setView: (v: View) => void }) {
+// A saved view's own sort or grouping holds while it's open, so that menu
+// goes (only the Mac changes a view).
+function ViewMenus({ view, setView, saved }: { view: View; setView: (v: View) => void; saved?: TaskView }) {
   const showing = SWITCHES.some(({ key }) => view.show[key] !== VIEW_DEFAULT.show[key]);
   return (
     <div className="task-tools">
@@ -135,20 +148,20 @@ function ViewMenus({ view, setView }: { view: View; setView: (v: View) => void }
           ))
         }
       </Pop>
-      <Pop title={`Sort tasks: ${SORTS.find((s) => s.sort === view.sort)?.label}`} icon={<Icon.Sort />} lit={view.sort !== VIEW_DEFAULT.sort}>
+      {saved?.sort ? null : <Pop title={`Sort tasks: ${SORTS.find((s) => s.sort === view.sort)?.label}`} icon={<Icon.Sort />} lit={view.sort !== VIEW_DEFAULT.sort}>
         {(close) =>
           SORTS.map(({ sort, label }) => (
             <MenuChoice key={sort} icon={<Icon.Sort />} label={label} on={view.sort === sort} pick={() => { setView({ ...view, sort }); close(); }} />
           ))
         }
-      </Pop>
-      <Pop title={`Group tasks: ${GROUPS.find((g) => g.group === view.group)?.label}`} icon={<Icon.Stack />} lit={view.group !== VIEW_DEFAULT.group}>
+      </Pop>}
+      {saved?.group ? null : <Pop title={`Group tasks: ${GROUPS.find((g) => g.group === view.group)?.label}`} icon={<Icon.Stack />} lit={view.group !== VIEW_DEFAULT.group}>
         {(close) =>
           GROUPS.map(({ group, label }) => (
             <MenuChoice key={group} icon={<Icon.Stack />} label={label} on={view.group === group} pick={() => { setView({ ...view, group }); close(); }} />
           ))
         }
-      </Pop>
+      </Pop>}
     </div>
   );
 }
@@ -159,7 +172,7 @@ type ListProps = Runner & {
   shown: ProjectTask[];
   status: (t: ProjectTask) => Status;
   view: View;
-  setView: (v: View) => void;
+  showClosed: () => void;
   projects: Projects;
   selected?: string;
   select: (id: string) => void;
@@ -168,7 +181,7 @@ type ListProps = Runner & {
 // The one list: newest added first with no headings, until the menus say
 // otherwise. A row with subtasks folds them, with a count, and opens them in
 // place; agent subtasks nobody has touched for two weeks sink into one dim line.
-function WorkspaceList({ token, runnerId, now, all, shown, status, view, setView, projects, selected, select }: ListProps) {
+function WorkspaceList({ token, runnerId, now, all, shown, status, view, showClosed, projects, selected, select }: ListProps) {
   const { ticks, sending, problem, setProblem, tick } = useTicks(token, runnerId);
   const [unfolded, setUnfolded] = useState<ReadonlySet<string>>(new Set());
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set());
@@ -278,7 +291,7 @@ function WorkspaceList({ token, runnerId, now, all, shown, status, view, setView
         );
       })}
       {hidden ? (
-        <button className="task-more" title="Show done and dropped tasks" onClick={() => setView({ ...view, show: { ...view.show, closed: true } })}>
+        <button className="task-more" title="Show done and dropped tasks" onClick={showClosed}>
           {hidden} done or dropped
         </button>
       ) : null}

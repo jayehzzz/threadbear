@@ -763,5 +763,18 @@
 //    writes the wrong hide down, as the Mac's does. relay:queueCommand
 //    passes it on an unarchive too. An app sends it only to a backend of
 //    156 or later; a runner from before brings the thread back without it.
-// 157: private snapshots explicitly shared from desktop file previews.
-export const API_VERSION = 157;
+// 157: thread rows can carry `council` ({ stage, startedAt, round?,
+//    finishing?, canFinish?, models: [{ name, status, active? }] }): a
+//    council under way in the thread, for the stage bar the phone and the
+//    website draw, with Finish now and Stop on it (they send `/council
+//    finish` and `/council stop` as a typed message). Absent once it ends.
+//    A runner sends it only to a backend of 157 or later; an older app
+//    ignores it.
+// 158: userPrefs carries `taskViews`, the Mac's saved task views as one
+//    whole list (docs/protocol/task-workspace.md, "Saved views (desktop)"):
+//    at most 50 objects, each with an `id` ("v_" and 6 to 20 of a-z0-9) and
+//    a `name` (1 to 40 characters), at most 16 KB each and 256 KB in all,
+//    everything else in a view kept as it came. An older backend's validator
+//    refuses the field, so a runner sends it only to 158 or later.
+// 159: private snapshots explicitly shared from desktop file previews.
+export const API_VERSION = 159;

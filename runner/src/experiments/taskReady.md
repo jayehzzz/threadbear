@@ -13,7 +13,7 @@ With Tasks on, save a task like “Check the watcher after the server moves”. 
 
 ## Lives in
 
-The librarian checks conditional titles using task-ready.ts. The local project task store keeps the suggestions. The desktop shows them in task_ready.rs.
+The librarian checks conditional titles using task-ready.ts. The local project task store keeps the suggestions. The desktop shows them in task_ready.rs. The runner log notes each check (`task ready check`) and each answer (`task ready verdict`) by task id and count only, so the check-in can count them.
 
 ## Taking it out
 

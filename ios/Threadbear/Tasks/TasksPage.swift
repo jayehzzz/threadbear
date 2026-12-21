@@ -110,6 +110,7 @@ struct TasksPage: View {
         .onChange(of: threadLive, initial: true) { _, live in store.threadLive = live }
         .onChange(of: projectNames, initial: true) { _, names in store.projects = names }
         .onChange(of: canEdit, initial: true) { _, can in store.canEdit = can }
+        .onChange(of: model.taskViews, initial: true) { _, views in store.savedViews = views }
         .onChange(of: scenePhase) { (_: ScenePhase, phase: ScenePhase) in
             if phase == .active { store.today = TaskDay(date: .now) }
         }
@@ -149,14 +150,18 @@ struct TasksPage: View {
                 }
                 .pickerStyle(.menu)
             }
-            Picker("Sort by", selection: Bindable(store).sort) {
+            // A saved view's own sort or grouping holds while it's picked,
+            // and only the Mac changes a view.
+            Picker("Sort by", selection: Binding(get: { store.shownSort }, set: { store.sort = $0 })) {
                 ForEach(TaskSort.allCases, id: \.self) { Label($0.title, systemImage: $0.symbol).tag($0) }
             }
             .pickerStyle(.menu)
-            Picker("Group by", selection: Bindable(store).group) {
+            .disabled(store.activeView?.sort != nil)
+            Picker("Group by", selection: Binding(get: { store.shownGroup }, set: { store.group = $0 })) {
                 ForEach(TaskGroup.allCases, id: \.self) { Label($0.title, systemImage: $0.symbol).tag($0) }
             }
             .pickerStyle(.menu)
+            .disabled(store.activeView?.group != nil)
             Section("Show") {
                 Toggle("Done and dropped", isOn: Bindable(store).showClosed)
                 Toggle("Subtasks as their own rows", isOn: Bindable(store).subtaskRows)
@@ -319,8 +324,9 @@ struct TasksPage: View {
     }
 }
 
-/// The view chips under the title: the Mac's views with their counts, then
-/// Project, a menu of every project, showing the one picked.
+/// The view chips under the title: the Mac's views with their counts (its
+/// saved ones once synced), then Project, a menu of every project, showing
+/// the one picked.
 private struct TaskChips: View {
     let store: TasksStore
 
@@ -328,15 +334,17 @@ private struct TaskChips: View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal) {
                 HStack(spacing: 8) {
-                    ForEach(TaskFilter.fixedFilters, id: \.self) { f in
+                    ForEach(store.chips, id: \.self) { f in
+                        let title = store.title(of: f)
+                        let on = store.activeFilter == f
                         Button { store.filter = f } label: {
-                            ChipFace(title: f.title, count: store.counts[f] ?? 0, on: store.filter == f,
+                            ChipFace(title: title, count: store.counts[f] ?? 0, on: on,
                                      tint: f == .needsYou && (store.counts[f] ?? 0) > 0 ? Look.needsYou : nil)
                         }
                         .buttonStyle(.plain)
                         .id(f.storageKey)
-                        .accessibilityLabel("\(f.title), \(store.counts[f] ?? 0) open")
-                        .accessibilityAddTraits(store.filter == f ? .isSelected : [])
+                        .accessibilityLabel("\(title), \(store.counts[f] ?? 0) open")
+                        .accessibilityAddTraits(on ? .isSelected : [])
                     }
                     projectChip.id("project")
                 }
@@ -344,12 +352,12 @@ private struct TaskChips: View {
                 .padding(.vertical, 6)
             }
             .scrollIndicators(.hidden)
-            .onAppear { proxy.scrollTo(store.filter.projectId == nil ? store.filter.storageKey : "project", anchor: .center) }
+            .onAppear { proxy.scrollTo(store.activeFilter.projectId == nil ? store.activeFilter.storageKey : "project", anchor: .center) }
         }
     }
 
     private var projectChip: some View {
-        let chosen = store.filter.projectId
+        let chosen = store.activeFilter.projectId
         let title = chosen.map(store.projectTitle) ?? "Project"
         return Menu {
             Picker("Project", selection: Binding(get: { chosen ?? "" }, set: { store.filter = $0.isEmpty ? .all : .project($0) })) {

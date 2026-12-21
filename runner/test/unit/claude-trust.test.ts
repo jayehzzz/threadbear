@@ -1333,7 +1333,7 @@ test('every change to what the look read makes the next look a fresh one, which 
       const link = path.join(home, 'code', 'parent-claude');
       fs.renameSync(link, `${link}.away`);
       fs.symlinkSync(path.join(home, 'nowhere'), link);
-      fs.rmSync(link);
+      fs.unlinkSync(link);
       fs.renameSync(`${link}.away`, link);
     },
     'HEAD moved': (dir) => git(dir, 'checkout', '-qb', 'other'),
@@ -1399,7 +1399,7 @@ test("a look ahead isn't kept when it can't vouch for later: something to ask ab
     fs.symlinkSync(home, path.join(dir, 'vendor', 'out'));
     notKept(dir, home, /isn't in git's listing/);
     // Ignored folders with no skill or link in them are fine.
-    fs.rmSync(path.join(dir, 'vendor', 'out'));
+    fs.unlinkSync(path.join(dir, 'vendor', 'out'));
     fs.mkdirSync(path.join(dir, 'vendor', 'pkg'));
     const ok = lookAhead(dir, home, BOTH);
     assert.ok(ok.ahead, ok.why ?? "");
@@ -1571,7 +1571,7 @@ test('a folder reached through a link looks afresh once the link leads elsewhere
   // Same names on the other side, but other folders.
   const other = path.join(home, 'other');
   fs.cpSync(path.join(home, 'code'), other, { recursive: true, verbatimSymlinks: true });
-  fs.rmSync(via);
+  fs.unlinkSync(via);
   fs.symlinkSync(other, via);
   assert.equal(lookAgain(linked, home, BOTH, ahead).reused, false);
   assert.ok(fs.existsSync(dir));

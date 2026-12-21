@@ -101,7 +101,7 @@ a reason when:
 The librarian adds no questions with the experiment on, though it still
 closes open ones that a thread settles, and its stale cleanup skips any
 task the user added themselves and every top-level task, whoever added
-it: those close only by the user or with their thread. An agent's own check-back is a schedule.
+it: those close only by the user, or by an agent they asked. An agent's own check-back is a schedule.
 
 ## Said aloud
 
@@ -184,47 +184,73 @@ retired. A `Track: ` row on an old card is now a follow-up like any other,
 tasks.json's offers are read past, and no Quiet inbox rule holds a thread
 for one.
 
-## Closing with the thread
+## Closing on the done card
 
 The user's tasks are theirs to close. With the experiment on, an agent's
 `update_tasks` edit that sets `done` on a task the user added, or on any
 top-level task, leaves its state alone: the rest of the edit goes through,
-and the runner notes that the task closes with that thread. The tool's
-answer says so, for the agent to pass on. A subtask an agent added closes
-at once, as before, and so does anything the user or the librarian closes.
+and the runner notes that the task waits on that thread's Done card. The
+tool's answer says so, for the agent to pass on. A subtask an agent added
+closes at once, as before, and so does anything the user or the librarian
+closes. An agent's `dropped` on such a task leaves its state alone too, with
+no note: dropping it is the user's, and the answer says that. So does its
+`dropped` on any task with an open task the user added beneath it, which
+the drop would take with it.
 
-When the user asked for it closed ("tick those off"), the agent closes it
-at once: the edit carries `asked`, the user's own words this turn, checked
-as a new top-level task's are (Who adds what). Words that aren't in what
-they said this turn leave the task waiting on the thread as above, and the
-tool's answer says which it was. From 19 Dec 2026; before it even a task
-the user asked to have ticked off waited for the archive.
+When the user asked for it closed or dropped ("tick those off"), the agent
+does it at once: the edit carries `asked`, the user's own words this turn,
+checked as a new top-level task's are (Who adds what). Words that aren't in
+what they said this turn leave the task as above, and the tool's answer says
+which it was. From 19 Dec 2026 for `done` and 20 Dec for `dropped`.
 
 The note is local to the runner, like a ready hint: kept beside the task in
 tasks.json and sent as `closing: { threadId, on }` on that task in
 `tasks.list` and `tasks.updated`, never through Convex. The desktop draws
-each one on that thread's Done card, under Tasks, as a ticked Close row.
-Unticking it calls `tasks.update { taskId, closing: false }` (`true` ticks
-it again), which changes only `on`.
+each one on that thread's Done card, under Tasks, as a Close row, unticked
+("Agent says it's finished"). Ticking it calls
+`tasks.update { taskId, closing: true }`, which sets the task `done` there
+and then as the user's and keeps the note with `on: true` (and `was`, the
+state it had), so the row stays, ticked ("Closed"). `closing: false` on a
+ticked row puts the task back in that state and the row back to unticked;
+either call on a row already that way changes nothing.
 
-When the user archives the thread, the runner sets each ticked task `done`
-as theirs, drops the notes, and says which closed in a system note
-("Closed with this thread: #2 Release notes page."). An archive by an
-agent, a schedule or Quiet inbox closes nothing and leaves them waiting.
-Any state set on the task meanwhile, by anyone, settles it instead.
+Any other state set on the task, by anyone, drops the note and so the row
+(an agent's `done` on one already ticked leaves it). When the user archives
+the thread the runner closes nothing: a ticked note goes, and an unticked
+one stays as `{ threadId, on: false, shelved: true }`. A shelved note has no
+row on the card, on any app, and holds no thread in the inbox; it is there
+for the desktop, whose Tasks rows and project tables' Status column say
+"Agent finished" (in Done's green) for any open task with an unticked note,
+shelved or not, until the user closes the task or sets a state. Setting the state it already
+has counts, and the desktop sends that for such a task: it is how they say
+it isn't finished. Deleting the thread drops its notes, shelved ones too.
+An archive by an agent, a schedule or Quiet inbox leaves the notes. The
+phone's and the website's Tasks pages don't show the mark: the note never
+reaches Convex. A tick that reaches the runner after the archive
+took its row (they ticked, then archived at once) still closes the task;
+the desktop sends one tick per task at a time.
 
-While a ticked task waits on a finished thread, Quiet inbox keeps the
-thread in the inbox by rule ("A task of his closes when he archives
-this."), a helper thread doesn't archive itself, and a scheduled run
+While an unticked task waits on a finished thread, Quiet inbox keeps the
+thread in the inbox by rule ("A task of his is finished here, for him to
+tick off."), a helper thread doesn't archive itself, and a scheduled run
 leaves the thread out of the archive.
+
+Until 20 Dec 2026 this was "Closing with the thread": a row started ticked,
+`on` meant "closes when the user archives the thread", the archive set the
+ticked tasks `done` with a "Closed with this thread: …" note, and a tick
+changed only `on`. Mike asked for closing not to depend on archiving. A
+tick saved then on a task still open loads as an unticked row. An app from
+before draws an unticked row as "Stays open" and a ticked one as "When you
+archive"; its tick still closes the task and its untick still reopens it.
 
 ## On the phone and the website
 
 From backend API 145 the runner puts the same strip on the thread's
 Convex row, as `doneTasks: { closes: [{ taskId, number, title, on }] }`,
 with the experiment on and only while the thread is idle, needs nothing
-and isn't archived (the loose ends' test). `closes` are the tasks waiting
-on this thread, ticked or not; a row with none has no strip. A row without
+and isn't archived (the loose ends' test). `closes` are the tasks an agent
+finished in this thread, unticked or ticked (closed by that tick); a row
+with none has no strip. A row without
 the field (Tasks off, an older runner) means there is nothing to close.
 The hints themselves still never reach the tasks table. Until 18 Dec 2026
 the strip also had `offers` (No task offers): the schema keeps it
@@ -235,8 +261,9 @@ The phone and the website draw the strip as the Mac does, with its words,
 between the loose ends and the follow-ups. A tick is `phone:update` with
 `{ taskClosing: { taskId, on } }`, queued as an `update` command like an
 archive, so one sent before an archive is applied first; the apps keep
-Archive off while a tick is on its way, so it is. The untick names the
-thread, which must be the one the task waits on. The runner writes the row
+Archive off while a tick is on its way, so it is. The tick closes the task
+(and the untick reopens it) as on the Mac, and names the thread, which must
+be the one the task waits on. The runner writes the row
 again before it says done; the apps show the tick at once and put it back
 with the reason if refused. An older app's `{ trackOffer: text }` is still
 taken by the backend and refused by the runner, adding nothing. Any change
@@ -321,15 +348,22 @@ type TaskView = {
   name: string;           // 1 to 40 characters
   prompt?: string;        // the sentence it was made from, up to 500
   builtin?: 'pressing';   // matches what the Tasks badge counts; filter unused
-  filter: { all: Clause[] };            // every clause holds; up to 12
+  filter: { all: (Clause | Group)[] };  // every entry holds; up to 12
   sort?: 'added' | 'oldest' | 'changed' | 'priority' | 'due';
   group?: 'none' | 'status' | 'project' | 'priority';
 };
 type Clause = { field: Field; op: 'is' | 'isNot'; values: string[] };  // 1 to 20 values, each up to 200
+type Group = { any: Clause[] };        // holds when one of its 2 to 6 clauses does
 ```
 
 A clause with `is` holds when the task matches any of its values, one with
 `isNot` when it matches none. Text values compare without case.
+
+A group joins clauses on different fields with "or": "due today or overdue,
+or urgent" is `all: [{ any: [due is [overdue, today], priority is [urgent]] }]`,
+and "only the weekend ones" adds `tag is [weekend]` beside it. Groups don't
+nest. The 12 counts entries of `all`, a group as one. A group of one clause
+is saved as that clause, and an empty one is dropped.
 
 | field | values | matches |
 |---|---|---|
@@ -348,11 +382,13 @@ A clause with `is` holds when the task matches any of its values, one with
 
 A clause whose field or op a reader doesn't know is kept as it is when the
 view is saved and ignored when matching; an unknown value matches nothing.
+In a group such a clause is kept too and never holds, and a group whose
+clauses are all unknown is ignored, as an unknown clause is.
 The filter menu's switches still apply to a view, with two exceptions so a
 view never comes up empty by a switch: done and dropped tasks show in a view
 whose `status` clause with `is` names `done` or `dropped`, and tasks an agent
 or the librarian added show in one whose `addedBy` clause with `is` names
-them. A view's `sort` and `group` are used while it is open, and changing
+them, a clause in a group as well. A view's `sort` and `group` are used while it is open, and changing
 either from the list's menus saves it on that view; All tasks and the
 project rows keep the app's own.
 
@@ -361,7 +397,51 @@ task list has arrived: Needs you (`status is needsYou`), Pressing
 (`builtin`), Up next (`status is todo`, `list is Up next`), Backlog (`status
 is todo`, `list is Backlog`), No project (`project is none`), and one view
 per tag on an open task (`tag is <tag>`). Each is an ordinary view: it can be
-renamed, changed, reordered or deleted. Up to 50 views.
+renamed, changed, reordered or deleted. Up to 50 views. `taskViewStarters`
+beside `taskViews` records that they were made, so deleting them all doesn't
+bring them back; a list saved without that mark which holds only views made
+from sentences never got its starters, and gets them ahead of those views.
+
+Where they're kept: the Mac app's `desktop-settings.json` (`taskViews`, with
+`taskViewStarters`), and, when the runner is connected to a backend of API
+158 or later, the user's synced preferences, `userPrefs.taskViews`
+(docs/protocol/connection.md, `userPrefs.get`), the one list for every
+device. The phones and the website read that same field and never write
+it; only the Mac makes starters, and `taskViewStarters` stays on each Mac.
+With the field present (an empty list too), the iPhone's chips are All,
+then each view in the list's order, then Project, and the website's filter
+offers All tasks, each view, then the projects, in place of their own fixed
+entries (No project, the tags, the iPhone's Needs you to No project chips);
+with no field they stay as they were. A view's `sort` and `group`, and the
+two switch exceptions above, apply there as on the Mac. A remembered choice
+is a view's `id`: one that has gone falls back to All, as does a fixed entry
+the list replaced, but for the iPhone's Pressing, which becomes the view
+with `builtin: 'pressing'` when there is one.
+
+- The whole list is one value: every change on the Mac saves all of it
+  (`userPrefs.set`), and the newest revision wins. One that comes in from
+  another device replaces the Mac's list; a view that was open and has gone
+  leaves All tasks. A change the backend refuses goes back to the list before
+  it, with the error.
+- As with every `userPrefs` field, only the owner key writes: a Mac on
+  another runner adopts the list, and its own changes stay on it (the
+  runner answers `synced: false`) until the next list arrives.
+- The Mac makes no starters while it can't yet tell whether a synced list
+  exists: while `userPrefs.get` says `pending`, or hasn't answered, for up to
+  30 seconds. Then, with `taskViews` in the runner's `fields`, a synced list
+  is adopted (and counts as having had the starters); with none, the Mac's
+  own list, or the starters it makes, goes up with `onlyIfUnset`, so it never
+  replaces one another device saved first. The runner also seeds an existing
+  list from `desktop-settings.json` that way, once `taskViewStarters` is set
+  there: a list from before the starters is the app's to send, with them.
+  Without `taskViews` in `fields`
+  (sync off, an older runner or backend) the list stays on the Mac, as before.
+- Limits, checked by the backend and the runner (runner/src/task-view-limits.ts):
+  at most 50 views, each an object with an `id` and a `name` as above, at most
+  16 KB as JSON, and 256 KB for the list. A list over any of them is refused
+  whole with the reason, never trimmed. Nothing else in a view is checked, so
+  keys, clauses and groups a newer app writes (a view's `layout`, say) are
+  kept as they came.
 
 | Request | Params | Result |
 |---|---|---|
@@ -372,7 +452,10 @@ filled, runner/src/task-autofill.ts) to read the sentence, given the
 projects, the tags and list names in use and a few task titles for each tag.
 Every clause is checked against the table: one with an unknown field or op is
 dropped, values not allowed for its field are dropped, a project value must
-be a live project's id, and a clause left with no values is dropped. `name`
+be a live project's id, and a clause left with no values is dropped; a group
+is kept to 6 clauses that hold up, and one left with a single clause becomes
+it. "Or" between conditions on different fields makes a group; "or" between
+values of one field stays one clause; the rest is joined by "and". `name`
 is a few words for the left bar. `unused` are the parts of the sentence no
 clause covers, in the user's words, for the app to show ("Couldn't use:
 …"). `view` is left out, with `reason` in plain words, when no model can

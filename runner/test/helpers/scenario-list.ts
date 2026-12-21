@@ -376,6 +376,18 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
+    // While a council runs, every app draws its stage bar from the thread's
+    // row (ThreadSummary.council): the stage it's at, a line per model, and
+    // Finish now and Stop (Mike, 20 Dec 2026).
+    name: "a running council's stage bar shows where it is and what each model is doing",
+    shows: ['Measuring', 'Codex answered', 'Grok running Evidence 1', 'Finish now'],
+    play: (p) => {
+      p.say('Asking the council.');
+      p.endTurn({ needs: 'nothing' });
+      p.councilMeasuring();
+    },
+  },
+  {
     name: 'Alex sends two pictures placed in his words',
     shows: ['should look like', 'They differ in colour.'],
     play: (p) => {

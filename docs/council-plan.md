@@ -67,18 +67,26 @@ later that day.
   claim as measured, checked by the chair, claimed by a seat or argument
   only. It doesn't count votes or blend, and it keeps the dissent.
 - **What you see.** The asking thread goes under Running, waiting on
-  whichever threads are working (listed under it), with a note per stage
-  ("Council · round 1", "Council · picking a measurement", "Council ·
-  measuring", "Council · round 2", "Council · the chair is deciding").
-  `/council stop`, or Stop while it waits, ends one at any stage and
-  deletes every copy, the measurement's too.
-- **Buttons while it runs.** Two chips over the message box on the Mac,
-  Finish now and Stop council, which send `/council finish` and
-  `/council stop`. They are the runner's own (`council`, listed with the
-  built-in patches), on a thread only while its council runs. The chip
-  spins until the runner has taken it and the stage note changes with
-  it. The phone, the web app and a relayed Mac have no action chips, so
-  there it is the typed command, and Stop.
+  whichever threads are working (listed under it). Over its message box,
+  on the Mac, the iPhone, Android and the website alike, is a stage bar:
+  four dots on a line, Alone, Measuring, Attacks and Chair, with the
+  one it's at lit, a short line per model ("Grok running Evidence 1",
+  "Codex held its position"), "16 min so far", and Finish now and Stop.
+  It comes from the thread's summary (`council`, protocol threads.md "A
+  council"), not from the thread being busy, as the thread is parked
+  idle. Mike picked it on 20 Dec over the group chat this plan had (he
+  found it superfluous: "maybe just a scale is all that's needed"),
+  over keeping a note per stage, and over a bar with a row per model;
+  those are passed over, not to be offered again as new. The chat then
+  has one short line when it starts, saying a message written meanwhile
+  goes to the models as a fact, and no note per stage.
+  `/council stop`, or Stop, ends one at any stage and deletes every
+  copy, the measurement's too.
+- **Finish now and Stop** are on the bar, and send `/council finish` and
+  `/council stop` as typing them would, so the phone and the website
+  have them too. A press shows at once: the button goes off and the bar
+  says "Finishing early…" or "Stopping…" until the summary shows it
+  took. Until 20 Dec these were two action chips on the Mac only.
 - **Finish now.** Whatever is still working is stopped where it is and a
   chair decides on what there is, with up to 10 minutes. With no answer
   in at all there is nothing to sum up, and the run ends short. The
@@ -120,10 +128,18 @@ later that day.
   message from the runner hands the agent the answer and starts its
   turn. Claude Code shows a deferred tool by name only, so a line in the
   tool server's instructions says when to call it.
-- **Whose council it is, and the agent's cap.** The runner reads the
-  user's own messages of the turn from the thread's events. If one names
-  a council (the word, `/council` partway through a message, the chip's
-  message), it is the user's and always allowed. Otherwise it is the
+- **Whose council it is, and the agent's cap.** The runner reads what
+  the user said last from the thread's events: their latest message, and
+  any others of that message's turn, since the thread's previous council
+  started (or since it began). If one names a council (the word,
+  `/council` partway through a message, the chip's message), it is the
+  user's and always allowed. Not only this turn's: the agent's work for
+  what the user asked can run on into a turn of its own (its move's
+  `then`, a wake-up from its own job), which holds only its words. On
+  20 Dec Mike asked to "get back to the council", the agent moved the
+  thread and asked in the turn its `then` started, and the council was
+  counted as its own. A message from the agent or another thread, and
+  the runner's wake-ups, are never the user's. Otherwise it is the
   agent's own, counted on the thread's record since the user's last
   message, and refused past one (`runner.json` `councilOwnLimit`), with
   words the agent can pass on. Nothing the agent passes to the tool
@@ -302,8 +318,8 @@ Where it departs from the plan below, and why:
   on, and an agent that was only asked to ask ends its turn with the
   choice.
 - **Whose council it is comes from one word.** The runner counts a
-  council as the user's when their message this turn has the word
-  "council" in it. It can't read intent, and an agent can't write the
+  council as the user's when their latest message (since the thread's
+  previous council) has the word "council" in it. It can't read intent, and an agent can't write the
   user's messages, so that is the line the cap stands on. A user who
   mentions a council in passing lets the agent start one that turn.
 - **The chip shows only on a card with a choice**, not in every thread.
@@ -356,7 +372,8 @@ In Mike's words, 18 Dec:
    like max mode ... but across providers."
 2. Watch it: "watch them discuss it in real time, almost like a chat".
    He picked a group chat inside the thread that asked, which folds
-   away when the council is done.
+   away when the council is done, then dropped it on 20 Dec as
+   superfluous for a stage bar ("What you see").
 3. Full power for each model: "giving it the full power is the right
    move but maybe we need to eval this".
 4. Four ways to start one: "models can invoke this ... when it wants to
@@ -543,6 +560,10 @@ live view.
    and why, and the seat that dissented most reviews the written plan.
 
 ## What you see
+
+**Dropped, 20 Dec 2026.** Mike dropped the group chat below for a stage
+bar ("What is built", "What you see"): the strip, the bubbles and the
+fold are the earlier plan, kept for the record and not to be built.
 
 Sketches: `docs/council-design/` (open `1-live.html` in a browser and
 press Play).
@@ -817,19 +838,17 @@ Behind one experiment, off by default and on for Mike.
 
 1. **The run, with its answer card.** `/council` only. Built, all of
    it: the copies, three seats, fresh eyes, the measurement, the attack
-   rounds, the chair, the limits, Finish now, the two buttons while it
+   rounds, the chair, the limits, Finish now, the stage bar while it
    runs, the Council's answer card, and carrying on across a runner
    handover ("What is built"). Useful by itself, and it replaces the
    skill's CLI seats with Threadbear's own logins and pools.
-2. **The group chat.** The strip, the bubbles with each seat's current
-   step, the evidence bubble, and the fold when it ends. Desktop first.
-   (Finish now and Stop council are over the message box already.)
+2. **The stage bar**, which replaced the group chat (Mike, 20 Dec):
+   built on every app, with Finish now and Stop in it.
 3. **The other ways in.** The card choice, then `ask_council` with its
    cap. Mike's standing "ask Gemini for a second opinion" rule can
    point here once it's in.
 4. **Keeping what a seat built**, as a branch from the card.
-5. **Phone and website** bubbles, and seats on cloud runners when
-   those exist.
+5. **Seats on cloud runners** when those exist.
 
 ## Still to decide
 

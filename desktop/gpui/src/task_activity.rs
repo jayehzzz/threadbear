@@ -7,7 +7,7 @@ use crate::project_tasks::TaskMenuAction;
 use crate::sidebar::{MenuAction, MenuRow};
 use crate::style::{self, px};
 use crate::{call, call_action};
-use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{h_flex, v_flex, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -602,11 +602,16 @@ impl Threadbear {
                 TextareaState::new(window, cx)
                     .auto_grow(2, 6)
                     .placeholder("Add a comment…")
+                    .submit_on_enter(true)
             });
-            let sub = cx.subscribe(
-                &input,
-                |_, _, _: &gpui_kit::component::input::InputEvent, cx| cx.notify(),
-            );
+            // Return posts, as in the message box; Shift-Return is a new line.
+            let task = id.clone();
+            let sub = cx.subscribe(&input, move |this, _, ev: &InputEvent, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = ev {
+                    this.post_task_comment(&task, cx);
+                }
+                cx.notify();
+            });
             (input, sub)
         });
         let sending = state.sending.contains(&id);

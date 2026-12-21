@@ -146,6 +146,9 @@ pub(crate) struct TasksState {
     // Secondary project views never duplicate the authoritative storage groups.
     pub(crate) memberships: std::cell::OnceCell<HashMap<String, Vec<ProjectTask>>>,
     pub(crate) by_project: HashMap<String, Vec<ProjectTask>>,
+    /// Tasks whose Done card tick is on its way to the runner: a second
+    /// click waits for it (`set_task_closing`).
+    pub(crate) closing_going: HashSet<String>,
     /// Each project's new-task field, made the first time its page draws.
     pub(crate) adding: HashMap<String, (Entity<InputState>, Subscription)>,
     /// Projects whose Done group is open on the page.
@@ -478,12 +481,16 @@ impl Threadbear {
         state: State,
         cx: &mut Context<Self>,
     ) {
-        if task.id.starts_with("pending:") || task.state == state {
+        // Picking the status it already has still goes to the runner while
+        // it reads "Agent finished": that is how the user says it isn't.
+        if task.id.starts_with("pending:") || (task.state == state && !task.agent_finished()) {
             return;
         }
         let before = task.clone();
         let mut after = task.clone();
         after.state = state;
+        // Any state they set settles "Agent finished", as on the runner.
+        after.closing = None;
         self.tasks.generation += 1;
         let expected_gen = self.tasks.generation;
         self.replace_task_optimistic(after);
@@ -1987,7 +1994,7 @@ impl Threadbear {
         if !compact {
             row = row
                 .child(div().flex_none().w(px(78.)).child("List"))
-                .child(div().flex_none().w(px(76.)).child("Status"));
+                .child(div().flex_none().w(px(STATUS_CELL_W)).child("Status"));
         }
         row = row
             .child(
@@ -2601,27 +2608,31 @@ impl Threadbear {
                 .into_any_element(),
         };
 
-        let status_cell = h_flex()
-            .flex_none()
-            .w(px(76.))
-            .gap(px(5.))
-            .items_center()
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(6.))
-                    .rounded_full()
-                    .bg(status_color(status, cx)),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(style::size::SMALL))
-                    .text_color(secondary)
-                    .child(status.heading()),
-            )
-            .into_any_element();
+        // An agent says it finished this task of the user's: the column says
+        // so, in Done's green, until they close it or set a state.
+        let status_cell = h_flex().flex_none().w(px(STATUS_CELL_W)).items_center();
+        let status_cell = if task.agent_finished() {
+            status_cell.child(agent_finished_mark(task, cx))
+        } else {
+            status_cell
+                .gap(px(5.))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(status_color(status, cx)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(style::size::SMALL))
+                        .text_color(secondary)
+                        .child(status.heading()),
+                )
+        }
+        .into_any_element();
 
         let run_cell: AnyElement = match run_badge {
             Some((open_id, label, live)) => {
@@ -2743,6 +2754,36 @@ pub(crate) fn priority_color(priority: Priority, cx: &App) -> Hsla {
         Priority::Medium | Priority::Other => style::needs_you(cx),
         Priority::Low => style::status_progress(cx),
     }
+}
+
+/// The Status column's width: room for "Agent finished".
+const STATUS_CELL_W: f32 = 94.;
+
+/// What the mark's tooltip says, and its name for the app's scripts.
+pub(crate) const AGENT_FINISHED_TIP: &str =
+    "An agent says this is finished. Mark it done, or set its status if it isn't";
+
+/// "Agent finished", in Done's green with its dot: on a task of the user's
+/// an agent says it has finished, until they close it or set a state.
+pub(crate) fn agent_finished_mark(task: &ProjectTask, cx: &App) -> AnyElement {
+    let green = style::added_text(cx);
+    crate::highlights::tipped_as(
+        h_flex()
+            .id(SharedString::from(format!(
+                "task-agent-finished-{}",
+                task.id
+            )))
+            .flex_none()
+            .gap(px(5.))
+            .items_center()
+            .text_size(px(style::size::SMALL))
+            .text_color(green)
+            .child(div().flex_none().size(px(6.)).rounded_full().bg(green))
+            .child("Agent finished"),
+        AGENT_FINISHED_TIP,
+        Role::GenericContainer,
+    )
+    .into_any_element()
 }
 
 pub(crate) fn status_color(status: Status, cx: &App) -> Hsla {

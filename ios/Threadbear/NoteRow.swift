@@ -170,7 +170,7 @@ private struct NoteFrame: View, Animatable {
             // sides and bottom come down as it opens.
             VStack(spacing: 0) {
                 if opens {
-                    NoteBox(pill: pill, seq: seq, buttons: buttons, act: act, shown: shown)
+                    NoteBox(pill: pill, seq: seq, time: time, buttons: buttons, act: act, shown: shown)
                         .fixedSize(horizontal: false, vertical: true)
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { measure($0) }
                         .frame(height: measured * shown, alignment: .top)
@@ -184,10 +184,13 @@ private struct NoteFrame: View, Animatable {
             .background(tint.opacity(0.045 * settled), in: shape)
             .overlay { shape.stroke(edge, lineWidth: 1 / displayScale) }
             .padding(.top, Self.pillHeight / 2)
+            // Nearly the column's width, so a long note keeps more of its
+            // words (Mike's pick, 20 Dec 2026): just a stub of line shows
+            // at each end.
             HStack(spacing: 0) {
-                Spacer(minLength: 16)
+                Spacer(minLength: 4)
                 pillButton(tint: tint, settled: settled)
-                Spacer(minLength: 16)
+                Spacer(minLength: 4)
             }
             .frame(height: Self.pillHeight)
         }
@@ -210,7 +213,9 @@ private struct NoteFrame: View, Animatable {
         }
     }
 
-    /// Icon, headline, a few words, the time and a chevron.
+    /// Icon, headline, a few words and a chevron. A note that opens shows
+    /// its time in the box instead, leaving the grey words more room; one
+    /// that doesn't keeps it here.
     private func pillFace(tint: Color, settled: Double) -> some View {
         HStack(spacing: 6) {
             Image(systemName: NoteStyle.symbol(pill))
@@ -230,7 +235,7 @@ private struct NoteFrame: View, Animatable {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-            if let time {
+            if let time, !opens {
                 Text("· \(time)")
                     .foregroundStyle(Look.faint)
                     .lineLimit(1)
@@ -265,6 +270,7 @@ private struct NoteFrame: View, Animatable {
 private struct NoteBox: View {
     let pill: NotePill
     let seq: Int?
+    let time: String?
     let buttons: [NoteButton]
     let act: (NoteButton) -> Void
     let shown: Double
@@ -304,11 +310,19 @@ private struct NoteBox: View {
                 .opacity(below)
                 .offset(y: -4 * (1 - below))
             }
-            if !buttons.isEmpty {
-                // Bottom right, the first in the kind's tint (the Mac's
-                // note_box). Their own taps: the pill's button is above the
-                // box, so these don't open or close it.
+            if time != nil || !buttons.isEmpty {
+                // The time bottom left (the closed pill leaves it out), and
+                // the buttons bottom right, the first in the kind's tint (the
+                // Mac's note_box). Their own taps: the pill's button is above
+                // the box, so these don't open or close it.
                 HStack(spacing: 6) {
+                    if let time {
+                        Text(time)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Look.faint)
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
                     Spacer(minLength: 0)
                     ForEach(Array(buttons.enumerated()), id: \.element) { i, button in
                         Button { act(button) } label: {
